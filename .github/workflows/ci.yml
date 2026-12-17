@@ -12,8 +12,22 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    outputs:
+      mutation-inputs-changed: ${{ steps.changes.outputs.mutation }}
+      test-count: ${{ steps.tests.outputs.count }}
     steps:
       - uses: actions/checkout@v6
+      - name: Detect mutation inputs changed since base
+        id: changes
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE"
+          changed=$(git diff --name-only "$BASE" HEAD -- src/ test/ examples/ package.json package-lock.json 'tsconfig*.json' 'vitest.config.*' stryker.config.json scripts/unique_kills.mjs .github/workflows/ci.yml)
+          if [[ -n "$changed" ]]; then
+            echo "mutation=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/setup-node@v6
         with:
           node-version: '24'
@@ -26,6 +40,53 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
-      - run: npm test
+      - name: Test
+        id: tests
+        run: |
+          report="$RUNNER_TEMP/vitest.json"
+          npm test -- --reporter=default --reporter=json --outputFile.json="$report"
+          echo "count=$(node -p 'require(process.argv[1]).numTotalTests' "$report")" >> "$GITHUB_OUTPUT"
       - run: npm run build
       - run: npm run check:publication
+
+  mutation:
+    needs: verify
+    if: github.ref == 'refs/heads/main' || needs.verify.outputs.mutation-inputs-changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      # A changed test can kill a mutant Stryker would otherwise reuse from an unchanged killer.
+      - uses: actions/cache@v5
+        env:
+          CACHE_SCOPE: ${{ hashFiles('test/**', 'examples/**', 'package*.json', 'tsconfig*.json', 'vitest.config.*', 'stryker.config.json') }}
+        with:
+          path: reports/stryker-incremental.json
+          key: stryker-v1-${{ runner.os }}-${{ env.CACHE_SCOPE }}-${{ github.sha }}
+          restore-keys: stryker-v1-${{ runner.os }}-${{ env.CACHE_SCOPE }}-
+      - name: Run Stryker incrementally
+        id: stryker
+        run: npx --no-install stryker run
+      - name: Check unique kills
+        env:
+          VITEST_TEST_COUNT: ${{ needs.verify.outputs.test-count }}
+        run: node scripts/unique_kills.mjs
+      - name: Check test-to-source line ratio
+        if: ${{ !cancelled() && steps.stryker.outcome != 'skipped' }}
+        run: |
+          count_lines() {
+            find "$1" -type f -exec awk 'NF { print 1 }' {} + | awk 'END { print NR }'
+          }
+          src_lines=$(count_lines src)
+          test_lines=$(count_lines test)
+          {
+            echo
+            echo "Source non-blank lines: $src_lines"
+            echo
+            echo "Test non-blank lines: $test_lines (limit: $((3 * src_lines / 2)))"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$((2 * test_lines))" -le "$((3 * src_lines))"
