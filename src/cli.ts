@@ -1,6 +1,7 @@
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { loadConfig, loadRole } from './config.js';
+import { filer } from './filing.js';
 import { router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
@@ -28,7 +29,7 @@ async function main() {
     const transport = slack(config);
     const state = new State(config);
     try {
-      await transport.start(new Runtime(config, state, answer, transport.send));
+      await transport.start(new Runtime(config, state, answer, transport.send, filer(config)));
     } catch (error) {
       state.close();
       throw error;

@@ -3,6 +3,8 @@ import { APIError } from 'openai';
 import type { Config } from './config.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
+import { parseAsk, scripted } from './filing.js';
+import type { Filer } from './filing.js';
 import { routerHeaders } from './router.js';
 import type { Router } from './router.js';
 import type { Result, State } from './state.js';
@@ -13,7 +15,7 @@ export type Send = (event: Event, reply: string) => Promise<void>;
 
 export class Runtime {
   constructor(private readonly config: Config, private readonly state: State, private readonly answer: Router,
-              private readonly send: Send) {}
+              private readonly send: Send, private readonly file: Filer = scripted) {}
 
   async receive(envelope: unknown, signal: AbortSignal): Promise<Result | undefined> {
     const event = admit(this.config, envelope);
@@ -35,17 +37,25 @@ export class Runtime {
     };
 
     log.info({ event: 'event_admitted', event_id: event.event_id, kind: event.kind });
+    const ask = parseAsk(event.text);
     try {
-      const answer = await this.answer(event.text, signal);
-      result.reply = answer.reply;
-      result.served = answer.served;
-      headers = answer.headers;
+      if (ask) {
+        const filing = await this.file(event, ask);
+        result.reply = filing.reply;
+        log.info({ event: 'filing_finished', event_id: event.event_id, outcome: filing.outcome,
+          reason: filing.reason, issue: filing.issue });
+      } else {
+        const answer = await this.answer(event.text, signal);
+        result.reply = answer.reply;
+        result.served = answer.served;
+        headers = answer.headers;
+      }
     } catch (error) {
       if (error instanceof APIError) headers = routerHeaders(error.headers);
       return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
     }
     if (signal.aborted) return finish('unfinished', 'deadline');
-    if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');
+    if (!result.reply || (!ask && !result.served)) return finish('failed', 'incomplete_router_response');
 
     // A crash or failed acknowledgement after this write leaves delivery unknown.
     // Redelivery cannot repeat a send, even across processes or restarts.

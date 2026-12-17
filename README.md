@@ -50,6 +50,9 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `state_path` | Writable SQLite database path. Keep this across restarts. |
 | `router.base_url`, `router.key_env`, `router.models` | OpenAI-compatible API base URL, environment variable with the instance key, and ordered model IDs. Supply at least one ID. Subsequent IDs are sent as LiteLLM fallbacks. Use HTTPS for remote routers. |
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
+| `filing.repos`, `filing.token_env`, `filing.users`, `filing.label` | Optional issue filing: target `owner/repo` names (the first is the default), the environment variable holding a GitHub token with issue write and contents read access, user IDs allowed to file (default `users`), and a label for filed issues. Without `filing`, the agent refuses every filing ask. |
+
+A message that starts with `file:`, `file issue:` or `file owner/repo:` is a filing ask, never a model prompt. Its first line is the title and the rest is the body. The agent files it only if the author may file, the title has 1 to 120 characters, the repository is listed, no open issue has the same title, and every backticked path containing a slash exists on the default branch. Otherwise the reply names the refusal reason. Script events never file.
 
 Relative file paths resolve from the process's working directory. The database and outbox contain reply text. Keep them in an operator-controlled directory.
 

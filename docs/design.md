@@ -4,7 +4,7 @@ Agens is a runtime for Slack agent teammates. An agent is one Agens image plus a
 
 ## What Agens owns, and what it does not
 
-Agens owns Slack I/O, admission, idempotent event handling, reply delivery, state (one SQLite file), and structured logs.
+Agens owns Slack I/O, admission, idempotent event handling, reply delivery, guarded issue filing, state (one SQLite file), and structured logs.
 
 - **Models** belong to the router (any OpenAI-compatible LiteLLM proxy): fallbacks, budgets, model health checks, call logging and provider access.
 - **Build, bench, swap and rollback** belong to the operator's image pipeline. Every agent uses the same pipeline.
@@ -24,7 +24,7 @@ These come from the first version of the first agent built this way. A new failu
 5. **A stored-state mismatch caused a crash loop.** Config is validated at start, and state migrations are explicit. A bad config refuses once, with a named reason. Test: `bad_config_refuses_once_with_reason`.
 6. **New fields in model output broke replies, and uncertain requests held locks.** Unknown response fields never fail a reply. Each request has one deadline and one outcome. Test: `unknown_router_fields_do_not_fail_a_reply`.
 7. **Turn caps and daily limits blocked the agent more than they protected anything.** Agens adds no limits beyond the router's budgets and Slack's rate limits.
-8. **An issue was nearly filed from a test message, and duplicates were possible.** For future issue filing, file only on an allowed user's own ask, after a duplicate check and a check that the files it names exist. A failed check gets a reply instead of a filing. Test: `duplicate_ask_is_refused_with_reply`.
+8. **An issue was nearly filed from a test message, and duplicates were possible.** Agens files only on an explicit `file:` command from an allowed user, never from a model's reading of a message or a scripted event, after a duplicate check and a check that the files it names exist. The Slack event ID files at most once. A failed check gets a reply naming its reason instead of a filing. Tests: `duplicate_ask_is_refused_with_reply`, `unlisted_user_cannot_file`, `missing_named_file_is_refused`, `redelivered_event_files_once`, `filing_off_without_config`.
 9. **Replies read as quotes and labels, with too many citations.** Reply style lives in the role brief, never in the runtime.
 10. **Bench-only code made a benchmark pass.** Each agent declares its own bench cases, and no runtime code exists only for a test.
 11. **Extra Slack apps per environment added setup with no benefit.** Each agent has one Slack app. Staging runs scripted events in a bench slot.

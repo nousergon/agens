@@ -1,0 +1,74 @@
+import { Octokit } from '@octokit/rest';
+import { secret } from './config.js';
+import type { Config } from './config.js';
+import type { Event } from './events.js';
+
+export type Ask = { repo: string | undefined; title: string; body: string };
+export type Filing = { outcome: 'filed' | 'refused' | 'failed'; reason: string; reply: string; issue: number | null };
+export type Filer = (event: Event, ask: Ask) => Promise<Filing>;
+type GitHub = Pick<Octokit, 'paginate' | 'rest'>;
+
+// Only an explicit command files: `file:`, `file issue:` or `file owner/repo:`, then a title line and a body.
+const command = /^file(?: issue)?(?: ([\w.-]+\/[\w.-]+))?:(.*)(?:\n([\s\S]*))?$/i;
+const maxTitle = 120;
+
+export function parseAsk(text: string): Ask | undefined {
+  const match = command.exec(text);
+  if (match) return { repo: match[1], title: (match[2] ?? '').trim(), body: (match[3] ?? '').trim() };
+}
+
+const refuse = (reason: string, detail: string): Filing =>
+  ({ outcome: 'refused', reason, reply: `Not filed (${reason}): ${detail}`, issue: null });
+
+export const scripted: Filer = async () => refuse('scripted_event', 'scripted events never file issues.');
+
+const normal = (title: string) => title.normalize('NFKC').toLowerCase().replace(/\s+/g, ' ').trim();
+
+// A backticked token containing a slash names a repository path; `./name` names a root file.
+function paths(body: string): string[] {
+  const named = [...body.matchAll(/`([^`\s]+)`/g)].map((match) => match[1] ?? '')
+    .filter((token) => token.includes('/') && !token.includes('://'))
+    .map((token) => token.replace(/^\.?\/+/, '').replace(/\/+$/, ''));
+  return [...new Set(named)].filter(Boolean);
+}
+
+export function filer(config: Config, client?: GitHub): Filer {
+  const filing = config.filing;
+  if (!filing) return async () => refuse('filing_off', 'issue filing is not configured for this agent.');
+  const github = client ?? new Octokit({ auth: secret(filing.token_env) });
+  const users = filing.users ?? config.users;
+
+  const exists = async (owner: string, repo: string, path: string) => {
+    try {
+      await github.rest.repos.getContent({ owner, repo, path });
+      return true;
+    } catch (error) {
+      if ((error as { status?: unknown }).status === 404) return false;
+      throw error;
+    }
+  };
+
+  return async (event, ask) => {
+    if (!users.includes(event.user)) return refuse('user_not_allowed', 'you are not on the filing list.');
+    if (!ask.title || ask.title.length > maxTitle) {
+      return refuse('invalid_title', `put a title of 1 to ${maxTitle} characters on the first line.`);
+    }
+    const target = ask.repo ?? filing.repos[0];
+    if (!filing.repos.includes(target)) return refuse('repo_not_allowed', `${target} is not a filing target.`);
+    const [owner = '', repo = ''] = target.split('/');
+    try {
+      const open = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', per_page: 100 });
+      const duplicate = open.find((issue) => !issue.pull_request && normal(issue.title) === normal(ask.title));
+      if (duplicate) return refuse('duplicate_issue', `an open issue has this title: ${duplicate.html_url}`);
+      const found = await Promise.all(paths(ask.body).map(async (path) => [path, await exists(owner, repo, path)] as const));
+      const missing = found.filter(([, present]) => !present).map(([path]) => path);
+      if (missing.length) return refuse('missing_files', `these paths are not in ${target}: ${missing.join(', ')}`);
+      const { data } = await github.rest.issues.create({ owner, repo, title: ask.title, body: ask.body,
+        labels: filing.label ? [filing.label] : [] });
+      return { outcome: 'filed', reason: 'filed', reply: `Filed ${data.html_url}`, issue: data.number };
+    } catch {
+      return { outcome: 'failed', reason: 'github_request_failed', issue: null,
+        reply: `Not filed (github_request_failed): check ${target} before asking again.` };
+    }
+  };
+}
