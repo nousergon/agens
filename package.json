@@ -20,8 +20,12 @@
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
+    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/vitest-runner": "10.1.1",
     "@types/node": "^24.0.0",
     "eslint": "^9.0.0",
+    "mutation-testing-metrics": "3.8.4",
+    "mutation-testing-report-schema": "3.8.4",
     "typescript": "~5.9.3",
     "typescript-eslint": "^8.0.0",
     "vitest": "^4.0.0"

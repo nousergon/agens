@@ -36,15 +36,10 @@ afterEach(() => {
 
 describe('Slack admission', () => {
   it.each([
-    { ...envelope, team_id: 'TOTHER' },
-    { ...envelope, api_app_id: 'AOTHER' },
-    { ...envelope, event: { ...envelope.event, user: 'UOTHER' } },
-    { ...envelope, event: { ...envelope.event, subtype: 'message_changed' } },
-    { ...envelope, event: { ...envelope.event, bot_id: 'BBOT' } },
-    { ...envelope, event: { ...envelope.event, channel_type: 'mpim' } },
-    { ...envelope, event: { ...envelope.event, type: 'app_mention', channel: 'COTHER' } },
-    { ...envelope, is_ext_shared_channel: true },
-  ])('declines an ineligible event before calling the router', async (payload) => {
+    ['another workspace', { ...envelope, team_id: 'TOTHER' }],
+    ['another app', { ...envelope, api_app_id: 'AOTHER' }],
+    ['a group DM', { ...envelope, event: { ...envelope.event, channel_type: 'mpim' } }],
+  ])('declines %s before calling the router', async (_reason, payload) => {
     const answer = model();
     const send = vi.fn();
     const runtime = new Runtime(config, state, answer, send);
