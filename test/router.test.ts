@@ -47,7 +47,8 @@ function mockRouter(extra: Record<string, unknown> = {}, headers: Record<string,
 it('model_list_comes_from_config_not_a_frozen_release', async () => {
   const requests = mockRouter();
   for (const id of ['example-first-id', 'example-updated-id']) {
-    const { router: config } = loadConfig(configFile([id]));
+    // A model change in the config takes effect even with surrounding whitespace.
+    const { router: config } = loadConfig(configFile([` ${id} `]));
     await router(config, 'Example role')('Hello', new AbortController().signal);
   }
   expect(requests.map(({ model }) => model)).toEqual(['example-first-id', 'example-updated-id']);
