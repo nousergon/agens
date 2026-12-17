@@ -32,19 +32,15 @@ export class Runtime {
     };
 
     log.info({ event: 'event_admitted', event_id: event.event_id, kind: event.kind });
-    if (/^settle\s+\S+$/i.test(event.text)) {
-      result.reply = 'Nothing to settle.';
-    } else {
-      try {
-        const answer = await this.answer(event.text, signal);
-        result.reply = answer.reply;
-        result.served = answer.served;
-      } catch {
-        return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
-      }
-      if (signal.aborted) return finish('unfinished', 'deadline');
-      if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');
+    try {
+      const answer = await this.answer(event.text, signal);
+      result.reply = answer.reply;
+      result.served = answer.served;
+    } catch {
+      return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
     }
+    if (signal.aborted) return finish('unfinished', 'deadline');
+    if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');
 
     // A crash or failed acknowledgement after this write leaves delivery unknown.
     // Redelivery cannot repeat a send, even across processes or restarts.
