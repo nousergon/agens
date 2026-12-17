@@ -24,7 +24,7 @@ beforeEach(() => {
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model_group: 'example-group' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
   };
   state = new State(config);
 });

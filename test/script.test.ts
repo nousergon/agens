@@ -17,7 +17,7 @@ it('runs the script contract through the same runtime without reading Slack cred
   const config: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
     state_path: ':memory:', context_path: 'role.md', context_sha256: 'unused',
-    router: { base_url: 'https://router.example/v1', model_group: 'example-group', key_env: 'EXAMPLE_KEY' },
+    router: { base_url: 'https://router.example/v1', models: ['example-model'], key_env: 'EXAMPLE_KEY' },
     slack: { bot_token_env: 'MISSING_BOT_TOKEN', app_token_env: 'MISSING_APP_TOKEN' },
   };
   vi.stubEnv('MISSING_BOT_TOKEN', undefined);

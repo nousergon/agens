@@ -1,7 +1,9 @@
 import pino from 'pino';
+import { APIError } from 'openai';
 import type { Config } from './config.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
+import { routerHeaders } from './router.js';
 import type { Router } from './router.js';
 import type { Result, State } from './state.js';
 
@@ -21,13 +23,14 @@ export class Runtime {
     const result: Result = { event_id: event.event_id, kind: event.kind, status: 'unfinished',
       reply: null, seconds: null, served: null, error: null };
     const started = performance.now();
+    let headers: Record<string, string> | undefined;
     const finish = (status: Result['status'], error: string | null) => {
       result.status = status;
       result.seconds = Math.round(performance.now() - started) / 1000;
       result.error = error;
       this.state.save(result);
       log.info({ event: 'reply_finished', event_id: result.event_id, kind: result.kind,
-        status, seconds: result.seconds, served: result.served, error });
+        status, seconds: result.seconds, served: result.served, error, router_headers: headers });
       return result;
     };
 
@@ -36,7 +39,9 @@ export class Runtime {
       const answer = await this.answer(event.text, signal);
       result.reply = answer.reply;
       result.served = answer.served;
-    } catch {
+      headers = answer.headers;
+    } catch (error) {
+      if (error instanceof APIError) headers = routerHeaders(error.headers);
       return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
     }
     if (signal.aborted) return finish('unfinished', 'deadline');
