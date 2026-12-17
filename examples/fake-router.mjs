@@ -1,0 +1,20 @@
+import { createServer } from 'node:http';
+import process from 'node:process';
+
+createServer((request, response) => {
+  if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
+    response.writeHead(404).end();
+    return;
+  }
+
+  request.resume();
+  request.on('end', () => {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({
+      model: 'example-served-model',
+      choices: [{ message: { role: 'assistant', content: 'Hi! How can I help?' } }],
+    }));
+  });
+}).listen(8787, '127.0.0.1', () => {
+  process.stdout.write('Fake router ready on port 8787\n');
+});
