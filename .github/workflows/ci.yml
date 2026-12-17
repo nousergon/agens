@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main, 'codex/**']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Check source line count
+        run: |
+          count=$(find src -type f -exec cat {} + | awk 'NF { count++ } END { print count+0 }')
+          echo "src/ non-blank lines: $count (limit: 2000)"
+          test "$count" -le 2000
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - run: npm run check:publication
