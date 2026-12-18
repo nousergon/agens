@@ -60,8 +60,16 @@ export function loadRole(config: Config): string {
   return path && sha256 ? pinnedFile(path, sha256) + '\n\n' + role : role;
 }
 
+// NAME_FILE (the Docker/Compose secrets convention) names a file, such as one on a tmpfs, so the
+// value need not sit in the process environment or the container's runtime config.
 export function secret(name: string): string {
-  const value = process.env[name]?.trim();
+  const file = process.env[`${name}_FILE`];
+  let value: string | undefined;
+  try {
+    value = (file ? readFileSync(file, 'utf8') : process.env[name])?.trim();
+  } catch {
+    value = undefined;
+  }
   if (!value) throw new Error('missing_credential');
   return value;
 }

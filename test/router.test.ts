@@ -100,3 +100,20 @@ it('fallbacks_sent_in_config_order', async () => {
     messages: [{ role: 'system', content: 'Example role' }, { role: 'user', content: 'Hello' }],
   }]);
 });
+
+it('credential_read_from_a_named_file_never_needs_the_environment', async () => {
+  vi.stubEnv('EXAMPLE_KEY', undefined);
+  const { router: config } = loadConfig(configFile(['example-model']));
+  expect(() => router(config, 'Example role')).toThrow('missing_credential');
+  vi.stubEnv('EXAMPLE_KEY_FILE', join(dir, 'absent'));
+  expect(() => router(config, 'Example role')).toThrow('missing_credential');
+  writeFileSync(join(dir, 'key'), 'file-key\n');
+  vi.stubEnv('EXAMPLE_KEY_FILE', join(dir, 'key'));
+  let auth: string | null = null;
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    auth = new Headers(init.headers).get('authorization');
+    return Response.json({ model: 'served', choices: [{ message: { content: 'Hi' } }] });
+  });
+  await router(config, 'Example role')('Hello', new AbortController().signal);
+  expect(auth).toBe('Bearer file-key');
+});

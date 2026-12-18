@@ -48,6 +48,7 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `context_path`, `context_sha256` | Role brief path and SHA-256 of the exact file. |
 | `policy_context_path`, `policy_context_sha256` | Optional pinned policy file and SHA-256. Supply both to prepend it to the role. |
 | `state_path` | Writable SQLite database path. Keep this across restarts. |
+| `*_env` credentials | Each names an environment variable. When `NAME_FILE` is set, the value is read from that file instead (the Docker secrets convention), so it can live on a tmpfs rather than in the environment. |
 | `health_path` | Optional. In serve mode, a JSON file replaced every 20 seconds with `updated` (epoch seconds), `connected` (Socket Mode), `inference_available` (the router lists models for this key) and `jobs` (`delivered`; `failed` counts refused, undelivered and timed-out replies). A supervisor treats a stale file as down. |
 | `router.base_url`, `router.key_env`, `router.models` | OpenAI-compatible API base URL, environment variable with the instance key, and ordered model IDs. Supply at least one ID. Subsequent IDs are sent as LiteLLM fallbacks. Use HTTPS for remote routers. |
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
