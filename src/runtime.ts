@@ -29,6 +29,7 @@ export class Runtime {
       result.seconds = Math.round(performance.now() - started) / 1000;
       result.error = error;
       this.state.save(result);
+      this.state.done(result.event_id);
       log.info({ event: 'reply_finished', event_id: result.event_id, kind: result.kind,
         status, seconds: result.seconds, served: result.served, error, router_headers: headers });
       return result;
@@ -47,9 +48,9 @@ export class Runtime {
     if (signal.aborted) return finish('unfinished', 'deadline');
     if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');
 
-    // A crash or failed acknowledgement after this write leaves delivery unknown.
-    // Redelivery cannot repeat a send, even across processes or restarts.
-    this.state.save({ ...result, status: 'delivery_unknown', error: 'delivery_unconfirmed' });
+    // A crash after this write leaves delivery unknown; redelivery cannot repeat a send, even
+    // across processes or restarts. After a restart the row counts as failed.
+    this.state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
     try {
       await this.send(event, result.reply);
     } catch {

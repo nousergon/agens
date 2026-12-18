@@ -1,7 +1,8 @@
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { loadConfig, loadRole } from './config.js';
-import { router } from './router.js';
+import { Health } from './health.js';
+import { probe, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { State } from './state.js';
@@ -25,9 +26,11 @@ async function main() {
   const answer = router(config.router, loadRole(config));
   if (command === 'serve') {
     const { slack } = await import('./slack.js');
-    const transport = slack(config);
     const state = new State(config);
+    const health = config.health_path ? new Health(config.health_path, state, probe(config.router)) : undefined;
+    const transport = slack(config, (connected) => { if (health) health.connected = connected; });
     try {
+      health?.start(20);
       await transport.start(new Runtime(config, state, answer, transport.send));
     } catch (error) {
       state.close();

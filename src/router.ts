@@ -20,8 +20,18 @@ export function routerHeaders(headers: Headers | undefined): RouterHeaders {
   return picked;
 }
 
+function client(config: Config['router']): OpenAI {
+  return new OpenAI({ baseURL: config.base_url, apiKey: secret(config.key_env), maxRetries: 0 });
+}
+
+// Listing models proves the router answers this key without spending a completion.
+export function probe(config: Config['router']) {
+  const api = client(config);
+  return (signal: AbortSignal) => api.models.list({ signal });
+}
+
 export function router(config: Config['router'], role: string): Router {
-  const client = new OpenAI({ baseURL: config.base_url, apiKey: secret(config.key_env), maxRetries: 0 });
+  const api = client(config);
   const [model, ...fallbacks] = config.models;
   return async (text, signal) => {
     const body: ChatCompletionCreateParamsNonStreaming & { fallbacks: string[] } = {
@@ -32,7 +42,7 @@ export function router(config: Config['router'], role: string): Router {
         { role: 'user', content: text },
       ],
     };
-    const { data, response } = await client.chat.completions.create(body, { signal }).withResponse();
+    const { data, response } = await api.chat.completions.create(body, { signal }).withResponse();
     return {
       reply: data.choices[0]?.message.content?.trim() || null,
       served: data.model ?? null,
