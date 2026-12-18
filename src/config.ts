@@ -6,7 +6,9 @@ const nonempty = z.string().trim().min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
-const repo = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
+/** The one `owner/repo` grammar: config validation and the issue ask both use it. */
+export const REPO_NAME = String.raw`[\w.-]+\/[\w.-]+`;
+const repo = z.string().regex(new RegExp(`^${REPO_NAME}$`));
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
   workspace: id,

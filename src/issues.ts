@@ -1,6 +1,7 @@
-import type { Config } from './config.js';
+import { type Config, REPO_NAME } from './config.js';
 
-const ASK = /^issue\s+([\w.-]+\/[\w.-]+):\s*([^\n]+)\n?([\s\S]*)$/i;
+// Keyword, repository and a nonblank title all on the first line; the body is every later line.
+const ASK = new RegExp(String.raw`^issue[ \t]+(${REPO_NAME})[ \t]*:[ \t]*(\S[^\n]*)(?:\n([\s\S]*))?$`, 'i');
 // GitHub refuses new-issue URLs much past 8,000 characters.
 const MAX_URL = 8000;
 

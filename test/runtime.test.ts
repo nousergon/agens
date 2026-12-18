@@ -123,14 +123,21 @@ it('an_issue_ask_gets_a_link_and_no_model_call', async () => {
   const answer = model();
   const send = vi.fn();
   const runtime = new Runtime({ ...config, issue_links: ['Example/Repo'] }, state, answer, send);
-  await runtime.receive(ask('issue example/repo: Fix the export\nIt does nothing & fails.'), signal);
+  // Slack sends &, < and > escaped; the prefill carries the person's own characters.
+  await runtime.receive(ask('issue example/repo: R&amp;D &lt;export&gt;\nIt does nothing &amp; fails.\nStill.'), signal);
   expect(send).toHaveBeenLastCalledWith(expect.anything(), 'Open this to file it: https://github.com/Example/Repo'
-    + '/issues/new?title=Fix+the+export&body=It+does+nothing+%26+fails.');
+    + '/issues/new?title=R%26D+%3Cexport%3E&body=It+does+nothing+%26+fails.%0AStill.');
+  // A title must sit on the first line: a body line never becomes the title.
+  const sent = send.mock.calls.length;
+  await runtime.receive(ask('issue example/repo:\nBody line'), signal);
+  await runtime.receive(ask('issue\nexample/repo: Title'), signal);
+  expect(answer).toHaveBeenCalledTimes(2);
+  expect(send.mock.calls.slice(sent).every(([, reply]) => !String(reply).startsWith('Open this'))).toBe(true);
   await runtime.receive(ask('issue other/repo: Fix it'), signal);
   expect(send).toHaveBeenLastCalledWith(expect.anything(), 'I can link issues only for Example/Repo.');
   await runtime.receive(ask(`issue example/repo: Long\n${'x'.repeat(8000)}`), signal);
   expect(send).toHaveBeenLastCalledWith(expect.anything(), expect.stringContaining('too long'));
-  expect(answer).not.toHaveBeenCalled();
+  expect(answer).toHaveBeenCalledTimes(2);
   await new Runtime(config, state, answer, send).receive(ask('issue example/repo: Fix it'), signal);
-  expect(answer).toHaveBeenCalledTimes(1);
+  expect(answer).toHaveBeenCalledTimes(3);
 });
