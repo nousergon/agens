@@ -18,7 +18,7 @@ export type Result = {
 
 const staleClaimMs = 3_600_000;
 
-export type Claim = { op: string; created_at: number; attempts: number };
+export type Claim = { op: string; status: 'pending' | 'checking'; created_at: number };
 
 export class State {
   private readonly db: DatabaseSync;
@@ -36,8 +36,7 @@ export class State {
           reply TEXT, seconds REAL, served TEXT, error TEXT
         ) STRICT;
         CREATE TABLE IF NOT EXISTS filings (
-          key TEXT PRIMARY KEY, op TEXT NOT NULL, status TEXT NOT NULL,
-          created_at INTEGER NOT NULL, claimed_at INTEGER NOT NULL, attempts INTEGER NOT NULL
+          key TEXT PRIMARY KEY, op TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, claimed_at INTEGER NOT NULL
         ) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
@@ -58,18 +57,29 @@ export class State {
     return inserted.changes === 1;
   }
 
-  // One write per repository and normalized title at a time, across processes. A new claim gets a fresh
-  // operation id. An uncertain write, or a claim left by a crash (older than any turn deadline), is taken over
-  // with its operation id kept, so the next attempt can find what the earlier one wrote.
-  claimFiling(key: string): Claim | undefined {
+  // One write per repository and normalized title at a time, across processes. A fresh claim is 'pending' with a
+  // new operation id. An uncertain write, or a claim older than any turn deadline (a crash), is taken over as
+  // 'checking' with its operation id kept. An override takes over only such a claim and never inserts.
+  claimFiling(key: string, override: boolean): Claim | undefined {
     const now = Date.now();
-    return this.db.prepare(`INSERT INTO filings VALUES (?, ?, 'pending', ?, ?, 1) ON CONFLICT (key) DO UPDATE
-      SET status = 'pending', claimed_at = excluded.claimed_at, attempts = attempts + 1
-      WHERE filings.status = 'uncertain' OR filings.claimed_at < ? RETURNING op, created_at, attempts`)
-      .get(key, randomUUID(), now, now, now - staleClaimMs) as Claim | undefined;
+    const unresolved = "status = 'uncertain' OR claimed_at < ?";
+    const statement = override
+      ? `UPDATE filings SET status = 'checking', claimed_at = ? WHERE key = ? AND (${unresolved})`
+      : `INSERT INTO filings VALUES (?, ?, 'pending', ?, ?) ON CONFLICT (key) DO UPDATE
+         SET status = 'checking', claimed_at = excluded.claimed_at WHERE filings.${unresolved}`;
+    const args = override ? [now, key] : [key, randomUUID(), now, now];
+    return this.db.prepare(`${statement} RETURNING op, status, created_at`).get(...args, now - staleClaimMs) as
+      Claim | undefined;
   }
 
-  // A settled write frees its key. An uncertain one holds it until the next ask reconciles it.
+  // An override files under a new operation id, recorded before the request so a crash leaves it findable.
+  renewFiling(key: string): string {
+    const op = randomUUID();
+    this.db.prepare('UPDATE filings SET op = ?, created_at = ? WHERE key = ?').run(op, Date.now(), key);
+    return op;
+  }
+
+  // A filed or definitely failed write frees its key. An unresolved one holds it until its marker is found.
   settleFiling(key: string, uncertain: boolean): void {
     if (uncertain) this.db.prepare("UPDATE filings SET status = 'uncertain' WHERE key = ?").run(key);
     else this.db.prepare('DELETE FROM filings WHERE key = ?').run(key);

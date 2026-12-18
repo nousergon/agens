@@ -42,8 +42,9 @@ export class Runtime {
       if (ask) {
         const filing = await this.file(event, ask, signal);
         result.reply = filing.reply;
-        // The operator's log alarm keys on this error line: a write failed or may have happened unconfirmed.
-        const level = filing.outcome === 'failed' || filing.outcome === 'uncertain' ? 'error' : 'info';
+        // The operator's log alarm keys on this error line: a write failed, is unconfirmed, or was overridden.
+        const alarm = filing.outcome === 'failed' || filing.outcome === 'uncertain' || filing.reason === 'filing_override';
+        const level = alarm ? 'error' : 'info';
         log[level]({ event: 'filing_finished', event_id: event.event_id, outcome: filing.outcome,
           reason: filing.reason, issue: filing.issue });
       } else {

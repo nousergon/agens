@@ -4,21 +4,25 @@ import type { Config } from './config.js';
 import type { Event } from './events.js';
 import type { State } from './state.js';
 
-export type Ask = { repo: string | undefined; title: string; body: string };
+export type Ask = { again: boolean; repo: string | undefined; title: string; body: string };
 export type Filing = {
   outcome: 'filed' | 'refused' | 'failed' | 'uncertain'; reason: string; reply: string; issue: number | null;
 };
 export type Filer = (event: Event, ask: Ask, signal: AbortSignal) => Promise<Filing>;
 type GitHub = Pick<Octokit, 'paginate' | 'rest'>;
 
-// Only an explicit command files: `file:`, `file issue:` or `file owner/repo:`, then a title line and a body.
-const command = /^file(?: issue)?(?: ([\w.-]+\/[\w.-]+))?:(.*)(?:\n([\s\S]*))?$/i;
+// Only an explicit command files: `file:`, `file issue:`, `file again:` or `file owner/repo:`, then a title line
+// and a body.
+const command = /^file(?: issue| (again))?(?: ([\w.-]+\/[\w.-]+))?:(.*)(?:\n([\s\S]*))?$/i;
 const maxTitle = 120;
 const skewMs = 300_000;
 
 export function parseAsk(text: string): Ask | undefined {
   const match = command.exec(text);
-  if (match) return { repo: match[1]?.toLowerCase(), title: (match[2] ?? '').trim(), body: (match[3] ?? '').trim() };
+  if (match) {
+    return { again: Boolean(match[1]), repo: match[2]?.toLowerCase(), title: (match[3] ?? '').trim(),
+      body: (match[4] ?? '').trim() };
+  }
 }
 
 const refuse = (reason: string, detail: string): Filing =>
@@ -42,8 +46,9 @@ const uncertainWrite = (error: unknown) => {
   return typeof status !== 'number' || status >= 500;
 };
 
-const uncertain = (reason: string, detail: string): Filing => ({ outcome: 'uncertain', reason, issue: null,
-  reply: `Filing outcome unknown (${reason}): ${detail} Ask again with the same title to check; it will not be filed twice.` });
+const unknown = (reason: string, detail: string): Filing => ({ outcome: 'uncertain', reason, issue: null,
+  reply: `Filing outcome unknown (${reason}): ${detail}` });
+const check = 'Ask again with the same title to check for it.';
 
 // GitHub repository names are case-insensitive, so the claim, the allow list and the request use lowercase.
 export function filer(config: Config, state: State, client?: GitHub): Filer {
@@ -72,23 +77,30 @@ export function filer(config: Config, state: State, client?: GitHub): Filer {
     if (!repos.includes(target)) return refuse('repo_not_allowed', `${target} is not a filing target.`);
     const [owner = '', repo = ''] = target.split('/');
     const key = `${target}\n${normal(ask.title)}`;
-    const claim = state.claimFiling(key);
+    const claim = state.claimFiling(key, ask.again);
+    if (!claim && ask.again) return refuse('nothing_to_override', 'use `file again:` only after an unknown outcome.');
     if (!claim) return refuse('filing_in_progress', 'an ask with this title is being filed; ask again in a minute.');
-    // The operation id in a hidden marker correlates a retry with an earlier write whose answer was lost.
-    const marker = `<!-- agens-op: ${claim.op} -->`;
-    let held = false;
+    // At most once: a claim that may have written stays until its marker is found or an override replaces it.
+    let held = claim.status === 'checking';
+    const marker = (op: string) => `<!-- agens-op: ${op} -->`;
     try {
-      if (claim.attempts > 1) {
+      if (held) {
         let written: Array<{ body?: string | null; html_url: string; number: number }>;
         try {
           written = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'all', per_page: 100,
             since: new Date(claim.created_at - skewMs).toISOString(), request: { signal } });
         } catch {
-          held = true;
-          return uncertain('github_reconcile_failed', 'GitHub could not be read to confirm the earlier write.');
+          return unknown('github_reconcile_failed', `GitHub could not be read. ${check}`);
         }
-        const landed = written.find((issue) => issue.body?.includes(marker));
-        if (landed) return { outcome: 'filed', reason: 'reconciled', reply: `Filed ${landed.html_url}`, issue: landed.number };
+        const landed = written.find((issue) => issue.body?.includes(marker(claim.op)));
+        if (landed) {
+          held = false;
+          return { outcome: 'filed', reason: 'reconciled', reply: `Filed ${landed.html_url}`, issue: landed.number };
+        }
+        if (!ask.again) {
+          return unknown('filing_unconfirmed', 'the earlier write has not appeared. Ask again later to check, or ' +
+            'send `file again:` with the title to file anyway, which may duplicate it.');
+        }
       }
       const open = await github.paginate(github.rest.issues.listForRepo,
         { owner, repo, state: 'open', per_page: 100, request: { signal } });
@@ -99,15 +111,18 @@ export function filer(config: Config, state: State, client?: GitHub): Filer {
       const missing = found.filter(([, present]) => !present).map(([path]) => path);
       if (missing.length) return refuse('missing_files', `these paths are not in ${target}: ${missing.join(', ')}`);
       if (signal.aborted) return refuse('deadline', 'the turn ran out before filing; ask again.');
+      const op = ask.again ? state.renewFiling(key) : claim.op;
       try {
         const { data } = await github.rest.issues.create({ owner, repo, title: ask.title,
-          body: ask.body ? `${ask.body}\n\n${marker}` : marker,
+          body: ask.body ? `${ask.body}\n\n${marker(op)}` : marker(op),
           labels: filing.label ? [filing.label] : [], request: { signal } });
-        return { outcome: 'filed', reason: 'filed', reply: `Filed ${data.html_url}`, issue: data.number };
+        held = false;
+        return { outcome: 'filed', reason: ask.again ? 'filing_override' : 'filed', reply: `Filed ${data.html_url}`,
+          issue: data.number };
       } catch (error) {
         if (!uncertainWrite(error)) throw error;
         held = true;
-        return uncertain('github_write_uncertain', 'GitHub did not confirm the issue.');
+        return unknown('github_write_uncertain', `GitHub did not confirm the issue. ${check}`);
       }
     } catch {
       return { outcome: 'failed', reason: 'github_request_failed', issue: null,
