@@ -131,22 +131,25 @@ it('an_issue_ask_gets_a_link_and_no_model_call', async () => {
   const sent = send.mock.calls.length;
   await runtime.receive(ask('issue example/repo:\nBody line'), signal);
   await runtime.receive(ask('issue\nexample/repo: Title'), signal);
-  // A dot segment would let the browser leave the repository path: never an ask.
+  // A dot segment would let the browser leave the repository path, and a look-alike letter
+  // (Kelvin sign) is not the configured name: neither is an ask.
   await runtime.receive(ask('issue example/..: Title'), signal);
-  // A CR or a Unicode line separator ends the title just like LF.
-  await runtime.receive(ask('issue example/repo: Title\rBody line'), signal);
-  expect(send).toHaveBeenLastCalledWith(expect.anything(), 'Open this to file it: https://github.com/Example/Repo'
-    + '/issues/new?title=Title&body=Body+line');
-  await runtime.receive(ask('issue example/repo: Title\u2028Body line'), signal);
-  expect(send).toHaveBeenLastCalledWith(expect.anything(), 'Open this to file it: https://github.com/Example/Repo'
-    + '/issues/new?title=Title&body=Body+line');
-  expect(answer).toHaveBeenCalledTimes(3);
-  expect(send.mock.calls.slice(sent, sent + 3).every(([, reply]) => !String(reply).startsWith('Open this'))).toBe(true);
+  await runtime.receive(ask('issue Example/\u212Aepo: Title'), signal);
+  // Every line terminator ends the title: a blank title is no ask, a real one keeps its body.
+  for (const end of ['\n', '\r', '\r\n', '\u0085', '\u2028', '\u2029']) {
+    await runtime.receive(ask(`issue example/repo:${end}Body line`), signal);
+    await runtime.receive(ask(`issue example/repo: Title${end}Body line`), signal);
+    expect(send).toHaveBeenLastCalledWith(expect.anything(), 'Open this to file it: https://github.com/Example/Repo'
+      + '/issues/new?title=Title&body=Body+line');
+  }
+  // Nine distinct non-asks (the LF blank-title case repeats an earlier event id).
+  expect(answer).toHaveBeenCalledTimes(9);
+  expect(send.mock.calls.slice(sent, sent + 4).every(([, reply]) => !String(reply).startsWith('Open this'))).toBe(true);
   await runtime.receive(ask('issue other/repo: Fix it'), signal);
   expect(send).toHaveBeenLastCalledWith(expect.anything(), 'I can link issues only for Example/Repo.');
   await runtime.receive(ask(`issue example/repo: Long\n${'x'.repeat(8000)}`), signal);
   expect(send).toHaveBeenLastCalledWith(expect.anything(), expect.stringContaining('too long'));
-  expect(answer).toHaveBeenCalledTimes(3);
+  expect(answer).toHaveBeenCalledTimes(9);
   await new Runtime(config, state, answer, send).receive(ask('issue example/repo: Fix it'), signal);
-  expect(answer).toHaveBeenCalledTimes(4);
+  expect(answer).toHaveBeenCalledTimes(10);
 });

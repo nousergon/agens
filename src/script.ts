@@ -2,7 +2,7 @@ import { constants, appendFileSync, closeSync, openSync, writeFileSync } from 'n
 import { z } from 'zod';
 import { readJson } from './config.js';
 import type { Config } from './config.js';
-import { slackReply } from './events.js';
+import { slackEscape, slackReply } from './events.js';
 import type { Send, Runtime } from './runtime.js';
 import type { Result } from './state.js';
 
@@ -25,7 +25,8 @@ function envelope(config: Config, event: ScriptEvent) {
       user,
       channel: dm ? 'D' + user : config.channels[0],
       channel_type: dm ? 'im' : undefined,
-      text: dm ? event.text : `<@${config.bot_user}> ${event.text}`,
+      // A script event stands in for Slack, so its raw text is escaped the way Slack sends it.
+      text: dm ? slackEscape(event.text) : `<@${config.bot_user}> ${slackEscape(event.text)}`,
       ts: (Date.now() / 1000).toFixed(6),
     },
   };

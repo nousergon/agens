@@ -27,25 +27,26 @@ it('runs the script contract through the same runtime without reading Slack cred
     writeFileSync(events, JSON.stringify([
       { event_id: 'example-dm', kind: 'dm', text: 'Hello' },
       { event_id: 'example-mention', kind: 'mention', text: 'Hello in channel' },
-      { event_id: 'example-command', kind: 'dm', text: 'settle unknown' },
+      { event_id: 'example-command', kind: 'dm', text: 'settle &lt; unknown' },
     ]));
     const answer = vi.fn(async (text: string) => ({ reply: text, served: 'example-model' }));
     await script(new Runtime(config, state, answer, outbox(output)), config, events, results, 1);
     expect(answer.mock.calls).toEqual([
       ['Hello', expect.any(AbortSignal)],
       ['Hello in channel', expect.any(AbortSignal)],
-      ['settle unknown', expect.any(AbortSignal)],
+      // Script text is literal: it reaches the model unchanged, not decoded as Slack's escaping.
+      ['settle &lt; unknown', expect.any(AbortSignal)],
     ]);
     expect(JSON.parse(readFileSync(results, 'utf8'))).toMatchObject([
       { event_id: 'example-dm', kind: 'dm', status: 'delivered', reply: 'Hello', served: 'example-model', error: null },
       { event_id: 'example-mention', kind: 'mention', status: 'delivered', reply: 'Hello in channel', served: 'example-model' },
-      { event_id: 'example-command', kind: 'dm', status: 'delivered', reply: 'settle unknown', served: 'example-model' },
+      { event_id: 'example-command', kind: 'dm', status: 'delivered', reply: 'settle &lt; unknown', served: 'example-model' },
     ]);
     const sent = readFileSync(output, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(sent).toEqual(expect.arrayContaining([
       expect.objectContaining({ channel: 'DUREADER', text: 'Hello' }),
       expect.objectContaining({ channel: 'CEXAMPLE', text: 'Hello in channel' }),
-      expect.objectContaining({ channel: 'DUREADER', text: 'settle unknown' }),
+      expect.objectContaining({ channel: 'DUREADER', text: 'settle &amp;lt; unknown' }),
     ]));
   } finally {
     state.close();

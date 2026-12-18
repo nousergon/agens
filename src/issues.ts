@@ -1,21 +1,23 @@
-import { type Config, REPO_NAME } from './config.js';
+import { type Config, isRepoName } from './config.js';
 
-// Keyword, repository and a nonblank title all on the first line; the body is every later line.
-// Every Unicode line terminator ends the first line, not only LF.
-const EOL = String.raw`\r\n|[\n\r\u0085\u2028\u2029]`;
-const ASK = new RegExp(String.raw`^issue[ \t]+(${REPO_NAME})[ \t]*:[ \t]*([^\s][^\n\r\u0085\u2028\u2029]*)(?:(?:${EOL})([\s\S]*))?$`, 'iu');
+// Every Unicode line terminator, once: the first line is the command, the rest is the body.
+const EOL = /\r\n|[\n\r\u0085\u2028\u2029]/;
 // GitHub refuses new-issue URLs much past 8,000 characters.
 const MAX_URL = 8000;
 
 /** A reply for an issue ask (`issue owner/repo: title`, body on later lines), or null for any other message.
  * Agens never writes the issue: the reply is a prefilled link that a person opens and submits. */
 export function issueLink(config: Config, text: string): string | null {
-  const ask = ASK.exec(text.trim());
-  if (!ask || !config.issue_links) return null;
-  const [, repo = '', title = '', body = ''] = ask;
+  if (!config.issue_links) return null;
+  const [first = '', ...rest] = text.trim().split(EOL);
+  const command = /^issue[ \t]+([^ \t:]+)[ \t]*:(.*)$/i.exec(first);
+  const repo = command?.[1] ?? '';
+  const title = (command?.[2] ?? '').trim();
+  if (!command || !isRepoName(repo) || !title) return null;
+  // Both names passed the same ASCII check, so an ASCII case fold compares them.
   const allowed = config.issue_links.find((name) => name.toLowerCase() === repo.toLowerCase());
   if (!allowed) return `I can link issues only for ${config.issue_links.join(', ')}.`;
-  const query = new URLSearchParams({ title: title.trim(), body: body.trim() });
+  const query = new URLSearchParams({ title, body: rest.join('\n').trim() });
   const url = `https://github.com/${allowed}/issues/new?${query.toString()}`;
   if (url.length > MAX_URL) return 'That issue is too long for a link. Shorten the body and ask again.';
   return `Open this to file it: ${url}`;
