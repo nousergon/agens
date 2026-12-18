@@ -7,7 +7,9 @@ const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
 /** The one `owner/repo` grammar: config validation and the issue ask both use it. */
-export const REPO_NAME = String.raw`[\w.-]+\/[\w.-]+`;
+// A GitHub owner is letters, digits and hyphens; a repository segment is never `.` or `..`,
+// which a browser would resolve away from the configured repository path.
+export const REPO_NAME = String.raw`[A-Za-z0-9-]+\/(?!\.{1,2}(?![\w.-]))[\w.-]+`;
 const repo = z.string().regex(new RegExp(`^${REPO_NAME}$`));
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
