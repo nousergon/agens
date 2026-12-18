@@ -40,18 +40,24 @@ export function admit(config: Config, input: unknown): Event | undefined {
   if (dm ? !(event.channel_type === 'im' && event.channel.startsWith('D')) :
       !config.channels.includes(event.channel)) return;
   const mention = `<@${config.bot_user}>`;
-  const text = (event.text.startsWith(mention) ? event.text.slice(mention.length) : event.text).trim();
+  // Slack escapes &, < and > in message text; decode them once here, at the Slack boundary.
+  const text = (event.text.startsWith(mention) ? event.text.slice(mention.length) : event.text)
+    .replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&').trim();
   if (text) {
     return { event_id: data.event_id, kind: dm ? 'dm' : 'mention', text,
       channel: event.channel, thread: event.thread_ts ?? event.ts };
   }
 }
 
+/** Slack's own escaping of message text; admit() reverses it once. */
+export const slackEscape = (text: string): string =>
+  text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
 export function slackReply(event: Event, reply: string) {
   return {
     channel: event.channel,
     thread_ts: event.thread,
-    text: reply.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
+    text: slackEscape(reply),
     mrkdwn: false,
     unfurl_links: false,
     unfurl_media: false,

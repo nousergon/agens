@@ -9,6 +9,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `events.ts` | Admit authorized Slack envelopes and build plain-text thread replies. |
 | `state.ts` | Store one durable event record per Slack event ID. |
 | `runtime.ts` | Coordinate event processing, delivery transitions and structured outcome logs. |
+| `issues.ts` | Answer an issue ask with a prefilled GitHub new-issue link for a configured repository. Agens never writes the issue. |
 | `router.ts` | Send a chat completion using the configured model ID and fallbacks. Return the served model and router diagnostics. |
 | `slack.ts` | Bind Bolt Socket Mode listeners and Slack delivery. |
 | `script.ts` | Read script events, write the local outbox and produce the result contract. |

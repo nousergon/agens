@@ -117,3 +117,39 @@ it('rejects a role edit when the configured SHA-256 still pins the old content',
   writeFileSync(config.context_path, 'Unpinned role.');
   expect(() => loadRole(config)).toThrow('role_pin_mismatch');
 });
+
+it('an_issue_ask_gets_a_link_and_no_model_call', async () => {
+  const ask = (text: string) => ({ ...envelope, event_id: text, event: { ...envelope.event, text } });
+  const answer = model();
+  const send = vi.fn();
+  const runtime = new Runtime({ ...config, issue_links: ['Example/Repo'] }, state, answer, send);
+  // Slack sends &, < and > escaped; the prefill carries the person's own characters.
+  await runtime.receive(ask('issue example/repo: R&amp;D &lt;export&gt;\nIt does nothing &amp; fails.\nStill.'), signal);
+  expect(send).toHaveBeenLastCalledWith(expect.anything(), 'Open this to file it: https://github.com/Example/Repo'
+    + '/issues/new?title=R%26D+%3Cexport%3E&body=It+does+nothing+%26+fails.%0AStill.');
+  // A title must sit on the first line: a body line never becomes the title.
+  const sent = send.mock.calls.length;
+  await runtime.receive(ask('issue example/repo:\nBody line'), signal);
+  await runtime.receive(ask('issue\nexample/repo: Title'), signal);
+  // A dot segment would let the browser leave the repository path, and a look-alike letter
+  // (Kelvin sign) is not the configured name: neither is an ask.
+  await runtime.receive(ask('issue example/..: Title'), signal);
+  await runtime.receive(ask('issue Example/\u212Aepo: Title'), signal);
+  // Every line terminator ends the title: a blank title is no ask, a real one keeps its body.
+  for (const end of ['\n', '\r', '\r\n', '\u0085', '\u2028', '\u2029']) {
+    await runtime.receive(ask(`issue example/repo:${end}Body line`), signal);
+    await runtime.receive(ask(`issue example/repo: Title${end}Body line`), signal);
+    expect(send).toHaveBeenLastCalledWith(expect.anything(), 'Open this to file it: https://github.com/Example/Repo'
+      + '/issues/new?title=Title&body=Body+line');
+  }
+  // Nine distinct non-asks (the LF blank-title case repeats an earlier event id).
+  expect(answer).toHaveBeenCalledTimes(9);
+  expect(send.mock.calls.slice(sent, sent + 4).every(([, reply]) => !String(reply).startsWith('Open this'))).toBe(true);
+  await runtime.receive(ask('issue other/repo: Fix it'), signal);
+  expect(send).toHaveBeenLastCalledWith(expect.anything(), 'I can link issues only for Example/Repo.');
+  await runtime.receive(ask(`issue example/repo: Long\n${'x'.repeat(8000)}`), signal);
+  expect(send).toHaveBeenLastCalledWith(expect.anything(), expect.stringContaining('too long'));
+  expect(answer).toHaveBeenCalledTimes(9);
+  await new Runtime(config, state, answer, send).receive(ask('issue example/repo: Fix it'), signal);
+  expect(answer).toHaveBeenCalledTimes(10);
+});
