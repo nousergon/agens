@@ -1,0 +1,19 @@
+import type { Config } from './config.js';
+
+const ASK = /^issue\s+([\w.-]+\/[\w.-]+):\s*([^\n]+)\n?([\s\S]*)$/i;
+// GitHub refuses new-issue URLs much past 8,000 characters.
+const MAX_URL = 8000;
+
+/** A reply for an issue ask (`issue owner/repo: title`, body on later lines), or null for any other message.
+ * Agens never writes the issue: the reply is a prefilled link that a person opens and submits. */
+export function issueLink(config: Config, text: string): string | null {
+  const ask = ASK.exec(text.trim());
+  if (!ask || !config.issue_links) return null;
+  const [, repo = '', title = '', body = ''] = ask;
+  const allowed = config.issue_links.find((name) => name.toLowerCase() === repo.toLowerCase());
+  if (!allowed) return `I can link issues only for ${config.issue_links.join(', ')}.`;
+  const query = new URLSearchParams({ title: title.trim(), body: body.trim() });
+  const url = `https://github.com/${allowed}/issues/new?${query.toString()}`;
+  if (url.length > MAX_URL) return 'That issue is too long for a link. Shorten the body and ask again.';
+  return `Open this to file it: ${url}`;
+}

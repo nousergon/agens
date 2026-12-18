@@ -2,6 +2,7 @@ import pino from 'pino';
 import { APIError } from 'openai';
 import type { Config } from './config.js';
 import { admit } from './events.js';
+import { issueLink } from './issues.js';
 import type { Event } from './events.js';
 import { routerHeaders } from './router.js';
 import type { Router } from './router.js';
@@ -35,14 +36,20 @@ export class Runtime {
     };
 
     log.info({ event: 'event_admitted', event_id: event.event_id, kind: event.kind });
-    try {
-      const answer = await this.answer(event.text, signal);
-      result.reply = answer.reply;
-      result.served = answer.served;
-      headers = answer.headers;
-    } catch (error) {
-      if (error instanceof APIError) headers = routerHeaders(error.headers);
-      return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
+    const link = issueLink(this.config, event.text);
+    if (link) {
+      result.reply = link;
+      result.served = 'issue_link';
+    } else {
+      try {
+        const answer = await this.answer(event.text, signal);
+        result.reply = answer.reply;
+        result.served = answer.served;
+        headers = answer.headers;
+      } catch (error) {
+        if (error instanceof APIError) headers = routerHeaders(error.headers);
+        return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
+      }
     }
     if (signal.aborted) return finish('unfinished', 'deadline');
     if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');

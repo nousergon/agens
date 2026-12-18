@@ -117,3 +117,20 @@ it('rejects a role edit when the configured SHA-256 still pins the old content',
   writeFileSync(config.context_path, 'Unpinned role.');
   expect(() => loadRole(config)).toThrow('role_pin_mismatch');
 });
+
+it('an_issue_ask_gets_a_link_and_no_model_call', async () => {
+  const ask = (text: string) => ({ ...envelope, event_id: text, event: { ...envelope.event, text } });
+  const answer = model();
+  const send = vi.fn();
+  const runtime = new Runtime({ ...config, issue_links: ['Example/Repo'] }, state, answer, send);
+  await runtime.receive(ask('issue example/repo: Fix the export\nIt does nothing & fails.'), signal);
+  expect(send).toHaveBeenLastCalledWith(expect.anything(), 'Open this to file it: https://github.com/Example/Repo'
+    + '/issues/new?title=Fix+the+export&body=It+does+nothing+%26+fails.');
+  await runtime.receive(ask('issue other/repo: Fix it'), signal);
+  expect(send).toHaveBeenLastCalledWith(expect.anything(), 'I can link issues only for Example/Repo.');
+  await runtime.receive(ask(`issue example/repo: Long\n${'x'.repeat(8000)}`), signal);
+  expect(send).toHaveBeenLastCalledWith(expect.anything(), expect.stringContaining('too long'));
+  expect(answer).not.toHaveBeenCalled();
+  await new Runtime(config, state, answer, send).receive(ask('issue example/repo: Fix it'), signal);
+  expect(answer).toHaveBeenCalledTimes(1);
+});
