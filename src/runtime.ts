@@ -47,9 +47,9 @@ export class Runtime {
     if (signal.aborted) return finish('unfinished', 'deadline');
     if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');
 
-    // A crash or failed acknowledgement after this write leaves delivery unknown.
-    // Redelivery cannot repeat a send, even across processes or restarts.
-    this.state.save({ ...result, status: 'delivery_unknown', error: 'delivery_unconfirmed' });
+    // A crash after this write leaves delivery unknown; redelivery cannot repeat a send, even
+    // across processes or restarts. 'send_pending' marks an active send, not a failure.
+    this.state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
     try {
       await this.send(event, result.reply);
     } catch {

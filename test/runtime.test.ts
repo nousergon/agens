@@ -64,15 +64,16 @@ describe('Slack admission', () => {
   });
 });
 
-it('never repeats a send when Slack delivery is uncertain', async () => {
+it('never repeats a send across connections, concurrently or after an uncertain delivery', async () => {
   const answer = model();
   const send = vi.fn(async () => { throw new Error('connection lost'); });
-  const runtime = new Runtime(config, state, answer, send);
-  expect(await runtime.receive(envelope, signal)).toMatchObject({ status: 'delivery_unknown' });
   const reopened = new State(config);
   try {
+    await Promise.all([new Runtime(config, state, answer, send).receive(envelope, signal),
+      new Runtime(config, reopened, answer, send).receive(envelope, signal)]);
     expect(await new Runtime(config, reopened, answer, send).receive(envelope, signal))
-      .toMatchObject({ status: 'delivery_unknown' });
+      .toMatchObject({ status: 'delivery_unknown', error: 'delivery_unconfirmed' });
+    expect(answer).toHaveBeenCalledTimes(1);
     expect(send).toHaveBeenCalledTimes(1);
   } finally {
     reopened.close();
@@ -114,6 +115,10 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   await new Runtime(config, state, async () => { late.abort(); return { reply: 'Hi', served: 'x' }; }, vi.fn())
     .receive(next('late'), late.signal);
   state.claim(admit(config, next('in-flight'))!);
+  let release = () => {};
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const sending = new Runtime(config, state, model(), vi.fn(() => held)).receive(next('sending'), signal);
+  await vi.waitFor(() => expect(state.result('sending')?.error).toBe('send_pending'));
   const path = join(folder, 'health.json');
   const probe = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('down'));
   const health = new Health(path, state, probe);
@@ -123,6 +128,8 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   const row = JSON.parse(readFileSync(path, 'utf8'));
   expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 3 } });
   expect(row.updated).toBeGreaterThanOrEqual(before);
+  release();
+  expect(await sending).toMatchObject({ status: 'delivered' });
   await health.beat();
   expect(JSON.parse(readFileSync(path, 'utf8')).inference_available).toBe(false);
 });

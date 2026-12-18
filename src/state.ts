@@ -59,11 +59,12 @@ export class State {
   }
 
   // A reply that will never reach the user: refused, undelivered, or abandoned at its deadline.
-  // An unfinished row with no error is still in flight.
+  // An unfinished row with no error, or a send still pending, is in flight.
   outcomes(): { delivered: number; failed: number } {
     return this.db.prepare(`SELECT
       COUNT(*) FILTER (WHERE status = 'delivered') AS delivered,
-      COUNT(*) FILTER (WHERE status IN ('failed', 'delivery_unknown')
+      COUNT(*) FILTER (WHERE status = 'failed'
+        OR (status = 'delivery_unknown' AND error IS NOT 'send_pending')
         OR (status = 'unfinished' AND error IS NOT NULL)) AS failed
       FROM events`).get() as { delivered: number; failed: number };
   }
