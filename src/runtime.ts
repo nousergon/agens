@@ -40,9 +40,11 @@ export class Runtime {
     const ask = parseAsk(event.text);
     try {
       if (ask) {
-        const filing = await this.file(event, ask);
+        const filing = await this.file(event, ask, signal);
         result.reply = filing.reply;
-        log.info({ event: 'filing_finished', event_id: event.event_id, outcome: filing.outcome,
+        // The operator's log alarm keys on this error line: a write failed or may have happened unconfirmed.
+        const level = filing.outcome === 'failed' || filing.outcome === 'uncertain' ? 'error' : 'info';
+        log[level]({ event: 'filing_finished', event_id: event.event_id, outcome: filing.outcome,
           reason: filing.reason, issue: filing.issue });
       } else {
         const answer = await this.answer(event.text, signal);
@@ -54,7 +56,8 @@ export class Runtime {
       if (error instanceof APIError) headers = routerHeaders(error.headers);
       return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
     }
-    if (signal.aborted) return finish('unfinished', 'deadline');
+    // A filing reply reports a write that already happened or was refused, so it is sent even after the deadline.
+    if (!ask && signal.aborted) return finish('unfinished', 'deadline');
     if (!result.reply || (!ask && !result.served)) return finish('failed', 'incomplete_router_response');
 
     // A crash or failed acknowledgement after this write leaves delivery unknown.

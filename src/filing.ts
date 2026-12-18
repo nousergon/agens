@@ -2,10 +2,13 @@ import { Octokit } from '@octokit/rest';
 import { secret } from './config.js';
 import type { Config } from './config.js';
 import type { Event } from './events.js';
+import type { State } from './state.js';
 
 export type Ask = { repo: string | undefined; title: string; body: string };
-export type Filing = { outcome: 'filed' | 'refused' | 'failed'; reason: string; reply: string; issue: number | null };
-export type Filer = (event: Event, ask: Ask) => Promise<Filing>;
+export type Filing = {
+  outcome: 'filed' | 'refused' | 'failed' | 'uncertain'; reason: string; reply: string; issue: number | null;
+};
+export type Filer = (event: Event, ask: Ask, signal: AbortSignal) => Promise<Filing>;
 type GitHub = Pick<Octokit, 'paginate' | 'rest'>;
 
 // Only an explicit command files: `file:`, `file issue:` or `file owner/repo:`, then a title line and a body.
@@ -32,15 +35,21 @@ function paths(body: string): string[] {
   return [...new Set(named)].filter(Boolean);
 }
 
-export function filer(config: Config, client?: GitHub): Filer {
+// A create that got no HTTP answer, or a 5xx, may have filed the issue.
+const uncertainWrite = (error: unknown) => {
+  const status = (error as { status?: unknown }).status;
+  return typeof status !== 'number' || status >= 500;
+};
+
+export function filer(config: Config, state: State, client?: GitHub): Filer {
   const filing = config.filing;
   if (!filing) return async () => refuse('filing_off', 'issue filing is not configured for this agent.');
   const github = client ?? new Octokit({ auth: secret(filing.token_env) });
   const users = filing.users ?? config.users;
 
-  const exists = async (owner: string, repo: string, path: string) => {
+  const exists = async (owner: string, repo: string, path: string, signal: AbortSignal) => {
     try {
-      await github.rest.repos.getContent({ owner, repo, path });
+      await github.rest.repos.getContent({ owner, repo, path, request: { signal } });
       return true;
     } catch (error) {
       if ((error as { status?: unknown }).status === 404) return false;
@@ -48,7 +57,7 @@ export function filer(config: Config, client?: GitHub): Filer {
     }
   };
 
-  return async (event, ask) => {
+  return async (event, ask, signal) => {
     if (!users.includes(event.user)) return refuse('user_not_allowed', 'you are not on the filing list.');
     if (!ask.title || ask.title.length > maxTitle) {
       return refuse('invalid_title', `put a title of 1 to ${maxTitle} characters on the first line.`);
@@ -56,19 +65,39 @@ export function filer(config: Config, client?: GitHub): Filer {
     const target = ask.repo ?? filing.repos[0];
     if (!filing.repos.includes(target)) return refuse('repo_not_allowed', `${target} is not a filing target.`);
     const [owner = '', repo = ''] = target.split('/');
+    const key = `${target}\n${normal(ask.title)}`;
+    const claim = state.claimFiling(key);
+    if (!claim) return refuse('filing_in_progress', 'an ask with this title is being filed; ask again in a minute.');
+    let uncertain = false;
     try {
-      const open = await github.paginate(github.rest.issues.listForRepo, { owner, repo, state: 'open', per_page: 100 });
+      const open = await github.paginate(github.rest.issues.listForRepo,
+        { owner, repo, state: 'open', per_page: 100, request: { signal } });
       const duplicate = open.find((issue) => !issue.pull_request && normal(issue.title) === normal(ask.title));
+      if (duplicate && claim === 'reconcile') {
+        return { outcome: 'filed', reason: 'reconciled', reply: `Filed ${duplicate.html_url}`, issue: duplicate.number };
+      }
       if (duplicate) return refuse('duplicate_issue', `an open issue has this title: ${duplicate.html_url}`);
-      const found = await Promise.all(paths(ask.body).map(async (path) => [path, await exists(owner, repo, path)] as const));
+      const found = await Promise.all(paths(ask.body).map(async (path) =>
+        [path, await exists(owner, repo, path, signal)] as const));
       const missing = found.filter(([, present]) => !present).map(([path]) => path);
       if (missing.length) return refuse('missing_files', `these paths are not in ${target}: ${missing.join(', ')}`);
-      const { data } = await github.rest.issues.create({ owner, repo, title: ask.title, body: ask.body,
-        labels: filing.label ? [filing.label] : [] });
-      return { outcome: 'filed', reason: 'filed', reply: `Filed ${data.html_url}`, issue: data.number };
+      if (signal.aborted) return refuse('deadline', 'the turn ran out before filing; ask again.');
+      try {
+        const { data } = await github.rest.issues.create({ owner, repo, title: ask.title, body: ask.body,
+          labels: filing.label ? [filing.label] : [], request: { signal } });
+        return { outcome: 'filed', reason: 'filed', reply: `Filed ${data.html_url}`, issue: data.number };
+      } catch (error) {
+        if (!uncertainWrite(error)) throw error;
+        uncertain = true;
+        return { outcome: 'uncertain', reason: 'github_write_uncertain', issue: null,
+          reply: `Filing outcome unknown (github_write_uncertain): GitHub did not confirm the issue. ` +
+            'Ask again with the same title to check; it will not be filed twice.' };
+      }
     } catch {
       return { outcome: 'failed', reason: 'github_request_failed', issue: null,
         reply: `Not filed (github_request_failed): check ${target} before asking again.` };
+    } finally {
+      state.settleFiling(key, uncertain);
     }
   };
 }

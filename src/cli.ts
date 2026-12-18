@@ -29,7 +29,7 @@ async function main() {
     const transport = slack(config);
     const state = new State(config);
     try {
-      await transport.start(new Runtime(config, state, answer, transport.send, filer(config)));
+      await transport.start(new Runtime(config, state, answer, transport.send, filer(config, state)));
     } catch (error) {
       state.close();
       throw error;
