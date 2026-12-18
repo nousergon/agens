@@ -130,6 +130,13 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   expect(row.updated).toBeGreaterThanOrEqual(before);
   release();
   expect(await sending).toMatchObject({ status: 'delivered' });
+  // A restart abandons the in-flight claim, and the new process counts it as failed.
+  const restarted = new State(config);
+  try {
+    expect(restarted.outcomes()).toEqual({ delivered: 1, failed: 4 });
+  } finally {
+    restarted.close();
+  }
   await health.beat();
   expect(JSON.parse(readFileSync(path, 'utf8')).inference_available).toBe(false);
 });

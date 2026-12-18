@@ -17,6 +17,7 @@ export type Result = {
 
 export class State {
   private readonly db: DatabaseSync;
+  private readonly active = new Set<string>();
 
   constructor(config: Config) {
     if (config.state_path !== ':memory:') mkdirSync(dirname(config.state_path), { recursive: true, mode: 0o700 });
@@ -46,7 +47,9 @@ export class State {
     const inserted = this.db.prepare(
       "INSERT INTO events (event_id, kind, status) VALUES (?, ?, 'unfinished') ON CONFLICT DO NOTHING",
     ).run(event.event_id, event.kind);
-    return inserted.changes === 1;
+    if (inserted.changes !== 1) return false;
+    this.active.add(event.event_id);
+    return true;
   }
 
   save(result: Result): void {
@@ -58,15 +61,18 @@ export class State {
     return this.db.prepare('SELECT * FROM events WHERE event_id = ?').get(eventId) as Result | undefined;
   }
 
-  // A reply that will never reach the user: refused, undelivered, or abandoned at its deadline.
-  // An unfinished row with no error, or a send still pending, is in flight.
+  // A reply that will never reach the user: refused, undelivered, abandoned at its deadline, or
+  // left unfinished by a process that stopped. Only events this process is working on are in flight.
   outcomes(): { delivered: number; failed: number } {
     return this.db.prepare(`SELECT
       COUNT(*) FILTER (WHERE status = 'delivered') AS delivered,
-      COUNT(*) FILTER (WHERE status = 'failed'
-        OR (status = 'delivery_unknown' AND error IS NOT 'send_pending')
-        OR (status = 'unfinished' AND error IS NOT NULL)) AS failed
-      FROM events`).get() as { delivered: number; failed: number };
+      COUNT(*) FILTER (WHERE status = 'failed' OR (status IN ('delivery_unknown', 'unfinished')
+        AND event_id NOT IN (SELECT value FROM json_each(?)))) AS failed
+      FROM events`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
+  }
+
+  done(eventId: string): void {
+    this.active.delete(eventId);
   }
 
   close(): void {

@@ -29,6 +29,7 @@ export class Runtime {
       result.seconds = Math.round(performance.now() - started) / 1000;
       result.error = error;
       this.state.save(result);
+      this.state.done(result.event_id);
       log.info({ event: 'reply_finished', event_id: result.event_id, kind: result.kind,
         status, seconds: result.seconds, served: result.served, error, router_headers: headers });
       return result;
@@ -48,7 +49,7 @@ export class Runtime {
     if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');
 
     // A crash after this write leaves delivery unknown; redelivery cannot repeat a send, even
-    // across processes or restarts. 'send_pending' marks an active send, not a failure.
+    // across processes or restarts. After a restart the row counts as failed.
     this.state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
     try {
       await this.send(event, result.reply);
