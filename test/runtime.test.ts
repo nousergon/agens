@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadRole } from '../src/config.js';
+import { admit } from '../src/events.js';
 import type { Config } from '../src/config.js';
 import { Health } from '../src/health.js';
 import { Runtime } from '../src/runtime.js';
@@ -104,9 +105,15 @@ it('rejects a role edit when the configured SHA-256 still pins the old content',
   expect(() => loadRole(config)).toThrow('role_pin_mismatch');
 });
 
-it('health shows a failed reply and an unreachable router so a supervisor can roll back', async () => {
+it('health counts refused, undelivered and timed-out replies so a supervisor can roll back', async () => {
   const failing = vi.fn(async () => { throw new Error('down'); });
+  const next = (id: string) => ({ ...envelope, event_id: id });
   await new Runtime(config, state, failing, vi.fn()).receive(envelope, signal);
+  await new Runtime(config, state, model(), vi.fn(async () => { throw new Error('slack'); })).receive(next('undelivered'), signal);
+  const late = new AbortController();
+  await new Runtime(config, state, async () => { late.abort(); return { reply: 'Hi', served: 'x' }; }, vi.fn())
+    .receive(next('late'), late.signal);
+  state.claim(admit(config, next('in-flight'))!);
   const path = join(folder, 'health.json');
   const probe = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('down'));
   const health = new Health(path, state, probe);
@@ -114,7 +121,7 @@ it('health shows a failed reply and an unreachable router so a supervisor can ro
   const before = Date.now() / 1000;
   await health.beat();
   const row = JSON.parse(readFileSync(path, 'utf8'));
-  expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 1 } });
+  expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 3 } });
   expect(row.updated).toBeGreaterThanOrEqual(before);
   await health.beat();
   expect(JSON.parse(readFileSync(path, 'utf8')).inference_available).toBe(false);

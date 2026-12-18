@@ -58,10 +58,14 @@ export class State {
     return this.db.prepare('SELECT * FROM events WHERE event_id = ?').get(eventId) as Result | undefined;
   }
 
-  counts(): Partial<Record<Status, number>> {
-    const rows = this.db.prepare('SELECT status, COUNT(*) AS n FROM events GROUP BY status').all() as
-      { status: Status; n: number }[];
-    return Object.fromEntries(rows.map((row) => [row.status, row.n]));
+  // A reply that will never reach the user: refused, undelivered, or abandoned at its deadline.
+  // An unfinished row with no error is still in flight.
+  outcomes(): { delivered: number; failed: number } {
+    return this.db.prepare(`SELECT
+      COUNT(*) FILTER (WHERE status = 'delivered') AS delivered,
+      COUNT(*) FILTER (WHERE status IN ('failed', 'delivery_unknown')
+        OR (status = 'unfinished' AND error IS NOT NULL)) AS failed
+      FROM events`).get() as { delivered: number; failed: number };
   }
 
   close(): void {

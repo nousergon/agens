@@ -18,9 +18,8 @@ export class Health {
     } catch {
       this.inference = false;
     }
-    const counts = this.state.counts();
     const row = { updated: Date.now() / 1000, connected: this.connected, inference_available: this.inference,
-      jobs: { delivered: counts.delivered ?? 0, failed: counts.failed ?? 0 } };
+      jobs: this.state.outcomes() };
     const temp = `${this.path}.tmp`;
     writeFileSync(temp, JSON.stringify(row));
     renameSync(temp, this.path);
