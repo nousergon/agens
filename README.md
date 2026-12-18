@@ -50,6 +50,7 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `state_path` | Writable SQLite database path. Keep this across restarts. |
 | `router.base_url`, `router.key_env`, `router.models` | OpenAI-compatible API base URL, environment variable with the instance key, and ordered model IDs. Supply at least one ID. Subsequent IDs are sent as LiteLLM fallbacks. Use HTTPS for remote routers. |
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
+| `filing.repos`, `filing.token_env`, `filing.users`, `filing.label` | Optional issue filing. See [Issue filing](docs/design.md#issue-filing). |
 
 Relative file paths resolve from the process's working directory. The database and outbox contain reply text. Keep them in an operator-controlled directory.
 

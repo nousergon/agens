@@ -2,7 +2,7 @@ import Bolt from '@slack/bolt';
 import { slackTokens } from './config.js';
 import type { Config } from './config.js';
 import { slackReply } from './events.js';
-import { log } from './runtime.js';
+import { log } from './log.js';
 import type { Runtime, Send } from './runtime.js';
 
 export function slack(config: Config) {

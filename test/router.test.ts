@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { router } from '../src/router.js';
-import { log, Runtime } from '../src/runtime.js';
+import { log } from '../src/log.js';
+import { Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 let dir: string;

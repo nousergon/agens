@@ -13,6 +13,7 @@
     "check:publication": "node scripts/check-publication.mjs"
   },
   "dependencies": {
+    "@octokit/rest": "^22.0.1",
     "@slack/bolt": "^4.6.0",
     "openai": "^6.0.0",
     "pino": "^10.0.0",

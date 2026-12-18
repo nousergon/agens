@@ -6,6 +6,7 @@ const nonempty = z.string().trim().min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
+const repo = z.string().regex(/^[\w.-]+\/[\w.-]+$/);
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
   workspace: id,
@@ -28,6 +29,12 @@ const schema = z.object({
     models: z.tuple([nonempty], nonempty),
   }),
   slack: z.unknown().optional(),
+  filing: z.strictObject({
+    repos: z.tuple([repo], repo),
+    token_env: envName,
+    users: z.array(id).optional(),
+    label: nonempty.optional(),
+  }).optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
 );

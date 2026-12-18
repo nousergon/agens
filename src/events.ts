@@ -25,7 +25,7 @@ const envelope = z.object({
 });
 
 export type Kind = 'dm' | 'mention';
-export type Event = { event_id: string; kind: Kind; text: string; channel: string; thread: string };
+export type Event = { event_id: string; kind: Kind; user: string; text: string; channel: string; thread: string };
 
 export function admit(config: Config, input: unknown): Event | undefined {
   const parsed = envelope.safeParse(input);
@@ -42,7 +42,7 @@ export function admit(config: Config, input: unknown): Event | undefined {
   const mention = `<@${config.bot_user}>`;
   const text = (event.text.startsWith(mention) ? event.text.slice(mention.length) : event.text).trim();
   if (text) {
-    return { event_id: data.event_id, kind: dm ? 'dm' : 'mention', text,
+    return { event_id: data.event_id, kind: dm ? 'dm' : 'mention', user: event.user, text,
       channel: event.channel, thread: event.thread_ts ?? event.ts };
   }
 }

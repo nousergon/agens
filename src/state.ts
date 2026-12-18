@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -15,6 +16,8 @@ export type Result = {
   error: string | null;
 };
 
+export type Claim = { op: string; created_at: number; mine: boolean };
+
 export class State {
   private readonly db: DatabaseSync;
 
@@ -30,6 +33,7 @@ export class State {
           event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
           reply TEXT, seconds REAL, served TEXT, error TEXT
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS filings (key TEXT PRIMARY KEY, op TEXT NOT NULL, created_at INTEGER NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
       this.db.prepare('INSERT OR IGNORE INTO identity VALUES (1, ?)').run(identity);
@@ -47,6 +51,26 @@ export class State {
       "INSERT INTO events (event_id, kind, status) VALUES (?, ?, 'unfinished') ON CONFLICT DO NOTHING",
     ).run(event.event_id, event.kind);
     return inserted.changes === 1;
+  }
+
+  // One write per repository and normalized title, across processes. A new claim gets an operation id and is
+  // `mine`. An existing claim is returned as found, never taken over: only its marker or an operator clears it.
+  claimFiling(key: string, insert: boolean): Claim | undefined {
+    const row = insert ? this.db.prepare('INSERT INTO filings VALUES (?, ?, ?) ON CONFLICT DO NOTHING RETURNING op, created_at')
+      .get(key, randomUUID(), Date.now()) : undefined;
+    if (row) return { ...(row as Omit<Claim, 'mine'>), mine: true };
+    const held = this.db.prepare('SELECT op, created_at FROM filings WHERE key = ?').get(key);
+    if (held) return { ...(held as Omit<Claim, 'mine'>), mine: false };
+  }
+
+  // Release only the claim this operation holds; a stale operation id changes nothing.
+  releaseFiling(key: string, op: string): void {
+    this.db.prepare('DELETE FROM filings WHERE key = ? AND op = ?').run(key, op);
+  }
+
+  // The operator's resolution of an unknown outcome, after checking GitHub.
+  clearFiling(key: string): boolean {
+    return this.db.prepare('DELETE FROM filings WHERE key = ?').run(key).changes === 1;
   }
 
   save(result: Result): void {
