@@ -18,6 +18,7 @@ const schema = z.object({
   policy_context_path: nonempty.optional(),
   policy_context_sha256: digest.optional(),
   state_path: nonempty,
+  health_path: nonempty.optional(),
   router: z.strictObject({
     base_url: z.url({ protocol: /^https?$/ }).refine((value) => {
       const url = new URL(value);

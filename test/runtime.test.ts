@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadRole } from '../src/config.js';
 import type { Config } from '../src/config.js';
+import { Health } from '../src/health.js';
 import { Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
@@ -116,4 +117,20 @@ it('rejects a role edit when the configured SHA-256 still pins the old content',
   expect(loadRole(config)).toBe('Use short replies.');
   writeFileSync(config.context_path, 'Unpinned role.');
   expect(() => loadRole(config)).toThrow('role_pin_mismatch');
+});
+
+it('health shows a failed reply and an unreachable router so a supervisor can roll back', async () => {
+  const failing = vi.fn(async () => { throw new Error('down'); });
+  await new Runtime(config, state, failing, vi.fn()).receive(envelope, signal);
+  const path = join(folder, 'health.json');
+  const probe = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('down'));
+  const health = new Health(path, state, probe);
+  health.connected = true;
+  const before = Date.now() / 1000;
+  await health.beat();
+  const row = JSON.parse(readFileSync(path, 'utf8'));
+  expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 1 } });
+  expect(row.updated).toBeGreaterThanOrEqual(before);
+  await health.beat();
+  expect(JSON.parse(readFileSync(path, 'utf8')).inference_available).toBe(false);
 });

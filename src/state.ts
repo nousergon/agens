@@ -58,6 +58,12 @@ export class State {
     return this.db.prepare('SELECT * FROM events WHERE event_id = ?').get(eventId) as Result | undefined;
   }
 
+  counts(): Partial<Record<Status, number>> {
+    const rows = this.db.prepare('SELECT status, COUNT(*) AS n FROM events GROUP BY status').all() as
+      { status: Status; n: number }[];
+    return Object.fromEntries(rows.map((row) => [row.status, row.n]));
+  }
+
   close(): void {
     this.db.close();
   }
