@@ -1,9 +1,10 @@
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { loadConfig, loadRole } from './config.js';
-import { filer } from './filing.js';
+import { clearClaim, filer } from './filing.js';
 import { router } from './router.js';
-import { log, Runtime } from './runtime.js';
+import { log } from './log.js';
+import { Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { State } from './state.js';
 
@@ -15,6 +16,18 @@ function required(flag: string | boolean | undefined): string {
 async function main() {
   process.umask(0o077);
   const [command, ...args] = process.argv.slice(2);
+  if (command === 'filing') {
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { config: { type: 'string' } } });
+    const [action, repo, ...title] = positionals;
+    if (action !== 'clear' || !repo || !title.length) throw new Error('invalid_command');
+    const state = new State(loadConfig(required(values.config)));
+    try {
+      if (!clearClaim(state, repo, title.join(' '))) throw new Error('no_filing_claim');
+    } finally {
+      state.close();
+    }
+    return;
+  }
   if (command !== 'serve' && command !== 'script') throw new Error('invalid_command');
   const { values } = parseArgs({ args, options: { config: { type: 'string' },
     ...(command === 'script' ? {
@@ -47,7 +60,8 @@ async function main() {
 }
 
 const safeErrors = new Set(['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config',
-  'role_pin_mismatch', 'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel']);
+  'role_pin_mismatch', 'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
+  'no_filing_claim']);
 
 await main().catch((error: unknown) => {
   const code = error instanceof Error && safeErrors.has(error.message) ? error.message : 'unexpected_error';

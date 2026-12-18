@@ -3,8 +3,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
-import { filer } from '../src/filing.js';
-import { log, Runtime } from '../src/runtime.js';
+import { clearClaim, filer } from '../src/filing.js';
+import { log } from '../src/log.js';
+import { Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 const repo = 'example-org/example-repo';
@@ -126,13 +127,12 @@ it('one_write_per_title_across_processes', async () => {
   try {
     const replies = await Promise.all([ask('file: Example title', gh, 'UREADER', 'example-a', first),
       ask(`file ${repo.toUpperCase()}:  EXAMPLE   title`, gh, 'UREADER', 'example-b', second)]);
-    expect(replies).toEqual([`Filed ${issueUrl}`, expect.stringMatching(/^Not filed \(filing_in_progress\)/)]);
+    expect(replies).toEqual([`Filed ${issueUrl}`, expect.stringMatching(/^Filing outcome unknown \(filing_unconfirmed\)/)]);
     expect(gh.create).toHaveBeenCalledOnce();
-    const claim = first.claimFiling('example-key', false);
-    expect(claim).toMatchObject({ status: 'pending' });
-    expect(second.claimFiling('example-key', false)).toBeUndefined();
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_001);
-    expect(second.claimFiling('example-key', false)).toEqual({ ...claim, status: 'checking' });
+    const reconcile = gh.paginate.mock.calls.find(([, params]) => params.state === 'all')?.[1] as { since: string };
+    const skew = Date.now() - Date.parse(reconcile.since);
+    expect(skew).toBeGreaterThanOrEqual(300_000);
+    expect(skew).toBeLessThan(310_000);
   } finally {
     first.close();
     second.close();
@@ -144,16 +144,17 @@ const failure = (status: number) => Object.assign(new Error('request failed'), {
 const bodies = (gh: ReturnType<typeof github>) => gh.create.mock.calls.map(([params]) => params.body);
 
 it('uncertain_write_is_resolved_only_by_its_marker', async () => {
+  config.filing = { repos: [repo], token_env: 'EXAMPLE_GITHUB_TOKEN', users: ['UREADER'] };
   const all: Issues = [];
   const gh = github([], [], 404, all);
   gh.create.mockRejectedValueOnce(failure(422)).mockRejectedValueOnce(failure(500));
-  const file = (id: string) => ask('file: Example title', gh, 'UREADER', id);
+  const file = (id: string, user = 'UREADER') => ask('file: Example title', gh, user, id);
   expect(await file('example-a')).toMatch(/^Not filed \(github_request_failed\)/);
   expect(await file('example-b')).toMatch(/^Filing outcome unknown \(github_write_uncertain\)/);
   expect(error).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: 'uncertain', reason: 'github_write_uncertain' }));
   gh.paginate.mockRejectedValueOnce(failure(502));
   expect(await file('example-c')).toMatch(/^Filing outcome unknown \(github_reconcile_failed\)/);
-  expect(await file('example-d')).toMatch(/^Filing outcome unknown \(filing_unconfirmed\)/);
+  expect(await file('example-d', 'UOTHER')).toMatch(/^Filing outcome unknown \(filing_unconfirmed\)/);
   all.push({ state: 'closed', body: bodies(gh)[1], html_url: issueUrl, number: 7 });
   expect(await file('example-e')).toBe(`Filed ${issueUrl}`);
   expect(gh.create).toHaveBeenCalledTimes(2);
@@ -161,21 +162,17 @@ it('uncertain_write_is_resolved_only_by_its_marker', async () => {
   expect(gh.create).toHaveBeenCalledTimes(3);
 });
 
-it('file_again_overrides_only_an_unknown_outcome', async () => {
+it('operator_clears_only_the_named_claim', async () => {
   const gh = github();
-  const file = (text: string, id: string) => ask(`${text} Example title`, gh, 'UREADER', id);
-  expect(await file('file again:', 'example-a')).toMatch(/^Not filed \(nothing_to_override\)/);
   gh.create.mockRejectedValueOnce(failure(500));
-  expect(await file('file:', 'example-b')).toMatch(/^Filing outcome unknown/);
-  gh.paginate.mockResolvedValueOnce([]).mockRejectedValueOnce(failure(503));
-  expect(await file('file again:', 'example-c')).toMatch(/^Not filed \(github_request_failed\)/);
-  expect(await file('file:', 'example-d')).toMatch(/^Filing outcome unknown \(filing_unconfirmed\)/);
-  expect(await file('File again:', 'example-e')).toBe(`Filed ${issueUrl}`);
-  expect(error).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: 'filed', reason: 'filing_override' }));
-  expect(bodies(gh)).toHaveLength(2);
-  expect(bodies(gh)[1]).toMatch(/agens-op: [0-9a-f-]{36} -->$/);
-  expect(bodies(gh)[1]).not.toBe(bodies(gh)[0]);
-  expect(await file('file again:', 'example-f')).toMatch(/^Not filed \(nothing_to_override\)/);
+  expect(await ask('file: Example title', gh)).toMatch(/^Filing outcome unknown/);
+  const other = state.claimFiling(`${repo}\nother title`, true);
+  state.releaseFiling(`${repo}\nother title`, 'stale-op');
+  expect(clearClaim(state, repo.toUpperCase(), ' EXAMPLE  title')).toBe(true);
+  expect(error).toHaveBeenLastCalledWith({ event: 'filing_cleared', reason: 'filing_cleared', repo, cleared: true });
+  expect(state.claimFiling(`${repo}\nother title`, false)).toEqual({ ...other, mine: false });
+  expect(await ask('file: Example title', gh, 'UREADER', 'example-next')).toBe(`Filed ${issueUrl}`);
+  expect(clearClaim(state, repo, 'Example title')).toBe(false);
 });
 
 it('expired_turn_starts_no_write', async () => {

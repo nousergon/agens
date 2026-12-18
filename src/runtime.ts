@@ -1,15 +1,13 @@
-import pino from 'pino';
 import { APIError } from 'openai';
 import type { Config } from './config.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
 import { parseAsk, scripted } from './filing.js';
 import type { Filer } from './filing.js';
+import { log } from './log.js';
 import { routerHeaders } from './router.js';
 import type { Router } from './router.js';
 import type { Result, State } from './state.js';
-
-export const log = pino({ base: null });
 
 export type Send = (event: Event, reply: string) => Promise<void>;
 
@@ -42,9 +40,8 @@ export class Runtime {
       if (ask) {
         const filing = await this.file(event, ask, signal);
         result.reply = filing.reply;
-        // The operator's log alarm keys on this error line: a write failed, is unconfirmed, or was overridden.
-        const alarm = filing.outcome === 'failed' || filing.outcome === 'uncertain' || filing.reason === 'filing_override';
-        const level = alarm ? 'error' : 'info';
+        // The operator's log alarm keys on this error line: a write failed or its outcome is unknown.
+        const level = filing.outcome === 'failed' || filing.outcome === 'uncertain' ? 'error' : 'info';
         log[level]({ event: 'filing_finished', event_id: event.event_id, outcome: filing.outcome,
           reason: filing.reason, issue: filing.issue });
       } else {
