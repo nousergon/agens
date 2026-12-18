@@ -41,7 +41,7 @@ function github(open: Issues = [], present: string[] = [], failure = 404, all: I
   const getContent = vi.fn(async ({ path }: { path: string }) => {
     if (!present.includes(path)) throw Object.assign(new Error('request failed'), { status: failure });
   });
-  const paginate = vi.fn(async (_list: unknown, params: { state: string }) => params.state === 'all' ? all : open);
+  const paginate = vi.fn(async (_list: unknown, params: { state: string; since?: string }) => params.state === 'all' ? all : open);
   const client = { paginate, rest: { issues: { listForRepo: vi.fn(), create }, repos: { getContent } } };
   return { create, getContent, paginate, client: client as unknown as GitHub };
 }
@@ -129,8 +129,8 @@ it('one_write_per_title_across_processes', async () => {
       ask(`file ${repo.toUpperCase()}:  EXAMPLE   title`, gh, 'UREADER', 'example-b', second)]);
     expect(replies).toEqual([`Filed ${issueUrl}`, expect.stringMatching(/^Filing outcome unknown \(filing_unconfirmed\)/)]);
     expect(gh.create).toHaveBeenCalledOnce();
-    const reconcile = gh.paginate.mock.calls.find(([, params]) => params.state === 'all')?.[1] as { since: string };
-    const skew = Date.now() - Date.parse(reconcile.since);
+    const reconcile = gh.paginate.mock.calls.find(([, params]) => params.state === 'all')?.[1];
+    const skew = Date.now() - Date.parse(reconcile?.since ?? '');
     expect(skew).toBeGreaterThanOrEqual(300_000);
     expect(skew).toBeLessThan(310_000);
   } finally {
