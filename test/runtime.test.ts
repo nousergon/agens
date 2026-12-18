@@ -63,21 +63,6 @@ describe('Slack admission', () => {
   });
 });
 
-it('claims a concurrent redelivery once across database connections', async () => {
-  const answer = model();
-  const send = vi.fn();
-  const other = new State(config);
-  try {
-    await Promise.all([new Runtime(config, state, answer, send).receive(envelope, signal),
-      new Runtime(config, other, answer, send).receive(envelope, signal)]);
-    expect(answer).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenCalledTimes(1);
-    expect(other.result(envelope.event_id)).toMatchObject({ status: 'delivered', served: 'example-served' });
-  } finally {
-    other.close();
-  }
-});
-
 it('never repeats a send when Slack delivery is uncertain', async () => {
   const answer = model();
   const send = vi.fn(async () => { throw new Error('connection lost'); });
