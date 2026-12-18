@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -17,6 +18,8 @@ export type Result = {
 
 const staleClaimMs = 3_600_000;
 
+export type Claim = { op: string; created_at: number; attempts: number };
+
 export class State {
   private readonly db: DatabaseSync;
 
@@ -32,7 +35,10 @@ export class State {
           event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
           reply TEXT, seconds REAL, served TEXT, error TEXT
         ) STRICT;
-        CREATE TABLE IF NOT EXISTS filings (key TEXT PRIMARY KEY, status TEXT NOT NULL, claimed_at INTEGER NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS filings (
+          key TEXT PRIMARY KEY, op TEXT NOT NULL, status TEXT NOT NULL,
+          created_at INTEGER NOT NULL, claimed_at INTEGER NOT NULL, attempts INTEGER NOT NULL
+        ) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
       this.db.prepare('INSERT OR IGNORE INTO identity VALUES (1, ?)').run(identity);
@@ -52,14 +58,15 @@ export class State {
     return inserted.changes === 1;
   }
 
-  // One write per repository and normalized title at a time, across processes. A new claim is 'pending'.
-  // An uncertain write, or a claim left by a crash (older than any turn deadline), is taken over to 'reconcile'.
-  claimFiling(key: string): 'pending' | 'reconcile' | undefined {
+  // One write per repository and normalized title at a time, across processes. A new claim gets a fresh
+  // operation id. An uncertain write, or a claim left by a crash (older than any turn deadline), is taken over
+  // with its operation id kept, so the next attempt can find what the earlier one wrote.
+  claimFiling(key: string): Claim | undefined {
     const now = Date.now();
-    const row = this.db.prepare(`INSERT INTO filings VALUES (?, 'pending', ?) ON CONFLICT (key) DO UPDATE
-      SET status = 'reconcile', claimed_at = excluded.claimed_at
-      WHERE filings.status = 'uncertain' OR filings.claimed_at < ? RETURNING status`).get(key, now, now - staleClaimMs);
-    return row?.status as 'pending' | 'reconcile' | undefined;
+    return this.db.prepare(`INSERT INTO filings VALUES (?, ?, 'pending', ?, ?, 1) ON CONFLICT (key) DO UPDATE
+      SET status = 'pending', claimed_at = excluded.claimed_at, attempts = attempts + 1
+      WHERE filings.status = 'uncertain' OR filings.claimed_at < ? RETURNING op, created_at, attempts`)
+      .get(key, randomUUID(), now, now, now - staleClaimMs) as Claim | undefined;
   }
 
   // A settled write frees its key. An uncertain one holds it until the next ask reconciles it.

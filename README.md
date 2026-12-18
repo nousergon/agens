@@ -52,7 +52,7 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
 | `filing.repos`, `filing.token_env`, `filing.users`, `filing.label` | Optional issue filing: target `owner/repo` names (the first is the default), the environment variable holding a GitHub token with issue write and contents read access, user IDs allowed to file (default `users`), and a label for filed issues. Without `filing`, the agent refuses every filing ask. |
 
-A message that starts with `file:`, `file issue:` or `file owner/repo:` is a filing ask, never a model prompt. Its first line is the title and the rest is the body. The agent files it only if the author may file, the title has 1 to 120 characters, the repository is listed, no open issue has the same title, and every backticked path containing a slash exists on the default branch. Otherwise the reply names the refusal reason. Script events never file.
+A message that starts with `file:` is a filing ask, never a model prompt. [Issue filing](docs/design.md#issue-filing) is the contract: command forms, guards, duplicate and uncertain-write handling, and the alarm.
 
 Relative file paths resolve from the process's working directory. The database and outbox contain reply text. Keep them in an operator-controlled directory.
 

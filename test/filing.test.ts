@@ -32,13 +32,15 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function github(open: Array<Record<string, unknown>> = [], present: string[] = [], failure = 404) {
+type Issues = Array<Record<string, unknown>>;
+function github(open: Issues = [], present: string[] = [], failure = 404, all: Issues = []) {
   type GitHub = Parameters<typeof filer>[2];
-  const create = vi.fn(async () => ({ data: { number: 7, html_url: issueUrl } }));
+  const create = vi.fn<(params: { body: string }) => Promise<unknown>>(async () =>
+    ({ data: { number: 7, html_url: issueUrl } }));
   const getContent = vi.fn(async ({ path }: { path: string }) => {
     if (!present.includes(path)) throw Object.assign(new Error('request failed'), { status: failure });
   });
-  const paginate = vi.fn(async () => open);
+  const paginate = vi.fn(async (_list: unknown, params: { state: string }) => params.state === 'all' ? all : open);
   const client = { paginate, rest: { issues: { listForRepo: vi.fn(), create }, repos: { getContent } } };
   return { create, getContent, paginate, client: client as unknown as GitHub };
 }
@@ -108,25 +110,29 @@ it('files_an_allowed_ask_to_the_named_repo_with_label', async () => {
   const title = 'x'.repeat(120);
   await ask(`File example-org/second-repo: ${title}\nSee \`src/app.ts\`.`, gh);
   expect(gh.create).toHaveBeenCalledExactlyOnceWith({ owner: 'example-org', repo: 'second-repo', title,
-    body: 'See `src/app.ts`.', labels: ['agent'], request: { signal } });
+    body: expect.stringMatching(/^See `src\/app.ts`\.\n\n<!-- agens-op: [0-9a-f-]{36} -->$/), labels: ['agent'],
+    request: { signal } });
+  expect(gh.paginate).toHaveBeenCalledOnce();
   expect(info).toHaveBeenCalledWith({ event: 'filing_finished', event_id: 'example-event', outcome: 'filed',
     reason: 'filed', issue: 7 });
 });
 
 it('one_write_per_title_across_processes', async () => {
+  config.filing = { repos: ['Example-Org/Example-Repo'], token_env: 'EXAMPLE_GITHUB_TOKEN' };
   const folder = mkdtempSync(join(tmpdir(), 'agens-filing-'));
   config.state_path = join(folder, 'state.db');
   const [first, second] = [new State(config), new State(config)];
   const gh = github();
   try {
     const replies = await Promise.all([ask('file: Example title', gh, 'UREADER', 'example-a', first),
-      ask('file:  EXAMPLE   title', gh, 'UREADER', 'example-b', second)]);
+      ask(`file ${repo.toUpperCase()}:  EXAMPLE   title`, gh, 'UREADER', 'example-b', second)]);
     expect(replies).toEqual([`Filed ${issueUrl}`, expect.stringMatching(/^Not filed \(filing_in_progress\)/)]);
     expect(gh.create).toHaveBeenCalledOnce();
-    expect(first.claimFiling('example-key')).toBe('pending');
+    const claim = first.claimFiling('example-key');
+    expect(claim).toMatchObject({ attempts: 1 });
     expect(second.claimFiling('example-key')).toBeUndefined();
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 3_600_001);
-    expect(second.claimFiling('example-key')).toBe('reconcile');
+    expect(second.claimFiling('example-key')).toEqual({ ...claim, attempts: 2 });
   } finally {
     first.close();
     second.close();
@@ -134,18 +140,27 @@ it('one_write_per_title_across_processes', async () => {
   }
 });
 
-it('uncertain_write_alarms_and_reconciles_without_a_second_create', async () => {
-  const open: Array<Record<string, unknown>> = [];
-  const gh = github(open);
-  gh.create.mockRejectedValueOnce(Object.assign(new Error('invalid'), { status: 422 }))
-    .mockRejectedValueOnce(Object.assign(new Error('server error'), { status: 500 }));
-  expect(await ask('file: Example title', gh, 'UREADER', 'example-a')).toMatch(/^Not filed \(github_request_failed\)/);
-  expect(await ask('file: Example title', gh, 'UREADER', 'example-b')).toMatch(/^Filing outcome unknown/);
+it('uncertain_write_reconciles_by_operation_id', async () => {
+  const all: Issues = [];
+  const gh = github([], [], 404, all);
+  const failure = (status: number) => Object.assign(new Error('request failed'), { status });
+  gh.create.mockRejectedValueOnce(failure(422)).mockRejectedValueOnce(failure(500)).mockRejectedValueOnce(failure(500));
+  const file = (id: string) => ask('file: Example title', gh, 'UREADER', id);
+  expect(await file('example-a')).toMatch(/^Not filed \(github_request_failed\)/);
+  expect(await file('example-b')).toMatch(/^Filing outcome unknown \(github_write_uncertain\)/);
   expect(error).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: 'uncertain', reason: 'github_write_uncertain' }));
-  open.push({ title: 'Example title', html_url: issueUrl, number: 7 });
-  expect(await ask('file: Example title', gh, 'UREADER', 'example-c')).toBe(`Filed ${issueUrl}`);
-  expect(await ask('file: Example title', gh, 'UREADER', 'example-d')).toMatch(/^Not filed \(duplicate_issue\)/);
-  expect(gh.create).toHaveBeenCalledTimes(2);
+  gh.paginate.mockRejectedValueOnce(failure(502));
+  expect(await file('example-c')).toMatch(/^Filing outcome unknown \(github_reconcile_failed\)/);
+  expect(await file('example-d')).toMatch(/^Filing outcome unknown \(github_write_uncertain\)/);
+  const bodies = gh.create.mock.calls.map(([params]) => params.body);
+  expect(bodies).toHaveLength(3);
+  expect(bodies[2]).toBe(bodies[1]);
+  all.push({ state: 'closed', body: bodies[1], html_url: issueUrl, number: 7 });
+  expect(await file('example-e')).toBe(`Filed ${issueUrl}`);
+  expect(gh.create).toHaveBeenCalledTimes(3);
+  expect(await file('example-f')).toBe(`Filed ${issueUrl}`);
+  expect(gh.create).toHaveBeenCalledTimes(4);
+  expect(gh.create.mock.calls[3]?.[0].body).not.toBe(bodies[1]);
 });
 
 it('expired_turn_starts_no_write', async () => {
