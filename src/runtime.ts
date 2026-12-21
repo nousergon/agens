@@ -1,6 +1,6 @@
 import pino from 'pino';
 import type { Config } from './config.js';
-import { diagnose } from './errors.js';
+import { failure } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
 import type { Router } from './router.js';
@@ -23,7 +23,7 @@ export class Runtime {
       reply: null, seconds: null, served: null, error: null };
     const started = performance.now();
     let headers: Record<string, string> | undefined;
-    let cause: ReturnType<typeof diagnose> | undefined;
+    let cause: ReturnType<typeof failure> | undefined;
     const finish = (status: Result['status'], error: string | null) => {
       result.status = status;
       result.seconds = Math.round(performance.now() - started) / 1000;
@@ -42,7 +42,7 @@ export class Runtime {
       result.served = answer.served;
       headers = answer.headers;
     } catch (error) {
-      cause = diagnose(error);
+      cause = failure(error);
       return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
     }
     if (signal.aborted) return finish('unfinished', 'deadline');
@@ -53,7 +53,8 @@ export class Runtime {
     this.state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
     try {
       await this.send(event, result.reply);
-    } catch {
+    } catch (error) {
+      cause = failure(error);
       return finish('delivery_unknown', 'delivery_unconfirmed');
     }
     return finish('delivered', null);

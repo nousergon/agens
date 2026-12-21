@@ -49,13 +49,14 @@ async function main() {
   }
 }
 
-function report(event: string, error: unknown): void {
-  log.error({ event, ...failure(error) });
+// An escaped error, including an unhandled rejection (Node's default mode raises it here), never
+// reaches Node's default handler, which prints the whole error. The process state is then
+// unknown, so it exits 1 for the supervisor to restart.
+process.on('uncaughtException', (error, origin) => {
+  log.error({ event: 'uncaught_exception', origin, ...failure(error) });
+  process.exit(1);
+});
+await main().catch((error: unknown) => {
+  log.error({ event: 'command_failed', ...failure(error) });
   process.exitCode = 1;
-}
-
-// Nothing reaches the default handler, which prints the whole error. After an escaped error the
-// process state is unknown, so it exits for the supervisor to restart.
-process.on('unhandledRejection', (error) => { report('unhandled_rejection', error); process.exit(); });
-process.on('uncaughtException', (error) => { report('uncaught_exception', error); process.exit(); });
-await main().catch((error: unknown) => { report('command_failed', error); });
+});

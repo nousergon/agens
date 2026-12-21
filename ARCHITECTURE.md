@@ -4,7 +4,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 
 | Module | Responsibility |
 | --- | --- |
-| `cli.ts` | Parse arguments and connect the selected transport to the runtime. |
+| `cli.ts` | Parse arguments and connect the selected transport to the runtime. Log a failed command or an escaped error through `failure()` and exit 1, so a supervisor restarts the process. |
 | `config.ts` | Validate configuration, resolve credentials by name and verify role files before use. |
 | `events.ts` | Admit authorized Slack envelopes and build plain-text thread replies. |
 | `state.ts` | Store one durable event record per Slack event ID. |

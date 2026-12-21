@@ -1,0 +1,41 @@
+import { inspect } from 'node:util';
+import { expect, it } from 'vitest';
+import { FixedError, failure } from '../src/errors.js';
+
+it("an unrecognised error's message never becomes a log field", () => {
+  const forged = new FixedError('invalid_config');
+  forged.message = 'secret text';
+  expect(failure(new Error('invalid_config'))).toStrictEqual({ error: 'unexpected_error', name: 'Error' });
+  expect(failure(forged)).toStrictEqual({ error: 'unexpected_error', name: 'other' });
+  expect(failure(undefined)).toStrictEqual({ error: 'unexpected_error', name: 'other' });
+  expect(failure(new FixedError('invalid_config'))).toStrictEqual({ error: 'invalid_config' });
+  const cause = Object.assign(new Error('secret text'),
+    { code: 'ECONNRESET', config: { headers: { authorization: 'secret text' } } });
+  const fixed = new FixedError('slack_send_failed', cause);
+  expect(fixed.name).toBe('FixedError');
+  expect(failure(fixed)).toStrictEqual({ error: 'slack_send_failed', name: 'Error', code: 'ECONNRESET' });
+  expect(inspect(fixed, { depth: Infinity, showHidden: true })).not.toContain('secret text');
+});
+
+it('only recognised names, codes, platform errors and status classes become log fields', () => {
+  const error = (fields: object) => Object.assign(new Error('secret text'), fields);
+  const statuses = [[399, 'other'], [400, '4xx'], [499, '4xx'], [500, '5xx'], [599, '5xx'], [600, 'other']] as const;
+  const cases: Array<[unknown, object]> = [
+    ['secret text', { name: 'other' }],
+    [null, { name: 'other' }],
+    [{ name: 'Error', code: 'ECONNRESET' }, { name: 'other', code: 'ECONNRESET' }],
+    [new TypeError('secret text'), { name: 'TypeError' }],
+    [error({ name: 'secret text' }), { name: 'other' }],
+    [error({ code: 'secret text' }), { name: 'Error', code: 'other' }],
+    [error({ code: null }), { name: 'Error' }],
+    [error({ data: { error: 'invalid_auth' } }), { name: 'Error', platform: 'invalid_auth' }],
+    [error({ data: { error: 'secret text' } }), { name: 'Error', platform: 'other' }],
+    [error({ data: { error: null } }), { name: 'Error' }],
+    [error({ status: '500' }), { name: 'Error' }],
+    [error({ statusCode: 503, status: 400 }), { name: 'Error', status: '5xx' }],
+    ...statuses.map(([status, kind]): [unknown, object] => [error({ status }), { name: 'Error', status: kind }]),
+  ];
+  for (const [input, expected] of cases) {
+    expect(failure(input)).toStrictEqual({ error: 'unexpected_error', ...expected });
+  }
+});
