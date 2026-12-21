@@ -3,9 +3,10 @@ import process from 'node:process';
 
 // Set EXAMPLE_ROUTER_KEY to require that bearer token on every route.
 const key = process.env.EXAMPLE_ROUTER_KEY;
+if (key === '') throw new Error('EXAMPLE_ROUTER_KEY is set but empty');
 
 createServer((request, response) => {
-  if (key && request.headers.authorization !== `Bearer ${key}`) {
+  if (key !== undefined && request.headers.authorization !== `Bearer ${key}`) {
     response.writeHead(401).end();
     return;
   }

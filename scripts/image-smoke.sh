@@ -8,14 +8,14 @@
 # Slack resolves to a local listener that never answers. Usage: scripts/image-smoke.sh IMAGE
 set -euo pipefail
 image="${1:?usage: scripts/image-smoke.sh IMAGE}"
-work="$(mktemp -d)"
-volume="agens-smoke-$$"
-name="agens-smoke-$$"
-net="agens-smoke-net-$$"
 uid="$(docker run --rm --network none --read-only --entrypoint id "$image" -u)"
 echo "image smoke: default uid=$uid"
 test "$uid" = 1000
 
+work="$(mktemp -d)"
+volume="agens-smoke-$$"
+name="agens-smoke-$$"
+net="agens-smoke-net-$$"
 trap 'docker rm -f "$name" "$net" >/dev/null 2>&1 || true; docker volume rm -f "$volume" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 
 mkdir "$work/role" "$work/secrets"
