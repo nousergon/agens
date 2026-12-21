@@ -17,7 +17,7 @@ jobs:
       image-inputs-changed: ${{ steps.changes.outputs.image }}
       test-count: ${{ steps.tests.outputs.count }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
       - name: Detect mutation inputs changed since base
         id: changes
         if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
@@ -33,7 +33,7 @@ jobs:
           if [[ -n "$image" ]]; then
             echo "image=true" >> "$GITHUB_OUTPUT"
           fi
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6.5.0
         with:
           node-version: '24'
           cache: npm
@@ -59,14 +59,14 @@ jobs:
     if: github.ref == 'refs/heads/main' || needs.verify.outputs.mutation-inputs-changed == 'true'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6.1.0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38  # v6.5.0
         with:
           node-version: '24'
           cache: npm
       - run: npm ci
       # A changed test can kill a mutant Stryker would otherwise reuse from an unchanged killer.
-      - uses: actions/cache@v5
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
         env:
           CACHE_SCOPE: ${{ hashFiles('test/**', 'examples/**', 'package*.json', 'tsconfig*.json', 'vitest.config.*', 'stryker.config.json') }}
         with:

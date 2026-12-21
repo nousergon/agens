@@ -2,7 +2,8 @@
 # Runs an Agens image as an operator does: read-only root, config and role mounted
 # read-only, credentials as NAME_FILE files, state and health on a volume. Script mode
 # must deliver one synthetic DM through examples/fake-router.mjs. Serve mode must load
-# every credential and write a health file that finds the router. Everything runs in one
+# every credential and write a health file that finds the router. The fake router
+# refuses any other bearer token, and the image must run as uid 1000. Everything runs in one
 # network namespace with no outside network: the image itself serves the fake router, and
 # Slack resolves to a local listener that never answers. Usage: scripts/image-smoke.sh IMAGE
 set -euo pipefail
@@ -11,6 +12,10 @@ work="$(mktemp -d)"
 volume="agens-smoke-$$"
 name="agens-smoke-$$"
 net="agens-smoke-net-$$"
+uid="$(docker run --rm --network none --read-only --entrypoint id "$image" -u)"
+echo "image smoke: default uid=$uid"
+test "$uid" = 1000
+
 trap 'docker rm -f "$name" "$net" >/dev/null 2>&1 || true; docker volume rm -f "$volume" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 
 mkdir "$work/role" "$work/secrets"
@@ -28,7 +33,7 @@ printf '%s\n' '[{"event_id":"smoke-1","kind":"dm","text":"Hello!"}]' > "$work/ev
 cp examples/fake-router.mjs "$work/"
 chmod -R a+rX "$work"
 
-docker run -d --name "$net" --network none --add-host slack.com:127.0.0.1 -v "$work/fake-router.mjs:/x/fake-router.mjs:ro" \
+docker run -d --name "$net" --network none --add-host slack.com:127.0.0.1 -e EXAMPLE_ROUTER_KEY=smoke-ROUTER_KEY -v "$work/fake-router.mjs:/x/fake-router.mjs:ro" \
   --entrypoint node "$image" --input-type=module -e \
   "await import('/x/fake-router.mjs'); (await import('node:net')).createServer(() => {}).listen(443, '127.0.0.1');" >/dev/null
 for _ in $(seq 50); do docker logs "$net" 2>&1 | grep -q ready && break; sleep 0.1; done
@@ -40,7 +45,7 @@ run=(--network "container:$net" --read-only -v "$work/config.json:/etc/agent/con
 docker run --rm "${run[@]}" -v "$work/events.json:/etc/agent/events.json:ro" "$image" script \
   --config /etc/agent/config.json --events /etc/agent/events.json \
   --outbox /var/lib/agent/outbox.jsonl --results /var/lib/agent/results.json --deadline-seconds 20
-status="$(docker run --rm -v "$volume:/var/lib/agent:ro" --entrypoint node "$image" \
+status="$(docker run --rm --network none --read-only -v "$volume:/var/lib/agent:ro" --entrypoint node "$image" \
   -p 'require("/var/lib/agent/results.json")[0].status')"
 echo "image smoke: script status=$status"
 test "$status" = delivered

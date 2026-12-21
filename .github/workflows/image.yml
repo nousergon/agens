@@ -18,7 +18,8 @@ name: Image
 #   (actions/attest-build-provenance), pushed beside the image. BuildKit's own
 #   provenance is off: it is unsigned, and the signed attestation replaces it. A plain
 #   workflow reaches SLSA Build L2; L3 needs an isolated reusable workflow.
-# - OCI labels and tags from docker/metadata-action.
+# - OCI labels and the version tag from docker/metadata-action. No `latest`: a rerun of an
+#   older release must not move it, so consumers pin a digest or a version.
 #
 # Verify a digest before use, exactly as the "Verify as a consumer does" step does:
 #   cosign verify "$IMAGE@sha256:..." --certificate-identity-regexp "$RELEASE_IDENTITY" \
@@ -40,7 +41,7 @@ concurrency:
 env:
   IMAGE: ghcr.io/nousergon/agens
   SOURCE_REPO: nousergon/agens
-  RELEASE_IDENTITY: ^https://github\.com/nousergon/agens/\.github/workflows/image\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$
+  RELEASE_IDENTITY: ^https://github\.com/nousergon/agens/\.github/workflows/image\.yml@refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$
   OIDC_ISSUER: https://token.actions.githubusercontent.com
 
 jobs:
@@ -55,7 +56,7 @@ jobs:
     steps:
       - name: Release tags only (case-sensitive)
         run: |
-          if [[ ! "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]] || [[ "$GITHUB_REPOSITORY" != "$SOURCE_REPO" ]]; then
+          if [[ ! "$GITHUB_REF" =~ ^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || [[ "$GITHUB_REPOSITORY" != "$SOURCE_REPO" ]]; then
             echo "::error::Images are published only from a vX.Y.Z tag of $SOURCE_REPO, not ${GITHUB_REF}."
             exit 1
           fi
@@ -69,6 +70,17 @@ jobs:
         with:
           images: ${{ env.IMAGE }}
           tags: type=semver,pattern={{version}}
+          flavor: latest=false
+
+      - name: Exactly one tag, the release version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          if [[ "$VERSION" != "${GITHUB_REF_NAME#v}" || "$TAGS" != "$IMAGE:$VERSION" ]]; then
+            echo "::error::Expected the single tag $IMAGE:${GITHUB_REF_NAME#v}; metadata gave '${TAGS}'."
+            exit 1
+          fi
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
 
@@ -126,15 +138,12 @@ jobs:
       - name: Tag the verified digest, then record
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
-          TAGS: ${{ steps.meta.outputs.tags }}
+          TAG: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
-          while read -r tag; do
-            [[ -n "$tag" ]] || continue
-            docker buildx imagetools create --prefer-index=false --tag "$tag" "$IMAGE@$DIGEST"
-            got="$(docker buildx imagetools inspect "$tag" --format '{{json .Manifest}}' | jq -r .digest)"
-            [[ "$got" == "$DIGEST" ]] || { echo "::error::$tag resolves to $got, not $DIGEST"; exit 1; }
-          done <<< "$TAGS"
+          docker buildx imagetools create --prefer-index=false --tag "$TAG" "$IMAGE@$DIGEST"
+          got="$(docker buildx imagetools inspect "$TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$got" == "$DIGEST" ]] || { echo "::error::$TAG resolves to $got, not $DIGEST"; exit 1; }
           line="$(jq -cn --arg ref "$GITHUB_REF" --arg commit "$GITHUB_SHA" --arg digest "$DIGEST" --arg run "$GITHUB_RUN_ID" \
             '{step:"image_publish", ref:$ref, commit:$commit, digest:$digest, outcome:"published", run_id:$run}')"
           echo "$line"
