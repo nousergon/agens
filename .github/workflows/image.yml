@@ -1,0 +1,138 @@
+name: Image
+
+# Publishes the Agens container image to ghcr.io/nousergon/agens by digest, signs
+# it and attests how it was built. A release is a v* tag; a dispatch from main or
+# a v* tag republishes that commit.
+#
+# Standards (chosen over the alternatives named):
+# - Sigstore cosign keyless signing with the workflow's GitHub OIDC identity. No
+#   key exists to hold, rotate or leak. The certificate names this repository,
+#   this workflow file and the ref, and is recorded in the public Rekor log.
+#   Rejected: Notary v2 (notation) needs a signing key and a trust store we would
+#   operate; Docker Content Trust (Notary v1) is deprecated and tag-bound.
+# - SLSA v1 build provenance through GitHub artifact attestations
+#   (actions/attest-build-provenance), pushed to the registry beside the image.
+#   BuildKit's own provenance is turned off: it is unsigned, and the signed
+#   attestation replaces it. A plain workflow reaches SLSA Build L2; L3 needs the
+#   build in an isolated reusable workflow, a later change.
+# - OCI image labels and tags from docker/metadata-action.
+#
+# A consumer verifies before use:
+#   cosign verify ghcr.io/nousergon/agens@sha256:... \
+#     --certificate-identity-regexp '^https://github.com/nousergon/agens/\.github/workflows/image\.yml@refs/tags/v' \
+#     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+#   gh attestation verify oci://ghcr.io/nousergon/agens@sha256:... --repo nousergon/agens
+#
+# The image is smoke-tested (scripts/image-smoke.sh) before anything is pushed,
+# so a broken recipe or runtime fails this run red and publishes nothing.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - name: Publish only reviewed refs
+        if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/v')
+        run: |
+          echo "::error::Images are published from main or a v* tag, not ${GITHUB_REF}."
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha,format=long
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - name: Reproducible timestamps from the commit
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Build for the smoke test
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          load: true
+          tags: agens:smoke
+
+      - name: Smoke test the image
+        run: scripts/image-smoke.sh agens:smoke
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Push by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          outputs: type=registry,rewrite-timestamp=true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+
+      - name: Sign (cosign keyless)
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$REF"
+
+      - name: Attest build provenance (SLSA v1)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      # Green only when the digest verifies the way a consumer verifies it.
+      - name: Verify signature and provenance, then record
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          IDENTITY: ${{ github.server_url }}/${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          cosign verify "$REF" --certificate-identity "$IDENTITY" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com >/dev/null
+          gh attestation verify "oci://$REF" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/image.yml" --source-ref "$GITHUB_REF" >/dev/null
+          line="$(jq -cn --arg ref "$GITHUB_REF" --arg commit "$GITHUB_SHA" --arg digest "$DIGEST" --arg run "$GITHUB_RUN_ID" \
+            '{step:"image_publish", ref:$ref, commit:$commit, digest:$digest, outcome:"published", run_id:$run}')"
+          echo "$line"
+          { echo '```json'; echo "$line"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

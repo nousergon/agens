@@ -53,4 +53,16 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 
 Relative file paths resolve from the process's working directory. The database and outbox contain reply text. Keep them in an operator-controlled directory.
 
+## Run the image
+
+Each `v*` tag publishes `ghcr.io/nousergon/agens`, signed with Sigstore cosign (keyless) and with SLSA build provenance. Pull by digest and verify both before use; the commands are in [the release workflow](.github/workflows/image.yml). The image runs as the `node` user and holds no config, role or credentials. Supply them at run time:
+
+| Path in the container | Mount |
+| --- | --- |
+| `/etc/agent/config.json` | The config file, read-only. The default command is `serve --config /etc/agent/config.json`. |
+| `/etc/agent/role/` | The role brief and optional policy file, read-only. Point `context_path` and `policy_context_path` here. |
+| `/var/lib/agent/` | A persistent volume writable by `node`. Point `state_path` here. |
+
+Pass the router key and Slack tokens as the environment variables the config names. The root filesystem can be read-only. `scripts/image-smoke.sh IMAGE` runs an image this way against the fake router.
+
 Apache-2.0. See [architecture](ARCHITECTURE.md) and [contributing](CONTRIBUTING.md).
