@@ -25,7 +25,7 @@ const schema = z.object({
       return safeTransport && !url.username && !url.password && !url.search && !url.hash;
     }),
     key_env: envName,
-    model_group: nonempty,
+    models: z.tuple([nonempty], nonempty),
   }),
   slack: z.unknown().optional(),
 }).refine((config) =>

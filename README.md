@@ -25,7 +25,7 @@ const config = {
   users: ['UREADER'], channels: ['CEXAMPLE'], state_path: 'local/state.db',
   context_path: role,
   context_sha256: createHash('sha256').update(readFileSync(role)).digest('hex'),
-  router: { base_url: 'http://127.0.0.1:8787/v1', key_env: 'EXAMPLE_ROUTER_KEY', model_group: 'example-group' },
+  router: { base_url: 'http://127.0.0.1:8787/v1', key_env: 'EXAMPLE_ROUTER_KEY', models: ['example-model'] },
 };
 writeFileSync('local/config.json', JSON.stringify(config));
 writeFileSync('local/events.json', JSON.stringify([{ event_id: 'example-1', kind: 'dm', text: 'Hello!' }]));
@@ -48,7 +48,7 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `context_path`, `context_sha256` | Role brief path and SHA-256 of the exact file. |
 | `policy_context_path`, `policy_context_sha256` | Optional pinned policy file and SHA-256. Supply both to prepend it to the role. |
 | `state_path` | Writable SQLite database path. Keep this across restarts. |
-| `router.base_url`, `router.key_env`, `router.model_group` | OpenAI-compatible API base URL, environment variable with the instance key and model group. Use HTTPS for remote routers. |
+| `router.base_url`, `router.key_env`, `router.models` | OpenAI-compatible API base URL, environment variable with the instance key, and ordered model IDs. Supply at least one ID. Subsequent IDs are sent as LiteLLM fallbacks. Use HTTPS for remote routers. |
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
 
 Relative file paths resolve from the process's working directory. The database and outbox contain reply text. Keep them in an operator-controlled directory.

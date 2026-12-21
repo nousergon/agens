@@ -1,3 +1,6 @@
 /dist/
 /node_modules/
 /local/
+/.stryker-tmp/
+/reports/
+/stryker.log
