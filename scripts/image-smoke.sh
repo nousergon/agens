@@ -1,36 +1,55 @@
 #!/usr/bin/env bash
-# Runs a built Agens image as an operator would: config and role mounted read-only,
-# state on a volume, root filesystem read-only, the router key from the environment.
-# It answers one synthetic DM through examples/fake-router.mjs and fails unless the
-# reply was delivered. Usage: scripts/image-smoke.sh IMAGE
+# Runs an Agens image as an operator does: read-only root, config and role mounted
+# read-only, credentials as NAME_FILE files, state and health on a volume. Script mode
+# must deliver one synthetic DM through examples/fake-router.mjs. Serve mode must load
+# every credential and write a health file that finds the router. Everything runs in one
+# network namespace with no outside network: the image itself serves the fake router, and
+# Slack resolves to a local listener that never answers. Usage: scripts/image-smoke.sh IMAGE
 set -euo pipefail
 image="${1:?usage: scripts/image-smoke.sh IMAGE}"
 work="$(mktemp -d)"
 volume="agens-smoke-$$"
-node examples/fake-router.mjs >/dev/null &
-router=$!
-trap 'kill "$router" 2>/dev/null || true; docker volume rm -f "$volume" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+name="agens-smoke-$$"
+net="agens-smoke-net-$$"
+trap 'docker rm -f "$name" "$net" >/dev/null 2>&1 || true; docker volume rm -f "$volume" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 
-mkdir "$work/role"
+mkdir "$work/role" "$work/secrets"
 printf '%s\n' 'You are a friendly workspace assistant.' > "$work/role/role.md"
+for key in ROUTER_KEY SLACK_BOT_TOKEN SLACK_APP_TOKEN; do printf 'smoke-%s\n' "$key" > "$work/secrets/$key"; done
 sha="$(sha256sum "$work/role/role.md" | cut -d' ' -f1)"
 cat > "$work/config.json" <<JSON
 {"workspace":"TEXAMPLE","app":"AEXAMPLE","bot_user":"UBOT","users":["UREADER"],"channels":[],
- "context_path":"/etc/agent/role/role.md","context_sha256":"$sha","state_path":"/var/lib/agent/state.db",
- "router":{"base_url":"http://127.0.0.1:8787/v1","key_env":"EXAMPLE_ROUTER_KEY","models":["example-model"]}}
+ "context_path":"/etc/agent/role/role.md","context_sha256":"$sha",
+ "state_path":"/var/lib/agent/state.db","health_path":"/var/lib/agent/health.json",
+ "router":{"base_url":"http://127.0.0.1:8787/v1","key_env":"ROUTER_KEY","models":["example-model"]},
+ "slack":{"bot_token_env":"SLACK_BOT_TOKEN","app_token_env":"SLACK_APP_TOKEN"}}
 JSON
 printf '%s\n' '[{"event_id":"smoke-1","kind":"dm","text":"Hello!"}]' > "$work/events.json"
+cp examples/fake-router.mjs "$work/"
 chmod -R a+rX "$work"
 
-for _ in $(seq 50); do (: <>/dev/tcp/127.0.0.1/8787) 2>/dev/null && break; sleep 0.1; done
+docker run -d --name "$net" --network none --add-host slack.com:127.0.0.1 -v "$work/fake-router.mjs:/x/fake-router.mjs:ro" \
+  --entrypoint node "$image" --input-type=module -e \
+  "await import('/x/fake-router.mjs'); (await import('node:net')).createServer(() => {}).listen(443, '127.0.0.1');" >/dev/null
+for _ in $(seq 50); do docker logs "$net" 2>&1 | grep -q ready && break; sleep 0.1; done
 
-docker run --rm --network host --read-only -e EXAMPLE_ROUTER_KEY=smoke \
-  -v "$work/config.json:/etc/agent/config.json:ro" -v "$work/role:/etc/agent/role:ro" \
-  -v "$work/events.json:/etc/agent/events.json:ro" -v "$volume:/var/lib/agent" \
-  "$image" script --config /etc/agent/config.json --events /etc/agent/events.json \
+run=(--network "container:$net" --read-only -v "$work/config.json:/etc/agent/config.json:ro" -v "$work/role:/etc/agent/role:ro"
+  -v "$work/secrets:/run/secrets:ro" -v "$volume:/var/lib/agent" -e ROUTER_KEY_FILE=/run/secrets/ROUTER_KEY
+  -e SLACK_BOT_TOKEN_FILE=/run/secrets/SLACK_BOT_TOKEN -e SLACK_APP_TOKEN_FILE=/run/secrets/SLACK_APP_TOKEN)
+
+docker run --rm "${run[@]}" -v "$work/events.json:/etc/agent/events.json:ro" "$image" script \
+  --config /etc/agent/config.json --events /etc/agent/events.json \
   --outbox /var/lib/agent/outbox.jsonl --results /var/lib/agent/results.json --deadline-seconds 20
-
 status="$(docker run --rm -v "$volume:/var/lib/agent:ro" --entrypoint node "$image" \
   -p 'require("/var/lib/agent/results.json")[0].status')"
-echo "image smoke: status=$status"
+echo "image smoke: script status=$status"
 test "$status" = delivered
+
+docker run -d --name "$name" "${run[@]}" "$image" >/dev/null
+health=""
+for _ in $(seq 60); do
+  health="$(docker exec "$name" node -p 'require("/var/lib/agent/health.json").inference_available' 2>/dev/null)" && break
+  sleep 0.5
+done
+echo "image smoke: serve inference_available=${health:-missing}"
+[ "$health" = true ] || { docker logs "$name" >&2; exit 1; }

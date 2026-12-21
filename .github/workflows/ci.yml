@@ -14,6 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       mutation-inputs-changed: ${{ steps.changes.outputs.mutation }}
+      image-inputs-changed: ${{ steps.changes.outputs.image }}
       test-count: ${{ steps.tests.outputs.count }}
     steps:
       - uses: actions/checkout@v6
@@ -27,6 +28,10 @@ jobs:
           changed=$(git diff --name-only "$BASE" HEAD -- src/ test/ examples/ package.json package-lock.json 'tsconfig*.json' 'vitest.config.*' stryker.config.json scripts/unique_kills.mjs .github/workflows/ci.yml)
           if [[ -n "$changed" ]]; then
             echo "mutation=true" >> "$GITHUB_OUTPUT"
+          fi
+          image=$(git diff --name-only "$BASE" HEAD -- Containerfile .dockerignore src/ package.json package-lock.json 'tsconfig*.json' examples/fake-router.mjs scripts/image-smoke.sh .github/workflows/image.yml .github/workflows/ci.yml)
+          if [[ -n "$image" ]]; then
+            echo "image=true" >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/setup-node@v6
         with:
@@ -90,3 +95,26 @@ jobs:
             echo "Test non-blank lines: $test_lines (limit: $((3 * src_lines / 2)))"
           } | tee -a "$GITHUB_STEP_SUMMARY"
           test "$((2 * test_lines))" -le "$((3 * src_lines))"
+
+  # Builds the Containerfile and runs the same smoke test the release runs, so a broken
+  # recipe or image cannot reach main. No registry, no write permission.
+  image:
+    needs: verify
+    if: github.ref == 'refs/heads/main' || needs.verify.outputs.image-inputs-changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          load: true
+          tags: agens:ci
+      - run: scripts/image-smoke.sh agens:ci

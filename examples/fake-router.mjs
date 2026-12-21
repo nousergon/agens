@@ -2,6 +2,11 @@ import { createServer } from 'node:http';
 import process from 'node:process';
 
 createServer((request, response) => {
+  if (request.method === 'GET' && request.url === '/v1/models') {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ object: 'list', data: [{ id: 'example-model', object: 'model' }] }));
+    return;
+  }
   if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {
     response.writeHead(404).end();
     return;
