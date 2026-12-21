@@ -14,9 +14,9 @@ afterEach(() => {
 });
 
 it('slack start failure never logs the token', async () => {
-  const token = 'xoxb-synthetic-token-never-logged';
+  const token = 'synthetic-bot-token-never-logged';
   vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
-  vi.stubEnv('EXAMPLE_APP_TOKEN', 'xapp-synthetic-token-never-logged');
+  vi.stubEnv('EXAMPLE_APP_TOKEN', 'synthetic-app-token-never-logged');
   const config: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
     state_path: ':memory:', context_path: 'role.md', context_sha256: 'unused',
