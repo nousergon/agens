@@ -1,0 +1,150 @@
+name: Image
+
+# Publishes the Agens container image for a release tag vX.Y.Z. The env block below
+# is the one home of the image name and of the release identity policy; the README
+# and every check here use them. A dispatch re-runs a release tag. It refuses any
+# other ref: the build-and-smoke check for main and pull requests is ci.yml's image job.
+#
+# One artifact throughout: the image is pushed by digest (untagged, unsigned), that
+# digest is smoke-tested, then signed, attested, verified, and only then tagged.
+# A digest that fails the smoke test is never signed, so no consumer trusts it.
+#
+# Standards (chosen over the alternatives named):
+# - Sigstore cosign keyless signing with the workflow's GitHub OIDC identity. No key
+#   exists to hold, rotate or leak, and the certificate is in the public Rekor log.
+#   Rejected: Notary v2 (notation) needs a signing key and trust store we would run;
+#   Docker Content Trust (Notary v1) is deprecated and tag-bound.
+# - SLSA v1 build provenance through GitHub artifact attestations
+#   (actions/attest-build-provenance), pushed beside the image. BuildKit's own
+#   provenance is off: it is unsigned, and the signed attestation replaces it. A plain
+#   workflow reaches SLSA Build L2; L3 needs an isolated reusable workflow.
+# - OCI labels and the version tag from docker/metadata-action. No `latest`: a rerun of an
+#   older release must not move it, so consumers pin a digest or a version.
+#
+# Verify a digest before use, exactly as the "Verify as a consumer does" step does:
+#   cosign verify "$IMAGE@sha256:..." --certificate-identity-regexp "$RELEASE_IDENTITY" \
+#     --certificate-oidc-issuer "$OIDC_ISSUER"
+#   gh attestation verify "oci://$IMAGE@sha256:..." --bundle-from-oci --repo "$SOURCE_REPO" \
+#     --cert-identity-regex "$RELEASE_IDENTITY" --cert-oidc-issuer "$OIDC_ISSUER"
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/nousergon/agens
+  SOURCE_REPO: nousergon/agens
+  RELEASE_IDENTITY: ^https://github\.com/nousergon/agens/\.github/workflows/image\.yml@refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$
+  OIDC_ISSUER: https://token.actions.githubusercontent.com
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Release tags only (case-sensitive)
+        run: |
+          if [[ ! "$GITHUB_REF" =~ ^refs/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || [[ "$GITHUB_REPOSITORY" != "$SOURCE_REPO" ]]; then
+            echo "::error::Images are published only from a vX.Y.Z tag of $SOURCE_REPO, not ${GITHUB_REF}."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302  # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: type=semver,pattern={{version}}
+          flavor: latest=false
+
+      - name: Exactly one tag, the release version
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          if [[ "$VERSION" != "${GITHUB_REF_NAME#v}" || "$TAGS" != "$IMAGE:$VERSION" ]]; then
+            echo "::error::Expected the single tag $IMAGE:${GITHUB_REF_NAME#v}; metadata gave '${TAGS}'."
+            exit 1
+          fi
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Reproducible timestamps from the commit
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      - name: Build and push by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
+
+      - name: Smoke test the pushed digest
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+        run: scripts/image-smoke.sh "$REF"
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+
+      - name: Sign (cosign keyless)
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$REF"
+
+      - name: Attest build provenance (SLSA v1)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Verify as a consumer does
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign verify "$REF" --certificate-identity-regexp "$RELEASE_IDENTITY" \
+            --certificate-oidc-issuer "$OIDC_ISSUER" >/dev/null
+          gh attestation verify "oci://$REF" --bundle-from-oci --repo "$SOURCE_REPO" \
+            --cert-identity-regex "$RELEASE_IDENTITY" --cert-oidc-issuer "$OIDC_ISSUER" >/dev/null
+
+      - name: Tag the verified digest, then record
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+          TAG: ${{ steps.meta.outputs.tags }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create --prefer-index=false --tag "$TAG" "$IMAGE@$DIGEST"
+          got="$(docker buildx imagetools inspect "$TAG" --format '{{json .Manifest}}' | jq -r .digest)"
+          [[ "$got" == "$DIGEST" ]] || { echo "::error::$TAG resolves to $got, not $DIGEST"; exit 1; }
+          line="$(jq -cn --arg ref "$GITHUB_REF" --arg commit "$GITHUB_SHA" --arg digest "$DIGEST" --arg run "$GITHUB_RUN_ID" \
+            '{step:"image_publish", ref:$ref, commit:$commit, digest:$digest, outcome:"published", run_id:$run}')"
+          echo "$line"
+          { echo '```json'; echo "$line"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
