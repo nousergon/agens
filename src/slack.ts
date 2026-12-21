@@ -3,6 +3,7 @@ import { slackTokens } from './config.js';
 import type { Config } from './config.js';
 import { slackReply } from './events.js';
 import { FixedError } from './errors.js';
+import type { Code } from './errors.js';
 import { log } from './runtime.js';
 import type { Runtime, Send } from './runtime.js';
 
@@ -17,14 +18,13 @@ const logger = {
   error: () => log.error({ event: 'slack_sdk_error' }),
 };
 
-// SDK errors can hold the request config, headers and body. Only a fixed code, the SDK's error
-// code and the HTTP status cross this boundary.
-async function boundary<T>(code: string, call: () => Promise<T>): Promise<T> {
+// SDK errors can hold the request config, headers and body. Only a fixed code and the diagnosis
+// errors.ts recognises cross this boundary.
+async function boundary<T>(code: Code, call: () => Promise<T>): Promise<T> {
   try {
     return await call();
   } catch (error) {
-    const fields = error as { code?: unknown; data?: { error?: unknown }; statusCode?: unknown };
-    throw new FixedError(code, fields.data?.error ?? fields.code, fields.statusCode);
+    throw new FixedError(code, error);
   }
 }
 

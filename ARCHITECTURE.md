@@ -12,7 +12,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `router.ts` | Send a chat completion using the configured model ID and fallbacks. Return the served model and router diagnostics. |
 | `health.ts` | Publish the instance's liveness, Slack connection, router reachability and job counts on a schedule. |
 | `slack.ts` | Bind Bolt Socket Mode listeners and Slack delivery. Reduce Slack client errors to fixed codes. |
-| `errors.ts` | Define fixed-code errors and the only error fields a log line may carry. |
+| `errors.ts` | Own the fixed error codes, the recognised diagnostic values and the only error fields a log line may carry. |
 | `script.ts` | Read script events, write the local outbox and produce the result contract. |
 
 The SQLite primary key makes a claim atomic across processes. The runtime persists delivery uncertainty before calling Slack. A redelivery returns the recorded result and never sends a second reply. A crash before delivery leaves an unfinished event. A crash during delivery leaves an unknown outcome for inspection. Give each instance a persistent database on a local filesystem.
