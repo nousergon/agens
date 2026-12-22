@@ -23,29 +23,25 @@ async function main() {
     } as const : {}),
   } });
   const config = loadConfig(required(values.config));
-  const answer = router(config.router, loadRole(config));
-  if (command === 'serve') {
-    const { slack } = await import('./slack.js');
-    const state = new State(config);
-    const health = config.health_path ? new Health(config.health_path, state, probe(config.router)) : undefined;
-    const transport = slack(config, (connected) => { if (health) health.connected = connected; });
-    try {
-      health?.start(20);
-      await transport.start(new Runtime(config, state, answer, transport.send));
-    } catch (error) {
-      state.close();
-      throw error;
-    }
-    return;
-  }
-
+  const role = loadRole(config);
   const state = new State(config);
   try {
+    const answer = router(config, role, () => state.getPick()?.model ?? null);
+    if (command === 'serve') {
+      const { slack } = await import('./slack.js');
+      const health = config.health_path ? new Health(config.health_path, config, state, probe(config.router)) : undefined;
+      const transport = slack(config, state, (connected) => { if (health) health.connected = connected; });
+      health?.start(20);
+      await transport.start(new Runtime(config, state, answer, transport.send));
+      return;
+    }
     const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)));
     await script(runtime, config, required(values.events), required(values.results), Number(values['deadline-seconds']));
-  } finally {
+  } catch (error) {
     state.close();
+    throw error;
   }
+  state.close();
 }
 
 const safeErrors = new Set(['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config',

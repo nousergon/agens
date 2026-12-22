@@ -39,7 +39,7 @@ Use a fresh database and outbox to repeat the script with the same event IDs. Ea
 
 ## Run in Slack
 
-Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention` and grant the bot the corresponding read scopes and `chat:write`. Supply the bot token and the app-level token through the configured environment variables. Invite the bot to each allowed channel. Run `node dist/cli.js serve --config /path/to/config.json`.
+Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention` and grant the bot the corresponding read scopes and `chat:write`. Supply the bot token and the app-level token through the configured environment variables. Invite the bot to each allowed channel. To let listed users pick the model from the agent's App Home tab, set `model_picker` and switch on three app settings: the Home tab (App Home), Interactivity (it runs over Socket Mode, so no request URL), and the `app_home_opened` bot event. No new OAuth scopes are needed. Run `node dist/cli.js serve --config /path/to/config.json`.
 
 | Config field | Value |
 | --- | --- |
@@ -49,8 +49,9 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `policy_context_path`, `policy_context_sha256` | Optional pinned policy file and SHA-256. Supply both to prepend it to the role. |
 | `state_path` | Writable SQLite database path. Keep this across restarts. |
 | `*_env` credentials | Each names an environment variable. When `NAME_FILE` is set, the value is read from that file instead (the Docker secrets convention), so it can live on a tmpfs rather than in the environment. |
-| `health_path` | Optional. In serve mode, a JSON file replaced every 20 seconds with `updated` (epoch seconds), `connected` (Socket Mode), `inference_available` (the router lists models for this key) and `jobs` (`delivered`; `failed` counts refused, undelivered and timed-out replies). A supervisor treats a stale file as down. |
+| `health_path` | Optional. In serve mode, a JSON file replaced every 20 seconds with `updated` (epoch seconds), `connected` (Socket Mode), `inference_available` (the router lists models for this key), `jobs` (`delivered`; `failed` counts refused, undelivered and timed-out replies) and `model` (`active` and its `source`, `pick` or `config`). A supervisor treats a stale file as down. |
 | `router.base_url`, `router.key_env`, `router.models` | OpenAI-compatible API base URL, environment variable with the instance key, and ordered model IDs. Supply at least one ID. Subsequent IDs are sent as LiteLLM fallbacks. Use HTTPS for remote routers. |
+| `model_picker` | Optional `{choosers, models}`. Each chooser must be in `users` and each model in `router.models`. A chooser's pick in the App Home dropdown is stored in the database and leads the next request's chain, with the other configured models as fallbacks. A pick no longer listed is ignored. |
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
 
 Relative file paths resolve from the process's working directory. The database and outbox contain reply text. Keep them in an operator-controlled directory.

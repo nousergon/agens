@@ -1,0 +1,104 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { BlockAction } from '@slack/bolt';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { loadConfig } from '../src/config.js';
+import type { Config } from '../src/config.js';
+import { log } from '../src/runtime.js';
+import { homeView, pickModel } from '../src/slack.js';
+import { State } from '../src/state.js';
+
+let folder: string;
+let config: Config;
+let state: State;
+
+beforeEach(() => {
+  folder = mkdtempSync(join(tmpdir(), 'agens-picker-'));
+  config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER', 'UCHOOSER'], channels: [],
+    state_path: join(folder, 'state.db'), context_path: 'role.md', context_sha256: '0'.repeat(64),
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY',
+      models: ['example-primary-id', 'example-second-id', 'example-third-id'] },
+    model_picker: { choosers: ['UCHOOSER'], models: ['example-primary-id', 'example-second-id'] },
+  };
+  state = new State(config);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  state.close();
+  rmSync(folder, { recursive: true });
+});
+
+function pick(value: string, { team = 'TEXAMPLE', app = 'AEXAMPLE', user = 'UCHOOSER' } = {}) {
+  return {
+    type: 'block_actions', team: { id: team, domain: 'example' }, api_app_id: app,
+    user: { id: user, username: 'example' },
+    actions: [{ type: 'static_select', action_id: 'model_pick', block_id: 'example', action_ts: '1.000',
+      selected_option: { text: { type: 'plain_text', text: value }, value } }],
+  } as unknown as BlockAction;
+}
+
+function refusals() {
+  return vi.spyOn(log, 'warn').mockImplementation(() => log);
+}
+
+it('a non-chooser pick is refused and leaves the model unchanged', () => {
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = refusals();
+  expect(pickModel(config, state, pick('example-second-id'))).toBe(true);
+  for (const from of [{ user: 'UREADER' }, { team: 'TOTHER' }, { app: 'AOTHER' }]) {
+    expect(pickModel(config, state, pick('example-primary-id', from))).toBe(false);
+  }
+  expect(state.getPick()).toMatchObject({ model: 'example-second-id', picked_by: 'UCHOOSER' });
+  expect(warn.mock.calls).toEqual(['not_a_chooser', 'wrong_workspace', 'wrong_app']
+    .map((reason) => [{ event: 'model_pick_refused', reason }]));
+});
+
+it('a pick of an unlisted model is refused', () => {
+  const warn = refusals();
+  expect(pickModel(config, state, pick('example-third-id'))).toBe(false);
+  expect(state.getPick()).toBeNull();
+  expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_refused', reason: 'unlisted_model' });
+  // The config itself refuses a pickable model the router does not serve, or a chooser who is not a user.
+  const path = join(folder, 'config.json');
+  for (const picker of [{ choosers: ['UCHOOSER'], models: ['example-primary-id', 'example-unrouted-id'] },
+    { choosers: ['UCHOOSER', 'UOTHER'], models: ['example-primary-id'] }]) {
+    writeFileSync(path, JSON.stringify({ ...config, model_picker: picker }));
+    expect(() => loadConfig(path)).toThrow('invalid_config');
+  }
+  writeFileSync(path, JSON.stringify(config));
+  expect(loadConfig(path).model_picker).toEqual(config.model_picker);
+});
+
+it('a pick persists across a state reopen', () => {
+  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
+  const before = new Date().toISOString();
+  pickModel(config, state, pick('example-primary-id'));
+  pickModel(config, state, pick('example-second-id'));
+  expect(info).toHaveBeenLastCalledWith({ event: 'model_pick_accepted', model: 'example-second-id' });
+  state.close();
+  state = new State(config);
+  const stored = state.getPick();
+  expect(stored).toMatchObject({ model: 'example-second-id', picked_by: 'UCHOOSER' });
+  expect(stored!.picked_at >= before && stored!.picked_at <= new Date().toISOString()).toBe(true);
+});
+
+it('the home view lists the configured models and the active one', () => {
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const options = config.model_picker!.models.map((model) => ({ text: { type: 'plain_text', text: model }, value: model }));
+  const view = (active: string, source: string) => expect.objectContaining({ type: 'home', blocks: [
+    expect.objectContaining({ text: { type: 'mrkdwn', text: `Active model: \`${active}\` (${source})` },
+      accessory: expect.objectContaining({ type: 'static_select', action_id: 'model_pick', options }) }),
+    expect.anything(),
+  ] });
+  const first = homeView(config, state);
+  expect(first).toEqual(view('example-primary-id', 'config'));
+  expect(JSON.stringify(first)).toContain('No pick yet');
+  pickModel(config, state, pick('example-second-id'));
+  const second = homeView(config, state);
+  expect(second).toEqual(view('example-second-id', 'pick'));
+  expect(JSON.stringify(second)).toContain('"initial_option":{"text":{"type":"plain_text","text":"example-second-id"}');
+  expect(JSON.stringify(second)).toContain(`Last pick: <@UCHOOSER> at ${state.getPick()!.picked_at}`);
+});

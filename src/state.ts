@@ -15,6 +15,8 @@ export type Result = {
   error: string | null;
 };
 
+export type Pick = { model: string; picked_by: string; picked_at: string };
+
 export class State {
   private readonly db: DatabaseSync;
   private readonly active = new Set<string>();
@@ -30,6 +32,10 @@ export class State {
         CREATE TABLE IF NOT EXISTS events (
           event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
           reply TEXT, seconds REAL, served TEXT, error TEXT
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS model_pick (
+          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+          model TEXT NOT NULL, picked_by TEXT NOT NULL, picked_at TEXT NOT NULL
         ) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
@@ -69,6 +75,14 @@ export class State {
       COUNT(*) FILTER (WHERE status = 'failed' OR (status IN ('delivery_unknown', 'unfinished')
         AND event_id NOT IN (SELECT value FROM json_each(?)))) AS failed
       FROM events`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
+  }
+
+  getPick(): Pick | null {
+    return (this.db.prepare('SELECT model, picked_by, picked_at FROM model_pick').get() as Pick | undefined) ?? null;
+  }
+
+  setPick(model: string, by: string, at: string): void {
+    this.db.prepare('INSERT OR REPLACE INTO model_pick VALUES (1, ?, ?, ?)').run(model, by, at);
   }
 
   done(eventId: string): void {
