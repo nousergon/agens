@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
+import { FixedError } from './errors.js';
 
 const nonempty = z.string().trim().min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
@@ -44,7 +45,7 @@ export function readJson(path: string): unknown {
 
 export function loadConfig(path: string): Config {
   const parsed = schema.safeParse(readJson(path));
-  if (!parsed.success) throw new Error('invalid_config');
+  if (!parsed.success) throw new FixedError('invalid_config');
   return parsed.data;
 }
 
@@ -52,7 +53,7 @@ function pinnedFile(path: string, sha256: string): string {
   const bytes = readFileSync(path);
   const contents = bytes.toString('utf8');
   if (!contents.trim() || createHash('sha256').update(bytes).digest('hex') !== sha256) {
-    throw new Error('role_pin_mismatch');
+    throw new FixedError('role_pin_mismatch');
   }
   return contents;
 }
@@ -73,12 +74,12 @@ export function secret(name: string): string {
   } catch {
     value = undefined;
   }
-  if (!value) throw new Error('missing_credential');
+  if (!value) throw new FixedError('missing_credential');
   return value;
 }
 
 export function slackTokens(config: Config) {
   const parsed = slack.safeParse(config.slack);
-  if (!parsed.success) throw new Error('invalid_slack_config');
+  if (!parsed.success) throw new FixedError('invalid_slack_config');
   return { token: secret(parsed.data.bot_token_env), appToken: secret(parsed.data.app_token_env) };
 }

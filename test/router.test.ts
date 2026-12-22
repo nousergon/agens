@@ -90,6 +90,30 @@ it('unknown_router_fields_do_not_fail_a_reply', async () => {
   }
 });
 
+it('router_failure_logs_only_its_diagnosis', async () => {
+  // A debug level in the environment must not turn the SDK's own request logging back on.
+  vi.stubEnv('OPENAI_LOG', 'debug');
+  vi.stubGlobal('fetch', async () => Response.json({ error: { message: 'Echo: test-key Hello' } }, { status: 500 }));
+  const output = (['debug', 'info', 'warn', 'error', 'log'] as const)
+    .map((level) => vi.spyOn(console, level).mockImplementation(() => {}));
+  const config = loadConfig(configFile(['example-primary-id']));
+  const state = new State(config);
+  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
+  try {
+    const runtime = new Runtime(config, state, router(config, 'Example role'), vi.fn());
+    await runtime.receive({
+      event_id: 'example-event', team_id: config.workspace, api_app_id: config.app,
+      event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
+    }, new AbortController().signal);
+    expect(info).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'reply_finished',
+      error: 'router_request_failed', cause: { error: 'unexpected_error', name: 'Error', status: '5xx' } }));
+    expect(JSON.stringify(info.mock.calls)).not.toMatch(/test-key|Hello|Example role/);
+    for (const spy of output) expect(spy).not.toHaveBeenCalled();
+  } finally {
+    state.close();
+  }
+});
+
 it('fallbacks_sent_in_config_order', async () => {
   const requests = mockRouter();
   const config = loadConfig(configFile(['example-primary-id', 'example-third-id', 'example-second-id']));

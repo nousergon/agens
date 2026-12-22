@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Config } from './config.js';
+import { FixedError } from './errors.js';
 import type { Event, Kind } from './events.js';
 
 export type Status = 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
@@ -41,7 +42,7 @@ export class State {
       const identity = JSON.stringify([config.workspace, config.app]);
       this.db.prepare('INSERT OR IGNORE INTO identity VALUES (1, ?)').run(identity);
       if (this.db.prepare('SELECT value FROM identity WHERE singleton = 1').get()?.value !== identity) {
-        throw new Error('state_identity_mismatch');
+        throw new FixedError('state_identity_mismatch');
       }
     } catch (error) {
       this.db.close();

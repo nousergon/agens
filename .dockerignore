@@ -1,0 +1,7 @@
+# Send only what the Containerfile copies.
+*
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.build.json
+!src/

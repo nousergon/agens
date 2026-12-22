@@ -12,7 +12,7 @@ export type Router = (text: string, signal: AbortSignal) => Promise<{
   headers?: RouterHeaders;
 }>;
 
-export function routerHeaders(headers: Headers | undefined): RouterHeaders {
+function routerHeaders(headers: Headers | undefined): RouterHeaders {
   const picked: RouterHeaders = {};
   for (const name of ['x-litellm-attempted-fallbacks', 'x-litellm-model-id']) {
     const value = headers?.get(name);
@@ -21,8 +21,10 @@ export function routerHeaders(headers: Headers | undefined): RouterHeaders {
   return picked;
 }
 
+// The SDK's own logger is off: its lines can carry request data. Failures are logged by the runtime.
 function client(config: Config['router']): OpenAI {
-  return new OpenAI({ baseURL: config.base_url, apiKey: secret(config.key_env), maxRetries: 0 });
+  return new OpenAI({ baseURL: config.base_url, apiKey: secret(config.key_env), maxRetries: 0,
+    logLevel: 'off' });
 }
 
 // Listing models proves the router answers this key without spending a completion.
