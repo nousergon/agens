@@ -2,6 +2,7 @@ import { constants, appendFileSync, closeSync, openSync, writeFileSync } from 'n
 import { z } from 'zod';
 import { readJson } from './config.js';
 import type { Config } from './config.js';
+import { FixedError } from './errors.js';
 import { slackReply } from './events.js';
 import type { Send, Runtime } from './runtime.js';
 import type { Result } from './state.js';
@@ -45,9 +46,9 @@ export function outbox(path: string): Send {
 export async function script(runtime: Runtime, config: Config, eventsPath: string, resultsPath: string, seconds: number) {
   const events = eventsSchema.parse(readJson(eventsPath));
   if (events.some((event) => event.kind === 'mention') && config.channels.length === 0) {
-    throw new Error('script_requires_channel');
+    throw new FixedError('script_requires_channel');
   }
-  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 1800) throw new Error('invalid_deadline');
+  if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 1800) throw new FixedError('invalid_deadline');
 
   const signal = AbortSignal.timeout(Math.ceil(seconds * 1000));
   const results = await Promise.all(events.map(async (event): Promise<Result> =>
