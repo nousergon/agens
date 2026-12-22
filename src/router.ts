@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import { secret } from './config.js';
 import type { Config } from './config.js';
+import { log } from './runtime.js';
 import type { ChatCompletionCreateParamsNonStreaming } from 'openai/resources/chat/completions';
 
 type RouterHeaders = Record<string, string>;
@@ -32,10 +33,21 @@ export function probe(config: Config['router']) {
   return (signal: AbortSignal) => api.models.list({ signal });
 }
 
-export function router(config: Config['router'], role: string): Router {
-  const api = client(config);
-  const [model, ...fallbacks] = config.models;
+// The picked model leads and the rest of the configured list stays as fallbacks. A pick that is no
+// longer pickable is ignored, so the config order applies.
+export function models(config: Config, pick: string | null) {
+  if (pick === null || !config.model_picker?.models.includes(pick)) {
+    return { chain: config.router.models, source: 'config' as const };
+  }
+  return { chain: [pick, ...config.router.models.filter((model) => model !== pick)], source: 'pick' as const };
+}
+
+export function router(config: Config, role: string, pick: () => string | null = () => null): Router {
+  const api = client(config.router);
   return async (text, signal) => {
+    const picked = pick();
+    const { chain: [model, ...fallbacks], source } = models(config, picked);
+    if (picked !== null && source === 'config') log.warn({ event: 'model_pick_stale' });
     const body: ChatCompletionCreateParamsNonStreaming & { fallbacks: string[] } = {
       model,
       fallbacks,

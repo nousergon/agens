@@ -116,7 +116,7 @@ it('a failed Slack call surfaces only a fixed code and its diagnosis', async () 
   const settings = config(dir, port);
   const state = new State(settings);
   try {
-    const transport = slack(settings);
+    const transport = slack(settings, state);
     const sent: unknown = await transport.send({ event_id: 'example-event', kind: 'dm', text: 'Hello',
       channel: 'DREADER', thread: '1.000' }, 'Hello back.').catch((error: unknown) => error);
     const started: unknown = await transport.start(new Runtime(settings, state, vi.fn(), transport.send))

@@ -11,7 +11,11 @@ Agens owns Slack I/O, admission, idempotent event handling, reply delivery, stat
 
 ## Model calls
 
-Agens calls the router by model id and passes LiteLLM's standard request-level `fallbacks`. The agent's config supplies the primary ID followed by fallbacks in order. Test: `fallbacks_sent_in_config_order`. The completion's `model` identifies the model that served the reply. The outcome log records the router's fallback-attempt and model-ID headers when present. Agens holds no model names, menus, registries or budget code. A model belongs in the list only if the router enforces that model's spend limit.
+Agens calls the router by model id and passes LiteLLM's standard request-level `fallbacks`. The agent's config supplies the primary ID followed by fallbacks in order. Test: `fallbacks_sent_in_config_order`. The completion's `model` identifies the model that served the reply. The outcome log records the router's fallback-attempt and model-ID headers when present. Agens holds no model names, registries or budget code. A model belongs in the list only if the router enforces that model's spend limit.
+
+## Model picker
+
+An operator changes the model from Slack with no config edit or redeploy. With `model_picker` set, the App Home tab shows the active model and its source, a dropdown of `model_picker.models`, and the last pick. A pick is accepted only from this workspace and app, from a listed chooser, and for a listed model; anything else is logged as `model_pick_refused` with a reason and changes nothing. The pick is one row in the state database, so it survives a restart. Each request reads it once: the chain is the pick followed by the rest of `router.models`. A stored pick that is no longer listed is ignored with a `model_pick_stale` log line, and the config order applies. Pickable models must be in `router.models`, so every pick is a model whose spend the router caps. Picker payloads never enter the reply runtime. Tests: `test/model-picker.test.ts`, `the next request starts with the picked model and keeps the rest as fallbacks`, `a stale pick falls back to config order`.
 
 ## Lessons, each a requirement with a test
 

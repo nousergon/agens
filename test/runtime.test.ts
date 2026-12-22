@@ -121,12 +121,13 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   await vi.waitFor(() => expect(state.result('sending')?.error).toBe('send_pending'));
   const path = join(folder, 'health.json');
   const probe = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('down'));
-  const health = new Health(path, state, probe);
+  const health = new Health(path, config, state, probe);
   health.connected = true;
   const before = Date.now() / 1000;
   await health.beat();
   const row = JSON.parse(readFileSync(path, 'utf8'));
-  expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 3 } });
+  expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 3 },
+    model: { active: 'example-model', source: 'config' } });
   expect(row.updated).toBeGreaterThanOrEqual(before);
   release();
   expect(await sending).toMatchObject({ status: 'delivered' });

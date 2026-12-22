@@ -29,9 +29,12 @@ const schema = z.object({
     key_env: envName,
     models: z.tuple([nonempty], nonempty),
   }),
+  model_picker: z.strictObject({ choosers: z.tuple([id], id), models: z.tuple([nonempty], nonempty) }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
+).refine(({ model_picker: picker, router, users }) => !picker ||
+  (picker.models.every((model) => router.models.includes(model)) && picker.choosers.every((user) => users.includes(user))),
 );
 
 export type Config = z.infer<typeof schema>;
