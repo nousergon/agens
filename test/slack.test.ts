@@ -87,7 +87,8 @@ async function serve(mode: 'reset' | 'drop', dir: string) {
   const child = spawn(process.execPath, ['--experimental-transform-types', '--no-warnings', '--import',
     join(dir, 'hooks.mjs'), 'src/cli.ts', 'serve', '--config', join(dir, 'config.json')], {
     timeout: 20_000, killSignal: 'SIGKILL',
-    env: { PATH: process.env.PATH, EXAMPLE_KEY: routerKey, EXAMPLE_BOT_TOKEN: token,
+    // A non-default rejection mode must not bypass the fatal handler.
+    env: { PATH: process.env.PATH, NODE_OPTIONS: '--unhandled-rejections=warn', EXAMPLE_KEY: routerKey, EXAMPLE_BOT_TOKEN: token,
       EXAMPLE_APP_TOKEN: appToken, EXAMPLE_SLACK_PORT: String(port),
       // Mutation testing reaches the child through the variable its instrumented code reads.
       ...(stryker?.activeMutant === undefined ? {} : { __STRYKER_ACTIVE_MUTANT__: stryker.activeMutant }) },
@@ -111,7 +112,8 @@ it('a failed Slack call surfaces only a fixed code and its diagnosis', async () 
   vi.spyOn(https, 'request').mockImplementation(((options: https.RequestOptions, callback?: () => void) =>
     http.request({ ...options, protocol: 'http:', host: '127.0.0.1', hostname: '127.0.0.1', port, agent: false },
       callback)) as never);
-  const settings = config(tmpdir(), port);
+  const dir = mkdtempSync(join(tmpdir(), 'agens-slack-'));
+  const settings = config(dir, port);
   const state = new State(settings);
   try {
     const transport = slack(settings);
@@ -126,6 +128,7 @@ it('a failed Slack call surfaces only a fixed code and its diagnosis', async () 
   } finally {
     state.close();
     await close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

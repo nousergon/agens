@@ -6,6 +6,7 @@ import { Health } from './health.js';
 import { probe, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
+import { slack } from './slack.js';
 import { State } from './state.js';
 
 function required(flag: string | boolean | undefined): string {
@@ -26,7 +27,6 @@ async function main() {
   const config = loadConfig(required(values.config));
   const answer = router(config.router, loadRole(config));
   if (command === 'serve') {
-    const { slack } = await import('./slack.js');
     const state = new State(config);
     const health = config.health_path ? new Health(config.health_path, state, probe(config.router)) : undefined;
     const transport = slack(config, (connected) => { if (health) health.connected = connected; });
@@ -49,13 +49,15 @@ async function main() {
   }
 }
 
-// An escaped error, including an unhandled rejection (Node's default mode raises it here), never
-// reaches Node's default handler, which prints the whole error. The process state is then
+// An escaped error never reaches Node's default handler, which prints the whole error. A
+// rejection takes the same path whatever --unhandled-rejections says. The process state is then
 // unknown, so it exits 1 for the supervisor to restart.
-process.on('uncaughtException', (error, origin) => {
+function fatal(error: unknown, origin: string): never {
   log.error({ event: 'uncaught_exception', origin, ...failure(error) });
   process.exit(1);
-});
+}
+process.on('uncaughtException', fatal);
+process.on('unhandledRejection', (error) => fatal(error, 'unhandledRejection'));
 await main().catch((error: unknown) => {
   log.error({ event: 'command_failed', ...failure(error) });
   process.exitCode = 1;

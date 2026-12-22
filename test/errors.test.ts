@@ -1,4 +1,7 @@
 import { inspect } from 'node:util';
+import { ErrorCode as BoltErrorCode } from '@slack/bolt';
+import { ErrorCode as SocketModeErrorCode } from '@slack/socket-mode';
+import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
 import { expect, it } from 'vitest';
 import { FixedError, failure } from '../src/errors.js';
 
@@ -24,6 +27,8 @@ it('only recognised names, codes, platform errors and status classes become log 
     ['secret text', { name: 'other' }],
     [null, { name: 'other' }],
     [{ name: 'Error', code: 'ECONNRESET' }, { name: 'other', code: 'ECONNRESET' }],
+    ...[WebApiErrorCode.HTTPError, SocketModeErrorCode.WebsocketError, BoltErrorCode.AuthorizationError, 'ENOENT',
+      'ERR_SQLITE_ERROR'].map((code): [unknown, object] => [error({ code }), { name: 'Error', code }]),
     [new TypeError('secret text'), { name: 'TypeError' }],
     [error({ name: 'secret text' }), { name: 'other' }],
     [error({ code: 'secret text' }), { name: 'Error', code: 'other' }],

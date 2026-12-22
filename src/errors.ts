@@ -1,3 +1,7 @@
+import { ErrorCode as BoltErrorCode } from '@slack/bolt';
+import { ErrorCode as SocketModeErrorCode } from '@slack/socket-mode';
+import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
+
 // Every fixed code this program raises.
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
@@ -5,12 +9,11 @@ const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid
 export type Code = typeof codes[number];
 
 // The diagnostic values a log line may carry. A value outside these lists logs as 'other'.
+// Slack codes come from the SDKs' own enums; Node system codes name the failure without a path.
 const sdkCodes = new Set<unknown>([
-  'slack_webapi_request_error', 'slack_webapi_http_error', 'slack_webapi_platform_error',
-  'slack_webapi_rate_limited_error', 'slack_socket_mode_websocket_error', 'slack_socket_mode_no_reply_received_error',
-  'slack_socket_mode_initialization_error', 'slack_socket_mode_send_while_disconnected_error',
-  'slack_socket_mode_send_while_not_ready_error', 'slack_bolt_app_initialization_error', 'slack_bolt_authorization_error',
-  'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN', 'ABORT_ERR',
+  ...Object.values(WebApiErrorCode), ...Object.values(SocketModeErrorCode), ...Object.values(BoltErrorCode),
+  'ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOTDIR', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN',
+  'ENOTFOUND', 'ABORT_ERR', 'ERR_SQLITE_ERROR',
 ]);
 // Error strings that Slack's Web API documents.
 const platformErrors = new Set<unknown>([
