@@ -27,6 +27,7 @@ function configFile(models: string[], picker?: { choosers: string[]; hide?: stri
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models }, model_picker: picker,
+    ...(picker ? { health_path: join(dir, 'health.json') } : {}),
   }));
   return path;
 }

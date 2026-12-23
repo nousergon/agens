@@ -43,7 +43,9 @@ const schema = z.object({
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
-).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)));
+).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
+// The health beat is what keeps the picker's router list fresh, so a picker needs it.
+  .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined);
 
 export type Config = z.infer<typeof schema>;
 

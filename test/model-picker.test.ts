@@ -18,7 +18,7 @@ beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-picker-'));
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER', 'UCHOOSER'], channels: [],
-    state_path: join(folder, 'state.db'), context_path: 'role.md', context_sha256: '0'.repeat(64),
+    state_path: join(folder, 'state.db'), health_path: join(folder, 'health.json'), context_path: 'role.md', context_sha256: '0'.repeat(64),
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY',
       models: ['example-primary-id', 'example-second-id', 'example-third-id'] },
     model_picker: { choosers: ['UCHOOSER'], hide: [] },
@@ -64,10 +64,13 @@ it('a pick of an unlisted model is refused', () => {
   // Nothing is pickable while the router list is unknown.
   expect(pickModel(config, state, pick('example-primary-id'), null)).toBe(false);
   expect(warn.mock.calls).toEqual([[{ event: 'model_pick_refused', reason: 'unlisted_model' }], [{ event: 'model_pick_refused', reason: 'unlisted_model' }]]);
-  // The config itself refuses a chooser who is not a user.
+  // The config itself refuses a chooser who is not a user, and a picker without the health beat
+  // that keeps its list fresh.
   const path = join(folder, 'config.json');
-  writeFileSync(path, JSON.stringify({ ...config, model_picker: { choosers: ['UCHOOSER', 'UOTHER'] } }));
-  expect(() => loadConfig(path)).toThrow('invalid_config');
+  for (const bad of [{ ...config, model_picker: { choosers: ['UCHOOSER', 'UOTHER'] } }, { ...config, health_path: undefined }]) {
+    writeFileSync(path, JSON.stringify(bad));
+    expect(() => loadConfig(path)).toThrow('invalid_config');
+  }
   writeFileSync(path, JSON.stringify(config));
   expect(loadConfig(path).model_picker).toEqual(config.model_picker);
 });
@@ -105,8 +108,8 @@ it('the home view lists the router models and the active one', () => {
   const unknown = JSON.stringify(homeView(config, state, null));
   expect(unknown).not.toContain('static_select');
   expect(unknown).toContain('The router model list is unavailable');
-  const many = Array.from({ length: 103 }, (_, index) => `example-${String(index).padStart(3, '0')}`);
+  const many = [...Array.from({ length: 103 }, (_, index) => `example-${String(index).padStart(3, '0')}`), 'x'.repeat(76)];
   const capped = homeView(config, state, many);
-  expect(JSON.stringify(capped)).toContain('3 more models not shown');
+  expect(JSON.stringify(capped)).toContain('4 more models not shown');
   expect((capped.blocks[0] as { accessory: { options: unknown[] } }).accessory.options).toHaveLength(100);
 });

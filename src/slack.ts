@@ -22,14 +22,16 @@ const logger = {
   error: () => log.error({ event: 'slack_sdk_error' }),
 };
 
-// Slack caps a static_select at 100 options; the rest are named as not shown rather than dropped silently.
+// Slack caps a static_select at 100 options of at most 75 characters each; ids past either limit
+// are counted as not shown rather than breaking the view.
 const MAX_OPTIONS = 100;
+const MAX_TEXT = 75;
 
 export function homeView(config: Config, state: State, pickable: readonly string[] | null): types.HomeView {
   const pick = state.getPick();
   const { chain: [active], source } = models(config, pick?.model ?? null, pickable);
   const listed = pickable ?? [];
-  const shown = listed.slice(0, MAX_OPTIONS);
+  const shown = listed.filter((model) => model.length <= MAX_TEXT).slice(0, MAX_OPTIONS);
   const option = (model: string) => ({ text: { type: 'plain_text' as const, text: model }, value: model });
   const notes = [pick ? `Last pick: <@${pick.picked_by}> at ${pick.picked_at}` : 'No pick yet'];
   if (pickable === null) notes.push('The router model list is unavailable');
