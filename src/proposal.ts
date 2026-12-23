@@ -152,6 +152,12 @@ export class Proposals {
       WHERE id = ? AND status = 'approved'`).run(id).changes === 1;
   }
 
+  // Refused before any claim, so nothing was sent.
+  refuse(id: string, error: string): boolean {
+    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ? WHERE id = ? AND status = 'approved'`)
+      .run(error, id).changes === 1;
+  }
+
   finish(id: string, status: 'done' | 'failed' | 'delivery_unknown', url: string | null, error: string | null): void {
     this.db.prepare('UPDATE proposals SET status = ?, url = ?, error = ? WHERE id = ?').run(status, url, error, id);
   }

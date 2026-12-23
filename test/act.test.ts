@@ -30,7 +30,7 @@ beforeEach(() => {
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' },
     approvals: { approvers: ['UAPPROVER'], repos: ['example/queue'], outbox_path: join(folder, 'outbox'),
-      expire_minutes: 60, github_token_env: 'EXAMPLE_GITHUB_TOKEN', github_api_url: 'https://api.github.example' },
+      expire_minutes: 60, github_token_file: join(folder, 'github-token'), github_api_url: 'https://api.github.example' },
   };
   store = new Proposals(config.state_path);
   update.mockClear();
@@ -125,7 +125,7 @@ it('the GitHub client posts the approved content with the token, and a 4xx is re
   expect(JSON.stringify(card(store.get(row!.id)!).blocks)).toContain('Failed: github_refused. Nothing was written.');
 });
 
-it('the write token is refused in any process that calls the model, and only act uses it, once per approval', async () => {
+it('a write token file the model process could read stops it from starting, and only act uses it, once per approval', async () => {
   const seen: { url: string; auth: string | undefined }[] = [];
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     request.resume();
@@ -147,13 +147,14 @@ it('the write token is refused in any process that calls the model, and only act
     writeFileSync(path, JSON.stringify({ ...config, context_sha256: createHash('sha256').update(role).digest('hex'),
       approvals: { ...config.approvals, github_api_url: `http://127.0.0.1:${port}` } }));
     const env = { EXAMPLE_KEY: 'k', EXAMPLE_BOT_TOKEN: 'b', EXAMPLE_APP_TOKEN: 'a' };
-    for (const token of [{ EXAMPLE_GITHUB_TOKEN: 'synthetic-write-token' }, { EXAMPLE_GITHUB_TOKEN_FILE: path }]) {
-      const serve = await cli(folder, port, ['serve', '--config', path], { ...env, ...token });
-      expect(serve.code).toBe(1);
-      expect(serve.output).toMatch(/"error":"write_token_in_model_process"/);
+    writeFileSync(config.approvals!.github_token_file, 'synthetic-write-token\n', { mode: 0o600 });
+    for (const command of ['serve', 'script']) {
+      const refused = await cli(folder, port, [command, '--config', path], env);
+      expect(refused.code).toBe(1);
+      expect(refused.output).toMatch(/"error":"write_token_readable"/);
     }
     expect(seen).toEqual([]);
-    const actEnv = { EXAMPLE_BOT_TOKEN: 'b', EXAMPLE_GITHUB_TOKEN: 'synthetic-write-token' };
+    const actEnv = { EXAMPLE_BOT_TOKEN: 'b' };
     expect((await cli(folder, port, ['act', '--config', path], actEnv)).code).toBe(0);
     expect((await cli(folder, port, ['act', '--config', path], actEnv)).code).toBe(0);
     expect(seen).toEqual([{ url: '/repos/example/queue/issues/7/comments', auth: 'Bearer synthetic-write-token' },
@@ -165,3 +166,23 @@ it('the write token is refused in any process that calls the model, and only act
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 60_000);
+
+it('act refuses an approval whose repo or track inbox was removed from config after the tap, writing nothing', async () => {
+  config.approvals!.unattended = { enabled: true, inboxes: [{ repo: 'example/queue', number: 7 }], max_per_hour: 30,
+    tag: 'agent-instruction', attribution: 'not an approval' };
+  await approved('Unattended');
+  config.approvals!.unattended = { ...config.approvals!.unattended, enabled: false };
+  const send = vi.fn(async () => 'https://github.example/x');
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  expect(await act(config, store, send, slack)).toBe(false);
+  const [tapped] = await approved('Tapped');
+  config.approvals!.repos = ['example/other'];
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  expect(await act(config, store, send, slack)).toBe(false);
+  expect(await act(config, store, send, slack)).toBe(true);
+  expect(send).not.toHaveBeenCalled();
+  expect(store.get(tapped!.id)).toMatchObject({ status: 'failed', error: 'repo_not_allowed' });
+  expect(warn.mock.calls).toEqual([[expect.objectContaining({ event: 'action_refused', reason: 'repo_not_allowed' })]]);
+  expect(JSON.stringify(update.mock.calls)).toContain('Failed: unattended_not_allowed. Nothing was written.');
+  expect(JSON.stringify(update.mock.calls)).toContain('Failed: repo_not_allowed. Nothing was written.');
+});

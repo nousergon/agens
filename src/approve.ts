@@ -2,7 +2,7 @@ import type { BlockAction } from '@slack/bolt';
 import type { Config } from './config.js';
 import { escape, slackPost } from './events.js';
 import { parse, proposalDir, readProposals, UNATTENDED } from './proposal.js';
-import type { Proposals, Row } from './proposal.js';
+import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
 
 // The two Web API methods a card needs, so a test can supply them without a network.
@@ -13,7 +13,10 @@ export type CardClient = { chat: {
 
 const titles = { github_issue_comment: 'Comment on a GitHub issue', github_pr_comment: 'Comment on a GitHub pull request',
   github_issue_create: 'Open a GitHub issue' };
-// Slack caps a section's text at 3,000 characters, counted after escaping.
+// Slack's "Escaping text" rule (docs.slack.dev/messaging/formatting-message-text) applies to every
+// text object, plain_text included: &, < and > are control characters, sent as &amp;, &lt; and &gt;,
+// and Slack decodes the entities for display. So the card displays exactly the raw text that will
+// be posted. Slack caps a section's text at 3,000 characters of the escaped string it receives.
 const SECTION = 3000;
 
 const plain = (text: string) => ({ type: 'section', text: { type: 'plain_text', text, emoji: false } });
@@ -56,7 +59,9 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   const action = parse(row.content);
   const lines = [titles[action.kind], `Repository: ${action.repo}`];
   if (action.kind === 'github_issue_create') {
-    lines.push(`Title: ${action.title}`, `Labels: ${action.labels?.join(', ') || 'none'}`);
+    // One label per line, so a comma inside a label cannot pass for two labels.
+    const labels = action.labels ?? [];
+    lines.push(`Title: ${action.title}`, ...labels.length ? labels.map((label) => `Label: ${label}`) : ['Labels: none']);
   } else {
     lines.push(`Number: ${action.number}`);
   }
@@ -82,11 +87,15 @@ const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo
 
 // A PR comment to a listed track inbox runs without a tap while unattended is on and the hour's
 // backstop is not reached. Every other proposal waits for an approver.
+export function inbox(config: Config, action: Action): boolean {
+  const rules = config.approvals!.unattended;
+  return !!rules && rules.enabled && action.kind === 'github_pr_comment' &&
+    rules.inboxes.some((listed) => listed.repo === action.repo && listed.number === action.number);
+}
+
 function unattended(config: Config, store: Proposals, row: Row, now: number): boolean {
   const rules = config.approvals!.unattended;
-  const action = parse(row.content);
-  if (!rules || !rules.enabled || action.kind !== 'github_pr_comment' ||
-      !rules.inboxes.some((inbox) => inbox.repo === action.repo && inbox.number === action.number)) return false;
+  if (!rules || !inbox(config, parse(row.content))) return false;
   if (store.unattendedSince(now - 3_600_000) >= rules.max_per_hour) {
     log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit: rules.max_per_hour, ...fields(row) });
     return false;

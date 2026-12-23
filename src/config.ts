@@ -54,13 +54,14 @@ const schema = z.object({
   }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
-  // Writes outside Slack. The serving process never holds github_token_env; only `agens act` reads it.
+  // Writes outside Slack. Only `agens act` reads github_token_file; a process that calls the model
+  // refuses to start while it can read that file.
   approvals: z.strictObject({
     approvers: z.tuple([id], id),
     repos: z.tuple([repoName], repoName),
     outbox_path: nonempty,
     expire_minutes: z.int().min(1).max(10_080),
-    github_token_env: envName,
+    github_token_file: nonempty,
     github_api_url: endpoint.default('https://api.github.com'),
     // Off unless enabled: PR comments to these track inboxes run without a tap, up to max_per_hour.
     unattended: z.strictObject({

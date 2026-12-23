@@ -26,7 +26,7 @@ beforeEach(() => {
     state_path: join(folder, 'state.db'), context_path: 'role.md', context_sha256: '0'.repeat(64),
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     approvals: { approvers: ['UAPPROVER'], repos: ['example/queue'], outbox_path: join(folder, 'outbox'),
-      expire_minutes: 60, github_token_env: 'EXAMPLE_GITHUB_TOKEN', github_api_url: 'https://api.github.example' },
+      expire_minutes: 60, github_token_file: join(folder, 'github-token'), github_api_url: 'https://api.github.example' },
   };
   store = new Proposals(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
@@ -189,16 +189,16 @@ it('an expired proposal cannot be approved, and its card says it expired', async
   expect(store.get(c.id)!.status).toBe('expired');
 });
 
-it('the card shows the whole body escaped in plain sections under Slack limits, with the content hash', async () => {
+it('the card shows exactly the text that will be posted, one label per line, under Slack limits, with the content hash', async () => {
   const body = `${'&'.repeat(700)}${'é'.repeat(5000)}`;
   const slack = await offered({ 'a.json': { kind: 'github_issue_create', repo: 'example/queue', title: 'T <b>',
-    body, labels: ['bug'] } });
+    body, labels: ['bug, p1', 'docs'] } });
   const row = pending();
   const { blocks, text } = slack.postMessage.mock.calls[0]![0] as { text: string; blocks: { text?: { type: string; text: string } }[] };
   expect(text).toBe('Open a GitHub issue in example/queue');
   const sections = blocks.filter((block) => block.text).map((block) => block.text!);
   expect(sections.every((section) => section.type === 'plain_text' && section.text.length <= 3000)).toBe(true);
-  expect(sections[0]!.text).toBe('Open a GitHub issue\nRepository: example/queue\nTitle: T &lt;b&gt;\nLabels: bug\nBody:');
+  expect(sections[0]!.text).toBe('Open a GitHub issue\nRepository: example/queue\nTitle: T &lt;b&gt;\nLabel: bug, p1\nLabel: docs\nBody:');
   expect(sections.slice(1).map((section) => section.text).join('')).toBe(`${'&amp;'.repeat(700)}${'é'.repeat(5000)}`);
   expect(sections[1]!.text).toBe('&amp;'.repeat(600));
   expect(shown(blocks)).toContain(`Proposal ${row.id} · sha256 ${row.sha256} · expires`);

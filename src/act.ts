@@ -1,6 +1,6 @@
-import { card, header } from './approve.js';
+import { readFileSync } from 'node:fs';
+import { card, header, inbox } from './approve.js';
 import type { CardClient } from './approve.js';
-import { secret } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { parse, Proposals, UNATTENDED } from './proposal.js';
@@ -57,8 +57,19 @@ export async function act(config: Config, store: Proposals, send: GitHub, client
     await show(row);
   }
   for (const row of store.approved()) {
-    if (!store.claim(row.id)) continue;
     const action = parse(row.content);
+    // Config may have changed since the tap: a repo or inbox removed since then is refused unsent.
+    const refusal = !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
+      : row.decided_by === UNATTENDED && !inbox(config, action) ? 'unattended_not_allowed' : undefined;
+    if (refusal) {
+      if (store.refuse(row.id, refusal)) {
+        ok = false;
+        log.warn({ event: 'action_refused', ...fields(row), reason: refusal });
+        await show(store.get(row.id)!);
+      }
+      continue;
+    }
+    if (!store.claim(row.id)) continue;
     if (row.decided_by === UNATTENDED) {
       action.body = `${header(config, row)}\n\n${action.body}`;
     }
@@ -80,6 +91,17 @@ export async function act(config: Config, store: Proposals, send: GitHub, client
   return ok;
 }
 
+function token(path: string): string {
+  let value: string | undefined;
+  try {
+    value = readFileSync(path, 'utf8').trim();
+  } catch {
+    value = undefined;
+  }
+  if (!value) throw new FixedError('missing_credential');
+  return value;
+}
+
 // `agens act`: the only command that reads the write token. Exits 1 unless every action and card update succeeded.
 export async function actCommand(config: Config): Promise<boolean> {
   const approvals = config.approvals;
@@ -87,7 +109,7 @@ export async function actCommand(config: Config): Promise<boolean> {
   new State(config).close();
   const store = new Proposals(config.state_path);
   try {
-    return await act(config, store, github(approvals.github_api_url, secret(approvals.github_token_env)), webClient(config));
+    return await act(config, store, github(approvals.github_api_url, token(approvals.github_token_file)), webClient(config));
   } finally {
     store.close();
   }

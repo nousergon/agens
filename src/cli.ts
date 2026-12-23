@@ -1,3 +1,4 @@
+import { accessSync, constants } from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { actCommand } from './act.js';
@@ -10,6 +11,15 @@ import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
+
+function readable(path: string): boolean {
+  try {
+    accessSync(path, constants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function required(flag: string | boolean | undefined): string {
   if (typeof flag !== 'string' || !flag) throw new FixedError('missing_argument');
@@ -32,11 +42,10 @@ async function main() {
     if (!await actCommand(config)) process.exitCode = 1;
     return;
   }
-  // The write token belongs to `agens act` alone; a process that calls the model must never hold it.
-  const writeToken = config.approvals?.github_token_env;
-  if (writeToken && (process.env[writeToken] !== undefined || process.env[`${writeToken}_FILE`] !== undefined)) {
-    throw new FixedError('write_token_in_model_process');
-  }
+  // The write token belongs to `agens act` alone. A process that calls the model, and any sandbox it
+  // starts as the same user, must not be able to read it, so the file must be unreadable to this uid.
+  const writeToken = config.approvals?.github_token_file;
+  if (writeToken && readable(writeToken)) throw new FixedError('write_token_readable');
   const role = loadRole(config);
   const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id'])) : undefined;
   const state = new State(config);
