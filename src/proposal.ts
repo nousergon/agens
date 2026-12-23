@@ -1,0 +1,162 @@
+import { createHash } from 'node:crypto';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { z } from 'zod';
+import { repoName } from './config.js';
+import type { Config } from './config.js';
+
+// The closed set of actions a model may propose. Anything else in a proposal file is refused.
+const text = (max: number) => z.string().max(max).regex(/\S/);
+const comment = (kind: 'github_issue_comment' | 'github_pr_comment') =>
+  z.strictObject({ kind: z.literal(kind), repo: repoName, number: z.int().min(1), body: text(12_000) });
+const schema = z.discriminatedUnion('kind', [
+  comment('github_issue_comment'),
+  comment('github_pr_comment'),
+  z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, title: text(256),
+    body: z.string().max(12_000), labels: z.array(text(50)).max(10).optional() }),
+]);
+export type Action = z.infer<typeof schema>;
+
+export const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+
+// The stored bytes, in a fixed key order: the card, the approval and the executor all read these.
+function canonical(action: Action): string {
+  return JSON.stringify(action.kind === 'github_issue_create'
+    ? { kind: action.kind, repo: action.repo, title: action.title, body: action.body, labels: action.labels ?? [] }
+    : { kind: action.kind, repo: action.repo, number: action.number, body: action.body });
+}
+
+export const parse = (content: string): Action => schema.parse(JSON.parse(content));
+
+// A conversation's own proposal directory. A sandbox can write here with no credential.
+export function proposalDir(config: Config, eventId: string): string {
+  return join(config.approvals!.outbox_path, sha256(eventId).slice(0, 32));
+}
+
+export type Intake = { content: string; action: Action } | { refused: 'proposal_unreadable' | 'proposal_invalid' | 'repo_not_allowed' };
+
+// Reads, then removes, every *.json file in the directory. Only a regular file is read: a link or
+// a device could point the card at text the model was never given.
+export function readProposals(dir: string, repos: readonly string[]): Intake[] {
+  let names: string[];
+  try {
+    names = readdirSync(dir).filter((name) => name.endsWith('.json')).sort();
+  } catch {
+    return [];
+  }
+  return names.map((name) => {
+    const path = join(dir, name);
+    const intake = readOne(path, repos);
+    rmSync(path, { force: true });
+    return intake;
+  });
+}
+
+function readOne(path: string, repos: readonly string[]): Intake {
+  let raw: string;
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 65_536) return { refused: 'proposal_unreadable' };
+    raw = readFileSync(fd, 'utf8');
+  } catch {
+    return { refused: 'proposal_unreadable' };
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  let parsed;
+  try {
+    parsed = schema.safeParse(JSON.parse(raw));
+  } catch {
+    return { refused: 'proposal_invalid' };
+  }
+  if (!parsed.success) return { refused: 'proposal_invalid' };
+  if (!repos.includes(parsed.data.repo)) return { refused: 'repo_not_allowed' };
+  return { content: canonical(parsed.data), action: parsed.data };
+}
+
+export type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknown' | 'done' | 'failed';
+export type Row = {
+  id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
+  card_ts: string | null; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
+  url: string | null; error: string | null;
+};
+export const UNATTENDED = 'unattended';
+
+// Proposals share the state database. Content is frozen by a trigger once stored, so what a card
+// showed is what an approval binds to and what the executor sends.
+export class Proposals {
+  private readonly db: DatabaseSync;
+
+  constructor(path: string) {
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      PRAGMA busy_timeout = 5000;
+      CREATE TABLE IF NOT EXISTS proposals (
+        id TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL,
+        channel TEXT NOT NULL, thread TEXT NOT NULL, card_ts TEXT, expires_at INTEGER NOT NULL, status TEXT NOT NULL,
+        decided_by TEXT, decided_at INTEGER, url TEXT, error TEXT
+      ) STRICT;
+    `);
+    this.db.exec(`CREATE TRIGGER IF NOT EXISTS proposals_frozen BEFORE UPDATE OF id, kind, repo, content, sha256
+      ON proposals BEGIN SELECT RAISE(ABORT, 'proposal_frozen'); END;`);
+  }
+
+  // The id is derived from the conversation and the content, so a file read twice is stored once.
+  add(eventId: string, content: string, where: { channel: string; thread: string }, expiresAt: number): Row | undefined {
+    const action = parse(content);
+    const hash = sha256(content);
+    const id = sha256(`${eventId}\n${hash}`).slice(0, 32);
+    const inserted = this.db.prepare(`INSERT OR IGNORE INTO proposals (id, kind, repo, content, sha256, channel, thread,
+      expires_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
+      .run(id, action.kind, action.repo, content, hash, where.channel, where.thread, expiresAt);
+    return inserted.changes === 1 ? this.get(id) : undefined;
+  }
+
+  get(id: string): Row | undefined {
+    return this.db.prepare('SELECT * FROM proposals WHERE id = ?').get(id) as Row | undefined;
+  }
+
+  setCard(id: string, ts: string): void {
+    this.db.prepare('UPDATE proposals SET card_ts = ? WHERE id = ?').run(ts, id);
+  }
+
+  // One-shot: only a pending, unexpired proposal can be decided, so a second click changes nothing.
+  decide(id: string, status: 'approved' | 'rejected', by: string, now: number): boolean {
+    return this.db.prepare(`UPDATE proposals SET status = ?, decided_by = ?, decided_at = ?
+      WHERE id = ? AND status = 'pending' AND expires_at > ?`).run(status, by, now, id, now).changes === 1;
+  }
+
+  // Unattended approvals in the hour before now, for the hourly backstop.
+  unattendedSince(since: number): number {
+    return (this.db.prepare(`SELECT COUNT(*) AS n FROM proposals WHERE decided_by = ? AND decided_at > ?`)
+      .get(UNATTENDED, since) as { n: number }).n;
+  }
+
+  expire(now: number): Row[] {
+    return this.db.prepare(`UPDATE proposals SET status = 'expired' WHERE status = 'pending' AND expires_at <= ?
+      RETURNING *`).all(now) as Row[];
+  }
+
+  approved(): Row[] {
+    return this.db.prepare(`SELECT * FROM proposals WHERE status = 'approved' ORDER BY decided_at, rowid`).all() as Row[];
+  }
+
+  // Claim before send: the row says delivery_unknown until the outcome is written, so a crash
+  // mid-send is never retried, by this process or another.
+  claim(id: string): boolean {
+    return this.db.prepare(`UPDATE proposals SET status = 'delivery_unknown', error = 'send_pending'
+      WHERE id = ? AND status = 'approved'`).run(id).changes === 1;
+  }
+
+  finish(id: string, status: 'done' | 'failed' | 'delivery_unknown', url: string | null, error: string | null): void {
+    this.db.prepare('UPDATE proposals SET status = ?, url = ?, error = ? WHERE id = ?').run(status, url, error, id);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}

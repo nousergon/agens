@@ -28,7 +28,7 @@ These come from the first version of the first agent built this way. A new failu
 5. **A stored-state mismatch caused a crash loop.** Config is validated at start, and state migrations are explicit. A bad config refuses once, with a named reason. Test: `bad_config_refuses_once_with_reason`.
 6. **New fields in model output broke replies, and uncertain requests held locks.** Unknown response fields never fail a reply. Each request has one deadline and one outcome. Test: `unknown_router_fields_do_not_fail_a_reply`.
 7. **Turn caps and daily limits blocked the agent more than they protected anything.** Agens adds no limits beyond the router's budgets and Slack's rate limits.
-8. **An issue was nearly filed from a test message, and duplicates were possible.** For future issue filing, file only on an allowed user's own ask, after a duplicate check and a check that the files it names exist. A failed check gets a reply instead of a filing. Test: `duplicate_ask_is_refused_with_reply`.
+8. **An issue was nearly filed from a test message, and duplicates were possible.** A write runs only after an approver taps Approve on a card that shows its exact content, and at most once; see the README's Approved actions. Tests: `test/approve.test.ts` and `test/act.test.ts`.
 9. **Replies read as quotes and labels, with too many citations.** Reply style lives in the role brief, never in the runtime.
 10. **Bench-only code made a benchmark pass.** Each agent declares its own bench cases, and no runtime code exists only for a test.
 11. **Extra Slack apps per environment added setup with no benefit.** Each agent has one Slack app. Staging runs scripted events in a bench slot.

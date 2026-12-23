@@ -9,6 +9,8 @@ import type { Result, State } from './state.js';
 export const log = pino({ base: null });
 
 export type Send = (event: Event, reply: string) => Promise<void>;
+// Runs after each admitted event, to offer the conversation's proposal files as Approve cards.
+export type Offer = (event: Event) => Promise<void>;
 // The thread's earlier turns, oldest first, starting with a user turn.
 export type History = (event: Event, signal: AbortSignal) => Promise<Turn[]>;
 
@@ -82,12 +84,12 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
 
 export class Runtime {
   constructor(private readonly config: Config, private readonly state: State, private readonly answer: Router,
-              private readonly send: Send, private readonly history: History) {}
+              private readonly send: Send, private readonly history: History, private readonly offer?: Offer) {}
 
   async receive(envelope: unknown, signal: AbortSignal): Promise<Result | undefined> {
     const event = admit(this.config, envelope);
     if (!event || signal.aborted) return;
-    return run(this.state, this.answer, {
+    const result = await run(this.state, this.answer, {
       record: { event_id: event.event_id, kind: event.kind },
       fields: { event_id: event.event_id, kind: event.kind },
       started: 'event_admitted',
@@ -100,5 +102,9 @@ export class Runtime {
       refusal: 'thread_history_failed',
       deliver: (reply) => this.send(event, reply),
     }, signal);
+    await this.offer?.(event).catch((error: unknown) => {
+      log.error({ event: 'proposal_intake_failed', event_id: event.event_id, ...failure(error) });
+    });
+    return result;
   }
 }

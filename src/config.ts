@@ -16,7 +16,16 @@ function compiles(pattern: string): boolean {
     return false;
   }
 }
+const text = (max: number) => z.string().max(max).regex(/\S/);
 const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
+// HTTPS, or plain HTTP to this host only, with no credentials, query or fragment in the URL.
+const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
+  const url = new URL(value);
+  const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
+  return safeTransport && !url.username && !url.password && !url.search && !url.hash;
+});
+// owner/name, never '.' or '..' as the name, so a repo can never step outside its API path.
+export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
   workspace: id,
@@ -31,11 +40,7 @@ const schema = z.object({
   state_path: nonempty,
   health_path: nonempty.optional(),
   router: z.strictObject({
-    base_url: z.url({ protocol: /^https?$/ }).refine((value) => {
-      const url = new URL(value);
-      const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
-      return safeTransport && !url.username && !url.password && !url.search && !url.hash;
-    }),
+    base_url: endpoint,
     key_env: envName,
     models: z.tuple([nonempty], nonempty),
   }),
@@ -49,13 +54,32 @@ const schema = z.object({
   }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
+  // Writes outside Slack. The serving process never holds github_token_env; only `agens act` reads it.
+  approvals: z.strictObject({
+    approvers: z.tuple([id], id),
+    repos: z.tuple([repoName], repoName),
+    outbox_path: nonempty,
+    expire_minutes: z.int().min(1).max(10_080),
+    github_token_env: envName,
+    github_api_url: endpoint.default('https://api.github.com'),
+    // Off unless enabled: PR comments to these track inboxes run without a tap, up to max_per_hour.
+    unattended: z.strictObject({
+      enabled: z.boolean(),
+      inboxes: z.array(z.strictObject({ repo: repoName, number: z.int().min(1) })),
+      max_per_hour: z.int().min(1).max(1000).default(30),
+      // The header's first word and last clause, around the proposal id and hash.
+      tag: z.string().regex(/^[a-z][a-z0-9-]*$/).default('agent-instruction'),
+      attribution: text(200).default("the agent's own words, not a person's approval"),
+    }).optional(),
+  }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
 ).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
-  .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)));
+  .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
+  .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)));
 
 export type Config = z.infer<typeof schema>;
 

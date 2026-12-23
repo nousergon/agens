@@ -1,5 +1,6 @@
 import process from 'node:process';
 import { parseArgs } from 'node:util';
+import { actCommand } from './act.js';
 import { loadConfig, loadRole } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { Health } from './health.js';
@@ -18,7 +19,7 @@ function required(flag: string | boolean | undefined): string {
 async function main() {
   process.umask(0o077);
   const [command, ...args] = process.argv.slice(2);
-  if (command !== 'serve' && command !== 'script' && command !== 'job') throw new FixedError('invalid_command');
+  if (command !== 'serve' && command !== 'script' && command !== 'job' && command !== 'act') throw new FixedError('invalid_command');
   const { values } = parseArgs({ args, options: { config: { type: 'string' },
     ...(command === 'script' ? {
       events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
@@ -27,6 +28,15 @@ async function main() {
     ...(command === 'job' ? { job: { type: 'string' }, 'run-id': { type: 'string' } } as const : {}),
   } });
   const config = loadConfig(required(values.config));
+  if (command === 'act') {
+    if (!await actCommand(config)) process.exitCode = 1;
+    return;
+  }
+  // The write token belongs to `agens act` alone; a process that calls the model must never hold it.
+  const writeToken = config.approvals?.github_token_env;
+  if (writeToken && (process.env[writeToken] !== undefined || process.env[`${writeToken}_FILE`] !== undefined)) {
+    throw new FixedError('write_token_in_model_process');
+  }
   const role = loadRole(config);
   const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id'])) : undefined;
   const state = new State(config);
@@ -45,7 +55,7 @@ async function main() {
         ? new Health(config.health_path, config, state, models) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
-      await transport.start(new Runtime(config, state, answer, transport.send, transport.history));
+      await transport.start(new Runtime(config, state, answer, transport.send, transport.history, transport.offer));
       return;
     }
     // Script events are never threaded; there is no earlier thread to read.
