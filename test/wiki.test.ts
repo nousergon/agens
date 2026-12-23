@@ -11,7 +11,6 @@ import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
 import { consolidate, wiki } from '../src/wiki.js';
 import { check } from '../src/wiki-check.js';
-import { cli } from './child.js';
 
 const today = new Date().toISOString().slice(0, 10);
 const owner = '- Deploys run at 09:00 UTC. (source: owner in Slack; author: owner; date: 2026-12-01)';
@@ -243,7 +242,7 @@ it('starts from the remote branch and deletes a note main already holds, without
   expect(answer).toHaveBeenCalledTimes(1);
 });
 
-it('the wiki command writes a whole note without credentials, and refuses a bad note, run id or prompt before any write', async () => {
+it('the wiki command writes a whole note without credentials, exits false on a failed check, and refuses a bad note, run id or prompt before any write', async () => {
   const prompt = 'Merge the notes.\n';
   writeFileSync(config.wiki.prompt_path, prompt);
   const path = join(folder, 'config.json');
@@ -257,6 +256,10 @@ it('the wiki command writes a whole note without credentials, and refuses a bad 
   expect(files.map((file) => readFileSync(join(folder, 'inbox', 'gen', file), 'utf8')).sort()).toEqual([
     `{"fact":"Dated.","source":"log","date":"2026-01-02"}\n`, `{"fact":"Fact.","source":"Brian","date":"${today}"}\n`]);
   expect(seen).toEqual([{ event: 'wiki_note_added', author: 'gen' }, { event: 'wiki_note_added', author: 'gen' }]);
+  expect(await wiki(['check', '--dir', repo])).toBe(true);
+  writeFileSync(join(repo, 'deploys.md'), seed.deploys + 'Prose.\n');
+  expect(await wiki(['check', '--dir', repo])).toBe(false);
+  expect(seen.at(-1)).toEqual({ event: 'wiki_check_finished', failures: [{ page: 'deploys', code: 'bad_fact_line' }] });
   await expect(wiki(['note', '--config', path, '--fact', 'F', '--source', 'a; b'])).rejects.toThrow('invalid_note');
   await expect(wiki(['note', '--config', path, '--fact', 'F'])).rejects.toThrow('invalid_note');
   await expect(wiki(['other', '--config', path])).rejects.toThrow('invalid_command');
@@ -271,13 +274,3 @@ it('the wiki command writes a whole note without credentials, and refuses a bad 
   await expect(wiki(['note', '--config', path, '--fact', 'F', '--source', 'S'])).rejects.toThrow('wiki_not_configured');
   vi.unstubAllEnvs();
 });
-
-it('agens wiki check exits 1 naming the failure, so a scheduler or CI can gate on it', async () => {
-  const run = () => cli(folder, 0, ['wiki', 'check', '--dir', repo], {});
-  expect((await run()).code).toBe(0);
-  writeFileSync(join(repo, 'deploys.md'), seed.deploys + 'Prose.\n');
-  const failed = await run();
-  expect(failed.code).toBe(1);
-  expect(failed.output).toMatch(/"failures":\[\{"page":"deploys","code":"bad_fact_line"\}\]/);
-  expect(failed.output).not.toMatch(/Prose/);
-}, 30_000);

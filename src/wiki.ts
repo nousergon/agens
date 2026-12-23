@@ -34,7 +34,7 @@ const authorDir = new RegExp(`^${author}$`);
 // The model only names notes, pages and conflicts. Every fact line is written here from its note.
 const replySchema = z.strictObject({
   pages: z.array(z.strictObject({
-    name: z.string().regex(pageName).refine((name) => name !== 'index'),
+    name: z.string().regex(pageName),
     description: z.string().trim().min(1).max(200).regex(oneLine),
   })).default([]),
   placements: z.array(z.strictObject({
