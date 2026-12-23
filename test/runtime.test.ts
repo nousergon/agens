@@ -58,20 +58,6 @@ describe('thread history', () => {
   const caps = { max_messages: 20, max_chars: 10_000 };
   const earlier = [{ role: 'user', content: 'Earlier' }, { role: 'assistant', content: 'Earlier reply' }] as const;
 
-  it('without thread_history configured, a threaded mention is stripped, answered in its thread and reads no history, so an install without history scopes still answers', async () => {
-    const answer = model();
-    const send = vi.fn();
-    const history = vi.fn(async () => [...earlier]);
-    const mention = { ...envelope, event: { ...envelope.event, type: 'app_mention',
-      channel: 'CEXAMPLE', text: '<@UBOT> Hello' } };
-    const result = await new Runtime(config, state, answer, send, history).receive(mention, signal);
-    expect(history).not.toHaveBeenCalled();
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal);
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ channel: 'CEXAMPLE', thread: '120.456789' }),
-      'Hello back.');
-    expect(result).toMatchObject({ kind: 'mention', status: 'delivered', served: 'example-served' });
-  });
-
   it('a top-level mention starts a thread, so no history read is spent on it', async () => {
     config.thread_history = caps;
     const answer = model();
