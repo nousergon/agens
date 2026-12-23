@@ -75,6 +75,16 @@ const schema = z.object({
     allow_hosts: z.array(host).default([]),
     // NAME inside the sandbox: the credential variable whose value (NAME or NAME_FILE) it receives.
     env: z.record(envName, envName).default({}),
+    // A GitHub App whose short-lived, read-only installation token the sandbox receives as `target`; its key stays here.
+    github_app: z.strictObject({
+      app_id_env: envName,
+      private_key_env: envName,
+      owner: z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/),
+      permissions: z.record(z.string().regex(/^[a-z_]+$/), z.literal('read'))
+        .refine((permissions) => Object.keys(permissions).length > 0),
+      repositories: z.array(z.string().regex(/^[A-Za-z0-9._-]{1,100}$/)).min(1).optional(),
+      target: envName.default('GH_TOKEN'),
+    }).optional(),
     // /usr, and from /etc only what TLS, name lookup and user lookup read: never the agent's own config there.
     read_paths: z.array(absolute).default(['/usr', '/etc/ssl', '/etc/ca-certificates', '/etc/resolv.conf',
       '/etc/nsswitch.conf', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives']),
@@ -90,9 +100,12 @@ const schema = z.object({
 ).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
-// The router key and the Slack tokens never enter the sandbox, whatever name they are given there.
+// The router key, the Slack tokens and the GitHub App's credentials never enter the sandbox, whatever name they are given there.
   .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
-    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {})].includes(from)))
+    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {}), bash.github_app?.app_id_env,
+      bash.github_app?.private_key_env].includes(from)))
+// The minted token is the only value its name carries into the sandbox.
+  .refine(({ bash }) => !bash?.github_app || !(bash.github_app.target in bash.env))
   .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
 // where cleaning it would delete the notes.
