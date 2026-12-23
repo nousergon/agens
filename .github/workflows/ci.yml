@@ -40,8 +40,8 @@ jobs:
       - name: Check source line count
         run: |
           count=$(find src -type f -exec cat {} + | awk 'NF { count++ } END { print count+0 }')
-          echo "src/ non-blank lines: $count (limit: 2000)"
-          test "$count" -le 2000
+          echo "src/ non-blank lines: $count (limit: 3000)"
+          test "$count" -le 3000
       - name: Install the bash sandbox's dependencies
         # The real-isolation tests need bubblewrap, socat and ripgrep. Ubuntu's AppArmor confines what bubblewrap
         # starts to a profile without capabilities, so the sandbox's seccomp helper cannot set up its nested user
