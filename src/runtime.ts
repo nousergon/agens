@@ -23,7 +23,17 @@ export type Work = {
   prepare: (signal: AbortSignal) => Promise<Turn[]>;
   refusal: string;
   deliver: (reply: string) => Promise<void>;
+  // A person is waiting on this reply: a failed model call is retried once and then answered with a fixed notice.
+  // Scheduled work is retried by its own timer, so it posts nothing on failure.
+  notify?: boolean;
 };
+
+// What the person sees when no reply can be produced. Fixed text: nothing from the failure reaches it.
+export const NOTICES = {
+  step_limit: 'I could not finish that within the steps I am allowed, so I stopped. Could you narrow the question?',
+  budget: 'I cannot answer right now because my model budget for this period is used up.',
+  model: 'I could not get an answer from my model service just now. Please try again in a few minutes.',
+} as const;
 
 export async function run(state: State, answer: Router, work: Work, signal: AbortSignal): Promise<Result> {
   if (!state.claim(work.record)) {
@@ -57,16 +67,30 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', work.refusal);
   }
   if (signal.aborted) return finish('unfinished', 'deadline');
-  try {
-    const reply = await answer(turns, signal, work.record.event_id);
-    result.reply = reply.reply;
-    result.served = reply.served;
-    headers = reply.headers;
-    steps = reply.steps;
-  } catch (error) {
-    cause = failure(error);
-    if (signal.aborted) return finish('unfinished', 'deadline');
-    return finish('failed', cause.error === 'tool_step_limit' ? cause.error : 'router_request_failed');
+  // A failed model call is tried once more, except when the loop hit its step limit or the router says the budget
+  // is spent. Then the person is told plainly, in a fixed notice, rather than hearing nothing.
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      const reply = await answer(turns, signal, work.record.event_id);
+      result.reply = reply.reply;
+      result.served = reply.served;
+      headers = reply.headers;
+      steps = reply.steps;
+      break;
+    } catch (error) {
+      cause = failure(error);
+      if (signal.aborted) return finish('unfinished', 'deadline');
+      const code = cause.error === 'tool_step_limit' ? cause.error : 'router_request_failed';
+      const notice = code === 'tool_step_limit' ? 'step_limit' : cause.platform === 'budget_exceeded' ? 'budget' : 'model';
+      if (!work.notify) return finish('failed', code);
+      if (notice === 'model' && attempt === 1) continue;
+      try {
+        await work.deliver(NOTICES[notice]);
+      } catch (sent) {
+        log.warn({ event: 'notice_unsent', ...work.fields, notice, ...failure(sent) });
+      }
+      return finish('failed', code);
+    }
   }
   if (signal.aborted) return finish('unfinished', 'deadline');
   if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');
@@ -102,6 +126,7 @@ export class Runtime {
       ],
       refusal: 'thread_history_failed',
       deliver: (reply) => this.send(event, reply),
+      notify: true,
     }, signal);
   }
 }

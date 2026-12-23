@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import { catalog, router } from '../src/router.js';
-import { log, Runtime } from '../src/runtime.js';
+import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 let dir: string;
@@ -129,6 +129,42 @@ it('credential_read_from_a_named_file_never_needs_the_environment', async () => 
   });
   await router(config, 'Example role')(hello, new AbortController().signal);
   expect(auth).toBe('Bearer file-key');
+});
+
+it('a refused model call is retried once and then answered with a fixed notice; a spent budget is not retried', async () => {
+  const config = loadConfig(configFile(['example-primary-id']));
+  const state = new State(config);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  try {
+    const cases = [
+      { body: { error: { message: 'scan timed out', type: 'internal_error' } }, status: 500, calls: 2, notice: NOTICES.model },
+      { body: { error: { message: 'Budget has been exceeded', type: 'budget_exceeded' } }, status: 422, calls: 1,
+        notice: NOTICES.budget }];
+    for (const [index, { body, status, calls, notice }] of cases.entries()) {
+      let requests = 0;
+      vi.stubGlobal('fetch', async () => { requests += 1; return Response.json(body, { status }); });
+      const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
+      const result = await new Runtime(config, state, router(config, 'Example role'), send, async () => []).receive({
+        event_id: `example-event-${index}`, team_id: config.workspace, api_app_id: config.app,
+        event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
+      }, new AbortController().signal);
+      expect(result).toMatchObject({ status: 'failed', error: 'router_request_failed' });
+      expect(requests).toBe(calls);
+      expect(send.mock.calls.map(([, text]) => text)).toEqual([notice]);
+    }
+    // A retry that succeeds is the reply; the person never sees the notice.
+    let requests = 0;
+    vi.stubGlobal('fetch', async () => (requests += 1) === 1 ? Response.json({ error: { message: 'x' } }, { status: 500 })
+      : Response.json({ model: 'served', choices: [{ message: { content: 'Hi' } }] }));
+    const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
+    expect(await new Runtime(config, state, router(config, 'Example role'), send, async () => []).receive({
+      event_id: 'example-event-retry', team_id: config.workspace, api_app_id: config.app,
+      event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
+    }, new AbortController().signal)).toMatchObject({ status: 'delivered' });
+    expect(send.mock.calls.map(([, text]) => text)).toEqual(['Hi']);
+  } finally {
+    state.close();
+  }
 });
 
 const pickable = ['example-primary-id', 'example-second-id', 'example-third-id'];

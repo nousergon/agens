@@ -18,7 +18,7 @@ import type { Config } from '../src/config.js';
 import { evaluate, passes } from '../src/eval.js';
 import { job } from '../src/job.js';
 import { router } from '../src/router.js';
-import { log, Runtime } from '../src/runtime.js';
+import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 type Body = { model: string; fallbacks?: string[]; tools?: Array<{ function: { name: string } }>;
@@ -83,7 +83,7 @@ const envelope = { event_id: 'example-event', team_id: 'TEXAMPLE', api_app_id: '
 
 async function reply(settings: Config, executor?: Executor, max_steps = 5, signal = new AbortController().signal) {
   const store = state = new State(settings);
-  const send = vi.fn(async () => {});
+  const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
   const tools = executor ? toolbox(executor, max_steps) : undefined;
   const result = await new Runtime(settings, store, router(settings, 'Example role', undefined, undefined, tools),
     send, async () => []).receive(envelope, signal);
@@ -131,12 +131,12 @@ it('a failed, timed-out or crashed bash call is logged by outcome and reaches th
   expect(JSON.stringify(info.mock.calls)).not.toContain('secret-detail');
 });
 
-it('a model that keeps calling bash stops at max_steps with tool_step_limit and no reply', async () => {
+it('a model that keeps calling bash stops at max_steps with tool_step_limit and tells the person, without retrying', async () => {
   const fakeRouterServer = await fakeRouter(() => ({ command: 'again' }));
   const { result, send } = await reply(config(fakeRouterServer.url), fake().executor, 3);
   expect(fakeRouterServer.bodies).toHaveLength(3);
   expect(result).toMatchObject({ status: 'failed', error: 'tool_step_limit' });
-  expect(send).not.toHaveBeenCalled();
+  expect(send.mock.calls.map(([, text]) => text)).toEqual([NOTICES.step_limit]);
   // A scheduled job takes the same path: its bash calls run and are logged under the job's run, and the limit holds.
   const settings = config(fakeRouterServer.url);
   const post = vi.fn(async () => {});
