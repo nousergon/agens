@@ -1,14 +1,15 @@
 import process from 'node:process';
 import { parseArgs } from 'node:util';
+import { connect } from './bash.js';
 import { loadConfig, loadRole } from './config.js';
 import { FixedError, failure } from './errors.js';
+import { evaluate } from './eval.js';
 import { Health } from './health.js';
 import { catalog, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { slack } from './slack.js';
 import { State } from './state.js';
-import { connect } from './tools.js';
 
 function required(flag: string | boolean | undefined): string {
   if (typeof flag !== 'string' || !flag) throw new FixedError('missing_argument');
@@ -18,15 +19,26 @@ function required(flag: string | boolean | undefined): string {
 async function main() {
   process.umask(0o077);
   const [command, ...args] = process.argv.slice(2);
-  if (command !== 'serve' && command !== 'script') throw new FixedError('invalid_command');
+  if (command !== 'serve' && command !== 'script' && command !== 'eval') throw new FixedError('invalid_command');
   const { values } = parseArgs({ args, options: { config: { type: 'string' },
     ...(command === 'script' ? {
       events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
       'deadline-seconds': { type: 'string' },
     } as const : {}),
+    ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
   } });
   const config = loadConfig(required(values.config));
   const role = loadRole(config);
+  if (command === 'eval') {
+    const toolbox = await connect(config);
+    try {
+      await evaluate(config, role, toolbox, required(values.questions), required(values.results),
+        typeof values.models === 'string' ? values.models.split(',') : undefined);
+    } finally {
+      await toolbox?.close();
+    }
+    return;
+  }
   const state = new State(config);
   const toolbox = await connect(config).catch((error: unknown) => { state.close(); throw error; });
   try {
@@ -37,7 +49,7 @@ async function main() {
         ? new Health(config.health_path, config, state, models) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
-      // Close the tool servers, then let the signal take its default course.
+      // Stop the sandbox's proxy, then let the signal take its default course.
       if (toolbox) for (const signal of ['SIGTERM', 'SIGINT'] as const) {
         process.once(signal, () => { void toolbox.close().finally(() => process.kill(process.pid, signal)); });
       }

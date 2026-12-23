@@ -58,7 +58,8 @@ export class Runtime {
       steps = answer.steps;
     } catch (error) {
       cause = failure(error);
-      return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
+      if (signal.aborted) return finish('unfinished', 'deadline');
+      return finish('failed', cause.error === 'tool_step_limit' ? cause.error : 'router_request_failed');
     }
     if (signal.aborted) return finish('unfinished', 'deadline');
     if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');

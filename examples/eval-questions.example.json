@@ -1,0 +1,17 @@
+[
+  {
+    "id": "arithmetic",
+    "question": "Use bash to compute 17 * 23. Reply with the number only.",
+    "check": { "exact": "391" }
+  },
+  {
+    "id": "count-lines",
+    "question": "Use bash to write the words alpha, beta and gamma to a file, one per line, then count its lines. Reply in the form 'N lines'.",
+    "check": { "regex": "^3 lines$" }
+  },
+  {
+    "id": "json-summary",
+    "question": "Use bash and jq to sum the numbers in [4, 8, 15]. Reply with only a JSON object of the form {\"sum\": N}.",
+    "check": { "json_path": "$.sum", "equals": 27 }
+  }
+]

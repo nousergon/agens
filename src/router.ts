@@ -1,12 +1,11 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, isStepCount } from 'ai';
-import type { ToolExecutionEndEvent } from 'ai';
 import { z } from 'zod';
 import { secret } from './config.js';
 import type { Config } from './config.js';
-import { FixedError, failure } from './errors.js';
+import type { Toolbox } from './bash.js';
+import { FixedError } from './errors.js';
 import { log } from './runtime.js';
-import type { Toolbox } from './tools.js';
 
 type RouterHeaders = Record<string, string>;
 
@@ -29,17 +28,6 @@ function routerHeaders(headers: Record<string, string> | undefined): RouterHeade
 }
 
 const modelList = z.object({ data: z.array(z.object({ id: z.string() })) });
-
-// One line per tool call: never its arguments or its result, which are untrusted data.
-function toolCall(event_id: string | undefined) {
-  return ({ toolCall: call, toolOutput: output, toolExecutionMs }: ToolExecutionEndEvent) => {
-    const returned = output.type === 'tool-result' && (output.output as { isError?: unknown } | null)?.isError === true;
-    const error = output.type === 'tool-error' ? failure(new FixedError('tool_call_failed', output.error))
-      : returned ? { error: 'tool_returned_error' } : {};
-    log.info({ event: 'tool_call', event_id, tool: call.toolName, outcome: 'error' in error ? 'error' : 'ok',
-      ms: Math.round(toolExecutionMs), ...error });
-  };
-}
 
 // The router's own model list for this key, less the ids model_picker.hide matches. It is read
 // when health beats and when the Home tab opens; a failed read keeps the last good list. Before
@@ -97,14 +85,15 @@ export function router(config: Config, role: string, pick: () => string | null =
       model: provider(model!),
       system: role,
       messages: turns.map(({ role, content }) => ({ role, content })),
-      ...(toolbox ? { tools: toolbox.tools, stopWhen: isStepCount(toolbox.max_steps) } : {}),
+      ...(toolbox ? { tools: toolbox.tools(event_id), stopWhen: isStepCount(toolbox.max_steps) } : {}),
       providerOptions: { router: { fallbacks } },
       abortSignal: signal,
       maxRetries: 0,
       telemetry: { isEnabled: false },
       onWarning: () => {},
-      onToolExecutionEnd: toolCall(event_id),
     });
+    // The loop stopped at max_steps while the model still wanted a tool: there is no reply to send.
+    if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
     return {
       reply: result.text.trim() || null,
       served: result.response.modelId || null,

@@ -21,16 +21,9 @@ const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
   const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
   return safeTransport && !url.username && !url.password && !url.search && !url.hash;
 });
-const serverName = z.string().regex(/^[a-z][a-z0-9_-]*$/);
-// Each name must be a valid function name once prefixed with `<server>__`, so 64 characters in all.
-const toolName = z.string().regex(/^[A-Za-z0-9_-]{1,60}$/);
-const mcpServer = z.discriminatedUnion('transport', [
-  z.strictObject({ name: serverName, transport: z.literal('stdio'), command: z.string().startsWith('/'),
-    args: z.array(z.string()).default([]), env: z.record(envName, envName).default({}),
-    allow: z.tuple([toolName], toolName) }),
-  z.strictObject({ name: serverName, transport: z.literal('http'), url: endpoint, token_env: envName.optional(),
-    allow: z.tuple([toolName], toolName) }),
-]).refine(({ name, allow }) => allow.every((tool) => name.length + 2 + tool.length <= 64));
+// A hostname the sandbox's proxy may reach, optionally a `*.` wildcard: no scheme, port or path.
+const host = z.string().regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/);
+const absolute = z.string().startsWith('/');
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
   workspace: id,
@@ -57,17 +50,26 @@ const schema = z.object({
     max_messages: z.int().min(1).max(200),
     max_chars: z.int().min(1000).max(200_000),
   }).optional(),
-  // Absent: no tools, and each reply is one model call.
-  tools: z.strictObject({
-    max_steps: z.int().min(1).max(20).default(5),
-    mcp_servers: z.array(mcpServer).min(1).refine((servers) => new Set(servers.map(({ name }) => name)).size === servers.length),
+  // Absent: no tools, and each reply is one model call. The limits are runaway backstops, not budgets.
+  bash: z.strictObject({
+    workdir: absolute,
+    timeout_s: z.int().min(1).max(600).default(60),
+    memory_mb: z.int().min(64).max(65_536).default(2048),
+    max_steps: z.int().min(1).max(50).default(20),
+    allow_hosts: z.array(host).default([]),
+    // NAME inside the sandbox: the credential variable whose value (NAME or NAME_FILE) it receives.
+    env: z.record(envName, envName).default({}),
+    read_paths: z.array(absolute).default(['/usr', '/etc']),
   }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
 ).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
-  .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined);
+  .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
+// The router key and the Slack tokens never enter the sandbox, whatever name they are given there.
+  .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
+    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {})].includes(from)));
 
 export type Config = z.infer<typeof schema>;
 
