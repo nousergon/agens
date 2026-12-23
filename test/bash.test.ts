@@ -5,11 +5,13 @@ import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { syncBuiltinESMExports } from 'node:module';
+import { PassThrough } from 'node:stream';
+import { finished } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
-import { sandbox, toolbox } from '../src/bash.js';
+import { capture, sandbox, toolbox } from '../src/bash.js';
 import type { Executor, Run } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
@@ -315,12 +317,10 @@ it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, 
     // From /etc, only what TLS and name lookup need is there by default.
     expect((await run('ls -A /etc')).stdout.split('\n').filter(Boolean)).toEqual(expect.arrayContaining(['ssl', 'hosts']));
     expect((await run('test -e /etc/hostname || test -e /etc/os-release')).exit).not.toBe(0);
-    // Each refusal is logged under the call's event, by host, port and the rule that refused it.
+    // Each refusal is logged under the call's event by the rule that refused it, never the host the command asked for.
     expect(info.mock.calls.map(([line]) => line).filter((line) => (line as { event?: string }).event === 'egress_refused'))
-      .toEqual([
-        { event: 'egress_refused', event_id: 'example-event', tool: 'bash', host: 'denied.example', port: 443, rule: 'allow_list' },
-        { event: 'egress_refused', event_id: 'example-event', tool: 'bash', host: 'loopback.example', port: 443, rule: 'resolved_address' },
-        { event: 'egress_refused', event_id: 'example-event', tool: 'bash', host: 'loopback.example', port: 80, rule: 'allow_list' }]);
+      .toEqual(['allow_list', 'resolved_address', 'allow_list'].map((rule) => ({ event: 'egress_refused',
+        event_id: 'example-event', rule })));
     expect(SandboxManager.getConfig()?.network.deniedResolvedAddresses).toEqual(expect.arrayContaining(['10.0.0.0/8', '172.16.0.0/12',
       '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7']));
     // A path outside the workdir is at most an empty scratch cover for one call; nothing reaches the host.
@@ -345,13 +345,23 @@ it.skipIf(!isolation)('a sandbox whose proxy cannot be reached refuses to start 
     exit: 7, reason: 'proxy_unreachable', error: 'unexpected_error', name: 'Error' }]);
 }, 30_000);
 
-it.skipIf(!isolation)('sandboxed bash output past 16 KiB is cut and marked, runaway commands are stopped, and the workdir persists', async () => {
+it('output beyond the cap is not retained: the kept prefix is a copy of at most 16 KiB and later chunks are drained', async () => {
+  const stream = new PassThrough();
+  const output = capture(stream);
+  const first = Buffer.alloc(1000, 'a');
+  stream.write(first);
+  // A view would change with the chunk's memory, and hold it, and every later chunk's, for the whole run.
+  first.fill('b');
+  for (let i = 0; i < 40; i++) stream.write(Buffer.alloc(1000, 'a'));
+  stream.end(Buffer.alloc(1024 * 1024, 'c'));
+  await finished(stream);
+  expect([output.text(), output.truncated()]).toEqual(['a'.repeat(16 * 1024), true]);
+});
+
+it.skipIf(!isolation)('sandboxed bash stops runaway commands, and the workdir persists', async () => {
   const executor = await sandbox(config('https://router.example/v1'), settings(join(dir, 'work')), join(dir, 'config.json'));
   try {
     const run = (command: string, signal = new AbortController().signal) => executor.run(command, signal);
-    // Many small writes, so the cap is applied across chunks.
-    const big = await run('for i in $(seq 20); do head -c 1000 /dev/zero | tr "\\0" a; sleep 0.01; done; printf 0123456789 >&2');
-    expect([big.stdout, big.stderr, big.truncated]).toEqual(['a'.repeat(16 * 1024), '0123456789', true]);
     expect(await run('echo kept > note')).toMatchObject({ exit: 0, truncated: false });
     expect(await run('cat note')).toMatchObject({ stdout: 'kept\n', truncated: false });
     expect(await run('sleep 30')).toMatchObject({ exit: null, timed_out: true });

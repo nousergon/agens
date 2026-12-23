@@ -53,17 +53,18 @@ export function toolbox(executor: Executor, max_steps: number): Toolbox {
   };
 }
 
-function capture(stream: Readable) {
-  const chunks: Buffer[] = [];
+// The kept prefix is copied into one buffer of the cap's size, so no chunk's backing memory outlives its event;
+// past the cap each chunk is still read, so the child never blocks, and dropped.
+export function capture(stream: Readable) {
+  const kept = Buffer.alloc(OUTPUT_CAP);
   let size = 0;
   let truncated = false;
   stream.on('data', (chunk: Buffer) => {
-    const kept = chunk.subarray(0, OUTPUT_CAP - size);
-    chunks.push(kept);
-    size += kept.length;
-    truncated ||= kept.length < chunk.length;
+    const copied = chunk.copy(kept, size);
+    size += copied;
+    truncated ||= copied < chunk.length;
   });
-  return { truncated: () => truncated, text: () => Buffer.concat(chunks).toString('utf8') };
+  return { truncated: () => truncated, text: () => kept.subarray(0, size).toString() };
 }
 
 // What this process reads that holds credentials, configuration or private state. None is readable in the sandbox,
@@ -99,13 +100,11 @@ const cause = (message: string) => CAUSES.find(([pattern]) => pattern.test(messa
 // An agent behind its own proxy would dial allowed hosts through it, where the runtime checks no resolved address.
 const PROXY_VARIABLES = ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'];
 
-// A refused connection as the runtime records it: `deny network-outbound <host>:<port> (<reason>)`.
-const REFUSAL = /^deny network-outbound (.+):(\d+) \((.*)\)$/;
+// A refused connection as the runtime records it: `deny network-outbound <host>:<port> (<reason>)`. Only the fixed
+// rule is logged: the host and port are whatever the command asked for.
 const refusal = (line: string) => {
-  const [, host, port, why] = REFUSAL.exec(line) ?? [];
-  const rule = why === undefined ? 'other' : why.includes('allow list') ? 'allow_list'
-    : why.includes('address') ? 'resolved_address' : 'other';
-  return { host: host ?? null, port: port === undefined ? null : Number(port), rule };
+  const why = / \((.*)\)$/.exec(line)?.[1] ?? '';
+  return why.includes('allow list') ? 'allow_list' : why.includes('address') ? 'resolved_address' : 'other';
 };
 
 // Anthropic's sandbox-runtime: bubblewrap namespaces (user, PID, mount, network) with a seccomp filter. The
@@ -141,7 +140,7 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
       clearTimeout(timer);
       signal.removeEventListener('abort', kill);
       for (const { line } of record ? SandboxManager.getSandboxViolationStore().getViolationsForCommand(commandId) : []) {
-        if (line.startsWith('deny network-outbound ')) log.info({ event: 'egress_refused', event_id, tool: 'bash', ...refusal(line) });
+        if (line.startsWith('deny network-outbound ')) log.info({ event: 'egress_refused', event_id, rule: refusal(line) });
       }
       SandboxManager.cleanupAfterCommand();
     }
