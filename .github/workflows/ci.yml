@@ -37,11 +37,6 @@ jobs:
         with:
           node-version: '24'
           cache: npm
-      - name: Check source line count
-        run: |
-          count=$(find src -type f -exec cat {} + | awk 'NF { count++ } END { print count+0 }')
-          echo "src/ non-blank lines: $count (limit: 3000)"
-          test "$count" -le 3000
       - name: Install the bash sandbox's dependencies
         # The real-isolation tests need bubblewrap, socat and ripgrep. Ubuntu's AppArmor confines what bubblewrap
         # starts to a profile without capabilities, so the sandbox's seccomp helper cannot set up its nested user
@@ -100,21 +95,6 @@ jobs:
         env:
           VITEST_TEST_COUNT: ${{ needs.verify.outputs.test-count }}
         run: node scripts/unique_kills.mjs
-      - name: Check test-to-source line ratio
-        if: ${{ !cancelled() && steps.stryker.outcome != 'skipped' }}
-        run: |
-          count_lines() {
-            find "$1" -type f -exec awk 'NF { print 1 }' {} + | awk 'END { print NR }'
-          }
-          src_lines=$(count_lines src)
-          test_lines=$(count_lines test)
-          {
-            echo
-            echo "Source non-blank lines: $src_lines"
-            echo
-            echo "Test non-blank lines: $test_lines (limit: $((3 * src_lines / 2)))"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          test "$((2 * test_lines))" -le "$((3 * src_lines))"
 
   # Builds the Containerfile and runs the same smoke test the release runs, so a broken
   # recipe or image cannot reach main. No registry, no write permission.

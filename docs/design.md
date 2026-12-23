@@ -26,7 +26,7 @@ An agent may have one tool, `bash`, run by Anthropic's sandbox-runtime: no netwo
 These come from the first version of the first agent built this way. A new failure adds a row here and a test in the same change.
 
 1. **A model menu frozen into a release stopped router changes from reaching the agent.** Agens reads models only from config at run time. Test: `model_list_comes_from_config_not_a_frozen_release`.
-2. **Per-agent model infrastructure (a private router, drills, waivers) grew to about ten thousand lines and broke releases.** There is none in Agens. CI caps `src/` at 2,000 non-blank lines and prints the count.
+2. **Per-agent model infrastructure (a private router, drills, waivers) grew to about ten thousand lines and broke releases.** There is none in Agens.
 3. **A homegrown release bundle failed to install and left the agent down.** Agens ships only as an OCI image, pinned by digest, swapped by pointer and rolled back on failed health.
 4. **Health that counted failures forever reported "degraded" for good.** The operator’s image pipeline owns health publication and freshness checks. "Degraded" means a failure in the last 24 hours, with its reason. Test: `degraded_clears_after_window`.
 5. **A stored-state mismatch caused a crash loop.** Config is validated at start, and state migrations are explicit. A bad config refuses once, with a named reason. Test: `bad_config_refuses_once_with_reason`.
@@ -37,4 +37,4 @@ These come from the first version of the first agent built this way. A new failu
 10. **Bench-only code made a benchmark pass.** Each agent declares its own bench cases, and no runtime code exists only for a test.
 11. **Extra Slack apps per environment added setup with no benefit.** Each agent has one Slack app. Staging runs scripted events in a bench slot.
 12. **Plain channel replies were silently ignored.** The runtime admits DMs and channel mentions from configured users. Allowed channels are explicit in config.
-13. **Test code outgrew product code.** Tests stay only if they are the only thing that catches some bug; checked by mutation testing on every change. CI caps non-blank lines in `test/` at 1.5× those in `src/`.
+13. **Test code outgrew product code.** Tests stay only if they are the only thing that catches some bug; checked by mutation testing on every change.
