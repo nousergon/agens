@@ -8,6 +8,7 @@ import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { slack } from './slack.js';
 import { State } from './state.js';
+import { connect } from './tools.js';
 
 function required(flag: string | boolean | undefined): string {
   if (typeof flag !== 'string' || !flag) throw new FixedError('missing_argument');
@@ -27,14 +28,19 @@ async function main() {
   const config = loadConfig(required(values.config));
   const role = loadRole(config);
   const state = new State(config);
+  const toolbox = await connect(config).catch((error: unknown) => { state.close(); throw error; });
   try {
     const models = catalog(config);
-    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable);
+    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox);
     if (command === 'serve') {
       const health = config.health_path
         ? new Health(config.health_path, config, state, models) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
+      // Close the tool servers, then let the signal take its default course.
+      if (toolbox) for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+        process.once(signal, () => { void toolbox.close().finally(() => process.kill(process.pid, signal)); });
+      }
       await transport.start(new Runtime(config, state, answer, transport.send, transport.history));
       return;
     }
@@ -43,9 +49,11 @@ async function main() {
     await script(runtime, config, required(values.events), required(values.results), Number(values['deadline-seconds']));
   } catch (error) {
     state.close();
+    await toolbox?.close();
     throw error;
   }
   state.close();
+  await toolbox?.close();
 }
 
 // An escaped error never reaches Node's default handler, which prints the whole error. A

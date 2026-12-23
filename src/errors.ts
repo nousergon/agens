@@ -5,7 +5,8 @@ import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
 // Every fixed code this program raises.
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
-  'slack_start_failed', 'slack_send_failed', 'slack_history_failed'] as const;
+  'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed', 'mcp_connect_failed',
+  'mcp_tool_missing', 'mcp_tool_not_read_only', 'mcp_client_error', 'tool_call_failed', 'tool_returned_error'] as const;
 export type Code = typeof codes[number];
 
 // The diagnostic values a log line may carry. A value outside these lists logs as 'other'.
@@ -22,7 +23,10 @@ const platformErrors = new Set<unknown>([
   'msg_too_long', 'no_text', 'invalid_arguments', 'request_timeout', 'service_unavailable', 'internal_error',
   'fatal_error',
 ]);
-const names = new Set<unknown>(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError']);
+const names = new Set<unknown>(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError',
+  // The AI SDK's own error classes.
+  'AI_APICallError', 'AI_RetryError', 'AI_NoSuchToolError', 'AI_InvalidToolInputError', 'AI_TypeValidationError',
+  'AI_JSONParseError', 'AI_MCPClientError']);
 
 type Diagnosis = { name: string; code?: string; platform?: string; status?: '4xx' | '5xx' | 'other' };
 type Fields = { name?: unknown; code?: unknown; data?: { error?: unknown }; status?: unknown; statusCode?: unknown };

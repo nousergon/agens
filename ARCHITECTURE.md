@@ -9,7 +9,8 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `events.ts` | Admit authorized Slack envelopes, recording the message's own timestamp and whether it was posted in a thread, and build plain-text thread replies. |
 | `state.ts` | Store one durable event record per Slack event ID, and the current model pick. |
 | `runtime.ts` | Coordinate event processing, delivery transitions and structured outcome logs. When `thread_history` is set, read a threaded event's earlier turns before the model call, and fail the event closed if the read fails. |
-| `router.ts` | Read the router's model list for this key, order the model chain from the pick and config, send a chat completion of the role and the conversation's turns with fallbacks, and return the served model and router diagnostics. |
+| `router.ts` | Read the router's model list for this key, order the model chain from the pick and config, run the reply through the AI SDK (the role, the conversation's turns and fallbacks, with tools for up to `max_steps` requests when configured), log each tool call, and return the served model, step count and router diagnostics. |
+| `tools.ts` | Connect to the configured MCP servers at start, expose only allow-listed read-only tools under `<server>__<tool>`, refuse the start on a missing or writing tool, and close the clients. |
 | `health.ts` | Publish the instance's liveness, Slack connection, router reachability, job counts and active model on a schedule. |
 | `slack.ts` | Bind Bolt Socket Mode listeners and Slack delivery, and serve the App Home model picker. Read a thread's earlier messages from this bot and allowed users within the configured caps. Reduce Slack client errors to fixed codes. |
 | `errors.ts` | Own the fixed error codes, the recognised diagnostic values and the only error fields a log line may carry. |

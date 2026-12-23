@@ -33,9 +33,9 @@ it('runs the script contract through the same runtime without reading Slack cred
     const answer = vi.fn(async (turns: readonly Turn[]) => ({ reply: turns[0]!.content, served: 'example-model' }));
     await script(new Runtime(config, state, answer, outbox(output), async () => []), config, events, results, 1);
     expect(answer.mock.calls).toEqual([
-      [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal)],
-      [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal)],
-      [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal)],
+      [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-dm'],
+      [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal), 'example-mention'],
+      [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal), 'example-command'],
     ]);
     expect(JSON.parse(readFileSync(results, 'utf8'))).toMatchObject([
       { event_id: 'example-dm', kind: 'dm', status: 'delivered', reply: 'Hello', served: 'example-model', error: null },

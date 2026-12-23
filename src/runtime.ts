@@ -25,6 +25,7 @@ export class Runtime {
       reply: null, seconds: null, served: null, error: null };
     const started = performance.now();
     let headers: Record<string, string> | undefined;
+    let steps: number | undefined;
     let cause: ReturnType<typeof failure> | undefined;
     const finish = (status: Result['status'], error: string | null) => {
       result.status = status;
@@ -33,7 +34,7 @@ export class Runtime {
       this.state.save(result);
       this.state.done(result.event_id);
       log.info({ event: 'reply_finished', event_id: result.event_id, kind: result.kind,
-        status, seconds: result.seconds, served: result.served, error, cause, router_headers: headers });
+        status, seconds: result.seconds, served: result.served, error, cause, router_headers: headers, steps });
       return result;
     };
 
@@ -50,10 +51,11 @@ export class Runtime {
       if (signal.aborted) return finish('unfinished', 'deadline');
     }
     try {
-      const answer = await this.answer([...earlier, { role: 'user', content: event.text }], signal);
+      const answer = await this.answer([...earlier, { role: 'user', content: event.text }], signal, event.event_id);
       result.reply = answer.reply;
       result.served = answer.served;
       headers = answer.headers;
+      steps = answer.steps;
     } catch (error) {
       cause = failure(error);
       return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');

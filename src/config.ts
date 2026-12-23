@@ -15,6 +15,22 @@ function compiles(pattern: string): boolean {
     return false;
   }
 }
+// A local or HTTPS endpoint, with no credentials, query or fragment in the URL.
+const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
+  const url = new URL(value);
+  const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
+  return safeTransport && !url.username && !url.password && !url.search && !url.hash;
+});
+const serverName = z.string().regex(/^[a-z][a-z0-9_-]*$/);
+// Each name must be a valid function name once prefixed with `<server>__`, so 64 characters in all.
+const toolName = z.string().regex(/^[A-Za-z0-9_-]{1,60}$/);
+const mcpServer = z.discriminatedUnion('transport', [
+  z.strictObject({ name: serverName, transport: z.literal('stdio'), command: z.string().startsWith('/'),
+    args: z.array(z.string()).default([]), env: z.record(envName, envName).default({}),
+    allow: z.tuple([toolName], toolName) }),
+  z.strictObject({ name: serverName, transport: z.literal('http'), url: endpoint, token_env: envName.optional(),
+    allow: z.tuple([toolName], toolName) }),
+]).refine(({ name, allow }) => allow.every((tool) => name.length + 2 + tool.length <= 64));
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
   workspace: id,
@@ -29,11 +45,7 @@ const schema = z.object({
   state_path: nonempty,
   health_path: nonempty.optional(),
   router: z.strictObject({
-    base_url: z.url({ protocol: /^https?$/ }).refine((value) => {
-      const url = new URL(value);
-      const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
-      return safeTransport && !url.username && !url.password && !url.search && !url.hash;
-    }),
+    base_url: endpoint,
     key_env: envName,
     models: z.tuple([nonempty], nonempty),
   }),
@@ -44,6 +56,11 @@ const schema = z.object({
   thread_history: z.strictObject({
     max_messages: z.int().min(1).max(200),
     max_chars: z.int().min(1000).max(200_000),
+  }).optional(),
+  // Absent: no tools, and each reply is one model call.
+  tools: z.strictObject({
+    max_steps: z.int().min(1).max(20).default(5),
+    mcp_servers: z.array(mcpServer).min(1).refine((servers) => new Set(servers.map(({ name }) => name)).size === servers.length),
   }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>

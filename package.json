@@ -13,15 +13,18 @@
     "check:publication": "node scripts/check-publication.mjs"
   },
   "dependencies": {
+    "@ai-sdk/mcp": "^2.0.121",
+    "@ai-sdk/openai-compatible": "^3.0.111",
     "@slack/bolt": "^4.6.0",
     "@slack/socket-mode": "^2.0.7",
     "@slack/web-api": "^7.19.0",
-    "openai": "^6.0.0",
+    "ai": "^7.1.18",
     "pino": "^10.0.0",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.0.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@stryker-mutator/core": "10.1.1",
     "@stryker-mutator/vitest-runner": "10.1.1",
     "@types/node": "^24.0.0",

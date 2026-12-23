@@ -93,8 +93,6 @@ it('unknown_router_fields_do_not_fail_a_reply', async () => {
 });
 
 it('router_failure_logs_only_its_diagnosis', async () => {
-  // A debug level in the environment must not turn the SDK's own request logging back on.
-  vi.stubEnv('OPENAI_LOG', 'debug');
   vi.stubGlobal('fetch', async () => Response.json({ error: { message: 'Echo: test-key Hello' } }, { status: 500 }));
   const output = (['debug', 'info', 'warn', 'error', 'log'] as const)
     .map((level) => vi.spyOn(console, level).mockImplementation(() => {}));
@@ -108,7 +106,7 @@ it('router_failure_logs_only_its_diagnosis', async () => {
       event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
     }, new AbortController().signal);
     expect(info).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'reply_finished',
-      error: 'router_request_failed', cause: { error: 'unexpected_error', name: 'Error', status: '5xx' } }));
+      error: 'router_request_failed', cause: { error: 'unexpected_error', name: 'AI_APICallError', platform: 'other', status: '5xx' } }));
     expect(JSON.stringify(info.mock.calls)).not.toMatch(/test-key|Hello|Example role/);
     for (const spy of output) expect(spy).not.toHaveBeenCalled();
   } finally {

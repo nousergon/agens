@@ -60,7 +60,7 @@ describe('Slack admission', () => {
     const mention = { ...envelope, event: { ...envelope.event, type: 'app_mention',
       channel: 'CEXAMPLE', text: '<@UBOT> Hello' } };
     const result = await runtime.receive(mention, signal);
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal);
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal, 'example-event');
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ channel: 'CEXAMPLE', thread: '120.456789' }),
       'Hello back.');
     expect(result).toMatchObject({ kind: 'mention', status: 'delivered', served: 'example-served' });
@@ -76,7 +76,7 @@ describe('thread history', () => {
     const history = vi.fn(async () => [...earlier]);
     await new Runtime(config, state, answer, vi.fn(), history).receive(envelope, signal);
     expect(history).not.toHaveBeenCalled();
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal);
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal, 'example-event');
   });
 
   it('a top-level mention starts a thread, so no history read is spent on it', async () => {
@@ -86,7 +86,7 @@ describe('thread history', () => {
     const result = await new Runtime(config, state, answer, vi.fn(), history)
       .receive({ ...envelope, event: { ...envelope.event, thread_ts: undefined, type: 'app_mention', channel: 'CEXAMPLE', text: '<@UBOT> Hello' } }, signal);
     expect(history).not.toHaveBeenCalled();
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal);
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal, 'example-event');
     expect(result).toMatchObject({ status: 'delivered' });
   });
 
@@ -97,7 +97,7 @@ describe('thread history', () => {
     await new Runtime(config, state, answer, vi.fn(), history).receive(envelope, signal);
     expect(history).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
       threaded: true }), signal);
-    expect(answer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], signal);
+    expect(answer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], signal, 'example-event');
   });
 
   it('an unreadable thread fails closed instead of answering as if the thread were empty', async () => {
