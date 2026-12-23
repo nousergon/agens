@@ -82,7 +82,8 @@ const PRIVATE = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10
 const CAUSES: [RegExp, string][] = [
   [/bwrap\)? not (installed|executable)/, 'bubblewrap_missing'], [/socat not/, 'socat_missing'],
   [/ripgrep .* not found/, 'ripgrep_missing'], [/CAP_SETFCAP|uid map/i, 'uid_map_refused'],
-  [/new namespace|unshare/i, 'namespace_refused'], [/mount proc|\/proc/i, 'proc_mount_refused'],
+  [/new namespace|unshare/i, 'namespace_refused'], [/mount proc/i, 'proc_mount_refused'],
+  [/\/proc\/\d+\/fd/, 'args_profile_refused'], [/\/proc/, 'proc_path_refused'],
   [/RTM_NEWADDR|loopback/i, 'loopback_refused'], [/seccomp/i, 'seccomp_failed'],
   [/Permission denied|Operation not permitted/, 'permission_denied'], [/No such file/, 'file_missing'],
 ];
