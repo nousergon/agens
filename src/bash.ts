@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { mkdirSync, realpathSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
@@ -19,7 +20,7 @@ export const OUTPUT_CAP = 16 * 1024;
 
 // A run killed by its timeout or by the event's deadline has no exit code.
 export type Run = { exit: number | null; stdout: string; stderr: string; truncated: boolean; timed_out: boolean };
-export type Executor = { run(command: string, signal: AbortSignal): Promise<Run>; close(): Promise<void> };
+export type Executor = { run(command: string, signal: AbortSignal, event_id?: string): Promise<Run>; close(): Promise<void> };
 export type Toolbox = { tools(event_id?: string): ToolSet; max_steps: number; close(): Promise<void> };
 
 // The one tool. Its output is untrusted text that goes back to the model and nowhere else. The log line
@@ -39,7 +40,7 @@ export function toolbox(executor: Executor, max_steps: number): Toolbox {
           const line = (run: Pick<Run, 'exit' | 'truncated'>, outcome: string) => ({ event: 'tool_call', event_id,
             tool: 'bash', exit: run.exit, ms: Math.round(performance.now() - started), truncated: run.truncated, outcome });
           try {
-            const run = await executor.run(command, abortSignal ?? new AbortController().signal);
+            const run = await executor.run(command, abortSignal ?? new AbortController().signal, event_id);
             log.info(line(run, run.timed_out ? 'timeout' : run.exit === 0 ? 'ok' : 'failed'));
             return run;
           } catch (error) {
@@ -65,13 +66,19 @@ function capture(stream: Readable) {
   return { truncated: () => truncated, text: () => Buffer.concat(chunks).toString('utf8') };
 }
 
-// Files this process reads that hold credentials or private state. None is readable or writable in the
-// sandbox, even under a read path: every `*_FILE` credential, the role files, the database and health file.
-function runtimeFiles(config: Config) {
+// What this process reads that holds credentials, configuration or private state. None is readable in the sandbox,
+// even under a read path: every `*_FILE` credential, the config file, the role and job prompt files and the
+// directories that hold them, the database and the health file. The files are not writable either.
+function runtimeFiles(config: Config, configPath: string) {
+  const literal = (paths: (string | undefined)[]) => paths.filter((path) => path !== undefined && path !== '')
+    .map((path) => ({ path: resolve(path!), literal: true as const }));
   const credentials = Object.entries(process.env).filter(([name]) => name.endsWith('_FILE')).map(([, path]) => path);
   const state = ['', '-wal', '-shm', '-journal'].map((suffix) => config.state_path + suffix);
-  return [...credentials, ...state, config.context_path, config.policy_context_path, config.health_path]
-    .filter((path) => path !== undefined && path !== '').map((path) => ({ path: resolve(path!), literal: true as const }));
+  const sources = [configPath, config.context_path, config.policy_context_path,
+    ...Object.values(config.jobs ?? {}).map((job) => job.prompt_path)];
+  const files = literal([...credentials, ...state, ...sources, config.health_path]);
+  const directories = literal(sources.map((path) => path && dirname(resolve(path))));
+  return { files, directories };
 }
 
 // Private ranges an allowed name may not resolve to when the proxy dials it, beside the runtime's own denied set
@@ -82,29 +89,43 @@ const PRIVATE = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10
 const CAUSES: [RegExp, string][] = [
   [/bwrap\)? not (installed|executable)/, 'bubblewrap_missing'], [/socat not/, 'socat_missing'],
   [/ripgrep .* not found/, 'ripgrep_missing'], [/CAP_SETFCAP|uid map/i, 'uid_map_refused'],
-  [/new namespace|unshare/i, 'namespace_refused'], [/mount proc/i, 'proc_mount_refused'],
+  [/setgroups|uid_map|gid_map|nested userns/, 'nested_userns_refused'], [/new namespace|unshare/i, 'namespace_refused'], [/mount proc/i, 'proc_mount_refused'],
   [/\/proc\/\d+\/fd/, 'args_profile_refused'], [/\/proc/, 'proc_path_refused'],
   [/RTM_NEWADDR|loopback/i, 'loopback_refused'], [/seccomp/i, 'seccomp_failed'],
   [/Permission denied|Operation not permitted/, 'permission_denied'], [/No such file/, 'file_missing'],
 ];
 const cause = (message: string) => CAUSES.find(([pattern]) => pattern.test(message))?.[1] ?? 'other';
 
+// An agent behind its own proxy would dial allowed hosts through it, where the runtime checks no resolved address.
+const PROXY_VARIABLES = ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'];
+
+// A refused connection as the runtime records it: `deny network-outbound <host>:<port> (<reason>)`.
+const REFUSAL = /^deny network-outbound (.+):(\d+) \((.*)\)$/;
+const refusal = (line: string) => {
+  const [, host, port, why] = REFUSAL.exec(line) ?? [];
+  const rule = why === undefined ? 'other' : why.includes('allow list') ? 'allow_list'
+    : why.includes('address') ? 'resolved_address' : 'other';
+  return { host: host ?? null, port: port === undefined ? null : Number(port), rule };
+};
+
 // Anthropic's sandbox-runtime: bubblewrap namespaces (user, PID, mount, network) with a seccomp filter. The
-// sandbox's HTTPS_PROXY is the runtime's proxy in this process, its only way out: it admits only allow_hosts,
-// logs each refusal, and dials directly, or through the agent's own HTTPS_PROXY when one is set.
-export async function sandbox(config: Config, settings: Settings): Promise<Executor> {
-  const proxy = process.env.HTTPS_PROXY;
+// sandbox's HTTPS_PROXY is the runtime's proxy in this process, its only way out: it admits only allow_hosts on
+// port 443, dials them directly, and refuses a name that resolves to loopback, link-local, this host or a private
+// range. Each refusal is logged under the event whose call made it.
+export async function sandbox(config: Config, settings: Settings, configPath: string): Promise<Executor> {
   mkdirSync(settings.workdir, { recursive: true, mode: 0o700 });
   const workdir = realpathSync(settings.workdir);
   // The seccomp helper runs inside the namespace, so its directory must stay readable there.
   const runtimeRoot = dirname(createRequire(import.meta.url).resolve('@anthropic-ai/sandbox-runtime/package.json'));
-  const denied = runtimeFiles(config);
-  const run = async (command: string, signal: AbortSignal): Promise<Run> => {
+  const denied = runtimeFiles(config, configPath);
+  const run = async (command: string, signal: AbortSignal, event_id?: string): Promise<Run> => {
     const env = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: workdir, LANG: 'C.UTF-8',
       ...Object.fromEntries(Object.entries(settings.env).map(([name, from]) => [name, secret(from)])) };
     const script = `ulimit -v ${settings.memory_mb * 1024} || exit 125\n${command}`;
+    // The runtime records each refused connection under this call's key.
+    const commandId = randomBytes(16).toString('base64url');
     const { argv: [shell, ...args] } = await SandboxManager.wrapWithSandboxArgv(script, '/bin/bash', undefined, signal,
-      workdir);
+      workdir, { commandId });
     const child = spawn(shell!, args, { cwd: workdir, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const [stdout, stderr] = [capture(child.stdout), capture(child.stderr)];
     let timed_out = false;
@@ -119,6 +140,9 @@ export async function sandbox(config: Config, settings: Settings): Promise<Execu
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', kill);
+      for (const { line } of SandboxManager.getSandboxViolationStore().getViolationsForCommand(commandId)) {
+        if (line.startsWith('deny network-outbound ')) log.info({ event: 'egress_refused', event_id, tool: 'bash', ...refusal(line) });
+      }
       SandboxManager.cleanupAfterCommand();
     }
   };
@@ -126,23 +150,24 @@ export async function sandbox(config: Config, settings: Settings): Promise<Execu
   let exit: number | null | undefined;
   let reason = 'other';
   try {
+    if (PROXY_VARIABLES.some((name) => process.env[name])) {
+      reason = 'agent_proxy_set';
+      throw new FixedError('bash_proxy_set');
+    }
     const missing = SandboxManager.checkDependencies().errors;
     if (missing.length > 0) {
       reason = cause(missing.join('\n'));
       throw new Error('dependencies');
     }
     const policy = (sockets: string[]) => ({
-      network: { allowedDomains: settings.allow_hosts, deniedDomains: [], deniedResolvedAddresses: PRIVATE,
-        ...(proxy ? { parentProxy: { http: proxy, https: proxy, noProxy: '' } } : {}) },
-      filesystem: { denyRead: ['/', ...denied], allowRead: [...settings.read_paths, workdir, join(runtimeRoot, 'vendor'),
-        ...sockets.map((path) => ({ path, literal: true as const }))], allowWrite: [workdir], denyWrite: denied },
+      network: { allowedDomains: settings.allow_hosts.map((host) => `${host}:443`), deniedDomains: [],
+        deniedResolvedAddresses: PRIVATE, strictAllowlist: true },
+      filesystem: { denyRead: ['/', ...denied.files, ...denied.directories], allowRead: [...settings.read_paths, workdir,
+        join(runtimeRoot, 'vendor'), ...sockets.map((path) => ({ path, literal: true as const }))], allowWrite: [workdir],
+        denyWrite: denied.files },
     });
-    // Asked only for a host no list decides, which the allow-list denies; the line names the host, never a path.
     step = 'initialize';
-    await SandboxManager.initialize(policy([]), async ({ host, port }) => {
-      log.info({ event: 'egress_refused', tool: 'bash', host, port });
-      return false;
-    });
+    await SandboxManager.initialize(policy([]));
     // The proxy bridge sockets live in the temporary directory, which the read deny on `/` would cover.
     SandboxManager.updateConfig(policy([SandboxManager.getLinuxHttpSocketPath(), SandboxManager.getLinuxSocksSocketPath()]
       .filter((path) => path !== undefined)));
@@ -164,7 +189,7 @@ export async function sandbox(config: Config, settings: Settings): Promise<Execu
   return { run, close: () => SandboxManager.reset() };
 }
 
-export async function connect(config: Config): Promise<Toolbox | undefined> {
+export async function connect(config: Config, configPath: string): Promise<Toolbox | undefined> {
   if (!config.bash) return undefined;
-  return toolbox(await sandbox(config, config.bash), config.bash.max_steps);
+  return toolbox(await sandbox(config, config.bash, configPath), config.bash.max_steps);
 }

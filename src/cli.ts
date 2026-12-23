@@ -29,10 +29,11 @@ async function main() {
     ...(command === 'job' ? { job: { type: 'string' }, 'run-id': { type: 'string' } } as const : {}),
     ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
   } });
-  const config = loadConfig(required(values.config));
+  const configPath = required(values.config);
+  const config = loadConfig(configPath);
   const role = loadRole(config);
   if (command === 'eval') {
-    const toolbox = await connect(config);
+    const toolbox = await connect(config, configPath);
     try {
       await evaluate(config, role, toolbox, required(values.questions), required(values.results),
         typeof values.models === 'string' ? values.models.split(',') : undefined);
@@ -43,7 +44,7 @@ async function main() {
   }
   const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id'])) : undefined;
   const state = new State(config);
-  const toolbox = await connect(config).catch((error: unknown) => { state.close(); throw error; });
+  const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
   try {
     const models = catalog(config);
     const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox);

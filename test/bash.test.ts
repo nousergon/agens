@@ -1,12 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import dns from 'node:dns';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { sandbox, toolbox } from '../src/bash.js';
 import type { Executor, Run } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
@@ -91,6 +93,7 @@ const toolLines = () => info.mock.calls.map(([line]) => line as Record<string, u
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'agens-bash-'));
   vi.stubEnv('EXAMPLE_KEY', 'router-key');
+  for (const name of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) vi.stubEnv(name, undefined);
   info = vi.spyOn(log, 'info').mockImplementation(() => log);
 });
 
@@ -195,7 +198,8 @@ it('bash env cannot pass the router key or a Slack token into the sandbox under 
 it('a bash config with a relative workdir, a URL for a host or a limit past its backstop is refused; omitted limits are wide', () => {
   expect(loadConfig(writeConfig({ workdir: '/w', allow_hosts: ['api.example.com', '*.example.org'] })).bash).toEqual({
     workdir: '/w', timeout_s: 60, memory_mb: 2048, max_steps: 20, allow_hosts: ['api.example.com', '*.example.org'],
-    env: {}, read_paths: ['/usr', '/etc'] });
+    env: {}, read_paths: ['/usr', '/etc/ssl', '/etc/ca-certificates', '/etc/resolv.conf', '/etc/nsswitch.conf',
+      '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives'] });
   for (const bash of [{ workdir: 'w' }, { workdir: '/w', allow_hosts: ['https://api.example.com'] },
     { workdir: '/w', allow_hosts: ['api.example.com:443'] }, { workdir: '/w', read_paths: ['usr'] },
     { workdir: '/w', timeout_s: 601 }, { workdir: '/w', max_steps: 51 }]) {
@@ -249,56 +253,74 @@ it('an eval question whose model call fails records the fixed code and goes on',
     steps: null, seconds: expect.any(Number), error: 'tool_step_limit' }]);
 });
 
-it('a sandbox that cannot start says which step failed and a fixed cause, never a path', async () => {
+it('a sandbox that cannot start says which step failed and a fixed cause, never a path; an agent behind its own proxy is refused', async () => {
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  const start = () => sandbox(config('https://router.example/v1'), settings(join(dir, 'work')), join(dir, 'config.json'));
   vi.stubEnv('PATH', join(dir, 'empty'));
-  await expect(sandbox(config('https://router.example/v1'), settings(join(dir, 'work'))))
-    .rejects.toThrow('bash_sandbox_unavailable');
-  expect(error.mock.calls.map(([line]) => line)).toEqual([{ event: 'bash_sandbox_unavailable', step: 'dependencies',
-    exit: undefined, reason: 'bubblewrap_missing', error: 'unexpected_error', name: 'Error' }]);
+  await expect(start()).rejects.toThrow('bash_sandbox_unavailable');
+  // Through the agent's own proxy, the runtime would check no resolved address, so that start is refused.
+  vi.stubEnv('https_proxy', 'http://proxy.example:3128');
+  await expect(start()).rejects.toThrow('bash_proxy_set');
+  expect(error.mock.calls.map(([line]) => line)).toEqual([
+    { event: 'bash_sandbox_unavailable', step: 'dependencies', exit: undefined, reason: 'bubblewrap_missing',
+      error: 'unexpected_error', name: 'Error' },
+    { event: 'bash_sandbox_unavailable', step: 'dependencies', exit: undefined, reason: 'agent_proxy_set',
+      error: 'bash_proxy_set' }]);
 });
 
 // Real isolation needs bubblewrap, socat, ripgrep and user namespaces that may mount a fresh /proc. CI installs them;
 // a local host without them skips these tests, but CI never does: there a missing sandbox fails them.
 const isolation = Boolean(process.env.CI) || SandboxManager.checkDependencies().errors.length === 0 && spawnSync('bwrap',
   ['--unshare-user', '--unshare-pid', '--unshare-net', '--ro-bind', '/', '/', '--proc', '/proc', 'true']).status === 0;
-const settings = (workdir: string, extra: object = {}) => ({ workdir, timeout_s: 3, memory_mb: 256, max_steps: 5,
-  allow_hosts: [], env: {}, read_paths: ['/usr', '/etc'], ...extra });
+// The configured defaults, with short limits.
+const settings = (workdir: string, extra: object = {}) => ({ ...loadConfig(writeConfig({ workdir })).bash!, timeout_s: 3,
+  memory_mb: 256, ...extra });
 
-it.skipIf(!isolation)('sandboxed bash cannot read the router key or credential files, write outside its workdir, or reach a host off the allowlist', async () => {
+it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, role or credential files, write outside its workdir, or reach a host off the allowlist, a port other than 443 or a private address', async () => {
   const credential = join(dir, 'gh-token');
   writeFileSync(credential, 'gh-secret\n');
-  writeFileSync(join(dir, 'role.md'), 'private role');
   vi.stubEnv('EXAMPLE_GH_FILE', credential);
-  // The egress proxy: it answers every CONNECT it receives, and records the host.
-  const asked: string[] = [];
-  const egress = await listen(() => {});
-  egress.on('connect', (request: IncomingMessage, socket: import('node:net').Socket) => {
-    asked.push(String(request.url));
-    socket.end('HTTP/1.1 502 Example\r\n\r\n');
-  });
-  vi.stubEnv('HTTPS_PROXY', origin(egress));
+  const files = { config: join(dir, 'agent', 'config.json'), role: join(dir, 'role', 'role.md'),
+    prompt: join(dir, 'prompts', 'weekly.md') };
+  for (const path of Object.values(files)) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, 'private');
+  }
+  writeFileSync(join(dir, 'prompts', 'beside.md'), 'private');
   for (const file of ['state.db', 'state.db-wal', 'health.json']) writeFileSync(join(dir, file), 'private');
-  const executor = await sandbox({ ...config('https://router.example/v1'), context_path: join(dir, 'role.md'),
-    state_path: join(dir, 'state.db'), health_path: join(dir, 'health.json') },
-    // Even under a read path, the runtime's own files stay hidden.
-    settings(join(dir, 'work'), { env: { GH_TOKEN: 'EXAMPLE_GH' }, allow_hosts: ['allowed.example'],
-      read_paths: ['/usr', '/etc', dir] }));
+  // The proxy runs in this process: here an allowed name resolves to loopback, as a hostile DNS answer would.
+  const lookup = dns.lookup;
+  dns.lookup = ((host: string, ...rest: unknown[]) => (lookup as (...args: unknown[]) => void)(
+    host === 'loopback.example' ? '127.0.0.1' : host, ...rest)) as typeof dns.lookup;
+  syncBuiltinESMExports();
+  onTestFinished(() => { dns.lookup = lookup; syncBuiltinESMExports(); });
+  const executor = await sandbox({ ...config('https://router.example/v1'), context_path: files.role,
+    state_path: join(dir, 'state.db'), health_path: join(dir, 'health.json'),
+    jobs: { weekly: { channel: 'CEXAMPLE', prompt_path: files.prompt, prompt_sha256: '0'.repeat(64) } } },
+    // Even under a read path, the runtime's own files and the directories of its config and prompts stay hidden.
+    settings(join(dir, 'work'), { env: { GH_TOKEN: 'EXAMPLE_GH' }, allow_hosts: ['loopback.example'],
+      read_paths: [...settings(dir).read_paths, dir] }), files.config);
   try {
-    const run = (command: string) => executor.run(command, new AbortController().signal);
+    const run = (command: string) => executor.run(command, new AbortController().signal, 'example-event');
     expect((await run('printf %s "$GH_TOKEN"')).stdout).toBe('gh-secret');
     expect((await run(`ls ${dir}`)).stdout).toContain('work');
-    for (const command of [`cat ${credential}`, `cat ${join(dir, 'role.md')}`, `cat ${join(dir, 'state.db')}`,
-      `cat ${join(dir, 'state.db-wal')}`, `cat ${join(dir, 'health.json')}`, 'env | grep -q router-key',
-      `grep -q router-key /proc/${process.pid}/environ`, 'touch /usr/outside',
-      'curl -sS -m 5 https://denied.example', 'exec 3<>/dev/tcp/127.0.0.1/' + (egress.address() as AddressInfo).port]) {
+    for (const command of [`cat ${credential}`, ...Object.values(files).map((path) => `cat ${path}`),
+      `cat ${join(dir, 'prompts', 'beside.md')}`, `cat ${join(dir, 'state.db')}`, `cat ${join(dir, 'state.db-wal')}`,
+      `cat ${join(dir, 'health.json')}`, 'env | grep -q router-key', `grep -q router-key /proc/${process.pid}/environ`,
+      'touch /usr/outside', 'curl -sS -m 5 https://denied.example',
+      // An allowed name that resolves to loopback, and an allowed name on another port.
+      'curl -sS -m 5 https://loopback.example', 'curl -fsS -m 5 http://loopback.example']) {
       expect((await run(command)).exit, command).not.toBe(0);
     }
-    await run('curl -sS -m 5 https://allowed.example');
-    expect(asked).toEqual(['allowed.example:443']);
-    // Each refusal is logged by host; an allowed name may not resolve into the box's private ranges.
+    // From /etc, only what TLS and name lookup need is there by default.
+    expect((await run('ls -A /etc')).stdout.split('\n').filter(Boolean)).toEqual(expect.arrayContaining(['ssl', 'hosts']));
+    expect((await run('test -e /etc/hostname || test -e /etc/os-release')).exit).not.toBe(0);
+    // Each refusal is logged under the call's event, by host, port and the rule that refused it.
     expect(info.mock.calls.map(([line]) => line).filter((line) => (line as { event?: string }).event === 'egress_refused'))
-      .toContainEqual({ event: 'egress_refused', tool: 'bash', host: 'denied.example', port: 443 });
+      .toEqual([
+        { event: 'egress_refused', event_id: 'example-event', tool: 'bash', host: 'denied.example', port: 443, rule: 'allow_list' },
+        { event: 'egress_refused', event_id: 'example-event', tool: 'bash', host: 'loopback.example', port: 443, rule: 'resolved_address' },
+        { event: 'egress_refused', event_id: 'example-event', tool: 'bash', host: 'loopback.example', port: 80, rule: 'allow_list' }]);
     expect(SandboxManager.getConfig()?.network.deniedResolvedAddresses).toEqual(expect.arrayContaining(['10.0.0.0/8', '172.16.0.0/12',
       '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7']));
     // A path outside the workdir is at most an empty scratch cover for one call; nothing reaches the host.
@@ -310,7 +332,7 @@ it.skipIf(!isolation)('sandboxed bash cannot read the router key or credential f
 }, 30_000);
 
 it.skipIf(!isolation)('sandboxed bash output past 16 KiB is cut and marked, runaway commands are stopped, and the workdir persists', async () => {
-  const executor = await sandbox(config('https://router.example/v1'), settings(join(dir, 'work')));
+  const executor = await sandbox(config('https://router.example/v1'), settings(join(dir, 'work')), join(dir, 'config.json'));
   try {
     const run = (command: string, signal = new AbortController().signal) => executor.run(command, signal);
     // Many small writes, so the cap is applied across chunks.

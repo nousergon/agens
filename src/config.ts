@@ -61,7 +61,9 @@ const schema = z.object({
     allow_hosts: z.array(host).default([]),
     // NAME inside the sandbox: the credential variable whose value (NAME or NAME_FILE) it receives.
     env: z.record(envName, envName).default({}),
-    read_paths: z.array(absolute).default(['/usr', '/etc']),
+    // /usr, and from /etc only what TLS, name lookup and user lookup read: never the agent's own config there.
+    read_paths: z.array(absolute).default(['/usr', '/etc/ssl', '/etc/ca-certificates', '/etc/resolv.conf',
+      '/etc/nsswitch.conf', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives']),
   }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
