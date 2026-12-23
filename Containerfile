@@ -15,6 +15,9 @@ COPY src ./src
 RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
 FROM node
+# The bash tool's sandbox (bubblewrap, socat, ripgrep: README.md "Bash tool") and the tools a script in it uses.
+RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap socat ripgrep ca-certificates curl git jq \
+    sqlite3 && rm -rf /var/lib/apt/lists/*
 ENV NODE_ENV=production
 WORKDIR /opt/agens
 COPY --from=build /opt/agens/package.json ./

@@ -42,6 +42,16 @@ jobs:
           count=$(find src -type f -exec cat {} + | awk 'NF { count++ } END { print count+0 }')
           echo "src/ non-blank lines: $count (limit: 2000)"
           test "$count" -le 2000
+      - name: Install the bash sandbox's dependencies
+        # The real-isolation tests need bubblewrap, socat and ripgrep. Ubuntu's AppArmor confines what bubblewrap
+        # starts to a profile without capabilities, so the sandbox's seccomp helper cannot set up its nested user
+        # namespace. Ubuntu's documented fix is a profile that grants the program `userns`; this one replaces that
+        # confinement, and the sysctl lets the helper bubblewrap runs create its namespace too.
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap socat ripgrep
+          printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
@@ -64,6 +74,16 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - name: Install the bash sandbox's dependencies
+        # The real-isolation tests need bubblewrap, socat and ripgrep. Ubuntu's AppArmor confines what bubblewrap
+        # starts to a profile without capabilities, so the sandbox's seccomp helper cannot set up its nested user
+        # namespace. Ubuntu's documented fix is a profile that grants the program `userns`; this one replaces that
+        # confinement, and the sysctl lets the helper bubblewrap runs create its namespace too.
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends bubblewrap socat ripgrep
+          printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: npm ci
       # A changed test can kill a mutant Stryker would otherwise reuse from an unchanged killer.
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25  # v5.1.0
