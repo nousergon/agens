@@ -78,6 +78,16 @@ function runtimeFiles(config: Config) {
 // (loopback, link-local and so instance metadata, the host's own addresses): the box's other services live there.
 const PRIVATE = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7'];
 
+// What stopped the sandbox's start, as a fixed class of a message from the runtime or bubblewrap (no command ran).
+const CAUSES: [RegExp, string][] = [
+  [/bwrap\)? not (installed|executable)/, 'bubblewrap_missing'], [/socat not/, 'socat_missing'],
+  [/ripgrep .* not found/, 'ripgrep_missing'], [/CAP_SETFCAP|uid map/i, 'uid_map_refused'],
+  [/new namespace|unshare/i, 'namespace_refused'], [/mount proc|\/proc/i, 'proc_mount_refused'],
+  [/RTM_NEWADDR|loopback/i, 'loopback_refused'], [/seccomp/i, 'seccomp_failed'],
+  [/Permission denied|Operation not permitted/, 'permission_denied'], [/No such file/, 'file_missing'],
+];
+const cause = (message: string) => CAUSES.find(([pattern]) => pattern.test(message))?.[1] ?? 'other';
+
 // Anthropic's sandbox-runtime: bubblewrap namespaces (user, PID, mount, network) with a seccomp filter. The
 // sandbox's HTTPS_PROXY is the runtime's proxy in this process, its only way out: it admits only allow_hosts,
 // logs each refusal, and dials directly, or through the agent's own HTTPS_PROXY when one is set.
@@ -111,8 +121,15 @@ export async function sandbox(config: Config, settings: Settings): Promise<Execu
       SandboxManager.cleanupAfterCommand();
     }
   };
+  let step = 'dependencies';
+  let exit: number | null | undefined;
+  let reason = 'other';
   try {
-    if (SandboxManager.checkDependencies().errors.length > 0) throw new Error('dependencies');
+    const missing = SandboxManager.checkDependencies().errors;
+    if (missing.length > 0) {
+      reason = cause(missing.join('\n'));
+      throw new Error('dependencies');
+    }
     const policy = (sockets: string[]) => ({
       network: { allowedDomains: settings.allow_hosts, deniedDomains: [], deniedResolvedAddresses: PRIVATE,
         ...(proxy ? { parentProxy: { http: proxy, https: proxy, noProxy: '' } } : {}) },
@@ -120,6 +137,7 @@ export async function sandbox(config: Config, settings: Settings): Promise<Execu
         ...sockets.map((path) => ({ path, literal: true as const }))], allowWrite: [workdir], denyWrite: denied },
     });
     // Asked only for a host no list decides, which the allow-list denies; the line names the host, never a path.
+    step = 'initialize';
     await SandboxManager.initialize(policy([]), async ({ host, port }) => {
       log.info({ event: 'egress_refused', tool: 'bash', host, port });
       return false;
@@ -128,8 +146,17 @@ export async function sandbox(config: Config, settings: Settings): Promise<Execu
     SandboxManager.updateConfig(policy([SandboxManager.getLinuxHttpSocketPath(), SandboxManager.getLinuxSocksSocketPath()]
       .filter((path) => path !== undefined)));
     // Refuse the start, rather than the first call, where namespaces or a fresh /proc are not allowed.
-    if ((await run('true', AbortSignal.timeout(30_000))).exit !== 0) throw new Error('probe');
+    step = 'probe';
+    const probe = await run('true', AbortSignal.timeout(30_000));
+    exit = probe.exit;
+    if (exit !== 0) {
+      reason = cause(probe.stderr);
+      throw new Error('probe');
+    }
   } catch (error) {
+    if (step === 'initialize' && error instanceof Error) reason = cause(error.message);
+    // The step, the probe's exit code and a fixed class of the runtime's own message: never a path or its text.
+    log.error({ event: 'bash_sandbox_unavailable', step, exit, reason, ...failure(error) });
     await SandboxManager.reset();
     throw error instanceof FixedError ? error : new FixedError('bash_sandbox_unavailable', error);
   }

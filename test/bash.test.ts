@@ -249,9 +249,18 @@ it('an eval question whose model call fails records the fixed code and goes on',
     steps: null, seconds: expect.any(Number), error: 'tool_step_limit' }]);
 });
 
+it('a sandbox that cannot start says which step failed and a fixed cause, never a path', async () => {
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  vi.stubEnv('PATH', join(dir, 'empty'));
+  await expect(sandbox(config('https://router.example/v1'), settings(join(dir, 'work'))))
+    .rejects.toThrow('bash_sandbox_unavailable');
+  expect(error.mock.calls.map(([line]) => line)).toEqual([{ event: 'bash_sandbox_unavailable', step: 'dependencies',
+    exit: undefined, reason: 'bubblewrap_missing', error: 'unexpected_error', name: 'Error' }]);
+});
+
 // Real isolation needs bubblewrap, socat, ripgrep and user namespaces that may mount a fresh /proc. CI installs them;
-// where they are missing these tests are skipped, and the sandbox itself refuses to start (bash_sandbox_unavailable).
-const isolation = SandboxManager.checkDependencies().errors.length === 0 && spawnSync('bwrap',
+// a local host without them skips these tests, but CI never does: there a missing sandbox fails them.
+const isolation = Boolean(process.env.CI) || SandboxManager.checkDependencies().errors.length === 0 && spawnSync('bwrap',
   ['--unshare-user', '--unshare-pid', '--unshare-net', '--ro-bind', '/', '/', '--proc', '/proc', 'true']).status === 0;
 const settings = (workdir: string, extra: object = {}) => ({ workdir, timeout_s: 3, memory_mb: 256, max_steps: 5,
   allow_hosts: [], env: {}, read_paths: ['/usr', '/etc'], ...extra });
