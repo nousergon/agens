@@ -193,7 +193,7 @@ it('a GitHub App gives the sandbox only a read token: its credentials cannot be 
   expect(loadConfig(writeConfig({ workdir: '/w', github_app })).bash!.github_app).toEqual({ ...github_app, target: 'GH_TOKEN' });
   for (const bash of [{ env: { KEY: 'EXAMPLE_APP_KEY' } }, { env: { ID: 'EXAMPLE_APP_ID' } }, { env: { GH_TOKEN: 'EXAMPLE_GH' } },
     { github_app: { ...github_app, permissions: { contents: 'write' } } }, { github_app: { ...github_app, permissions: {} } },
-    { github_app: { ...github_app, owner: 'a/b' } }]) {
+    { github_app: { ...github_app, owner: 'a/b' } }, { github_app: { ...github_app, target: 'PATH' } }, { env: { HOME: 'EXAMPLE_GH' } }]) {
     expect(() => loadConfig(writeConfig({ workdir: '/w', github_app, ...bash })), JSON.stringify(bash)).toThrow('invalid_config');
   }
 });

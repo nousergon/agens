@@ -104,8 +104,11 @@ const schema = z.object({
   .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
     [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {}), bash.github_app?.app_id_env,
       bash.github_app?.private_key_env].includes(from)))
-// The minted token is the only value its name carries into the sandbox.
+// The minted token is the only value its name carries into the sandbox, and no entry replaces the variables the
+// sandbox sets itself.
   .refine(({ bash }) => !bash?.github_app || !(bash.github_app.target in bash.env))
+  .refine(({ bash }) => !bash || ![...Object.keys(bash.env), bash.github_app?.target].some((name) =>
+    ['PATH', 'HOME', 'LANG'].includes(name ?? '')))
   .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
 // where cleaning it would delete the notes.

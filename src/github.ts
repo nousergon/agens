@@ -19,10 +19,15 @@ const headers = (token: string) => ({ Accept: 'application/vnd.github+json', Aut
 export function installationToken(app: GithubApp, request: Fetch = fetch, now = () => Date.now()) {
   let cached: { token: string; expires: number } | undefined;
   const call = async (path: string, token: string, body?: object) => {
-    const response = await request(`${API}${path}`, { method: body ? 'POST' : 'GET', headers: headers(token),
-      body: body ? JSON.stringify(body) : null, redirect: 'error', signal: AbortSignal.timeout(15_000) });
-    if (!response.ok) throw new FixedError('github_token_failed', response);
-    return await response.json() as Record<string, unknown>;
+    // A network failure, a timeout or a body that is not JSON is the same fixed failure as a refused request.
+    try {
+      const response = await request(`${API}${path}`, { method: body ? 'POST' : 'GET', headers: headers(token),
+        body: body ? JSON.stringify(body) : null, redirect: 'error', signal: AbortSignal.timeout(15_000) });
+      if (!response.ok) throw new FixedError('github_token_failed', response);
+      return await response.json() as Record<string, unknown>;
+    } catch (error) {
+      throw error instanceof FixedError ? error : new FixedError('github_token_failed', error);
+    }
   };
   return async (): Promise<string> => {
     if (cached && cached.expires - now() > MARGIN_S * 1000) return cached.token;
