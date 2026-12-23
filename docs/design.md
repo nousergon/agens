@@ -19,7 +19,7 @@ An operator changes the model from Slack with no config edit or redeploy. With `
 
 ## Bash tool
 
-An agent may have one tool, `bash`, run by Anthropic's sandbox-runtime: no network but its allow-listed hosts through the egress proxy, a read-only root, one persistent workdir, and an environment holding only the credentials its config names. Text a command prints is untrusted and goes only back to the model. Each call logs its exit code, duration and truncation, never the command or its output. `agens eval` runs a fixed question set through the same loop for each model, so an operator can see which models use bash well. Tests: `test/bash.test.ts`, `output containing instructions does not cause any send other than the thread reply, nor any call outside the sandbox`.
+An agent may have one tool, `bash`, run by Anthropic's sandbox-runtime: no network but its allow-listed hosts, through the runtime's own default-deny proxy in the agent process, a read-only root, one persistent workdir, and an environment holding only the credentials its config names. Text a command prints is untrusted and goes only back to the model. Each call logs its exit code, duration and truncation, never the command or its output. `agens eval` runs a fixed question set through the same loop for each model, so an operator can see which models use bash well. Tests: `test/bash.test.ts`, `output containing instructions does not cause any send other than the thread reply, nor any call outside the sandbox`.
 
 ## Lessons, each a requirement with a test
 

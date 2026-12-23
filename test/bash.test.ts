@@ -256,12 +256,6 @@ const isolation = SandboxManager.checkDependencies().errors.length === 0 && spaw
 const settings = (workdir: string, extra: object = {}) => ({ workdir, timeout_s: 3, memory_mb: 256, max_steps: 5,
   allow_hosts: [], env: {}, read_paths: ['/usr', '/etc'], ...extra });
 
-it('allow_hosts without an egress proxy refuses the start, so the sandbox never dials a host directly', async () => {
-  vi.stubEnv('HTTPS_PROXY', undefined);
-  await expect(sandbox(config('https://router.example/v1'), settings(join(dir, 'work'), { allow_hosts: ['api.example.com'] })))
-    .rejects.toThrow('bash_proxy_missing');
-});
-
 it.skipIf(!isolation)('sandboxed bash cannot read the router key or credential files, write outside its workdir, or reach a host off the allowlist', async () => {
   const credential = join(dir, 'gh-token');
   writeFileSync(credential, 'gh-secret\n');
@@ -293,6 +287,11 @@ it.skipIf(!isolation)('sandboxed bash cannot read the router key or credential f
     }
     await run('curl -sS -m 5 https://allowed.example');
     expect(asked).toEqual(['allowed.example:443']);
+    // Each refusal is logged by host; an allowed name may not resolve into the box's private ranges.
+    expect(info.mock.calls.map(([line]) => line).filter((line) => (line as { event?: string }).event === 'egress_refused'))
+      .toContainEqual({ event: 'egress_refused', tool: 'bash', host: 'denied.example', port: 443 });
+    expect(SandboxManager.getConfig()?.network.deniedResolvedAddresses).toEqual(expect.arrayContaining(['10.0.0.0/8', '172.16.0.0/12',
+      '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7']));
     // A path outside the workdir is at most an empty scratch cover for one call; nothing reaches the host.
     await run(`touch ${join(dir, 'outside')}`);
     expect(existsSync(join(dir, 'outside'))).toBe(false);

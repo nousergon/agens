@@ -74,11 +74,15 @@ function runtimeFiles(config: Config) {
     .filter((path) => path !== undefined && path !== '').map((path) => ({ path: resolve(path!), literal: true as const }));
 }
 
-// Anthropic's sandbox-runtime: bubblewrap namespaces (user, PID, mount, network) with a seccomp filter, and
-// its in-process proxy as the only way out, which admits only allow_hosts and forwards to HTTPS_PROXY.
+// Private ranges an allowed name may not resolve to when the proxy dials it, beside the runtime's own denied set
+// (loopback, link-local and so instance metadata, the host's own addresses): the box's other services live there.
+const PRIVATE = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7'];
+
+// Anthropic's sandbox-runtime: bubblewrap namespaces (user, PID, mount, network) with a seccomp filter. The
+// sandbox's HTTPS_PROXY is the runtime's proxy in this process, its only way out: it admits only allow_hosts,
+// logs each refusal, and dials directly, or through the agent's own HTTPS_PROXY when one is set.
 export async function sandbox(config: Config, settings: Settings): Promise<Executor> {
   const proxy = process.env.HTTPS_PROXY;
-  if (settings.allow_hosts.length > 0 && !proxy) throw new FixedError('bash_proxy_missing');
   mkdirSync(settings.workdir, { recursive: true, mode: 0o700 });
   const workdir = realpathSync(settings.workdir);
   // The seccomp helper runs inside the namespace, so its directory must stay readable there.
@@ -110,12 +114,16 @@ export async function sandbox(config: Config, settings: Settings): Promise<Execu
   try {
     if (SandboxManager.checkDependencies().errors.length > 0) throw new Error('dependencies');
     const policy = (sockets: string[]) => ({
-      network: { allowedDomains: settings.allow_hosts, deniedDomains: [], strictAllowlist: true,
+      network: { allowedDomains: settings.allow_hosts, deniedDomains: [], deniedResolvedAddresses: PRIVATE,
         ...(proxy ? { parentProxy: { http: proxy, https: proxy, noProxy: '' } } : {}) },
       filesystem: { denyRead: ['/', ...denied], allowRead: [...settings.read_paths, workdir, join(runtimeRoot, 'vendor'),
         ...sockets.map((path) => ({ path, literal: true as const }))], allowWrite: [workdir], denyWrite: denied },
     });
-    await SandboxManager.initialize(policy([]));
+    // Asked only for a host no list decides, which the allow-list denies; the line names the host, never a path.
+    await SandboxManager.initialize(policy([]), async ({ host, port }) => {
+      log.info({ event: 'egress_refused', tool: 'bash', host, port });
+      return false;
+    });
     // The proxy bridge sockets live in the temporary directory, which the read deny on `/` would cover.
     SandboxManager.updateConfig(policy([SandboxManager.getLinuxHttpSocketPath(), SandboxManager.getLinuxSocksSocketPath()]
       .filter((path) => path !== undefined)));
