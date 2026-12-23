@@ -1,10 +1,10 @@
 # Architecture
 
-Both entrypoints pass Slack Events API envelopes through the same admission, event state and reply lifecycle. Script mode constructs the envelopes and writes to a local outbox. The job command sends a pinned prompt through the same lifecycle, keyed by job name and run ID, and posts the reply top-level.
+Both entrypoints pass Slack Events API envelopes through the same admission, event state and reply lifecycle. Script mode constructs the envelopes and writes to a local outbox. The job command sends a pinned prompt through the same lifecycle, keyed by job name and run ID, and posts the reply top-level. Wiki consolidation sends each inbox through it too, keyed by inbox and run ID.
 
 | Module | Responsibility |
 | --- | --- |
-| `cli.ts` | Parse arguments and connect the selected transport (or the model check) to the runtime. Refuse to start any model-calling command that can read the write token. Exit 1 from the job command unless its post is delivered. Log a failed command or an escaped error through `failure()` and exit 1, so a supervisor restarts the process. |
+| `cli.ts` | Parse arguments and connect the selected transport (or the model check) to the runtime. Hand `wiki` commands to `wiki.ts`. Refuse to start any model-calling command that can read the write token. Exit 1 from the job or wiki command unless it succeeded. Log a failed command or an escaped error through `failure()` and exit 1, so a supervisor restarts the process. |
 | `config.ts` | Validate configuration, resolve credentials by name and verify role files before use. |
 | `events.ts` | Admit authorized Slack envelopes, recording the message's own timestamp and whether it was posted in a thread, and build plain-text thread replies. |
 | `state.ts` | Store one durable record per Slack event ID or job run, and the current model pick. |
@@ -19,6 +19,8 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `approve.ts` | Render an Approve card from a stored proposal, store each new proposal and approve a track inbox comment unattended, post every missing card at intake, at start and on an interval with backoff, and decide a click. |
 | `act.ts` | The executor: expire undecided proposals, perform each approved one at most once through GitHub's REST API, and show the outcome on its card. The only reader of the write token. |
 | `errors.ts` | Own the fixed error codes, the recognised diagnostic values and the only error fields a log line may carry. |
+| `wiki.ts` | Add a note to this teammate's inbox. Consolidate the shared wiki: lock, start from the remote branch, one model call per inbox through the shared lifecycle, write fact lines from the notes themselves, check, one commit and push per run, then delete the merged notes. |
+| `wiki-check.ts` | Parse and render pages and check the wiki's rules without a model, naming each failure by a fixed code. |
 | `script.ts` | Read script events, write the local outbox and produce the result contract. |
 
 The SQLite primary key makes a claim atomic across processes. The runtime persists delivery uncertainty before calling Slack. A redelivery returns the recorded result and never sends a second reply. A crash before delivery leaves an unfinished event. A crash during delivery leaves an unknown outcome for inspection. Give each instance a persistent database on a local filesystem.

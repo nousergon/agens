@@ -1,9 +1,8 @@
-import { accessSync, constants } from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { actCommand } from './act.js';
 import { connect } from './bash.js';
-import { loadConfig, loadRole } from './config.js';
+import { loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
 import { Health } from './health.js';
@@ -13,15 +12,7 @@ import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
-
-function readable(path: string): boolean {
-  try {
-    accessSync(path, constants.R_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
+import { wiki } from './wiki.js';
 
 function required(flag: string | boolean | undefined): string {
   if (typeof flag !== 'string' || !flag) throw new FixedError('missing_argument');
@@ -30,6 +21,10 @@ function required(flag: string | boolean | undefined): string {
 
 async function main() {
   process.umask(0o077);
+  if (process.argv[2] === 'wiki') {
+    if (!await wiki(process.argv.slice(3))) process.exitCode = 1;
+    return;
+  }
   const [command, ...args] = process.argv.slice(2);
   if (!['serve', 'script', 'job', 'eval', 'act'].includes(command!)) throw new FixedError('invalid_command');
   const { values } = parseArgs({ args, options: { config: { type: 'string' },
@@ -46,10 +41,7 @@ async function main() {
     if (!await actCommand(config)) process.exitCode = 1;
     return;
   }
-  // The write token belongs to `agens act` alone. A process that calls the model, and any sandbox it
-  // starts as the same user, must not be able to read it, so the file must be unreadable to this uid.
-  const writeToken = config.approvals?.github_token_file;
-  if (writeToken && readable(writeToken)) throw new FixedError('write_token_readable');
+  refuseReadableWriteToken(config);
   const role = loadRole(config);
   if (command === 'eval') {
     const toolbox = await connect(config, configPath);

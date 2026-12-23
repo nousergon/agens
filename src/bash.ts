@@ -68,7 +68,7 @@ export function capture(stream: Readable) {
 }
 
 // What this process reads that holds credentials, configuration or private state. None is readable in the sandbox,
-// even under a read path: every `*_FILE` credential, the config file, the role and job prompt files and the
+// even under a read path: every `*_FILE` credential, the config file, the role, job and wiki prompt files and the
 // directories that hold them, the database and the health file. The files are not writable either.
 function runtimeFiles(config: Config, configPath: string) {
   const literal = (paths: (string | undefined)[]) => paths.filter((path) => path !== undefined && path !== '')
@@ -76,7 +76,7 @@ function runtimeFiles(config: Config, configPath: string) {
   const credentials = Object.entries(process.env).filter(([name]) => name.endsWith('_FILE')).map(([, path]) => path);
   const state = ['', '-wal', '-shm', '-journal'].map((suffix) => config.state_path + suffix);
   const sources = [configPath, config.context_path, config.policy_context_path,
-    ...Object.values(config.jobs ?? {}).map((job) => job.prompt_path)];
+    ...Object.values(config.jobs ?? {}).map((job) => job.prompt_path), config.wiki?.prompt_path];
   const files = literal([...credentials, ...state, ...sources, config.health_path]);
   const directories = literal(sources.map((path) => path && dirname(resolve(path))));
   return { files, directories };

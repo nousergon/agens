@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync } from 'node:fs';
+import { relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
@@ -26,6 +27,19 @@ const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
 // A hostname the sandbox's proxy may reach, optionally a `*.` wildcard: no scheme, port or path.
 const host = z.string().regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/);
 const absolute = z.string().startsWith('/');
+// The real path, or the resolved one while it does not exist yet, so a symlink cannot hide nesting.
+function real(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+// Consolidation cleans the clone of untracked files, which would delete an inbox inside it.
+export function outside(path: string, root: string): boolean {
+  const rel = relative(real(root), real(path));
+  return rel === '..' || rel.startsWith(`..${sep}`);
+}
 const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
 // owner/name, never '.' or '..' as the name, so a repo can never step outside its API path.
 export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);
@@ -89,6 +103,9 @@ const schema = z.object({
       attribution: text(200).default("the agent's own words, not a person's approval"),
     }).optional(),
   }).optional(),
+  // The shared teammates wiki. This teammate's inbox is inbox_path/author; consolidation's prompt is pinned like a job's.
+  wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
+    author: jobName }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
@@ -99,12 +116,28 @@ const schema = z.object({
   .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)))
 // The router key and the Slack tokens never enter the sandbox, whatever name they are given there.
   .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
-    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {})].includes(from)));
+    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {})].includes(from)))
+// Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
+// where cleaning it would delete the notes.
+  .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)));
 
 export type Config = z.infer<typeof schema>;
 
 export function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+// The write token belongs to `agens act` alone. A process that calls the model, and any sandbox it
+// starts as the same user, must not be able to read it, so the file must be unreadable to this uid.
+export function refuseReadableWriteToken(config: Config): void {
+  const path = config.approvals?.github_token_file;
+  if (!path) return;
+  try {
+    accessSync(path, constants.R_OK);
+  } catch {
+    return;
+  }
+  throw new FixedError('write_token_readable');
 }
 
 export function loadConfig(path: string): Config {
