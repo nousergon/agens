@@ -76,7 +76,7 @@ function readOne(path: string, repos: readonly string[]): Intake {
 export type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknown' | 'done' | 'failed';
 export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
-  card_ts: string | null; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
+  card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
   url: string | null; error: string | null;
 };
 export const UNATTENDED = 'unattended';
@@ -93,7 +93,7 @@ export class Proposals {
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS proposals (
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL,
-        channel TEXT NOT NULL, thread TEXT NOT NULL, card_ts TEXT, expires_at INTEGER NOT NULL, status TEXT NOT NULL,
+        channel TEXT NOT NULL, thread TEXT NOT NULL, card_ts TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL,
         decided_by TEXT, decided_at INTEGER, url TEXT, error TEXT
       ) STRICT;
     `);
@@ -102,13 +102,14 @@ export class Proposals {
   }
 
   // The id is derived from the conversation and the content, so a file read twice is stored once.
-  add(eventId: string, content: string, where: { channel: string; thread: string }, expiresAt: number): Row | undefined {
+  add(eventId: string, content: string, where: { channel: string; thread: string }, now: number, expiresAt: number):
+    Row | undefined {
     const action = parse(content);
     const hash = sha256(content);
     const id = sha256(`${eventId}\n${hash}`).slice(0, 32);
     const inserted = this.db.prepare(`INSERT OR IGNORE INTO proposals (id, kind, repo, content, sha256, channel, thread,
-      expires_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
-      .run(id, action.kind, action.repo, content, hash, where.channel, where.thread, expiresAt);
+      created_at, expires_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
+      .run(id, action.kind, action.repo, content, hash, where.channel, where.thread, now, expiresAt);
     return inserted.changes === 1 ? this.get(id) : undefined;
   }
 

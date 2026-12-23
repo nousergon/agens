@@ -14,7 +14,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `health.ts` | Publish the instance's liveness, Slack connection, router reachability, job counts and active model on a schedule. |
 | `slack.ts` | Bind Bolt Socket Mode listeners and Slack delivery, serve the App Home model picker and pass Approve card clicks to `approve.ts`. Read a thread's earlier messages from this bot and allowed users within the configured caps. Read a channel's members and post a job's reply through the Web API. Reduce Slack client errors to fixed codes. |
 | `proposal.ts` | The closed schema of proposable actions, reading and removing a conversation's proposal files, and the proposal store with its frozen content and one-shot transitions. |
-| `approve.ts` | Render an Approve card from a stored proposal, offer each new proposal as a card or approve a track inbox comment unattended, and decide a click. |
+| `approve.ts` | Render an Approve card from a stored proposal, store each new proposal and approve a track inbox comment unattended, post every missing card at intake, at start and on an interval with backoff, and decide a click. |
 | `act.ts` | The executor: expire undecided proposals, perform each approved one at most once through GitHub's REST API, and show the outcome on its card. The only reader of the write token. |
 | `errors.ts` | Own the fixed error codes, the recognised diagnostic values and the only error fields a log line may carry. |
 | `script.ts` | Read script events, write the local outbox and produce the result contract. |

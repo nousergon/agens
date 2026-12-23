@@ -1,7 +1,7 @@
 import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
 import { WebClient } from '@slack/web-api';
 import type { BlockAction, types } from '@slack/bolt';
-import { collect, decide, card } from './approve.js';
+import { card, collect, decide, keepCards } from './approve.js';
 import { slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
 import { slackPost, slackReply } from './events.js';
@@ -234,6 +234,8 @@ export function slack(config: Config, state: State, catalog: Catalog,
       }
       await boundary('slack_start_failed', async () => { await app.init(); await app.start(); });
       log.info({ event: 'socket_mode_started' });
+      // Cards whose post failed are posted at start and on an interval, with or without new events.
+      if (proposals) keepCards(proposals, app.client);
     },
   };
 }

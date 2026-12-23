@@ -5,7 +5,7 @@ import type { BlockAction } from '@slack/bolt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from '../src/act.js';
 import type { GitHub } from '../src/act.js';
-import { card, collect, decide } from '../src/approve.js';
+import { card, collect, decide, keepCards } from '../src/approve.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
@@ -78,7 +78,7 @@ it('a write asked for in the reply or a tool result is never proposed; only the 
   const runtime = new Runtime(config, state, async () => ({ reply: asked, served: 'example-model' }), async () => {},
     async () => [], (admitted) => collect(config, store, slack.client, admitted));
   const envelope = (id: string) => ({ team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: id,
-    event: { type: 'app_mention', user: 'UREADER', channel: 'CWORK', text: '<@UBOT> hi', ts: '100.000001' } });
+    event: { type: 'app_mention', user: 'UREADER', channel: 'CWORK', text: '<@UBOT> hi', ts: '100.000001', thread_ts: '100.000001' } });
   await runtime.receive(envelope('Ev-1'), new AbortController().signal);
   expect(slack.postMessage).not.toHaveBeenCalled();
   propose({ 'a.json': comment }, 'Ev-2');
@@ -242,6 +242,40 @@ it('a Slack failure while posting a card loses no proposal: the next pass posts 
   slack.postMessage.mockRejectedValueOnce(new Error('down'));
   await collect(config, store, slack.client, event);
   expect(existsSync(join(proposalDir(config, 'Ev-1'), 'b.json'))).toBe(true);
+});
+
+it('a card whose post failed is posted after a restart, with no new event, and a stopped loop posts nothing more', async () => {
+  propose({ 'a.json': comment });
+  const failing = slackClient();
+  failing.postMessage.mockRejectedValueOnce(new Error('down'));
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  await collect(config, store, failing.client, event);
+  store.close();
+  store = new Proposals(config.state_path);
+  const slack = slackClient();
+  const stop = keepCards(store, slack.client, 5);
+  await vi.waitFor(() => expect(pending().card_ts).toBe('200.000001'));
+  stop();
+  expect(slack.postMessage).toHaveBeenCalledWith(expect.objectContaining({ channel: 'CWORK', thread_ts: '100.000001' }));
+  store.add('Ev-2', JSON.stringify({ ...comment, number: 8 }), event, Date.now(), Date.now() + 60_000);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(slack.postMessage).toHaveBeenCalledTimes(1);
+});
+
+it('a card is posted on the interval once Slack recovers, and a card missing past ten minutes is logged as an error', async () => {
+  propose({ 'a.json': comment });
+  const slack = slackClient();
+  slack.postMessage.mockRejectedValue(new Error('down'));
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  await collect(config, store, slack.client, event, Date.now() - 11 * 60_000);
+  expect(error).not.toHaveBeenCalled();
+  const stop = keepCards(store, slack.client, 5, 20);
+  await vi.waitFor(() => expect(error).toHaveBeenCalledWith(expect.objectContaining({ event: 'card_missing',
+    reason: 'card_not_posted', proposal: pending().id, age_seconds: expect.any(Number) })));
+  slack.postMessage.mockImplementation(async () => ({ ts: '300.000001' }));
+  await vi.waitFor(() => expect(pending().card_ts).toBe('300.000001'));
+  stop();
 });
 
 describe('unattended track inboxes', () => {

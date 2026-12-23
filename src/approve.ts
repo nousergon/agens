@@ -135,17 +135,21 @@ export async function collect(config: Config, store: Proposals, client: CardClie
       }
       continue;
     }
-    const added = store.add(event.event_id, (intake as { content: string }).content, event, expires);
+    const added = store.add(event.event_id, (intake as { content: string }).content, event, now, expires);
     rmSync(path, { force: true });
     if (added) unattended(config, store, added, now);
   }
-  await deliver(store, client, now);
+  await reconcile(store, client, now);
 }
 
 // Rows whose card is being posted by this process, so concurrent passes post each card once.
 const posting = new Set<string>();
+// A stored proposal still without a card after this long is logged as an error on each failed try.
+const CARD_LATE = 10 * 60_000;
 
-async function deliver(store: Proposals, client: CardClient, now: number) {
+// Posts every stored card still missing. Returns false when any post failed.
+export async function reconcile(store: Proposals, client: CardClient, now: number): Promise<boolean> {
+  let ok = true;
   for (const row of store.uncarded(now)) {
     if (posting.has(row.id)) continue;
     posting.add(row.id);
@@ -154,16 +158,41 @@ async function deliver(store: Proposals, client: CardClient, now: number) {
       if (posted.ts) store.setCard(row.id, posted.ts);
       log.info({ event: 'proposal_offered', ...fields(row), outcome: row.status === 'approved' ? 'unattended' : 'awaiting_tap' });
     } catch (error) {
+      ok = false;
       log.warn({ event: 'card_post_failed', ...fields(row), ...failure(error) });
+      if (now - row.created_at > CARD_LATE) {
+        log.error({ event: 'card_missing', reason: 'card_not_posted', ...fields(row),
+          age_seconds: Math.round((now - row.created_at) / 1000) });
+      }
     } finally {
       posting.delete(row.id);
     }
   }
+  return ok;
+}
+
+// Reconciles cards at start and then on an interval, independent of conversation traffic, so a
+// card whose post failed is posted once Slack recovers. A failed pass doubles the wait up to the
+// ceiling. Returns a function that stops the loop.
+export function keepCards(store: Proposals, client: CardClient, every = 60_000, ceiling = 15 * 60_000): () => void {
+  let delay = every;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tick = async () => {
+    const ok = await reconcile(store, client, Date.now()).catch(() => false);
+    delay = ok ? every : Math.min(delay * 2, ceiling);
+    if (!stopped) timer = setTimeout(() => void tick(), delay).unref();
+  };
+  void tick();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
 }
 
 // A stand-in row, to check that a proposal's card fits before the proposal is stored.
 const draft = (content: string, expires: number): Row => ({ id: '0'.repeat(32), kind: parse(content).kind, repo: '',
-  content, sha256: '0'.repeat(64), channel: '', thread: '', card_ts: null, expires_at: expires, status: 'pending',
+  content, sha256: '0'.repeat(64), channel: '', thread: '', card_ts: null, created_at: 0, expires_at: expires, status: 'pending',
   decided_by: null, decided_at: null, url: null, error: null });
 
 // One click on a card. Only an approver in this workspace and app, on the card the runtime posted,
