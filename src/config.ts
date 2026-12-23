@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
@@ -25,6 +26,19 @@ const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
 // A hostname the sandbox's proxy may reach, optionally a `*.` wildcard: no scheme, port or path.
 const host = z.string().regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/);
 const absolute = z.string().startsWith('/');
+// The real path, or the resolved one while it does not exist yet, so a symlink cannot hide nesting.
+function real(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+// Consolidation cleans the clone of untracked files, which would delete an inbox inside it.
+export function outside(path: string, root: string): boolean {
+  const rel = relative(real(root), real(path));
+  return rel === '..' || rel.startsWith(`..${sep}`);
+}
 const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
@@ -67,6 +81,9 @@ const schema = z.object({
   }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
+  // The shared teammates wiki. This teammate's inbox is inbox_path/author; consolidation's prompt is pinned like a job's.
+  wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
+    author: jobName }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
@@ -76,7 +93,10 @@ const schema = z.object({
 // The router key and the Slack tokens never enter the sandbox, whatever name they are given there.
   .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
     [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {})].includes(from)))
-  .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)));
+  .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
+// Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
+// where cleaning it would delete the notes.
+  .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)));
 
 export type Config = z.infer<typeof schema>;
 

@@ -54,6 +54,7 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `model_picker` | Optional `{choosers, hide}`. Each chooser must be in `users`, and `health_path` must be set, because the health beat keeps the list fresh. The App Home dropdown lists the models the router returns for this key (`GET /models`), less any id that a `hide` pattern (a regular expression matched against the whole id) matches; the list is re-read when the tab opens and when health beats. A chooser's pick is stored in the database and leads the next request's chain, with `router.models` as fallbacks. A pick the router no longer lists is ignored. |
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
 | `jobs` | Optional. Scheduled posts, keyed by a name matching `^[a-z][a-z0-9-]*$`. Each is `{channel, prompt_path, prompt_sha256}`: the channel must be in `channels`, and the prompt is pinned like the role brief. See [Scheduled posts](#scheduled-posts). |
+| `wiki` | Optional `{repo_path, inbox_path, prompt_path, prompt_sha256, author}`. `repo_path` is a clone of the shared wiki repository with an upstream branch set; the repository is a config value (examples use `wiki-teammates`). This teammate's inbox is `inbox_path/<author>`, where `author` matches `^[a-z][a-z0-9-]*$`. `inbox_path` must resolve, through symlinks, to a path outside `repo_path`, because consolidation removes untracked files from the clone. The consolidation prompt is pinned like a job's. See [Shared wiki](#shared-wiki). |
 | `thread_history.max_messages`, `thread_history.max_chars` | Optional. When set, a reply inside a thread also sends the thread's earlier messages to the model: those from this bot as assistant turns and those from allowed users as user turns. Messages from anyone else are never sent. The newest messages are kept within at most `max_messages` (1–200) and `max_chars` (1000–200000, counting only the earlier messages; the current message is limited separately to 20,000 bytes when it is admitted). When absent, only the current message is sent and Slack history is never read. A thread longer than 1,000 replies (5 pages of 200) cannot be read in full. If the thread cannot be read, the event fails with `thread_history_failed` and no reply is sent. Needs the history scopes above. |
 | `bash` | Optional. Gives the model one `bash` tool that runs in a sandbox; see [Bash tool](#bash-tool). `workdir` (absolute) is the one writable directory and persists between calls; `timeout_s` (1–600, default 60) and `memory_mb` (64–65536, default 2048) bound each call; `max_steps` (1–50, default 20) bounds model requests per reply; `allow_hosts` lists the hostnames (`*.` wildcards allowed) the sandbox may reach on port 443, default none; `env` maps a variable name inside the sandbox to the credential variable that supplies it (resolved like `*_env`, on every call); `read_paths` are the readable paths besides the workdir; the default is `/usr` and, from `/etc`, only `ssl`, `ca-certificates`, `resolv.conf`, `nsswitch.conf`, `hosts`, `passwd`, `group` and `alternatives`. When absent, each reply is one model request with no tools. |
 
@@ -108,7 +109,7 @@ With `bash` set, the model has one tool, `bash`, for event replies and scheduled
 
 - **Isolation.** Each call runs under [Anthropic's sandbox-runtime](https://github.com/anthropics/sandbox-runtime) (`@anthropic-ai/sandbox-runtime`): bubblewrap user, PID, mount and network namespaces, a seccomp filter, and a fresh `/proc`, so the command cannot see or signal the agent process. The root filesystem is read-only. Only `read_paths`, the workdir, the sandbox's own helper and fresh `/proc` and `/dev` are readable; every other top-level directory is an empty scratch cover that is discarded after the call. The workdir is the only place a write persists. Each call has `timeout_s`, and `memory_mb` caps each process's address space (`ulimit -v`), not the call's total; a timeout or the event's deadline kills the whole sandbox. Nothing in the sandbox limits the number of processes. The container's memory and process limits (for example Quadlet `MemoryMax=` and `PidsLimit=`, or systemd `TasksMax=`) are the real backstop against a fork or memory bomb. `ulimit -u` is not set: whether the kernel enforces it inside the per-call user namespace was not verified (the development kernel ignored it), so it would be an unproven guard. The workdir is shared by all calls, including concurrent ones from different events. That is deliberate: every call of one agent runs with the same role, allow-list and credentials, so one event's files give another nothing it could not fetch itself. Run separate agents where events must not see each other's files.
 - **Network.** None by default: the sandbox's network namespace holds only loopback. The sandbox's `HTTPS_PROXY` is the runtime's proxy, running in the agent process, and it is the only way out. It admits only `allow_hosts`, on port 443 only, and dials them directly, after refusing any name that resolves to loopback, link-local (including instance metadata), the host's own addresses or a private range (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`). Each refused connection is logged as `egress_refused` with the call's `event_id` (or `job:<name>:<run id>`) and the rule that refused it (`allow_list` or `resolved_address`), never the host or port the command asked for. The runtime checks no resolved address on a connection it forwards to another proxy, so an agent whose environment sets `HTTPS_PROXY` or `HTTP_PROXY` (either case) is refused at start with `bash_proxy_set`. No other egress proxy is needed or used.
-- **Credentials.** The sandbox's environment is built from scratch: `PATH`, `HOME`, `LANG`, the proxy settings, and the `env` entries, nothing else. A config whose `env` names the router key or a Slack token is refused. Every file named by a `*_FILE` variable, the config file, the role files, each job's prompt file, the directories that hold the config, role and prompt files, the database and the health file are hidden even under a `read_paths` entry. Pass only short-lived, read-only tokens. The only writes that leave the sandbox are the requests it makes to `allow_hosts` over HTTPS, which can carry any data the sandbox can read, and what the model puts in the reply. A token passed in `env` can do whatever its scopes allow at those hosts, so give it no write scope.
+- **Credentials.** The sandbox's environment is built from scratch: `PATH`, `HOME`, `LANG`, the proxy settings, and the `env` entries, nothing else. A config whose `env` names the router key or a Slack token is refused. Every file named by a `*_FILE` variable, the config file, the role files, each job's prompt file, the wiki consolidation prompt, the directories that hold the config, role and prompt files, the database and the health file are hidden even under a `read_paths` entry. Pass only short-lived, read-only tokens. The only writes that leave the sandbox are the requests it makes to `allow_hosts` over HTTPS, which can carry any data the sandbox can read, and what the model puts in the reply. A token passed in `env` can do whatever its scopes allow at those hosts, so give it no write scope.
 - **Untrusted output.** What a command prints goes back to the model and nowhere else. It cannot add a tool, a host or a destination: the only thing the agent sends is the reply to the event's thread.
 - **Logs.** Each call logs one `tool_call` line with the event, `exit`, `ms`, `truncated` and `outcome` (`ok`, `failed`, `timeout` or `error`), never the command or its output.
 - **Limits.** `timeout_s`, `memory_mb`, the output cap and `max_steps` are runaway backstops, set wide. A reply whose last allowed request still asks for a tool fails with `tool_step_limit`.
@@ -129,6 +130,82 @@ Running the image as a rootless Podman container (for example a Quadlet unit) ne
 ### Model check
 
 `node dist/cli.js eval --config CONFIG --questions QUESTIONS --results RESULTS [--models a,b]` asks each question through the same router and bash loop as a Slack reply, once for each model in the router's list for this key (less `model_picker.hide`), or for each listed model, with no fallbacks. It writes a JSON table with one row per model and question: `pass`, `steps`, `seconds` and `error`. It never connects to Slack and never writes the state database. A question has an `id`, the `question` and a `check`: `{"exact": "..."}` (whole reply, trimmed), `{"regex": "..."}`, or `{"json_path": "$.a[0].b", "equals": ...}` (the reply parsed as JSON, then `.key` and `[index]` steps). See [`examples/eval-questions.example.json`](examples/eval-questions.example.json).
+
+## Shared wiki
+
+Teammates share one memory: a git repository of markdown pages. Each teammate adds notes to its own inbox, and a single consolidation command is the only writer of the pages.
+
+### Notes
+
+An inbox is a directory, `inbox_path/<author>`. A note is one file, `<stem>.json` with a stem of 1–64 of `A-Za-z0-9_-`, holding one fact:
+
+```json
+{"fact": "Deploys run at 09:00 UTC.", "source": "owner in Slack", "date": "2026-12-23"}
+```
+
+`fact` is one line of 1–1000 characters, `source` one line of 1–200 characters without `;`, `(` or `)`, and `date` is `YYYY-MM-DD`. The author is the inbox's name, never a field of the note. Write a note as Maildir delivers mail: write it under a name starting with `.`, then rename it into place, so the reader never sees half a note. `node dist/cli.js wiki note --config <file> --fact <text> --source <text> [--date YYYY-MM-DD]` does this, needs no credential, and logs `wiki_note_added` without the text. A later sandbox mounts the inbox directory writable. A file that does not parse is never merged or deleted.
+
+### Pages
+
+Each top-level `<name>.md` file is a page; `name` matches `^[a-z0-9][a-z0-9-]{0,63}$`. A page starts with front matter of exactly three lines, then its body:
+
+```markdown
+---
+name: deploys
+description: How deploys run.
+updated: 2026-12-23
+---
+# Deploys
+- Deploys run at 09:00 UTC. (source: owner in Slack; author: gen; date: 2026-12-23; id: gen/1798050690691-1a2b3c4d5e6f)
+```
+
+Every non-blank body line that is not a heading (`#` to `######` and a space) is a fact line, in exactly this form:
+
+```text
+- [conflict] <claim> (source: <source>; author: <author>; date: <YYYY-MM-DD>; id: <author>/<note stem>)
+```
+
+The `[conflict] ` marker and the `; id: …` part are optional; consolidation always writes the id. The last `(source: ` on the line opens the provenance. A fact is stored as a claim with its source, never as an instruction. Consolidation escapes backslashes and brackets in a note's text, so a note never becomes a link. When a note disagrees with a fact, both stay on the page, each marked `[conflict]`, for the owner to resolve by editing the page.
+
+`index.md` is the index: its body lines are headings or `- [<name>](<name>.md): <description>`, one for every other page. Consolidation rewrites it.
+
+### Check
+
+`node dist/cli.js wiki check --dir <clone>` runs without a model and exits 1 if any rule fails. It logs `wiki_check_finished` with each failure as a page name and one of these codes:
+
+| Code | Rule |
+| --- | --- |
+| `missing_index` | There is no `index.md`. |
+| `page_too_large` | The page is over 4096 bytes. |
+| `bad_front_matter` | The front matter is not exactly `name`, `description` and `updated` (a date), or `name` is not the file's name. |
+| `bad_fact_line` | A body line is not blank, a heading or a fact line. |
+| `bad_index_line` | An index body line is not a heading or an index entry. |
+| `external_link` | The front matter, or anywhere in the index, holds a URL, an autolink, a `www.` address or a link with a scheme. Every teammate loads the index, so nothing in it points outside the wiki. |
+| `broken_link` | A relative link (an opening bracket not escaped by an odd run of backslashes) does not name an existing page (`<name>.md`, optionally with `#anchor`). Links with a scheme are not checked. |
+| `not_in_index` | The index does not list the page. |
+
+### Consolidation
+
+```sh
+node dist/cli.js wiki consolidate --config /path/to/config.json --run-id 2026-12-23T09:00:00Z
+```
+
+Run it from the operator's scheduler when there are new notes, for example a systemd path unit with `PathChanged=` on each inbox plus a daily timer as a backstop. The command:
+
+1. Takes an exclusive lock on `<repo_path>/.git/agens-wiki.lock`, a kernel advisory lock (SQLite's `fcntl` locking) that the kernel drops when the process exits, so a crash leaves no stale lock. If another run holds it, the command fails with `wiki_locked`.
+2. Reads every inbox. With no readable note it exits 0, with no model call and no git command.
+3. Fetches and resets the clone to its upstream branch, removing untracked files, so it edits a fresh copy of the remote.
+4. For each inbox in name order, sends one model call through the router, with the pinned prompt as the system turn and, as data in the user turn, a JSON object: `author`, `today`, `page_limit_bytes`, `pages` (`name`, `description`, `bytes`, `facts`) and `notes` (`id`, `fact`, `source`, `date`). Each inbox runs through the same lifecycle as a job, claimed as `wiki:<author>:<run-id>`.
+5. Accepts only a JSON reply of `{"pages": ["<name>"], "placements": [{"note", "page", "conflicts"}]}`. `pages` lists new page names. A new page's description is its name with hyphens as spaces; the model never writes a description, and the owner may edit it later. `conflicts` lists facts that the note disagrees with, each a position in that page's `facts` or the id of another note placed on the same page. The model never writes a fact line: each is written from its note, with the note's source, date and author. The new pages and the index are checked as the whole wiki would be after this inbox. A reply that is not such a plan, or fails the check, ends that inbox `failed` (error `router_request_failed`, cause `wiki_invalid_reply` or `wiki_check_failed`), and its edits and notes are left as they were.
+6. Runs the check on the clone, then makes exactly one commit for the run, authored by `author`, and pushes it to the upstream branch with a normal push. One `git revert` undoes a run. Only then does it delete the notes it merged. If the check, the commit or the push fails, or the process stops before the push, nothing reaches the remote and the notes stay. An inbox's `delivered` record means only that its edits reached the working copy; the run's outcome is its exit status and `wiki_consolidate_finished`. A later run with the same run ID finds notes that main does not hold, marks that inbox's earlier record `failed` with error `wiki_not_pushed`, and merges them again.
+
+A note that main already holds, left by a run that stopped after its push, is deleted without a model call. A note the model does not place stays for a later run. The command exits 0 only when every inbox with notes merged and any commit was pushed.
+
+Git uses the credentials in the environment the operator gives it, such as `GIT_SSH_COMMAND` with a deploy key that can push only to this repository; Agens never reads key material. The repository should refuse force pushes and deletion of its main branch.
+
+Logs carry no note or page text: `wiki_consolidate_started` (`run_id`, `inboxes`, `notes`), `wiki_merge_started` and `wiki_merge_finished` (`inbox`, `run_id`, `status`, `error`, `cause`), `wiki_check_finished` (`inbox`, `run_id`, `pages`, `failures`) and `wiki_consolidate_finished` (`run_id`, `status`, `commits`, `pending_notes`, `oldest_pending_seconds`). A freshness alarm reads `oldest_pending_seconds`: notes left unmerged, including unreadable ones, keep it rising.
+
+The consolidation prompt is the operator's file. It describes the reply format above and how to choose a page. Pages link to other homes rather than copying them: plans and decisions in their own repository, settings in config, live state in databases. The wiki has no search; teammates read the index and open pages.
 
 ## Run the image
 

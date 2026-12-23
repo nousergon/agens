@@ -7,7 +7,9 @@ const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
   'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed',
   'bash_sandbox_unavailable', 'bash_proxy_set', 'bash_run_failed', 'tool_step_limit', 'invalid_questions', 'unknown_job',
-  'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private'] as const;
+  'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private', 'invalid_note',
+  'wiki_not_configured', 'wiki_locked', 'wiki_invalid_reply', 'wiki_check_failed', 'wiki_sync_failed',
+  'wiki_commit_failed', 'wiki_push_failed'] as const;
 export type Code = typeof codes[number];
 
 // The diagnostic values a log line may carry. A value outside these lists logs as 'other'.

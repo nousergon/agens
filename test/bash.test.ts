@@ -283,7 +283,7 @@ it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, 
   writeFileSync(credential, 'gh-secret\n');
   vi.stubEnv('EXAMPLE_GH_FILE', credential);
   const files = { config: join(dir, 'agent', 'config.json'), role: join(dir, 'role', 'role.md'),
-    prompt: join(dir, 'prompts', 'weekly.md') };
+    prompt: join(dir, 'prompts', 'weekly.md'), wiki: join(dir, 'wiki-prompt', 'consolidate.md') };
   for (const path of Object.values(files)) {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, 'private');
@@ -298,7 +298,9 @@ it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, 
   onTestFinished(() => { dns.lookup = lookup; syncBuiltinESMExports(); });
   const executor = await sandbox({ ...config('https://router.example/v1'), context_path: files.role,
     state_path: join(dir, 'state.db'), health_path: join(dir, 'health.json'),
-    jobs: { weekly: { channel: 'CEXAMPLE', prompt_path: files.prompt, prompt_sha256: '0'.repeat(64) } } },
+    jobs: { weekly: { channel: 'CEXAMPLE', prompt_path: files.prompt, prompt_sha256: '0'.repeat(64) } },
+    wiki: { repo_path: join(dir, 'wiki'), inbox_path: join(dir, 'inbox'), prompt_path: files.wiki,
+      prompt_sha256: '0'.repeat(64), author: 'gen' } },
     // Even under a read path, the runtime's own files and the directories of its config and prompts stay hidden.
     settings(join(dir, 'work'), { env: { GH_TOKEN: 'EXAMPLE_GH' }, allow_hosts: ['loopback.example'],
       read_paths: [...settings(dir).read_paths, dir] }), files.config);

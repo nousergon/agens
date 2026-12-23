@@ -12,7 +12,7 @@ export type JobSlack = {
 };
 export type JobSpec = { name: string; runId: string; channel: string; prompt: string };
 
-const runId = /^[A-Za-z0-9:._-]{1,128}$/;
+export const runId = /^[A-Za-z0-9:._-]{1,128}$/;
 
 // Refuses before any claim, so a bad invocation leaves no record that would block a corrected rerun.
 export function loadJob(config: Config, name: string, id: string): JobSpec {
