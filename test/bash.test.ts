@@ -331,6 +331,20 @@ it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, 
   }
 }, 30_000);
 
+it.skipIf(!isolation)('a sandbox whose proxy cannot be reached refuses to start instead of timing out on every call', async () => {
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  // As when a host filter drops the sandbox's loopback traffic to its proxy: nothing answers there.
+  const wrap = SandboxManager.wrapWithSandboxArgv.bind(SandboxManager);
+  vi.spyOn(SandboxManager, 'wrapWithSandboxArgv').mockImplementation((command, ...rest) =>
+    wrap(command.replace('curl ', 'https_proxy=http://127.0.0.1:9 curl '), ...rest));
+  await expect(sandbox(config('https://router.example/v1'), settings(join(dir, 'work'), { allow_hosts: ['example.com'] }),
+    join(dir, 'config.json'))).rejects.toThrow('bash_sandbox_unavailable');
+  // With no host allowed, the proxy is not needed and the start goes ahead.
+  await (await sandbox(config('https://router.example/v1'), settings(join(dir, 'work')), join(dir, 'config.json'))).close();
+  expect(error.mock.calls.map(([line]) => line)).toEqual([{ event: 'bash_sandbox_unavailable', step: 'proxy',
+    exit: 7, reason: 'proxy_unreachable', error: 'unexpected_error', name: 'Error' }]);
+}, 30_000);
+
 it.skipIf(!isolation)('sandboxed bash output past 16 KiB is cut and marked, runaway commands are stopped, and the workdir persists', async () => {
   const executor = await sandbox(config('https://router.example/v1'), settings(join(dir, 'work')), join(dir, 'config.json'));
   try {

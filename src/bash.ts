@@ -118,7 +118,7 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   // The seccomp helper runs inside the namespace, so its directory must stay readable there.
   const runtimeRoot = dirname(createRequire(import.meta.url).resolve('@anthropic-ai/sandbox-runtime/package.json'));
   const denied = runtimeFiles(config, configPath);
-  const run = async (command: string, signal: AbortSignal, event_id?: string): Promise<Run> => {
+  const run = async (command: string, signal: AbortSignal, event_id?: string, record = true): Promise<Run> => {
     const env = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: workdir, LANG: 'C.UTF-8',
       ...Object.fromEntries(Object.entries(settings.env).map(([name, from]) => [name, secret(from)])) };
     const script = `ulimit -v ${settings.memory_mb * 1024} || exit 125\n${command}`;
@@ -140,7 +140,7 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', kill);
-      for (const { line } of SandboxManager.getSandboxViolationStore().getViolationsForCommand(commandId)) {
+      for (const { line } of record ? SandboxManager.getSandboxViolationStore().getViolationsForCommand(commandId) : []) {
         if (line.startsWith('deny network-outbound ')) log.info({ event: 'egress_refused', event_id, tool: 'bash', ...refusal(line) });
       }
       SandboxManager.cleanupAfterCommand();
@@ -178,6 +178,17 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
     if (exit !== 0) {
       reason = cause(probe.stderr);
       throw new Error('probe');
+    }
+    // With hosts allowed, the proxy must answer: a host filter that drops loopback traffic would otherwise leave each
+    // call to time out. With none, the sandbox has no use for it.
+    if (settings.allow_hosts.length === 0) return { run, close: () => SandboxManager.reset() };
+    step = 'proxy';
+    const answer = await run('curl -sS --connect-timeout 2 -m 2 -o /dev/null -w "%{http_connect}" https://start-probe.invalid',
+      AbortSignal.timeout(30_000), undefined, false);
+    exit = answer.exit;
+    if (answer.stdout !== '403') {
+      reason = 'proxy_unreachable';
+      throw new Error('proxy');
     }
   } catch (error) {
     if (step === 'initialize' && error instanceof Error) reason = cause(error.message);
