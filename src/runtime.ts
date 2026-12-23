@@ -32,7 +32,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     return held;
   }
 
-  const result: Result = { ...work.record, status: 'unfinished', reply: null, seconds: null, served: null, error: null };
+  const result: Result = { event_id: work.record.event_id, kind: work.record.kind, status: 'unfinished', reply: null, seconds: null, served: null, error: null };
   const started = performance.now();
   let headers: Record<string, string> | undefined;
   let cause: ReturnType<typeof failure> | undefined;
@@ -88,7 +88,7 @@ export class Runtime {
     const event = admit(this.config, envelope);
     if (!event || signal.aborted) return;
     return run(this.state, this.answer, {
-      record: event,
+      record: { event_id: event.event_id, kind: event.kind },
       fields: { event_id: event.event_id, kind: event.kind },
       started: 'event_admitted',
       finished: 'reply_finished',
