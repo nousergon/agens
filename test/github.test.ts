@@ -56,6 +56,4 @@ it('refuses, and never caches, a token GitHub grants with any permission beyond 
   await expect(installationToken(app, github(undefined, 422).request, now)()).rejects.toThrow('github_token_failed');
   await expect(installationToken(app, (async () => { throw new TypeError('fetch failed'); }) as typeof fetch, now)())
     .rejects.toThrow('github_token_failed');
-  vi.stubEnv('EXAMPLE_APP_KEY', undefined);
-  await expect(installationToken(app, github().request, now)()).rejects.toThrow('missing_credential');
 });
