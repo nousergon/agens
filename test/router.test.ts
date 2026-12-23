@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
-import { router } from '../src/router.js';
+import { catalog, router } from '../src/router.js';
 import { log, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
@@ -21,7 +21,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function configFile(models: string[], picker?: { choosers: string[]; models: string[] }) {
+function configFile(models: string[], picker?: { choosers: string[]; hide?: string[] }) {
   const path = join(dir, 'config.json');
   writeFileSync(path, JSON.stringify({
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
@@ -147,9 +147,9 @@ const pickable = ['example-primary-id', 'example-second-id', 'example-third-id']
 it('the next request starts with the picked model and keeps the rest as fallbacks', async () => {
   const requests = mockRouter();
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'], models: ['example-third-id'] }));
+  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
   let pick: string | null = 'example-third-id';
-  const answer = router(config, 'Example role', () => pick);
+  const answer = router(config, 'Example role', () => pick, () => ['example-third-id']);
   await answer('Hello', new AbortController().signal);
   pick = null;
   await answer('Hello', new AbortController().signal);
@@ -160,11 +160,40 @@ it('the next request starts with the picked model and keeps the rest as fallback
   expect(warn).not.toHaveBeenCalled();
 });
 
-it('a stale pick falls back to config order', async () => {
+it('a pick the router no longer lists falls back to config order', async () => {
   const requests = mockRouter();
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'], models: ['example-second-id'] }));
-  await router(config, 'Example role', () => 'example-third-id')('Hello', new AbortController().signal);
-  expect(requests[0]).toMatchObject({ model: 'example-primary-id', fallbacks: ['example-second-id', 'example-third-id'] });
+  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
+  let listed: string[] | null = ['example-second-id'];
+  const answer = router(config, 'Example role', () => 'example-third-id', () => listed);
+  await answer('Hello', new AbortController().signal);
+  // Before the router list is known, a stored pick waits rather than counting as stale.
+  listed = null;
+  await answer('Hello', new AbortController().signal);
+  expect(requests.map(({ model }) => model)).toEqual(['example-primary-id', 'example-primary-id']);
+  expect(requests[0]).toMatchObject({ fallbacks: ['example-second-id', 'example-third-id'] });
   expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_stale' });
+});
+
+it('the picker lists the router models for this key, less hidden ids, and keeps the last good list', async () => {
+  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'], hide: ['example-direct-.*', 'example-x'] }));
+  const auth: string[] = [];
+  let reply: Response | Error = Response.json({ object: 'list', data: ['example-b', 'example-direct-one', 'example-a',
+    'example-xy', 'example-x', 'example-a'].map((id) => ({ id, object: 'model', created: 0, owned_by: 'example' })) });
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    expect(String(url)).toBe('https://router.example/v1/models');
+    auth.push(String(new Headers(init.headers).get('authorization')));
+    if (reply instanceof Error) throw reply;
+    return reply;
+  });
+  const models = catalog(config);
+  expect(models.pickable).toBeNull();
+  // A pattern matches the whole id, so example-x hides example-x but not example-xy.
+  expect(await models.refresh(new AbortController().signal)).toEqual(['example-a', 'example-b', 'example-xy']);
+  reply = new Error('down');
+  await expect(models.refresh(new AbortController().signal)).rejects.toThrow();
+  expect(models.pickable).toEqual(['example-a', 'example-b', 'example-xy']);
+  expect(auth[0]).toBe('Bearer test-key');
+  // A hide pattern that does not compile is refused with the config.
+  expect(() => loadConfig(configFile(pickable, { choosers: ['UREADER'], hide: ['('] }))).toThrow('invalid_config');
 });

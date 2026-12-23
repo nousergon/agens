@@ -11,6 +11,7 @@ import { inspect } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import { failure } from '../src/errors.js';
+import { Catalog } from '../src/router.js';
 import { Runtime } from '../src/runtime.js';
 import { slack } from '../src/slack.js';
 import { State } from '../src/state.js';
@@ -116,7 +117,7 @@ it('a failed Slack call surfaces only a fixed code and its diagnosis', async () 
   const settings = config(dir, port);
   const state = new State(settings);
   try {
-    const transport = slack(settings, state);
+    const transport = slack(settings, state, new Catalog(async () => []));
     const sent: unknown = await transport.send({ event_id: 'example-event', kind: 'dm', text: 'Hello',
       channel: 'DREADER', thread: '1.000' }, 'Hello back.').catch((error: unknown) => error);
     const started: unknown = await transport.start(new Runtime(settings, state, vi.fn(), transport.send))
