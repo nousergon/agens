@@ -40,6 +40,11 @@ const schema = z.object({
   // hide: patterns, each matched against a whole model id, that keep router models off the picker.
   model_picker: z.strictObject({ choosers: z.tuple([id], id), hide: z.array(nonempty.refine(compiles)).default([]) })
     .optional(),
+  // Opt-in: reading a thread needs the bot's history scopes, which an existing install may lack.
+  thread_history: z.strictObject({
+    max_messages: z.int().min(1).max(200),
+    max_chars: z.int().min(1000).max(200_000),
+  }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),

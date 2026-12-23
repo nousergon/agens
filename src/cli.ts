@@ -35,10 +35,11 @@ async function main() {
         ? new Health(config.health_path, config, state, models) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
-      await transport.start(new Runtime(config, state, answer, transport.send));
+      await transport.start(new Runtime(config, state, answer, transport.send, transport.history));
       return;
     }
-    const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)));
+    // Script events are never threaded; there is no earlier thread to read.
+    const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)), async () => []);
     await script(runtime, config, required(values.events), required(values.results), Number(values['deadline-seconds']));
   } catch (error) {
     state.close();

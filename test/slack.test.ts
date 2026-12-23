@@ -8,12 +8,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { inspect } from 'node:util';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import { failure } from '../src/errors.js';
+import type { Event } from '../src/events.js';
 import { Catalog } from '../src/router.js';
-import { Runtime } from '../src/runtime.js';
-import { slack } from '../src/slack.js';
+import { log, Runtime } from '../src/runtime.js';
+import { slack, threadHistory } from '../src/slack.js';
+import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 
 const token = 'synthetic-bot-token-never-logged';
@@ -119,8 +121,8 @@ it('a failed Slack call surfaces only a fixed code and its diagnosis', async () 
   try {
     const transport = slack(settings, state, new Catalog(async () => []));
     const sent: unknown = await transport.send({ event_id: 'example-event', kind: 'dm', text: 'Hello',
-      channel: 'DREADER', thread: '1.000' }, 'Hello back.').catch((error: unknown) => error);
-    const started: unknown = await transport.start(new Runtime(settings, state, vi.fn(), transport.send))
+      channel: 'DREADER', thread: '1.000', ts: '1.000', threaded: false }, 'Hello back.').catch((error: unknown) => error);
+    const started: unknown = await transport.start(new Runtime(settings, state, vi.fn(), transport.send, transport.history))
       .catch((error: unknown) => error);
     const diagnosis = { name: 'Error', code: 'slack_webapi_request_error' };
     expect(failure(sent)).toStrictEqual({ error: 'slack_send_failed', ...diagnosis });
@@ -153,3 +155,83 @@ it('slack failures at start or after connecting never log a credential', async (
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+describe('thread history reader', () => {
+  const event: Event = { event_id: 'example-event', kind: 'mention', text: 'Current question', channel: 'CEXAMPLE',
+    thread: '100.000001', ts: '100.000050', threaded: true };
+  const settings = (caps = { max_messages: 200, max_chars: 200_000 }): Config => ({
+    ...config(tmpdir(), 1), state_path: ':memory:', users: ['UREADER', 'UOTHERREADER'], thread_history: caps });
+  type Message = { ts: string; user?: string; text?: string; subtype?: string };
+  const message = (n: number, user: string, text: string, extra: object = {}): Message =>
+    ({ ts: `100.${String(n).padStart(6, '0')}`, user, text, ...extra });
+  const client = (pages: Message[][]) => {
+    const replies = vi.fn(async ({ cursor }: { cursor?: string }) => {
+      const index = cursor ? Number(cursor) : 0;
+      return { messages: pages[index] ?? [], response_metadata: { next_cursor: index + 1 < pages.length ? String(index + 1) : '' } };
+    });
+    return { replies, client: { conversations: { replies } } satisfies RepliesClient };
+  };
+  const signal = new AbortController().signal;
+
+  it('only this bot and allowed users reach the model, as earlier turns in thread order', async () => {
+    const info = vi.spyOn(log, 'info').mockImplementation(() => log);
+    const { client: fake, replies } = client([[
+      message(1, 'UBOT', 'Leading bot text'),
+      message(2, 'UREADER', '<@UBOT>  First &lt;b&gt; &amp;lt; question '),
+      message(3, 'USTRANGER', 'Stranger text'),
+      message(4, 'UOTHERBOT', 'Other bot text', { bot_id: 'BOTHER', subtype: 'bot_message' }),
+      message(5, 'UREADER', 'Joined text', { subtype: 'channel_join' }),
+      message(6, 'UBOT', 'Bot answer'),
+      message(7, 'UOTHERREADER', '<@UBOT>'),
+      message(8, 'UOTHERREADER', 'Second question'),
+      message(50, 'UREADER', 'Current question'),
+      message(60, 'UREADER', 'Later text'),
+    ]]);
+    const turns = await threadHistory(settings(), fake)(event, signal);
+    expect(turns).toEqual([
+      { role: 'user', content: 'First <b> &lt; question' },
+      { role: 'assistant', content: 'Bot answer' },
+      { role: 'user', content: 'Second question' },
+    ]);
+    expect(replies).toHaveBeenCalledExactlyOnceWith({ channel: 'CEXAMPLE', ts: '100.000001', limit: 200 });
+    expect(info).toHaveBeenCalledExactlyOnceWith({ event: 'thread_history_read', event_id: 'example-event',
+      turns: 3, dropped: 0 });
+  });
+
+  it('a long thread keeps its newest turns within both caps, which count only earlier messages', async () => {
+    vi.spyOn(log, 'info').mockImplementation(() => log);
+    const history = [1, 2, 3, 4, 5, 6].map((n) =>
+      message(n, n % 2 ? 'UREADER' : 'UBOT', String(n).repeat(300)));
+    const read = (caps: { max_messages: number; max_chars: number }) =>
+      threadHistory(settings(caps), client([history]).client)(event, signal);
+    // Count cap: the newest three are 4 (bot), 5 and 6; the leading bot turn is dropped.
+    expect((await read({ max_messages: 3, max_chars: 200_000 })).map((turn) => turn.content[0]))
+      .toEqual(['5', '6']);
+    // Character cap: 3 x 300 fits in 1000; a fourth turn would pass it.
+    expect((await read({ max_messages: 200, max_chars: 1000 })).map((turn) => turn.content[0]))
+      .toEqual(['5', '6']);
+    // 4 x 300 = 1200: the cap counts earlier turns only, never the current message.
+    expect(await read({ max_messages: 200, max_chars: 1200 })).toHaveLength(4);
+    expect(await read({ max_messages: 200, max_chars: 1199 })).toHaveLength(2);
+  });
+
+  it('a thread longer than the page limit fails closed rather than losing its newest turns', async () => {
+    const pages = Array.from({ length: 7 }, (_, n) => [message(n + 1, 'UREADER', `Page ${n}`)]);
+    const { client: fake, replies } = client(pages);
+    await expect(threadHistory(settings(), fake)(event, signal)).rejects.toThrow('slack_history_failed');
+    expect(replies).toHaveBeenCalledTimes(5);
+    // Reading stops at the page that reaches the current message.
+    const reaching = client([[message(1, 'UREADER', 'One')], [message(50, 'UREADER', 'Current')], [message(60, 'UREADER', 'Later')]]);
+    vi.spyOn(log, 'info').mockImplementation(() => log);
+    expect(await threadHistory(settings(), reaching.client)(event, signal)).toEqual([{ role: 'user', content: 'One' }]);
+    expect(reaching.replies).toHaveBeenCalledTimes(2);
+  });
+
+  it('a failed history read surfaces only a fixed code and its diagnosis', async () => {
+    const cause = Object.assign(new Error('Stranger text'), { data: { error: 'missing_scope' } });
+    const fake = { conversations: { replies: vi.fn(async () => { throw cause; }) } } satisfies RepliesClient;
+    const error: unknown = await threadHistory(settings(), fake)(event, signal).catch((thrown: unknown) => thrown);
+    expect(failure(error)).toStrictEqual({ error: 'slack_history_failed', name: 'Error', platform: 'missing_scope' });
+    expect(inspect(error, { depth: Infinity, showHidden: true })).not.toMatch(/Stranger/);
+  });
+});

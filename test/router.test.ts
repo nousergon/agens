@@ -8,6 +8,7 @@ import { log, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 let dir: string;
+const hello = [{ role: 'user', content: 'Hello' }] as const;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'agens-router-'));
@@ -50,7 +51,7 @@ it('model_list_comes_from_config_not_a_frozen_release', async () => {
   for (const id of ['example-first-id', 'example-updated-id']) {
     // A model change in the config takes effect even with surrounding whitespace.
     const config = loadConfig(configFile([` ${id} `]));
-    await router(config, 'Example role')('Hello', new AbortController().signal);
+    await router(config, 'Example role')(hello, new AbortController().signal);
   }
   expect(requests.map(({ model }) => model)).toEqual(['example-first-id', 'example-updated-id']);
 });
@@ -77,7 +78,7 @@ it('unknown_router_fields_do_not_fail_a_reply', async () => {
   const send = vi.fn();
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   try {
-    const runtime = new Runtime(config, state, router(config, 'Example role'), send);
+    const runtime = new Runtime(config, state, router(config, 'Example role'), send, async () => []);
     const result = await runtime.receive({
       event_id: 'example-event', team_id: config.workspace, api_app_id: config.app,
       event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello',
@@ -101,7 +102,7 @@ it('router_failure_logs_only_its_diagnosis', async () => {
   const state = new State(config);
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   try {
-    const runtime = new Runtime(config, state, router(config, 'Example role'), vi.fn());
+    const runtime = new Runtime(config, state, router(config, 'Example role'), vi.fn(), async () => []);
     await runtime.receive({
       event_id: 'example-event', team_id: config.workspace, api_app_id: config.app,
       event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
@@ -118,7 +119,7 @@ it('router_failure_logs_only_its_diagnosis', async () => {
 it('fallbacks_sent_in_config_order', async () => {
   const requests = mockRouter();
   const config = loadConfig(configFile(['example-primary-id', 'example-third-id', 'example-second-id']));
-  await router(config, 'Example role')('Hello', new AbortController().signal);
+  await router(config, 'Example role')(hello, new AbortController().signal);
   expect(requests).toEqual([{
     model: 'example-primary-id',
     fallbacks: ['example-third-id', 'example-second-id'],
@@ -139,7 +140,7 @@ it('credential_read_from_a_named_file_never_needs_the_environment', async () => 
     auth = new Headers(init.headers).get('authorization');
     return Response.json({ model: 'served', choices: [{ message: { content: 'Hi' } }] });
   });
-  await router(config, 'Example role')('Hello', new AbortController().signal);
+  await router(config, 'Example role')(hello, new AbortController().signal);
   expect(auth).toBe('Bearer file-key');
 });
 
@@ -151,9 +152,9 @@ it('the next request starts with the picked model and keeps the rest as fallback
   const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
   let pick: string | null = 'example-third-id';
   const answer = router(config, 'Example role', () => pick, () => ['example-third-id']);
-  await answer('Hello', new AbortController().signal);
+  await answer(hello, new AbortController().signal);
   pick = null;
-  await answer('Hello', new AbortController().signal);
+  await answer(hello, new AbortController().signal);
   expect(requests.map(({ model, fallbacks }) => [model, fallbacks])).toEqual([
     ['example-third-id', ['example-primary-id', 'example-second-id']],
     ['example-primary-id', ['example-second-id', 'example-third-id']],
@@ -167,10 +168,10 @@ it('a pick the router no longer lists falls back to config order', async () => {
   const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
   let listed: string[] | null = ['example-second-id'];
   const answer = router(config, 'Example role', () => 'example-third-id', () => listed);
-  await answer('Hello', new AbortController().signal);
+  await answer(hello, new AbortController().signal);
   // Before the router list is known, a stored pick waits rather than counting as stale.
   listed = null;
-  await answer('Hello', new AbortController().signal);
+  await answer(hello, new AbortController().signal);
   expect(requests.map(({ model }) => model)).toEqual(['example-primary-id', 'example-primary-id']);
   expect(requests[0]).toMatchObject({ fallbacks: ['example-second-id', 'example-third-id'] });
   expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_stale' });

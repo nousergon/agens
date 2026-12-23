@@ -5,7 +5,7 @@ import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
 // Every fixed code this program raises.
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
-  'slack_start_failed', 'slack_send_failed'] as const;
+  'slack_start_failed', 'slack_send_failed', 'slack_history_failed'] as const;
 export type Code = typeof codes[number];
 
 // The diagnostic values a log line may carry. A value outside these lists logs as 'other'.
