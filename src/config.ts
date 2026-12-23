@@ -17,13 +17,16 @@ function compiles(pattern: string): boolean {
   }
 }
 const text = (max: number) => z.string().max(max).regex(/\S/);
-const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
-// HTTPS, or plain HTTP to this host only, with no credentials, query or fragment in the URL.
+// A local or HTTPS endpoint, with no credentials, query or fragment in the URL.
 const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
   const url = new URL(value);
   const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
   return safeTransport && !url.username && !url.password && !url.search && !url.hash;
 });
+// A hostname the sandbox's proxy may reach, optionally a `*.` wildcard: no scheme, port or path.
+const host = z.string().regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/);
+const absolute = z.string().startsWith('/');
+const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
 // owner/name, never '.' or '..' as the name, so a repo can never step outside its API path.
 export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
@@ -51,6 +54,19 @@ const schema = z.object({
   thread_history: z.strictObject({
     max_messages: z.int().min(1).max(200),
     max_chars: z.int().min(1000).max(200_000),
+  }).optional(),
+  // Absent: no tools, and each reply is one model call. The limits are runaway backstops, not budgets.
+  bash: z.strictObject({
+    workdir: absolute,
+    timeout_s: z.int().min(1).max(600).default(60),
+    memory_mb: z.int().min(64).max(65_536).default(2048),
+    max_steps: z.int().min(1).max(50).default(20),
+    allow_hosts: z.array(host).default([]),
+    // NAME inside the sandbox: the credential variable whose value (NAME or NAME_FILE) it receives.
+    env: z.record(envName, envName).default({}),
+    // /usr, and from /etc only what TLS, name lookup and user lookup read: never the agent's own config there.
+    read_paths: z.array(absolute).default(['/usr', '/etc/ssl', '/etc/ca-certificates', '/etc/resolv.conf',
+      '/etc/nsswitch.conf', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives']),
   }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
@@ -80,7 +96,10 @@ const schema = z.object({
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
   .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
-  .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)));
+  .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)))
+// The router key and the Slack tokens never enter the sandbox, whatever name they are given there.
+  .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
+    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {})].includes(from)));
 
 export type Config = z.infer<typeof schema>;
 

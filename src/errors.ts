@@ -5,8 +5,9 @@ import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
 // Every fixed code this program raises.
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
-  'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'unknown_job', 'invalid_run_id',
-  'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private', 'approvals_not_configured',
+  'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed',
+  'bash_sandbox_unavailable', 'bash_proxy_set', 'bash_run_failed', 'tool_step_limit', 'invalid_questions', 'unknown_job',
+  'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private', 'approvals_not_configured',
   'write_token_readable', 'github_refused', 'github_unconfirmed'] as const;
 export type Code = typeof codes[number];
 
@@ -24,7 +25,10 @@ const platformErrors = new Set<unknown>([
   'msg_too_long', 'no_text', 'invalid_arguments', 'request_timeout', 'service_unavailable', 'internal_error',
   'fatal_error',
 ]);
-const names = new Set<unknown>(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError']);
+const names = new Set<unknown>(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError',
+  // The AI SDK's own error classes.
+  'AI_APICallError', 'AI_RetryError', 'AI_NoSuchToolError', 'AI_InvalidToolInputError', 'AI_TypeValidationError',
+  'AI_JSONParseError']);
 
 type Diagnosis = { name: string; code?: string; platform?: string; status?: '4xx' | '5xx' | 'other' };
 type Fields = { name?: unknown; code?: unknown; data?: { error?: unknown }; status?: unknown; statusCode?: unknown };

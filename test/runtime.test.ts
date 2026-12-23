@@ -65,7 +65,7 @@ describe('thread history', () => {
     const result = await new Runtime(config, state, answer, vi.fn(), history)
       .receive({ ...envelope, event: { ...envelope.event, thread_ts: undefined, type: 'app_mention', channel: 'CEXAMPLE', text: '<@UBOT> Hello' } }, signal);
     expect(history).not.toHaveBeenCalled();
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal);
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal, 'example-event');
     expect(result).toMatchObject({ status: 'delivered' });
   });
 
@@ -76,7 +76,7 @@ describe('thread history', () => {
     await new Runtime(config, state, answer, vi.fn(), history).receive(envelope, signal);
     expect(history).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
       threaded: true }), signal);
-    expect(answer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], signal);
+    expect(answer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], signal, 'example-event');
   });
 
   it('an unreadable thread fails closed instead of answering as if the thread were empty', async () => {

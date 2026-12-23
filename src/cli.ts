@@ -2,8 +2,10 @@ import { accessSync, constants } from 'node:fs';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { actCommand } from './act.js';
+import { connect } from './bash.js';
 import { loadConfig, loadRole } from './config.js';
 import { FixedError, failure } from './errors.js';
+import { evaluate } from './eval.js';
 import { Health } from './health.js';
 import { job, loadJob } from './job.js';
 import { catalog, router } from './router.js';
@@ -29,15 +31,17 @@ function required(flag: string | boolean | undefined): string {
 async function main() {
   process.umask(0o077);
   const [command, ...args] = process.argv.slice(2);
-  if (command !== 'serve' && command !== 'script' && command !== 'job' && command !== 'act') throw new FixedError('invalid_command');
+  if (!['serve', 'script', 'job', 'eval', 'act'].includes(command!)) throw new FixedError('invalid_command');
   const { values } = parseArgs({ args, options: { config: { type: 'string' },
     ...(command === 'script' ? {
       events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
       'deadline-seconds': { type: 'string' },
     } as const : {}),
     ...(command === 'job' ? { job: { type: 'string' }, 'run-id': { type: 'string' } } as const : {}),
+    ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
   } });
-  const config = loadConfig(required(values.config));
+  const configPath = required(values.config);
+  const config = loadConfig(configPath);
   if (command === 'act') {
     if (!await actCommand(config)) process.exitCode = 1;
     return;
@@ -47,34 +51,49 @@ async function main() {
   const writeToken = config.approvals?.github_token_file;
   if (writeToken && readable(writeToken)) throw new FixedError('write_token_readable');
   const role = loadRole(config);
+  if (command === 'eval') {
+    const toolbox = await connect(config, configPath);
+    try {
+      await evaluate(config, role, toolbox, required(values.questions), required(values.results),
+        typeof values.models === 'string' ? values.models.split(',') : undefined);
+    } finally {
+      await toolbox?.close();
+    }
+    return;
+  }
   const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id'])) : undefined;
   const state = new State(config);
+  const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
   try {
     const models = catalog(config);
-    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable);
+    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
       const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(120_000));
       if (result.status !== 'delivered') process.exitCode = 1;
-      state.close();
-      return;
-    }
-    if (command === 'serve') {
+    } else if (command === 'serve') {
       const health = config.health_path
         ? new Health(config.health_path, config, state, models) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
+      // Stop the sandbox's proxy, then let the signal take its default course.
+      if (toolbox) for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+        process.once(signal, () => { void toolbox.close().finally(() => process.kill(process.pid, signal)); });
+      }
       await transport.start(new Runtime(config, state, answer, transport.send, transport.history, transport.offer));
       return;
+    } else {
+      // Script events are never threaded; there is no earlier thread to read.
+      const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)), async () => []);
+      await script(runtime, config, required(values.events), required(values.results), Number(values['deadline-seconds']));
     }
-    // Script events are never threaded; there is no earlier thread to read.
-    const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)), async () => []);
-    await script(runtime, config, required(values.events), required(values.results), Number(values['deadline-seconds']));
   } catch (error) {
     state.close();
+    await toolbox?.close();
     throw error;
   }
   state.close();
+  await toolbox?.close();
 }
 
 // An escaped error never reaches Node's default handler, which prints the whole error. A
