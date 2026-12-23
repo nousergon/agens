@@ -6,7 +6,7 @@ import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { loadConfig, pinnedFile } from './config.js';
+import { loadConfig, outside, pinnedFile } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
@@ -56,6 +56,8 @@ export function addNote(wiki: Wiki, note: { fact: string | undefined; source: st
   const dir = inbox(wiki);
   const stem = `${Date.now()}-${randomBytes(6).toString('hex')}`;
   mkdirSync(dir, { recursive: true });
+  // An author inbox linked into the clone would be emptied by the clean before its notes merge.
+  if (!outside(dir, wiki.repo_path)) throw new FixedError('invalid_config');
   writeFileSync(join(dir, `.${stem}.tmp`), JSON.stringify(parsed.data) + '\n', { flag: 'wx' });
   renameSync(join(dir, `.${stem}.tmp`), join(dir, `${stem}.json`));
 }

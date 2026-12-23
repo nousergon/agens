@@ -35,7 +35,7 @@ function real(path: string): string {
   }
 }
 // Consolidation cleans the clone of untracked files, which would delete an inbox inside it.
-function outside(path: string, root: string): boolean {
+export function outside(path: string, root: string): boolean {
   const rel = relative(real(root), real(path));
   return rel === '..' || rel.startsWith(`..${sep}`);
 }
@@ -94,7 +94,9 @@ const schema = z.object({
   .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
     [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {})].includes(from)))
   .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
-  .refine(({ wiki }) => !wiki || outside(wiki.inbox_path, wiki.repo_path));
+// Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
+// where cleaning it would delete the notes.
+  .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)));
 
 export type Config = z.infer<typeof schema>;
 

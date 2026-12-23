@@ -10,7 +10,7 @@ import type { Config } from '../src/config.js';
 import type { Turn } from '../src/router.js';
 import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
-import { consolidate, wiki } from '../src/wiki.js';
+import { addNote, consolidate, wiki } from '../src/wiki.js';
 import { check } from '../src/wiki-check.js';
 
 const today = new Date().toISOString().slice(0, 10);
@@ -295,10 +295,18 @@ it('refuses an inbox inside the wiki clone, even through a symlink, so cleaning 
   };
   mkdirSync(join(repo, 'notes'));
   symlinkSync(join(repo, 'notes'), join(folder, 'linked'));
-  for (const inside of [repo, join(repo, 'notes'), join(repo, '..notes'), join(folder, 'linked')]) {
+  // The clone's parent is refused too: an author named like the clone would write into it.
+  for (const inside of [repo, join(repo, 'notes'), join(repo, '..notes'), join(folder, 'linked'), folder]) {
     expect(load(inside)).toThrow('invalid_config');
   }
-  for (const outside of [join(folder, 'inbox'), `${repo}-inbox`, folder]) expect(load(outside)()).toBeTruthy();
+  for (const outside of [join(folder, 'inbox'), `${repo}-inbox`]) expect(load(outside)()).toBeTruthy();
+});
+
+it('refuses a note whose author inbox is linked into the clone, so the clean before a merge never deletes it', () => {
+  symlinkSync(repo, join(folder, 'inbox', 'gen'));
+  expect(() => addNote(config.wiki, { fact: 'Deploys run at 10:00 UTC.', source: 'deploy log', date: today }))
+    .toThrow('invalid_config');
+  expect(git(repo, 'status', '--porcelain')).toBe('');
 });
 
 it('a note with backslashes and brackets is written as text, so it never becomes a link', async () => {
