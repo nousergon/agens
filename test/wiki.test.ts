@@ -1,0 +1,283 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import type { Config } from '../src/config.js';
+import type { Turn } from '../src/router.js';
+import { log } from '../src/runtime.js';
+import { State } from '../src/state.js';
+import { consolidate, wiki } from '../src/wiki.js';
+import { check } from '../src/wiki-check.js';
+import { cli } from './child.js';
+
+const today = new Date().toISOString().slice(0, 10);
+const owner = '- Deploys run at 09:00 UTC. (source: owner in Slack; author: owner; date: 2026-12-01)';
+const page = (name: string, description: string, body: string, updated = '2026-12-01') =>
+  `---\nname: ${name}\ndescription: ${description}\nupdated: ${updated}\n---\n${body}`;
+const seed = {
+  index: page('index', 'Every page in this wiki.', '- [deploys](deploys.md): How deploys run.\n'),
+  deploys: page('deploys', 'How deploys run.', `# Deploys\n${owner}\n`),
+};
+const identity = { GIT_AUTHOR_NAME: 'seed', GIT_AUTHOR_EMAIL: 'seed@example.invalid', GIT_COMMITTER_NAME: 'seed',
+  GIT_COMMITTER_EMAIL: 'seed@example.invalid' };
+let folder: string;
+let repo: string;
+let config: Config & { wiki: NonNullable<Config['wiki']> };
+let state: State;
+
+const git = (cwd: string, ...args: string[]) =>
+  execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...identity } }).trim();
+const bare = () => join(folder, 'wiki-teammates.git');
+const remote = (file: string) => git(bare(), 'show', `main:${file}`) + '\n';
+function note(author: string, stem: string, fact: string, source = 'deploy log', date = '2026-12-22') {
+  mkdirSync(join(folder, 'inbox', author), { recursive: true });
+  writeFileSync(join(folder, 'inbox', author, `${stem}.json`), JSON.stringify({ fact, source, date }));
+}
+const inbox = (author: string) => readdirSync(join(folder, 'inbox', author)).sort();
+// A model that answers each inbox with the reply given for its author.
+const model = (replies: Record<string, unknown>) => vi.fn(async (turns: readonly Turn[]) => {
+  const reply = replies[JSON.parse(turns[0]!.content).author];
+  return { reply: typeof reply === 'string' || reply === null ? reply : JSON.stringify(reply), served: 'example-served' };
+});
+function lines() {
+  const seen: Record<string, unknown>[] = [];
+  vi.spyOn(log, 'info').mockImplementation(((line: Record<string, unknown>) => { seen.push(line); }) as never);
+  return seen;
+}
+
+beforeEach(() => {
+  folder = mkdtempSync(join(tmpdir(), 'agens-wiki-'));
+  repo = join(folder, 'wiki');
+  git(folder, 'init', '-q', '--bare', '-b', 'main', bare());
+  git(folder, 'clone', '-q', bare(), 'wiki');
+  for (const [name, text] of Object.entries(seed)) writeFileSync(join(repo, `${name}.md`), text);
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-q', '-m', 'Seed');
+  git(repo, 'push', '-q', 'origin', 'HEAD:main');
+  git(repo, 'branch', '-q', '--set-upstream-to', 'origin/main');
+  mkdirSync(join(folder, 'inbox'));
+  config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+    state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+    wiki: { repo_path: repo, inbox_path: join(folder, 'inbox'), prompt_path: join(folder, 'prompt.md'),
+      prompt_sha256: '', author: 'gen' },
+  };
+  state = new State(config);
+});
+
+afterEach(() => {
+  state.close();
+  rmSync(folder, { recursive: true });
+  vi.restoreAllMocks();
+});
+
+it('check names each broken rule by a fixed code, so a bad page never reaches the wiki unnoticed', () => {
+  const good = new Map([...Object.entries(seed), ['people', page('people', 'Who.', [
+    '## Owners', '', '- [conflict] A \\[b\\](nowhere.md) (a). (source: x; author: gen; date: 2026-02-29; id: gen/n-1)',
+    '- See [deploys](deploys.md#when) and [docs](https://example.com). (source: y; author: lead; date: 2026-12-31)',
+  ].join('\n'))]]);
+  good.set('index', page('index', 'All.', '# Index\n- [deploys](deploys.md): D\n- [people](people.md): P\n'));
+  expect(check(good)).toEqual([]);
+  const bad = new Map([
+    ['index', page('index', 'All.', '- [big](big.md): B\n- [facts](facts.md): F\n* [x](x.md)\n- [a](b.md): C\n')],
+    ['big', page('big', 'Big.', `${owner}\n`.repeat(50))],
+    ['nofm', owner],
+    ['named', page('other', 'Wrong name.', '')],
+    ['Upper', page('Upper', 'Bad name.', '')],
+    ['twice', '---\nname: twice\nname: twice\ndescription: D\nupdated: 2026-12-01\n---\n'],
+    ['baddate', page('baddate', 'Bad date.', '', '2026-13-01')],
+    ['facts', page('facts', 'Facts.', [
+      'Prose with no source.', '#Not a heading', '- No source. (author: gen; date: 2026-12-01)',
+      '- Bad date. (source: x; author: gen; date: 2026-12-32)', '- Bad id. (source: x; author: gen; date: 2026-12-01; id: x)',
+      '- Link [a](missing.md) and [b](../deploys.md) and [c](big.md) (source: x; author: gen; date: 2026-12-01)',
+    ].join('\n'))],
+  ]);
+  expect(check(bad)).toEqual([
+    { page: 'index', code: 'bad_index_line' }, { page: 'index', code: 'bad_index_line' },
+    { page: 'index', code: 'broken_link' }, { page: 'index', code: 'broken_link' }, { page: 'big', code: 'page_too_large' },
+    ...['nofm', 'named', 'Upper', 'twice', 'baddate'].map((name) => ({ page: name, code: 'bad_front_matter' })),
+    ...Array.from({ length: 5 }, () => ({ page: 'facts', code: 'bad_fact_line' })),
+    { page: 'facts', code: 'broken_link' }, { page: 'facts', code: 'broken_link' },
+    ...['nofm', 'named', 'Upper', 'twice', 'baddate'].map((name) => ({ page: name, code: 'not_in_index' })),
+  ]);
+  expect(check(new Map([['deploys', seed.deploys]]))).toEqual([{ page: 'index', code: 'missing_index' },
+    { page: 'deploys', code: 'not_in_index' }]);
+});
+
+it('merges each inbox with one model call into one pushed commit, keeps provenance, flags a disagreement, and deletes only merged notes', async () => {
+  note('gen', 'a1', 'Deploys run at 10:00 UTC [see](x.md).');
+  note('gen', 'a2', 'Brian owns the wiki.', 'Brian in a DM', '2026-12-23');
+  note('gen', 'a3', 'Not placed.');
+  note('lead', 'b1', 'Lead fact.');
+  note('lead', 'b2', 'Lead other.');
+  writeFileSync(join(folder, 'inbox', 'lead', 'junk.json'), '{"fact": "no source"}');
+  writeFileSync(join(folder, 'inbox', 'lead', '.c1.tmp'), '{');
+  note('Not-An-Author', 'z1', 'Never read.');
+  const answer = model({
+    gen: '```json\n' + JSON.stringify({ pages: [{ name: 'people', description: 'Who does what.' }], placements: [
+      { note: 'gen/a1', page: 'deploys', conflicts: [0] }, { note: 'gen/a2', page: 'people', conflicts: [] }] }) + '\n```',
+    lead: { placements: [{ note: 'gen/a3', page: 'deploys' }] },
+  });
+  const seen = lines();
+  expect(await consolidate(config.wiki, state, answer, 'run-1')).toBe(false);
+  expect(answer).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(answer.mock.calls[0]![0][0]!.content)).toEqual({ author: 'gen', today, page_limit_bytes: 4096,
+    pages: [{ name: 'deploys', description: 'How deploys run.', bytes: Buffer.byteLength(seed.deploys), facts: [owner] }],
+    notes: [
+      { id: 'gen/a1', fact: 'Deploys run at 10:00 UTC [see](x.md).', source: 'deploy log', date: '2026-12-22' },
+      { id: 'gen/a2', fact: 'Brian owns the wiki.', source: 'Brian in a DM', date: '2026-12-23' },
+      { id: 'gen/a3', fact: 'Not placed.', source: 'deploy log', date: '2026-12-22' }] });
+  // The second inbox sees the first inbox's edits.
+  expect(JSON.parse(answer.mock.calls[1]![0][0]!.content).pages.map((p: { name: string }) => p.name)).toEqual(['deploys', 'people']);
+  expect(remote('deploys.md')).toBe(page('deploys', 'How deploys run.', `# Deploys\n- [conflict] ${owner.slice(2)}\n` +
+    '- [conflict] Deploys run at 10:00 UTC \\[see\\](x.md). (source: deploy log; author: gen; date: 2026-12-22; id: gen/a1)\n',
+  today));
+  expect(remote('people.md')).toBe(page('people', 'Who does what.',
+    '- Brian owns the wiki. (source: Brian in a DM; author: gen; date: 2026-12-23; id: gen/a2)\n', today));
+  expect(remote('index.md')).toBe(page('index', 'Every page in this wiki.',
+    '- [deploys](deploys.md): How deploys run.\n- [people](people.md): Who does what.\n', today));
+  expect(git(bare(), 'log', '--format=%an %cn %s', 'main')).toBe('gen gen Merge 2 notes\nseed seed Seed');
+  expect(inbox('gen')).toEqual(['a3.json']);
+  expect(inbox('lead')).toEqual(['.c1.tmp', 'b1.json', 'b2.json', 'junk.json']);
+  expect(seen).toContainEqual(expect.objectContaining({ event: 'wiki_merge_finished', inbox: 'lead', status: 'failed',
+    cause: expect.objectContaining({ error: 'wiki_invalid_reply' }) }));
+  expect(seen.at(-1)).toEqual({ event: 'wiki_consolidate_finished', run_id: 'run-1', status: 'failed', commits: 1,
+    pending_notes: 4, oldest_pending_seconds: expect.any(Number) });
+  expect(JSON.stringify(seen)).not.toMatch(/Deploys run|Brian|Lead fact|deploy log/);
+});
+
+it('a reply that is not a valid plan, or pages that fail the check, commit nothing and keep every note', async () => {
+  for (const n of [1, 2, 3, 4, 5]) note('gen', `a${n}`, 'x'.repeat(900));
+  note('gen', 'a6', 'Other.');
+  const all = [1, 2, 3, 4, 5].map((n) => ({ note: `gen/a${n}`, page: 'deploys' }));
+  const fresh = { name: 'people', description: 'P' };
+  const replies: [unknown, string][] = [
+    [{ placements: all }, 'wiki_check_failed'],
+    ['not json', 'wiki_invalid_reply'],
+    [null, 'wiki_invalid_reply'],
+    [{ placements: [{ note: 'gen/a1', page: 'deploys' }, { note: 'gen/a1', page: 'deploys' }] }, 'wiki_invalid_reply'],
+    [{ placements: [{ note: 'gen/a1', page: 'index' }] }, 'wiki_invalid_reply'],
+    [{ placements: [{ note: 'gen/a1', page: 'missing' }] }, 'wiki_invalid_reply'],
+    [{ pages: [{ name: 'deploys', description: 'D' }], placements: [] }, 'wiki_invalid_reply'],
+    [{ placements: [{ note: 'gen/a6', page: 'deploys', conflicts: [1] }] }, 'wiki_invalid_reply'],
+    [{ pages: [fresh], placements: [{ note: 'gen/a6', page: 'deploys', conflicts: ['gen/a1'] },
+      { note: 'gen/a1', page: 'people' }] }, 'wiki_invalid_reply'],
+  ];
+  for (const [n, [reply, code]] of replies.entries()) {
+    const seen = lines();
+    expect(await consolidate(config.wiki, state, model({ gen: reply }), `run-${n}`)).toBe(false);
+    expect(seen).toContainEqual(expect.objectContaining({ event: 'wiki_merge_finished', status: 'failed',
+      cause: expect.objectContaining({ error: code }) }));
+    expect(seen.at(-1)).toMatchObject({ commits: 0 });
+    vi.restoreAllMocks();
+  }
+  expect(git(bare(), 'rev-list', '--count', 'main')).toBe('1');
+  expect(inbox('gen')).toHaveLength(6);
+});
+
+it('a rejected push leaves the remote and the notes as they were, and a same-id retry merges once the remote accepts', async () => {
+  note('gen', 'a1', 'Fact.');
+  const hook = join(bare(), 'hooks', 'pre-receive');
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+  chmodSync(hook, 0o755);
+  const answer = model({ gen: { placements: [{ note: 'gen/a1', page: 'deploys' }] } });
+  await expect(consolidate(config.wiki, state, answer, 'retry')).rejects.toThrow('wiki_push_failed');
+  expect(state.result('wiki:gen:retry')).toMatchObject({ status: 'failed', error: 'wiki_push_failed' });
+  expect(inbox('gen')).toEqual(['a1.json']);
+  rmSync(hook);
+  expect(await consolidate(config.wiki, state, answer, 'retry')).toBe(true);
+  expect(answer).toHaveBeenCalledTimes(2);
+  expect(git(bare(), 'rev-list', '--count', 'main')).toBe('2');
+  expect(inbox('gen')).toEqual([]);
+});
+
+it('an idle run makes no model call and no commit, and counts the notes it cannot read', async () => {
+  writeFileSync(join(folder, 'inbox', 'stray.json'), '{}');
+  note('gen', 'junk', 'Bad source', 'has (brackets)');
+  const answer = model({});
+  const seen = lines();
+  expect(await consolidate(config.wiki, state, answer, 'idle')).toBe(true);
+  expect(answer).not.toHaveBeenCalled();
+  expect(seen).toEqual([{ event: 'wiki_consolidate_started', run_id: 'idle', inboxes: 0, notes: 0 },
+    { event: 'wiki_consolidate_finished', run_id: 'idle', status: 'merged', commits: 0, pending_notes: 1,
+      oldest_pending_seconds: expect.any(Number) }]);
+  rmSync(join(folder, 'inbox', 'gen', 'junk.json'));
+  expect(await consolidate(config.wiki, state, answer, 'empty')).toBe(true);
+  expect(seen.at(-1)).toMatchObject({ pending_notes: 0, oldest_pending_seconds: null });
+});
+
+it('refuses while another consolidation holds the lock, so two writers never edit the wiki at once', async () => {
+  note('gen', 'a1', 'Fact.');
+  const other = new DatabaseSync(join(repo, '.git', 'agens-wiki.lock'));
+  other.exec('BEGIN EXCLUSIVE');
+  const answer = model({ gen: { placements: [{ note: 'gen/a1', page: 'deploys' }] } });
+  await expect(consolidate(config.wiki, state, answer, 'locked')).rejects.toThrow('wiki_locked');
+  other.close();
+  expect(answer).not.toHaveBeenCalled();
+  expect(await consolidate(config.wiki, state, answer, 'free')).toBe(true);
+  expect(inbox('gen')).toEqual([]);
+});
+
+it('starts from the remote branch and deletes a note main already holds, without merging it twice', async () => {
+  const merged = '- Fact. (source: deploy log; author: gen; date: 2026-12-22; id: gen/a1)\n';
+  writeFileSync(join(repo, 'deploys.md'), seed.deploys + merged);
+  git(repo, 'commit', '-q', '-am', 'Merged');
+  git(repo, 'push', '-q');
+  writeFileSync(join(repo, 'deploys.md'), 'left by a stopped run');
+  writeFileSync(join(repo, 'stray.md'), 'left by a stopped run');
+  note('gen', 'a1', 'Fact.');
+  note('gen', 'a2', 'New.');
+  const answer = model({ gen: { placements: [{ note: 'gen/a2', page: 'deploys' }] } });
+  expect(await consolidate(config.wiki, state, answer, 'again')).toBe(true);
+  expect(JSON.parse(answer.mock.calls[0]![0][0]!.content).notes).toHaveLength(1);
+  expect(remote('deploys.md').split(merged)).toHaveLength(2);
+  expect(existsSync(join(repo, 'stray.md'))).toBe(false);
+  expect(inbox('gen')).toEqual([]);
+  // A same-id rerun after a merge returns the recorded run and calls no model.
+  note('gen', 'a3', 'Later.');
+  expect(await consolidate(config.wiki, state, answer, 'again')).toBe(true);
+  expect(answer).toHaveBeenCalledTimes(1);
+});
+
+it('the wiki command writes a whole note without credentials, and refuses a bad note, run id or prompt before any write', async () => {
+  const prompt = 'Merge the notes.\n';
+  writeFileSync(config.wiki.prompt_path, prompt);
+  const path = join(folder, 'config.json');
+  const write = (wikiConfig: object | undefined) => writeFileSync(path, JSON.stringify({ ...config, context_sha256: "0".repeat(64), wiki: wikiConfig }));
+  write({ ...config.wiki, prompt_sha256: createHash('sha256').update(prompt).digest('hex') });
+  const seen = lines();
+  expect(await wiki(['note', '--config', path, '--fact', ' Fact. ', '--source', 'Brian'])).toBe(true);
+  expect(await wiki(['note', '--config', path, '--fact', 'Dated.', '--source', 'log', '--date', '2026-01-02'])).toBe(true);
+  const files = inbox('gen');
+  expect(files.every((file) => /^\d+-[0-9a-f]{12}\.json$/.test(file))).toBe(true);
+  expect(files.map((file) => readFileSync(join(folder, 'inbox', 'gen', file), 'utf8')).sort()).toEqual([
+    `{"fact":"Dated.","source":"log","date":"2026-01-02"}\n`, `{"fact":"Fact.","source":"Brian","date":"${today}"}\n`]);
+  expect(seen).toEqual([{ event: 'wiki_note_added', author: 'gen' }, { event: 'wiki_note_added', author: 'gen' }]);
+  await expect(wiki(['note', '--config', path, '--fact', 'F', '--source', 'a; b'])).rejects.toThrow('invalid_note');
+  await expect(wiki(['note', '--config', path, '--fact', 'F'])).rejects.toThrow('invalid_note');
+  await expect(wiki(['other', '--config', path])).rejects.toThrow('invalid_command');
+  await expect(wiki(['consolidate', '--config', path])).rejects.toThrow('missing_argument');
+  await expect(wiki(['consolidate', '--config', path, '--run-id', 'bad id'])).rejects.toThrow('invalid_run_id');
+  vi.stubEnv('EXAMPLE_KEY', 'synthetic-router-key');
+  rmSync(join(folder, 'inbox', 'gen'), { recursive: true });
+  expect(await wiki(['consolidate', '--config', path, '--run-id', 'cli'])).toBe(true);
+  writeFileSync(config.wiki.prompt_path, 'Unpinned.');
+  await expect(wiki(['consolidate', '--config', path, '--run-id', 'cli'])).rejects.toThrow('prompt_pin_mismatch');
+  write(undefined);
+  await expect(wiki(['note', '--config', path, '--fact', 'F', '--source', 'S'])).rejects.toThrow('wiki_not_configured');
+  vi.unstubAllEnvs();
+});
+
+it('agens wiki check exits 1 naming the failure, so a scheduler or CI can gate on it', async () => {
+  const run = () => cli(folder, 0, ['wiki', 'check', '--dir', repo], {});
+  expect((await run()).code).toBe(0);
+  writeFileSync(join(repo, 'deploys.md'), seed.deploys + 'Prose.\n');
+  const failed = await run();
+  expect(failed.code).toBe(1);
+  expect(failed.output).toMatch(/"failures":\[\{"page":"deploys","code":"bad_fact_line"\}\]/);
+  expect(failed.output).not.toMatch(/Prose/);
+}, 30_000);

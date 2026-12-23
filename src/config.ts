@@ -49,6 +49,9 @@ const schema = z.object({
   }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
+  // The shared teammates wiki. This teammate's inbox is inbox_path/author; consolidation's prompt is pinned like a job's.
+  wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
+    author: jobName }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),

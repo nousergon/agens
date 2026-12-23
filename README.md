@@ -54,6 +54,7 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `model_picker` | Optional `{choosers, hide}`. Each chooser must be in `users`, and `health_path` must be set, because the health beat keeps the list fresh. The App Home dropdown lists the models the router returns for this key (`GET /models`), less any id that a `hide` pattern (a regular expression matched against the whole id) matches; the list is re-read when the tab opens and when health beats. A chooser's pick is stored in the database and leads the next request's chain, with `router.models` as fallbacks. A pick the router no longer lists is ignored. |
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
 | `jobs` | Optional. Scheduled posts, keyed by a name matching `^[a-z][a-z0-9-]*$`. Each is `{channel, prompt_path, prompt_sha256}`: the channel must be in `channels`, and the prompt is pinned like the role brief. See [Scheduled posts](#scheduled-posts). |
+| `wiki` | Optional `{repo_path, inbox_path, prompt_path, prompt_sha256, author}`. `repo_path` is a clone of the shared wiki repository with an upstream branch set; the repository is a config value (examples use `wiki-teammates`). This teammate's inbox is `inbox_path/<author>`, where `author` matches `^[a-z][a-z0-9-]*$`. The consolidation prompt is pinned like a job's. See [Shared wiki](#shared-wiki). |
 | `thread_history.max_messages`, `thread_history.max_chars` | Optional. When set, a reply inside a thread also sends the thread's earlier messages to the model: those from this bot as assistant turns and those from allowed users as user turns. Messages from anyone else are never sent. The newest messages are kept within at most `max_messages` (1–200) and `max_chars` (1000–200000, counting only the earlier messages; the current message is limited separately to 20,000 bytes when it is admitted). When absent, only the current message is sent and Slack history is never read. A thread longer than 1,000 replies (5 pages of 200) cannot be read in full. If the thread cannot be read, the event fails with `thread_history_failed` and no reply is sent. Needs the history scopes above. |
 
 Relative file paths resolve from the process's working directory.
@@ -100,6 +101,81 @@ WantedBy=timers.target
 ```
 
 The database and outbox contain reply text. Keep them in an operator-controlled directory.
+
+## Shared wiki
+
+Teammates share one memory: a git repository of markdown pages. Each teammate adds notes to its own inbox, and a single consolidation command is the only writer of the pages.
+
+### Notes
+
+An inbox is a directory, `inbox_path/<author>`. A note is one file, `<stem>.json` with a stem of 1–64 of `A-Za-z0-9_-`, holding one fact:
+
+```json
+{"fact": "Deploys run at 09:00 UTC.", "source": "owner in Slack", "date": "2026-12-23"}
+```
+
+`fact` is one line of 1–1000 characters, `source` one line of 1–200 characters without `;`, `(` or `)`, and `date` is `YYYY-MM-DD`. The author is the inbox's name, never a field of the note. Write a note as Maildir delivers mail: write it under a name starting with `.`, then rename it into place, so the reader never sees half a note. `node dist/cli.js wiki note --config <file> --fact <text> --source <text> [--date YYYY-MM-DD]` does this, needs no credential, and logs `wiki_note_added` without the text. A later sandbox mounts the inbox directory writable. A file that does not parse is never merged or deleted.
+
+### Pages
+
+Each top-level `<name>.md` file is a page; `name` matches `^[a-z0-9][a-z0-9-]{0,63}$`. A page starts with front matter of exactly three lines, then its body:
+
+```markdown
+---
+name: deploys
+description: How deploys run.
+updated: 2026-12-23
+---
+# Deploys
+- Deploys run at 09:00 UTC. (source: owner in Slack; author: gen; date: 2026-12-23; id: gen/1798050690691-1a2b3c4d5e6f)
+```
+
+Every non-blank body line that is not a heading (`#` to `######` and a space) is a fact line, in exactly this form:
+
+```text
+- [conflict] <claim> (source: <source>; author: <author>; date: <YYYY-MM-DD>; id: <author>/<note stem>)
+```
+
+The `[conflict] ` marker and the `; id: …` part are optional; consolidation always writes the id. The last `(source: ` on the line opens the provenance. A fact is stored as a claim with its source, never as an instruction. When a note disagrees with a fact, both stay on the page, each marked `[conflict]`, for the owner to resolve by editing the page.
+
+`index.md` is the index: its body lines are headings or `- [<name>](<name>.md): <description>`, one for every other page. Consolidation rewrites it.
+
+### Check
+
+`node dist/cli.js wiki check --dir <clone>` runs without a model and exits 1 if any rule fails. It logs `wiki_check_finished` with each failure as a page name and one of these codes:
+
+| Code | Rule |
+| --- | --- |
+| `missing_index` | There is no `index.md`. |
+| `page_too_large` | The page is over 4096 bytes. |
+| `bad_front_matter` | The front matter is not exactly `name`, `description` and `updated` (a date), or `name` is not the file's name. |
+| `bad_fact_line` | A body line is not blank, a heading or a fact line. |
+| `bad_index_line` | An index body line is not a heading or an index entry. |
+| `broken_link` | A relative link does not name an existing page (`<name>.md`, optionally with `#anchor`). Links with a scheme are not checked. |
+| `not_in_index` | The index does not list the page. |
+
+### Consolidation
+
+```sh
+node dist/cli.js wiki consolidate --config /path/to/config.json --run-id 2026-12-23T09:00:00Z
+```
+
+Run it from the operator's scheduler when there are new notes, for example a systemd path unit with `PathChanged=` on each inbox plus a daily timer as a backstop. The command:
+
+1. Takes an exclusive lock on `<repo_path>/.git/agens-wiki.lock`, a kernel advisory lock (SQLite's `fcntl` locking) that the kernel drops when the process exits, so a crash leaves no stale lock. If another run holds it, the command fails with `wiki_locked`.
+2. Reads every inbox. With no readable note it exits 0, with no model call and no git command.
+3. Fetches and resets the clone to its upstream branch, removing untracked files, so it edits a fresh copy of the remote.
+4. For each inbox in name order, sends one model call through the router, with the pinned prompt as the system turn and, as data in the user turn, a JSON object: `author`, `today`, `page_limit_bytes`, `pages` (`name`, `description`, `bytes`, `facts`) and `notes` (`id`, `fact`, `source`, `date`). Each inbox runs through the same lifecycle as a job, claimed as `wiki:<author>:<run-id>`.
+5. Accepts only a JSON reply of `{"pages": [{"name", "description"}], "placements": [{"note", "page", "conflicts"}]}`. `pages` names new pages. `conflicts` lists facts that the note disagrees with, each a position in that page's `facts` or the id of another note placed on the same page. The model never writes a fact line: each is written from its note, with the note's source, date and author. The new pages and the index are checked as the whole wiki would be after this inbox. A reply that is not such a plan, or fails the check, ends that inbox `failed` (error `router_request_failed`, cause `wiki_invalid_reply` or `wiki_check_failed`), and its edits and notes are left as they were.
+6. Runs the check on the clone, then makes exactly one commit for the run, authored by `author`, and pushes it to the upstream branch with a normal push. One `git revert` undoes a run. Only then does it delete the notes it merged. If the check, the commit or the push fails, nothing reaches the remote, the notes stay, and each inbox merged in this run is recorded `failed`, so a retry with the same run ID runs it again.
+
+A note that main already holds, left by a run that stopped after its push, is deleted without a model call. A note the model does not place stays for a later run. The command exits 0 only when every inbox with notes merged and any commit was pushed.
+
+Git uses the credentials in the environment the operator gives it, such as `GIT_SSH_COMMAND` with a deploy key that can push only to this repository; Agens never reads key material. The repository should refuse force pushes and deletion of its main branch.
+
+Logs carry no note or page text: `wiki_consolidate_started` (`run_id`, `inboxes`, `notes`), `wiki_merge_started` and `wiki_merge_finished` (`inbox`, `run_id`, `status`, `error`, `cause`), `wiki_check_finished` (`inbox`, `run_id`, `pages`, `failures`) and `wiki_consolidate_finished` (`run_id`, `status`, `commits`, `pending_notes`, `oldest_pending_seconds`). A freshness alarm reads `oldest_pending_seconds`: notes left unmerged, including unreadable ones, keep it rising.
+
+The consolidation prompt is the operator's file. It describes the reply format above and how to choose a page. Pages link to other homes rather than copying them: plans and decisions in their own repository, settings in config, live state in databases. The wiki has no search; teammates read the index and open pages.
 
 ## Run the image
 
