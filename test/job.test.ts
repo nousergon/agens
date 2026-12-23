@@ -64,6 +64,9 @@ it('a timer rerun with the same run id posts once, so a retried trigger never du
   const reopened = new State(config);
   try {
     expect(await job(config, reopened, answer, slack, spec(), signal)).toMatchObject({ status: 'delivered' });
+    // Serve's health ignores job rows, so a job running in another process never reads as a failed reply.
+    expect(reopened.claim({ event_id: 'job:weekly:in-flight', kind: 'job' })).toBe(true);
+    expect(state.outcomes()).toEqual({ delivered: 0, failed: 0 });
   } finally {
     reopened.close();
   }
@@ -83,18 +86,6 @@ it('posts the reply top-level, escaped, to the job channel, so a report never la
 });
 
 describe('privacy gate', () => {
-  it.each([
-    ['a member outside config.users', ['UBOT', 'UREADER', 'USTRANGER']],
-    ['a member list without this bot', ['UREADER']],
-  ])('refuses a channel with %s before any model call, so private text never reaches them', async (_case, members) => {
-    const { slack, postMessage } = client(members);
-    const answer = model();
-    expect(await job(config, state, answer, slack, spec(), signal))
-      .toMatchObject({ status: 'failed', error: 'job_channel_not_private' });
-    expect(answer).not.toHaveBeenCalled();
-    expect(postMessage).not.toHaveBeenCalled();
-  });
-
   it('refuses when the member list cannot be read, failing closed instead of posting unchecked', async () => {
     const { slack, postMessage } = client(platformError('missing_scope'));
     const answer = model();
@@ -107,47 +98,34 @@ describe('privacy gate', () => {
       cause: expect.objectContaining({ error: 'slack_members_failed', platform: 'missing_scope' }) }));
   });
 
-  it('reads every page of members, so a stranger on a later page is still refused', async () => {
-    const pages = [['UBOT', 'UREADER'], ['USTRANGER']];
-    const members = vi.fn(async ({ cursor }: { cursor?: string }) => {
-      const index = cursor ? Number(cursor) : 0;
-      return { members: pages[index] ?? [], response_metadata: { next_cursor: index + 1 < pages.length ? String(index + 1) : '' } };
-    });
-    const postMessage = vi.fn();
-    const slack = jobSlack({ conversations: { members }, chat: { postMessage } });
-    expect(await job(config, state, model(), slack, spec(), signal)).toMatchObject({ error: 'job_channel_not_private' });
-    expect(members).toHaveBeenCalledTimes(2);
+  it('refuses a stranger on any page, or a list without this bot, before any model call, so private text never reaches them', async () => {
+    const cases = [[['UBOT', 'UREADER'], ['USTRANGER']], [['UBOT', 'UREADER', 'USTRANGER']], [['UREADER']]];
+    for (const [n, pages] of cases.entries()) {
+      const members = vi.fn(async ({ cursor }: { cursor?: string }) => {
+        const index = cursor ? Number(cursor) : 0;
+        return { members: pages[index] ?? [], response_metadata: { next_cursor: index + 1 < pages.length ? String(index + 1) : '' } };
+      });
+      const postMessage = vi.fn();
+      const answer = model();
+      const slack = jobSlack({ conversations: { members }, chat: { postMessage } });
+      expect(await job(config, state, answer, slack, spec(`run-${n}`), signal))
+        .toMatchObject({ status: 'failed', error: 'job_channel_not_private' });
+      expect(members).toHaveBeenCalledTimes(pages.length);
+      expect(answer).not.toHaveBeenCalled();
+      expect(postMessage).not.toHaveBeenCalled();
+    }
   });
 });
 
-describe('refuses at start, before any claim, Slack read or model call', () => {
-  it.each([
-    ['an unknown job name', () => loadJob(config, 'missing', 'run'), 'unknown_job'],
-    ['a prototype key as job name', () => loadJob(config, 'constructor', 'run'), 'unknown_job'],
-    ['a run id with a space', () => loadJob(config, 'weekly', 'bad id'), 'invalid_run_id'],
-    ['an edited prompt still pinned to the old hash', () => {
-      writeFileSync(join(folder, 'report.md'), 'Unpinned prompt.');
-      return loadJob(config, 'weekly', 'run');
-    }, 'prompt_pin_mismatch'],
-  ])('%s', (_case, load, code) => {
-    expect(load).toThrow(code);
-  });
-
-  it('a job whose channel is not in config.channels is an invalid config', () => {
-    const path = join(folder, 'config.json');
-    writeFileSync(path, JSON.stringify({ ...config, jobs: { weekly: { ...config.jobs!.weekly, channel: 'COTHER' } } }));
-    expect(() => loadConfig(path)).toThrow('invalid_config');
-  });
-});
-
-it('health does not count a job running in another process as a failed reply, so serve is not rolled back mid-run', () => {
-  const runner = new State(config);
-  try {
-    expect(runner.claim({ event_id: 'job:weekly:run', kind: 'job' })).toBe(true);
-    expect(state.outcomes()).toEqual({ delivered: 0, failed: 0 });
-  } finally {
-    runner.close();
-  }
+it('refuses a bad job, run id, prompt pin or job channel at start, before any claim, Slack read or model call', () => {
+  expect(() => loadJob(config, 'missing', 'run')).toThrow('unknown_job');
+  expect(() => loadJob(config, 'constructor', 'run')).toThrow('unknown_job');
+  expect(() => loadJob(config, 'weekly', 'bad id')).toThrow('invalid_run_id');
+  const path = join(folder, 'config.json');
+  writeFileSync(path, JSON.stringify({ ...config, jobs: { weekly: { ...config.jobs!.weekly, channel: 'COTHER' } } }));
+  expect(() => loadConfig(path)).toThrow('invalid_config');
+  writeFileSync(join(folder, 'report.md'), 'Unpinned prompt.');
+  expect(() => loadJob(config, 'weekly', 'run')).toThrow('prompt_pin_mismatch');
 });
 
 it('logs job steps without the prompt or reply text, so a report never leaks into logs', async () => {
