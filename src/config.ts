@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
@@ -15,6 +16,19 @@ function compiles(pattern: string): boolean {
   } catch {
     return false;
   }
+}
+// The real path, or the resolved one while it does not exist yet, so a symlink cannot hide nesting.
+function real(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+// Consolidation cleans the clone of untracked files, which would delete an inbox inside it.
+function outside(path: string, root: string): boolean {
+  const rel = relative(real(root), real(path));
+  return rel === '..' || rel.startsWith(`..${sep}`);
 }
 const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
@@ -58,7 +72,8 @@ const schema = z.object({
 ).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
-  .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)));
+  .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
+  .refine(({ wiki }) => !wiki || outside(wiki.inbox_path, wiki.repo_path));
 
 export type Config = z.infer<typeof schema>;
 

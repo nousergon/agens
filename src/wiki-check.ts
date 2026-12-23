@@ -13,11 +13,14 @@ export const factLine = new RegExp(`^- (?:\\[conflict\\] )?.+ \\(source: [^;()\\
   `(?:; id: (${author}/[A-Za-z0-9_-]{1,64}))?\\)$`);
 const indexLine = /^- \[([a-z0-9][a-z0-9-]*)\]\(\1\.md\): \S/;
 // An inline link whose opening bracket is not escaped. Note text is escaped, so it never links.
-const link = /(?<!\\)\[[^\]\n]*\]\(([^)\s]*)\)/g;
+// A bracket is escaped only by an odd run of backslashes: `\\[` still opens a link.
+const link = /(?<!\\)(?:\\\\)*\[[^\]\n]*\]\(([^)\s]*)\)/g;
+// Anything a renderer or a reader could follow out of the wiki: a URL, an autolink or a link with a scheme.
+const external = /[a-z][a-z0-9+.-]*:\/\/|\]\(\s*<?[a-z][a-z0-9+.-]*:|<[a-z][a-z0-9+.-]*:|\bwww\./i;
 
 export type Page = { name: string; description: string; updated: string; body: string };
 export type Failure = { page: string; code: 'missing_index' | 'page_too_large' | 'bad_front_matter' | 'bad_fact_line'
-  | 'bad_index_line' | 'broken_link' | 'not_in_index' };
+  | 'bad_index_line' | 'broken_link' | 'external_link' | 'not_in_index' };
 
 // Front matter is exactly name, description and updated, one `key: value` line each.
 export function parsePage(text: string): Page | null {
@@ -55,6 +58,10 @@ export function check(pages: ReadonlyMap<string, string>): Failure[] {
     if (!pageName.test(name) || page?.name !== name) {
       fail(name, 'bad_front_matter');
       continue;
+    }
+    // Every teammate loads the index and reads front matter, so neither may point outside the wiki.
+    if (external.test(name === 'index' ? text : text.slice(0, text.length - page.body.length))) {
+      fail(name, 'external_link');
     }
     // A body line is blank, a heading, or a fact (an index entry on the index page).
     for (const line of page.body.split('\n')) {

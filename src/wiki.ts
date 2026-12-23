@@ -8,7 +8,7 @@ import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { loadConfig, pinnedFile } from './config.js';
 import type { Config } from './config.js';
-import { FixedError, failure } from './errors.js';
+import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 import { runId as runIdPattern } from './job.js';
 import { router } from './router.js';
@@ -33,10 +33,8 @@ const noteFile = /^([A-Za-z0-9_-]{1,64})\.json$/;
 const authorDir = new RegExp(`^${author}$`);
 // The model only names notes, pages and conflicts. Every fact line is written here from its note.
 const replySchema = z.strictObject({
-  pages: z.array(z.strictObject({
-    name: z.string().regex(pageName),
-    description: z.string().trim().min(1).max(200).regex(oneLine),
-  })).default([]),
+  // New page names. A new page's description is built from its name, never written by the model.
+  pages: z.array(z.string().regex(pageName)).default([]),
   placements: z.array(z.strictObject({
     note: z.string(),
     page: z.string(),
@@ -113,7 +111,7 @@ function lock(wiki: Wiki): DatabaseSync {
   return db;
 }
 
-const factOf = (note: Note, by: string) => `- ${note.fact.replace(/[[\]]/g, '\\$&')} (source: ${note.source}; ` +
+const factOf = (note: Note, by: string) => `- ${note.fact.replace(/[\\[\]]/g, '\\$&')} (source: ${note.source}; ` +
   `author: ${by}; date: ${note.date}; id: ${note.id})`;
 
 function input(by: string, notes: Note[], pages: ReadonlyMap<string, string>) {
@@ -140,9 +138,9 @@ function plan(reply: string | null, by: string, notes: Note[], pages: ReadonlyMa
     const page = parsePage(text);
     if (page) parsed.set(name, page);
   }
-  for (const fresh of data.pages) {
-    if (pages.has(fresh.name)) throw invalid();
-    parsed.set(fresh.name, { ...fresh, updated: today(), body: '' });
+  for (const name of data.pages) {
+    if (pages.has(name)) throw invalid();
+    parsed.set(name, { name, description: name.replaceAll('-', ' '), updated: today(), body: '' });
   }
   const edits = new Map<string, Edit>();
   const edit = (name: string): Edit => {
@@ -216,13 +214,18 @@ async function merge(wiki: Wiki, state: State, answer: Router, box: Inbox, runId
   }
   const out: Merge = { merged: [] };
   if (!notes.length) return out;
+  // Main does not hold these notes, so no earlier run with this id pushed them, whatever its record
+  // says: it stopped or failed before its push. Its record is failed, so the claim is taken again.
+  const id = `wiki:${box.author}:${runId}`;
+  const earlier = state.result(id);
+  if (earlier) state.save({ ...earlier, status: 'failed', error: 'wiki_not_pushed' });
   let changes: ReturnType<typeof plan> | undefined;
   const result = await run(state, async (turns, signal) => {
     const reply = await answer(turns, signal);
     changes = plan(reply.reply, box.author, notes, pages, fields);
     return reply;
   }, {
-    record: { event_id: `wiki:${box.author}:${runId}`, kind: 'job' },
+    record: { event_id: id, kind: 'job' },
     fields,
     started: 'wiki_merge_started',
     finished: 'wiki_merge_finished',
@@ -261,20 +264,12 @@ export async function consolidate(wiki: Wiki, state: State, answer: Router, runI
     }
     const merged = runs.flatMap((out) => out.merged);
     if (merged.length) {
-      try {
-        if (check(readPages(wiki.repo_path)).length) throw new FixedError('wiki_check_failed');
-        git(wiki, 'wiki_commit_failed', ['add', '-A']);
-        git(wiki, 'wiki_commit_failed', ['commit', '-q', '-m', `Merge ${merged.length} notes\n\nRun ${runId}`], {
-          GIT_AUTHOR_NAME: wiki.author, GIT_AUTHOR_EMAIL: `${wiki.author}@agens.invalid`,
-          GIT_COMMITTER_NAME: wiki.author, GIT_COMMITTER_EMAIL: `${wiki.author}@agens.invalid` });
-        git(wiki, 'wiki_push_failed', ['push', '-q']);
-      } catch (error) {
-        // Nothing reached the remote, so each merge this run made is failed and a same-id retry runs it again.
-        for (const { result } of runs.filter((out) => out.merged.length)) {
-          state.save({ ...result!, status: 'failed', error: failure(error).error });
-        }
-        throw error;
-      }
+      if (check(readPages(wiki.repo_path)).length) throw new FixedError('wiki_check_failed');
+      git(wiki, 'wiki_commit_failed', ['add', '-A']);
+      git(wiki, 'wiki_commit_failed', ['commit', '-q', '-m', `Merge ${merged.length} notes\n\nRun ${runId}`], {
+        GIT_AUTHOR_NAME: wiki.author, GIT_AUTHOR_EMAIL: `${wiki.author}@agens.invalid`,
+        GIT_COMMITTER_NAME: wiki.author, GIT_COMMITTER_EMAIL: `${wiki.author}@agens.invalid` });
+      git(wiki, 'wiki_push_failed', ['push', '-q']);
       for (const note of merged) unlinkSync(note.file);
     }
     const left = readInboxes(wiki.inbox_path);
