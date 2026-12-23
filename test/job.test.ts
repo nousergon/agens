@@ -67,6 +67,10 @@ it('a timer rerun with the same run id posts once, so a retried trigger never du
     // Serve's health ignores job rows, so a job running in another process never reads as a failed reply.
     expect(reopened.claim({ event_id: 'job:weekly:in-flight', kind: 'job' })).toBe(true);
     expect(state.outcomes()).toEqual({ delivered: 0, failed: 0 });
+    // Only a job run that failed before sending is claimed again; a failed Slack event never is.
+    expect(reopened.claim({ event_id: 'Ev-failed', kind: 'dm' })).toBe(true);
+    reopened.save({ event_id: 'Ev-failed', kind: 'dm', status: 'failed', reply: null, seconds: null, served: null, error: null });
+    expect(reopened.claim({ event_id: 'Ev-failed', kind: 'dm' })).toBe(false);
   } finally {
     reopened.close();
   }
@@ -99,7 +103,9 @@ describe('privacy gate', () => {
   });
 
   it('refuses a stranger on any page, or a list without this bot, before any model call, so private text never reaches them', async () => {
-    const cases = [[['UBOT', 'UREADER'], ['USTRANGER']], [['UBOT', 'UREADER', 'USTRANGER']], [['UREADER']]];
+    // The last case has more pages than are read, so the list is unreadable and refused.
+    const cases = [[['UBOT', 'UREADER'], ['USTRANGER']], [['UBOT', 'UREADER', 'USTRANGER']], [['UREADER']],
+      Array.from({ length: 11 }, () => ['UBOT', 'UREADER'])];
     for (const [n, pages] of cases.entries()) {
       const members = vi.fn(async ({ cursor }: { cursor?: string }) => {
         const index = cursor ? Number(cursor) : 0;
@@ -110,7 +116,7 @@ describe('privacy gate', () => {
       const slack = jobSlack({ conversations: { members }, chat: { postMessage } });
       expect(await job(config, state, answer, slack, spec(`run-${n}`), signal))
         .toMatchObject({ status: 'failed', error: 'job_channel_not_private' });
-      expect(members).toHaveBeenCalledTimes(pages.length);
+      expect(members).toHaveBeenCalledTimes(Math.min(pages.length, 10));
       expect(answer).not.toHaveBeenCalled();
       expect(postMessage).not.toHaveBeenCalled();
     }
@@ -146,7 +152,7 @@ it('logs job steps without the prompt or reply text, so a report never leaks int
 });
 
 // The command's exit status is what the timer's OnFailure acts on.
-it('the job command exits 1 and posts nothing when the router fails, and 0 once delivered or already delivered', async () => {
+it('the job command exits 1 and posts nothing when the router fails, then a same-id retry posts once and exits 0', async () => {
   let routerUp = false;
   const posts: string[] = [];
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
@@ -181,8 +187,9 @@ it('the job command exits 1 and posts nothing when the router fails, and 0 once 
     expect(failed.code).toBe(1);
     expect(posts).toEqual([]);
     routerUp = true;
-    expect((await run('second')).code).toBe(0);
-    const repeat = await run('second');
+    // A retry with the same run id after a failure before any send still posts, once.
+    expect((await run('first')).code).toBe(0);
+    const repeat = await run('first');
     expect(repeat.code).toBe(0);
     expect(repeat.output).toMatch(/"event":"claim_held"/);
     expect(posts).toHaveLength(1);
