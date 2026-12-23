@@ -177,7 +177,7 @@ describe('thread history reader', () => {
       turns: 3, dropped: 0 });
   });
 
-  it('a long thread keeps its newest turns within both caps, counting the current message', async () => {
+  it('a long thread keeps its newest turns within both caps, which count only earlier messages', async () => {
     vi.spyOn(log, 'info').mockImplementation(() => log);
     const history = [1, 2, 3, 4, 5, 6].map((n) =>
       message(n, n % 2 ? 'UREADER' : 'UBOT', String(n).repeat(300)));
@@ -186,12 +186,12 @@ describe('thread history reader', () => {
     // Count cap: the newest three are 4 (bot), 5 and 6; the leading bot turn is dropped.
     expect((await read({ max_messages: 3, max_chars: 200_000 })).map((turn) => turn.content[0]))
       .toEqual(['5', '6']);
-    // Character cap: 16 current + 3 x 300 fits; a fourth turn would pass 1000.
+    // Character cap: 3 x 300 fits in 1000; a fourth turn would pass it.
     expect((await read({ max_messages: 200, max_chars: 1000 })).map((turn) => turn.content[0]))
       .toEqual(['5', '6']);
-    // 16 + 4 x 300 = 1216: the current message's characters decide whether turn 3 fits.
-    expect(await read({ max_messages: 200, max_chars: 1216 })).toHaveLength(4);
-    expect(await read({ max_messages: 200, max_chars: 1215 })).toHaveLength(2);
+    // 4 x 300 = 1200: the cap counts earlier turns only, never the current message.
+    expect(await read({ max_messages: 200, max_chars: 1200 })).toHaveLength(4);
+    expect(await read({ max_messages: 200, max_chars: 1199 })).toHaveLength(2);
   });
 
   it('a thread longer than the page limit fails closed rather than losing its newest turns', async () => {

@@ -128,7 +128,8 @@ export function threadHistory(config: Config, client: RepliesClient): History {
     // Replies arrive oldest first. A thread longer than the pages read would lose its newest turns.
     if (!reached) throw new FixedError('slack_history_failed');
 
-    let chars = event.text.length;
+    // max_chars bounds the earlier turns. The current message is bounded by admission (20,000 bytes).
+    let chars = 0;
     let kept = 0;
     while (kept < turns.length && kept < caps.max_messages) {
       const next = turns[turns.length - 1 - kept]!.content.length;
