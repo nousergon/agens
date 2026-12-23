@@ -11,7 +11,7 @@ Agens owns Slack I/O, admission, idempotent event handling, reply delivery, stat
 
 ## Model calls
 
-Agens calls the router by model id and passes LiteLLM's standard request-level `fallbacks`. The agent's config supplies the primary ID followed by fallbacks in order. Test: `fallbacks_sent_in_config_order`. The completion's `model` identifies the model that served the reply. The outcome log records the router's fallback-attempt and model-ID headers when present. Agens holds no model names, registries or budget code. A model belongs in the list only if the router enforces that model's spend limit.
+Agens calls the router by model id and passes LiteLLM's standard request-level `fallbacks`. The agent's config supplies the primary ID followed by fallbacks in order. Test: `the next request starts with the picked model and keeps the rest as fallbacks`. The completion's `model` identifies the model that served the reply. The outcome log records the router's fallback-attempt and model-ID headers when present. Agens holds no model names, registries or budget code. A model belongs in the list only if the router enforces that model's spend limit.
 
 ## Model picker
 

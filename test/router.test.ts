@@ -114,17 +114,6 @@ it('router_failure_logs_only_its_diagnosis', async () => {
   }
 });
 
-it('fallbacks_sent_in_config_order', async () => {
-  const requests = mockRouter();
-  const config = loadConfig(configFile(['example-primary-id', 'example-third-id', 'example-second-id']));
-  await router(config, 'Example role')(hello, new AbortController().signal);
-  expect(requests).toEqual([{
-    model: 'example-primary-id',
-    fallbacks: ['example-third-id', 'example-second-id'],
-    messages: [{ role: 'system', content: 'Example role' }, { role: 'user', content: 'Hello' }],
-  }]);
-});
-
 it('credential_read_from_a_named_file_never_needs_the_environment', async () => {
   vi.stubEnv('EXAMPLE_KEY', undefined);
   const config = loadConfig(configFile(['example-model']));
@@ -158,6 +147,14 @@ it('the next request starts with the picked model and keeps the rest as fallback
     ['example-primary-id', ['example-second-id', 'example-third-id']],
   ]);
   expect(warn).not.toHaveBeenCalled();
+  // With no pick, the fallbacks keep the config's own order, unsorted.
+  const unsorted = loadConfig(configFile(['example-primary-id', 'example-third-id', 'example-second-id']));
+  await router(unsorted, 'Example role')(hello, new AbortController().signal);
+  expect(requests.at(-1)).toEqual({
+    model: 'example-primary-id',
+    fallbacks: ['example-third-id', 'example-second-id'],
+    messages: [{ role: 'system', content: 'Example role' }, { role: 'user', content: 'Hello' }],
+  });
 });
 
 it('a pick the router no longer lists falls back to config order', async () => {
