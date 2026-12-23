@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
+import type { Turn } from '../src/router.js';
 import { Runtime } from '../src/runtime.js';
 import { outbox, script } from '../src/script.js';
 import { State } from '../src/state.js';
@@ -29,12 +30,12 @@ it('runs the script contract through the same runtime without reading Slack cred
       { event_id: 'example-mention', kind: 'mention', text: 'Hello in channel' },
       { event_id: 'example-command', kind: 'dm', text: 'settle unknown' },
     ]));
-    const answer = vi.fn(async (text: string) => ({ reply: text, served: 'example-model' }));
-    await script(new Runtime(config, state, answer, outbox(output)), config, events, results, 1);
+    const answer = vi.fn(async (turns: readonly Turn[]) => ({ reply: turns[0]!.content, served: 'example-model' }));
+    await script(new Runtime(config, state, answer, outbox(output), async () => []), config, events, results, 1);
     expect(answer.mock.calls).toEqual([
-      ['Hello', expect.any(AbortSignal)],
-      ['Hello in channel', expect.any(AbortSignal)],
-      ['settle unknown', expect.any(AbortSignal)],
+      [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal)],
+      [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal)],
+      [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal)],
     ]);
     expect(JSON.parse(readFileSync(results, 'utf8'))).toMatchObject([
       { event_id: 'example-dm', kind: 'dm', status: 'delivered', reply: 'Hello', served: 'example-model', error: null },

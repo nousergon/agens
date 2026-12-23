@@ -3,16 +3,18 @@ import type { Config } from './config.js';
 import { failure } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
-import type { Router } from './router.js';
+import type { Router, Turn } from './router.js';
 import type { Result, State } from './state.js';
 
 export const log = pino({ base: null });
 
 export type Send = (event: Event, reply: string) => Promise<void>;
+// The thread's earlier turns, oldest first, starting with a user turn.
+export type History = (event: Event, signal: AbortSignal) => Promise<Turn[]>;
 
 export class Runtime {
   constructor(private readonly config: Config, private readonly state: State, private readonly answer: Router,
-              private readonly send: Send) {}
+              private readonly send: Send, private readonly history: History) {}
 
   async receive(envelope: unknown, signal: AbortSignal): Promise<Result | undefined> {
     const event = admit(this.config, envelope);
@@ -36,8 +38,19 @@ export class Runtime {
     };
 
     log.info({ event: 'event_admitted', event_id: event.event_id, kind: event.kind });
+    // Fail closed: a thread that cannot be read is never answered as if it were empty.
+    let earlier: Turn[] = [];
+    if (this.config.thread_history && event.threaded) {
+      try {
+        earlier = await this.history(event, signal);
+      } catch (error) {
+        cause = failure(error);
+        return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'thread_history_failed');
+      }
+      if (signal.aborted) return finish('unfinished', 'deadline');
+    }
     try {
-      const answer = await this.answer(event.text, signal);
+      const answer = await this.answer([...earlier, { role: 'user', content: event.text }], signal);
       result.reply = answer.reply;
       result.served = answer.served;
       headers = answer.headers;

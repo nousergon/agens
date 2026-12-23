@@ -32,7 +32,7 @@ async function main() {
     const transport = slack(config, (connected) => { if (health) health.connected = connected; });
     try {
       health?.start(20);
-      await transport.start(new Runtime(config, state, answer, transport.send));
+      await transport.start(new Runtime(config, state, answer, transport.send, transport.history));
     } catch (error) {
       state.close();
       throw error;
@@ -42,7 +42,8 @@ async function main() {
 
   const state = new State(config);
   try {
-    const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)));
+    // Script events are never threaded; there is no earlier thread to read.
+    const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)), async () => []);
     await script(runtime, config, required(values.events), required(values.results), Number(values['deadline-seconds']));
   } finally {
     state.close();

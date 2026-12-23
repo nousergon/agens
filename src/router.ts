@@ -5,7 +5,9 @@ import type { ChatCompletionCreateParamsNonStreaming } from 'openai/resources/ch
 
 type RouterHeaders = Record<string, string>;
 
-export type Router = (text: string, signal: AbortSignal) => Promise<{
+export type Turn = { role: 'user' | 'assistant'; content: string };
+
+export type Router = (turns: readonly Turn[], signal: AbortSignal) => Promise<{
   reply: string | null;
   served: string | null;
   headers?: RouterHeaders;
@@ -35,13 +37,13 @@ export function probe(config: Config['router']) {
 export function router(config: Config['router'], role: string): Router {
   const api = client(config);
   const [model, ...fallbacks] = config.models;
-  return async (text, signal) => {
+  return async (turns, signal) => {
     const body: ChatCompletionCreateParamsNonStreaming & { fallbacks: string[] } = {
       model,
       fallbacks,
       messages: [
         { role: 'system', content: role },
-        { role: 'user', content: text },
+        ...turns.map(({ role, content }) => ({ role, content })),
       ],
     };
     const { data, response } = await api.chat.completions.create(body, { signal }).withResponse();

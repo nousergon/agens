@@ -39,7 +39,7 @@ Use a fresh database and outbox to repeat the script with the same event IDs. Ea
 
 ## Run in Slack
 
-Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention` and grant the bot the corresponding read scopes and `chat:write`. Supply the bot token and the app-level token through the configured environment variables. Invite the bot to each allowed channel. Run `node dist/cli.js serve --config /path/to/config.json`.
+Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention` and grant the bot the corresponding read scopes and `chat:write`. Supply the bot token and the app-level token through the configured environment variables. Invite the bot to each allowed channel. To use `thread_history`, also grant the bot `channels:history` (public channels), `groups:history` (private channels) and `im:history` (direct messages), then reinstall the app to the workspace so the token carries them. Run `node dist/cli.js serve --config /path/to/config.json`.
 
 | Config field | Value |
 | --- | --- |
@@ -52,6 +52,7 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `health_path` | Optional. In serve mode, a JSON file replaced every 20 seconds with `updated` (epoch seconds), `connected` (Socket Mode), `inference_available` (the router lists models for this key) and `jobs` (`delivered`; `failed` counts refused, undelivered and timed-out replies). A supervisor treats a stale file as down. |
 | `router.base_url`, `router.key_env`, `router.models` | OpenAI-compatible API base URL, environment variable with the instance key, and ordered model IDs. Supply at least one ID. Subsequent IDs are sent as LiteLLM fallbacks. Use HTTPS for remote routers. |
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
+| `thread_history.max_messages`, `thread_history.max_chars` | Optional. When set, a reply inside a thread also sends the thread's earlier messages to the model: those from this bot as assistant turns and those from allowed users as user turns. Messages from anyone else are never sent. The newest messages are kept within at most `max_messages` (1–200) and `max_chars` (1000–200000, counting the current message). When absent, only the current message is sent and Slack history is never read. If the thread cannot be read, the event fails with `thread_history_failed` and no reply is sent. Needs the history scopes above. |
 
 Relative file paths resolve from the process's working directory. The database and outbox contain reply text. Keep them in an operator-controlled directory.
 
