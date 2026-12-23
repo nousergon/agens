@@ -68,6 +68,7 @@ function click(row: Row, { user = 'UAPPROVER', team = 'TEXAMPLE', app = 'AEXAMPL
 const rows = (): Row[] => (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
   .prepare('SELECT * FROM proposals ORDER BY rowid').all();
 const pending = (): Row => rows().at(-1)!;
+const gh = (post: GitHub['post'], type: 'issue' | 'pull_request' = 'issue'): GitHub => ({ post, target: async () => type });
 const shown = (blocks: unknown[]) => JSON.stringify(blocks);
 
 it('a write asked for in the reply or a tool result is never proposed; only the proposal file, after a tap, is sent as shown', async () => {
@@ -85,12 +86,12 @@ it('a write asked for in the reply or a tool result is never proposed; only the 
   state.close();
   expect(slack.postMessage).toHaveBeenCalledTimes(1);
   const send = vi.fn(async () => 'https://github.example/example/queue/issues/7#c1');
-  expect(await act(config, store, send, slack.client)).toBe(true);
+  expect(await act(config, store, gh(send), slack.client)).toBe(true);
   expect(send).not.toHaveBeenCalled();
   const row = pending();
   expect(row).toMatchObject({ channel: 'CWORK', status: 'pending' });
   decide(config, store, click(row));
-  await act(config, store, send, slack.client);
+  await act(config, store, gh(send), slack.client);
   expect(send).toHaveBeenCalledWith(comment, expect.any(AbortSignal));
   expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('Please &lt;@UBOSS&gt; &amp; ship *it*');
   // A failing intake is logged and never fails the reply it follows.
@@ -105,7 +106,7 @@ it('a malformed, unlisted-repo, oversized or linked proposal file is refused wit
   const secret = join(folder, 'secret.json');
   writeFileSync(secret, JSON.stringify(comment));
   const dir = propose({ 'a.json': '{', 'b.json': { ...comment, extra: 1 }, 'c.json': { ...comment, repo: 'example/other' },
-    'd.json': { ...comment, body: 'x'.repeat(12_001) }, 'e.txt': comment });
+    'd.json': { ...comment, body: 'x'.repeat(60_001) }, 'e.txt': comment });
   symlinkSync(secret, join(dir, 'f.json'));
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const slack = slackClient();
@@ -147,7 +148,7 @@ it('content changed after the card cannot change what is approved or sent', asyn
   expect(() => db.prepare('UPDATE proposals SET content = ? WHERE id = ?').run('{}', first.id)).toThrow('proposal_frozen');
   expect(decide(config, store, click(first))).toMatchObject({ status: 'approved', sha256: first.sha256 });
   const send = vi.fn(async () => 'https://github.example/x');
-  await act(config, store, send, slack.client);
+  await act(config, store, gh(send), slack.client);
   expect(send).toHaveBeenCalledTimes(1);
   expect(send).toHaveBeenCalledWith(comment, expect.any(AbortSignal));
 });
@@ -160,8 +161,8 @@ it('a double click decides once, and a reject after approval changes nothing', a
   expect(decide(config, store, click(row))).toBeUndefined();
   expect(decide(config, store, click(row, { action: 'proposal_reject' }))).toBeUndefined();
   const send = vi.fn(async () => 'https://github.example/x');
-  await act(config, store, send, slack.client);
-  await act(config, store, send, slack.client);
+  await act(config, store, gh(send), slack.client);
+  await act(config, store, gh(send), slack.client);
   expect(send).toHaveBeenCalledTimes(1);
   // A reject is final too.
   propose({ 'b.json': { ...comment, number: 8 } });
@@ -184,7 +185,7 @@ it('an expired proposal cannot be approved, and its card says it expired', async
   propose({ 'c.json': { ...comment, number: 9 } });
   await collect(config, store, slack.client, event, now);
   const c = pending();
-  await act(config, store, async () => 'https://github.example/x', slack.client, c.expires_at);
+  await act(config, store, gh(async () => 'https://github.example/x'), slack.client, c.expires_at);
   expect(slack.update).toHaveBeenCalledWith(expect.objectContaining({ ts: c.card_ts }));
   expect(store.get(c.id)!.status).toBe('expired');
 });
@@ -207,6 +208,42 @@ it('the card shows exactly the text that will be posted, one label per line, und
   expect(empty.blocks).toHaveLength(3);
 });
 
+it('a proposal whose card would exceed Slack block limits is refused at intake, unstored, and long metadata is split', async () => {
+  const dir = propose({ 'a.json': { ...comment, body: '&'.repeat(50_000) } });
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const slack = await offered({ 'b.json': { kind: 'github_issue_create', repo: 'example/queue', title: '&'.repeat(256),
+    body: 'B', labels: Array.from({ length: 10 }, (_, n) => `${n}${'<'.repeat(49)}`) } });
+  expect(warn).toHaveBeenCalledWith({ event: 'proposal_refused', event_id: 'Ev-1', reason: 'proposal_too_large_for_card' });
+  expect(rows()).toHaveLength(1);
+  expect(existsSync(join(dir, 'a.json'))).toBe(false);
+  const { blocks } = slack.postMessage.mock.calls.at(-1)![0] as { blocks: { text?: { text: string } }[] };
+  const sections = blocks.filter((block) => block.text).map((block) => block.text!.text);
+  expect(sections.map((text) => text.length <= 3000)).toEqual([true, true, true]);
+  expect(sections.slice(0, 2).join('')).toContain(`Title: ${'&amp;'.repeat(256)}\nLabel: 0${'&lt;'.repeat(49)}`);
+});
+
+it('a Slack failure while posting a card loses no proposal: the next pass posts the missing card once', async () => {
+  propose({ 'a.json': comment });
+  const slack = slackClient();
+  slack.postMessage.mockRejectedValueOnce(new Error('down'));
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  await collect(config, store, slack.client, event);
+  expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'card_post_failed', proposal: pending().id }));
+  expect(pending()).toMatchObject({ status: 'pending', card_ts: null });
+  // A replay of the same file stores nothing new and posts the missing card.
+  propose({ 'a.json': comment });
+  await collect(config, store, slack.client, event);
+  await collect(config, store, slack.client, event);
+  expect(rows()).toHaveLength(1);
+  expect(slack.postMessage).toHaveBeenCalledTimes(2);
+  expect(pending()).toMatchObject({ card_ts: '200.000001' });
+  // A refusal reply that fails keeps the file for the next pass.
+  propose({ 'b.json': '{' });
+  slack.postMessage.mockRejectedValueOnce(new Error('down'));
+  await collect(config, store, slack.client, event);
+  expect(existsSync(join(proposalDir(config, 'Ev-1'), 'b.json'))).toBe(true);
+});
+
 describe('unattended track inboxes', () => {
   const inbox = { kind: 'github_pr_comment', repo: 'example/queue', number: 7, body: 'Next step.' };
 
@@ -227,8 +264,8 @@ describe('unattended track inboxes', () => {
     const now = Date.now();
     const slack = await offered({ 'a.json': inbox, 'b.json': { ...inbox, number: 8 }, 'c.json': { ...comment, number: 7 },
       'd.json': { ...inbox, body: 'Two.' }, 'e.json': { ...inbox, body: 'Three.' } }, now);
-    const send = vi.fn<GitHub>(async () => 'https://github.example/x');
-    await act(config, store, send, slack.client, now);
+    const send = vi.fn<GitHub['post']>(async () => 'https://github.example/x');
+    await act(config, store, gh(send, 'pull_request'), slack.client, now);
     const [first] = rows() as [Row];
     expect(send.mock.calls.map(([action]) => action)).toEqual([
       { ...inbox, body: `agent-instruction ${first.id} · hash ${first.sha256} · not an approval\n\nNext step.` },

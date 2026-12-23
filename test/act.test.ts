@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { act, github } from '../src/act.js';
+import type { GitHub } from '../src/act.js';
 import { card, collect, decide } from '../src/approve.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
@@ -20,6 +21,8 @@ let config: Config;
 let store: Proposals;
 const comment = { kind: 'github_pr_comment', repo: 'example/queue', number: 7, body: 'Secret body text' };
 const update = vi.fn(async () => ({ ok: true }));
+const gh = (post: GitHub['post'], type: 'issue' | 'pull_request' | 'missing' = 'pull_request'): GitHub =>
+  ({ post, target: async () => type });
 const slack = { chat: { postMessage: vi.fn(async () => ({ ts: '200.000001' })), update } };
 
 beforeEach(() => {
@@ -65,9 +68,9 @@ it('an executor crash mid-send leaves delivery unknown, and no later run sends i
   // A process that claimed the first and died before recording an outcome.
   expect(store.claim(claimed!.id)).toBe(true);
   const send = vi.fn(async () => { throw Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' }); });
-  expect(await act(config, store, send, slack)).toBe(false);
+  expect(await act(config, store, gh(send), slack)).toBe(false);
   expect(send).toHaveBeenCalledTimes(1);
-  expect(await act(config, store, send, slack)).toBe(true);
+  expect(await act(config, store, gh(send), slack)).toBe(true);
   expect(send).toHaveBeenCalledTimes(1);
   expect(store.get(claimed!.id)).toMatchObject({ status: 'delivery_unknown', error: 'send_pending' });
   expect(store.get(dropped!.id)).toMatchObject({ status: 'delivery_unknown', error: 'delivery_unconfirmed' });
@@ -80,7 +83,7 @@ it('an executor crash mid-send leaves delivery unknown, and no later run sends i
   update.mockRejectedValueOnce(new Error('down'));
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const [third] = await approved('Third');
-  expect(await act(config, store, async () => 'https://github.example/c/1', slack)).toBe(false);
+  expect(await act(config, store, gh(async () => 'https://github.example/c/1'), slack)).toBe(false);
   expect(store.get(third!.id)).toMatchObject({ status: 'done', url: 'https://github.example/c/1' });
 });
 
@@ -91,6 +94,13 @@ it('the GitHub client posts the approved content with the token, and a 4xx is re
     let body = '';
     request.on('data', (chunk) => { body += chunk; });
     request.on('end', () => {
+      const json = (status: number, value: object) =>
+        response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+      if (request.method === 'GET') {
+        const number = request.url!.split('/').at(-1);
+        return number === '7' ? json(200, { number: 7, pull_request: { url: 'x' } }) : number === '3' ? json(200, { number: 3 })
+          : number === '9' ? json(404, {}) : json(500, {});
+      }
       requests.push({ url: request.url!, auth: request.headers.authorization, body });
       const status = statuses.shift()!;
       response.writeHead(status, { 'content-type': 'application/json' })
@@ -99,8 +109,12 @@ it('the GitHub client posts the approved content with the token, and a 4xx is re
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
-    const send = github(`http://127.0.0.1:${(server.address() as { port: number }).port}/`, 'synthetic-write-token');
+    const client = github(`http://127.0.0.1:${(server.address() as { port: number }).port}/`, 'synthetic-write-token');
+    const send = client.post;
     const signal = new AbortController().signal;
+    expect(await Promise.all([7, 3, 9].map((number) => client.target('example/queue', number, signal))))
+      .toEqual(['pull_request', 'issue', 'missing']);
+    await expect(client.target('example/queue', 5, signal)).rejects.toThrow('github_unconfirmed');
     expect(await send({ kind: 'github_issue_create', repo: 'example/queue', title: 'T', body: 'B' }, signal))
       .toBe('https://github.example/1');
     expect(await send({ kind: 'github_issue_comment', repo: 'example/queue', number: 3, body: 'C' }, signal))
@@ -117,10 +131,10 @@ it('the GitHub client posts the approved content with the token, and a 4xx is re
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-  await expect(github('http://127.0.0.1:1', 't')(comment as never, new AbortController().signal)).rejects.toThrow('github_unconfirmed');
+  await expect(github('http://127.0.0.1:1', 't').post(comment as never, new AbortController().signal)).rejects.toThrow('github_unconfirmed');
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const [row] = await approved('Refused');
-  await act(config, store, async () => { throw new FixedError('github_refused'); }, slack);
+  await act(config, store, gh(async () => { throw new FixedError('github_refused'); }), slack);
   expect(store.get(row!.id)).toMatchObject({ status: 'failed', error: 'github_refused' });
   expect(JSON.stringify(card(store.get(row!.id)!).blocks)).toContain('Failed: github_refused. Nothing was written.');
 });
@@ -130,10 +144,11 @@ it('a write token file the model process could read stops it from starting, and 
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     request.resume();
     request.on('end', () => {
-      seen.push({ url: request.url!, auth: request.headers.authorization });
+      seen.push({ url: `${request.method} ${request.url!}`, auth: request.headers.authorization });
       const github = request.url!.startsWith('/repos/');
-      response.writeHead(github ? 201 : 200, { 'content-type': 'application/json' })
-        .end(JSON.stringify(github ? { html_url: 'https://github.example/c/1' } : { ok: true }));
+      response.writeHead(github && request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' })
+        .end(JSON.stringify(!github ? { ok: true } : request.method === 'GET' ? { pull_request: {} }
+          : { html_url: 'https://github.example/c/1' }));
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -157,8 +172,9 @@ it('a write token file the model process could read stops it from starting, and 
     const actEnv = { EXAMPLE_BOT_TOKEN: 'b' };
     expect((await cli(folder, port, ['act', '--config', path], actEnv)).code).toBe(0);
     expect((await cli(folder, port, ['act', '--config', path], actEnv)).code).toBe(0);
-    expect(seen).toEqual([{ url: '/repos/example/queue/issues/7/comments', auth: 'Bearer synthetic-write-token' },
-      { url: '/api/chat.update', auth: 'Bearer b' }]);
+    expect(seen).toEqual([{ url: 'GET /repos/example/queue/issues/7', auth: 'Bearer synthetic-write-token' },
+      { url: 'POST /repos/example/queue/issues/7/comments', auth: 'Bearer synthetic-write-token' },
+      { url: 'POST /api/chat.update', auth: 'Bearer b' }]);
     writeFileSync(path, JSON.stringify({ ...config, approvals: undefined }));
     expect((await cli(folder, port, ['act', '--config', path], actEnv)).output).toMatch(/"error":"approvals_not_configured"/);
   } finally {
@@ -174,15 +190,30 @@ it('act refuses an approval whose repo or track inbox was removed from config af
   config.approvals!.unattended = { ...config.approvals!.unattended, enabled: false };
   const send = vi.fn(async () => 'https://github.example/x');
   vi.spyOn(log, 'warn').mockImplementation(() => log);
-  expect(await act(config, store, send, slack)).toBe(false);
+  expect(await act(config, store, gh(send), slack)).toBe(false);
   const [tapped] = await approved('Tapped');
   config.approvals!.repos = ['example/other'];
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  expect(await act(config, store, send, slack)).toBe(false);
-  expect(await act(config, store, send, slack)).toBe(true);
+  expect(await act(config, store, gh(send), slack)).toBe(false);
+  expect(await act(config, store, gh(send), slack)).toBe(true);
   expect(send).not.toHaveBeenCalled();
   expect(store.get(tapped!.id)).toMatchObject({ status: 'failed', error: 'repo_not_allowed' });
   expect(warn.mock.calls).toEqual([[expect.objectContaining({ event: 'action_refused', reason: 'repo_not_allowed' })]]);
   expect(JSON.stringify(update.mock.calls)).toContain('Failed: unattended_not_allowed. Nothing was written.');
   expect(JSON.stringify(update.mock.calls)).toContain('Failed: repo_not_allowed. Nothing was written.');
+});
+
+it('act refuses a comment whose number is the other type or missing, unsent, and retries a failed type read', async () => {
+  const send = vi.fn(async () => 'https://github.example/x');
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const [down] = await approved('Read fails');
+  const failing: GitHub = { post: send, target: async () => { throw new FixedError('github_unconfirmed'); } };
+  expect(await act(config, store, failing, slack)).toBe(false);
+  expect(store.get(down!.id)!.status).toBe('approved');
+  expect(await act(config, store, gh(send, 'issue'), slack)).toBe(false);
+  const [missing] = await approved('Missing');
+  expect(await act(config, store, gh(send, 'missing'), slack)).toBe(false);
+  expect(send).not.toHaveBeenCalled();
+  expect(store.get(down!.id)).toMatchObject({ status: 'failed', error: 'target_type_mismatch' });
+  expect(store.get(missing!.id)).toMatchObject({ status: 'failed', error: 'target_not_found' });
 });

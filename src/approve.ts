@@ -1,5 +1,7 @@
 import type { BlockAction } from '@slack/bolt';
+import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
+import { failure } from './errors.js';
 import { escape, slackPost } from './events.js';
 import { parse, proposalDir, readProposals, UNATTENDED } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
@@ -18,6 +20,9 @@ const titles = { github_issue_comment: 'Comment on a GitHub issue', github_pr_co
 // and Slack decodes the entities for display. So the card displays exactly the raw text that will
 // be posted. Slack caps a section's text at 3,000 characters of the escaped string it receives.
 const SECTION = 3000;
+// Block Kit's limits for one message: 50 blocks, and 4,000 characters of fallback text.
+const BLOCKS = 50;
+const TEXT = 4000;
 
 const plain = (text: string) => ({ type: 'section', text: { type: 'plain_text', text, emoji: false } });
 
@@ -67,7 +72,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   }
   const body = pieces(action.body);
   lines.push(body.length ? 'Body:' : 'Body: (empty)');
-  const blocks: unknown[] = [plain(lines.map(escape).join('\n')), ...body.map(plain),
+  const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain),
     { type: 'context', elements: [{ type: 'plain_text', emoji: false,
       text: `Proposal ${row.id} · sha256 ${row.sha256} · expires ${new Date(row.expires_at).toISOString()}` }] }];
   if (row.status === 'pending') {
@@ -81,6 +86,12 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
     blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: outcome(row) }] });
   }
   return { text: `${titles[action.kind]} in ${action.repo}`, blocks };
+}
+
+// Whether Slack accepts the card as rendered. Sections are split to fit; a body too long to fit in
+// the block limit cannot be shown whole, so it is refused before it is stored.
+export function fits(rendered: { text: string; blocks: unknown[] }): boolean {
+  return rendered.blocks.length <= BLOCKS && rendered.text.length <= TEXT;
 }
 
 const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo });
@@ -103,26 +114,57 @@ function unattended(config: Config, store: Proposals, row: Row, now: number): bo
   return store.decide(row.id, 'approved', UNATTENDED, now);
 }
 
-// Turns the conversation's proposal files into stored proposals and posts one card for each.
-// Only these files can propose; nothing in a reply or a tool result is read as a proposal.
+// Turns the conversation's proposal files into stored proposals, then posts every missing card.
+// A file is removed only after its proposal is stored or its refusal is sent, and a card is posted
+// from the stored row, so a failed Slack call loses nothing: the next pass retries it. Only these
+// files can propose; nothing in a reply or a tool result is read as a proposal.
 export async function collect(config: Config, store: Proposals, client: CardClient,
                               event: { event_id: string; channel: string; thread: string }, now = Date.now()) {
   const approvals = config.approvals!;
-  for (const intake of readProposals(proposalDir(config, event.event_id), approvals.repos)) {
-    if ('refused' in intake) {
-      log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: intake.refused });
-      await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${intake.refused}`, event.thread));
+  const expires = now + approvals.expire_minutes * 60_000;
+  for (const { path, intake } of readProposals(proposalDir(config, event.event_id), approvals.repos)) {
+    const refused = 'refused' in intake ? intake.refused
+      : fits(card(draft(intake.content, expires))) ? undefined : 'proposal_too_large_for_card';
+    if (refused) {
+      log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
+      try {
+        await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${refused}`, event.thread));
+        rmSync(path, { force: true });
+      } catch (error) {
+        log.warn({ event: 'refusal_reply_failed', event_id: event.event_id, ...failure(error) });
+      }
       continue;
     }
-    const added = store.add(event.event_id, intake.content, event, now + approvals.expire_minutes * 60_000);
-    if (!added) continue;
-    const auto = unattended(config, store, added, now);
-    const row = store.get(added.id)!;
-    const posted = await client.chat.postMessage({ channel: event.channel, thread_ts: event.thread, ...card(row) });
-    if (posted.ts) store.setCard(row.id, posted.ts);
-    log.info({ event: 'proposal_offered', ...fields(row), outcome: auto ? 'unattended' : 'awaiting_tap' });
+    const added = store.add(event.event_id, (intake as { content: string }).content, event, expires);
+    rmSync(path, { force: true });
+    if (added) unattended(config, store, added, now);
+  }
+  await deliver(store, client, now);
+}
+
+// Rows whose card is being posted by this process, so concurrent passes post each card once.
+const posting = new Set<string>();
+
+async function deliver(store: Proposals, client: CardClient, now: number) {
+  for (const row of store.uncarded(now)) {
+    if (posting.has(row.id)) continue;
+    posting.add(row.id);
+    try {
+      const posted = await client.chat.postMessage({ channel: row.channel, thread_ts: row.thread, ...card(row) });
+      if (posted.ts) store.setCard(row.id, posted.ts);
+      log.info({ event: 'proposal_offered', ...fields(row), outcome: row.status === 'approved' ? 'unattended' : 'awaiting_tap' });
+    } catch (error) {
+      log.warn({ event: 'card_post_failed', ...fields(row), ...failure(error) });
+    } finally {
+      posting.delete(row.id);
+    }
   }
 }
+
+// A stand-in row, to check that a proposal's card fits before the proposal is stored.
+const draft = (content: string, expires: number): Row => ({ id: '0'.repeat(32), kind: parse(content).kind, repo: '',
+  content, sha256: '0'.repeat(64), channel: '', thread: '', card_ts: null, expires_at: expires, status: 'pending',
+  decided_by: null, decided_at: null, url: null, error: null });
 
 // One click on a card. Only an approver in this workspace and app, on the card the runtime posted,
 // can decide a pending proposal, once, before it expires. Returns the row when the card must change.

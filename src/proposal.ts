@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
@@ -9,12 +9,12 @@ import type { Config } from './config.js';
 // The closed set of actions a model may propose. Anything else in a proposal file is refused.
 const text = (max: number) => z.string().max(max).regex(/\S/);
 const comment = (kind: 'github_issue_comment' | 'github_pr_comment') =>
-  z.strictObject({ kind: z.literal(kind), repo: repoName, number: z.int().min(1), body: text(12_000) });
+  z.strictObject({ kind: z.literal(kind), repo: repoName, number: z.int().min(1), body: text(60_000) });
 const schema = z.discriminatedUnion('kind', [
   comment('github_issue_comment'),
   comment('github_pr_comment'),
   z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, title: text(256),
-    body: z.string().max(12_000), labels: z.array(text(50)).max(10).optional() }),
+    body: z.string().max(60_000), labels: z.array(text(50)).max(10).optional() }),
 ]);
 export type Action = z.infer<typeof schema>;
 
@@ -36,21 +36,17 @@ export function proposalDir(config: Config, eventId: string): string {
 
 export type Intake = { content: string; action: Action } | { refused: 'proposal_unreadable' | 'proposal_invalid' | 'repo_not_allowed' };
 
-// Reads, then removes, every *.json file in the directory. Only a regular file is read: a link or
-// a device could point the card at text the model was never given.
-export function readProposals(dir: string, repos: readonly string[]): Intake[] {
+// Reads every *.json file in the directory; the caller removes each one only once it is stored or
+// refused. Only a regular file is read: a link or a device could point the card at text the model
+// was never given.
+export function readProposals(dir: string, repos: readonly string[]): { path: string; intake: Intake }[] {
   let names: string[];
   try {
     names = readdirSync(dir).filter((name) => name.endsWith('.json')).sort();
   } catch {
     return [];
   }
-  return names.map((name) => {
-    const path = join(dir, name);
-    const intake = readOne(path, repos);
-    rmSync(path, { force: true });
-    return intake;
-  });
+  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), repos) }));
 }
 
 function readOne(path: string, repos: readonly string[]): Intake {
@@ -118,6 +114,12 @@ export class Proposals {
 
   get(id: string): Row | undefined {
     return this.db.prepare('SELECT * FROM proposals WHERE id = ?').get(id) as Row | undefined;
+  }
+
+  // Stored proposals whose card was never posted, so a failed post is retried on the next pass.
+  uncarded(now: number): Row[] {
+    return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NULL
+      AND (status = 'approved' OR (status = 'pending' AND expires_at > ?)) ORDER BY rowid`).all(now) as Row[];
   }
 
   setCard(id: string, ts: string): void {
