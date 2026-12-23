@@ -9,7 +9,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `events.ts` | Admit authorized Slack envelopes and build plain-text thread replies. |
 | `state.ts` | Store one durable event record per Slack event ID, and the current model pick. |
 | `runtime.ts` | Coordinate event processing, delivery transitions and structured outcome logs. |
-| `router.ts` | Order the model chain from the pick and config, send a chat completion with fallbacks, and return the served model and router diagnostics. |
+| `router.ts` | Read the router's model list for this key, order the model chain from the pick and config, send a chat completion with fallbacks, and return the served model and router diagnostics. |
 | `health.ts` | Publish the instance's liveness, Slack connection, router reachability, job counts and active model on a schedule. |
 | `slack.ts` | Bind Bolt Socket Mode listeners and Slack delivery, and serve the App Home model picker. Reduce Slack client errors to fixed codes. |
 | `errors.ts` | Own the fixed error codes, the recognised diagnostic values and the only error fields a log line may carry. |

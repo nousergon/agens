@@ -7,6 +7,14 @@ const nonempty = z.string().trim().min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
+function compiles(pattern: string): boolean {
+  try {
+    new RegExp(pattern);
+    return true;
+  } catch {
+    return false;
+  }
+}
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
   workspace: id,
@@ -29,13 +37,15 @@ const schema = z.object({
     key_env: envName,
     models: z.tuple([nonempty], nonempty),
   }),
-  model_picker: z.strictObject({ choosers: z.tuple([id], id), models: z.tuple([nonempty], nonempty) }).optional(),
+  // hide: patterns, each matched against a whole model id, that keep router models off the picker.
+  model_picker: z.strictObject({ choosers: z.tuple([id], id), hide: z.array(nonempty.refine(compiles)).default([]) })
+    .optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
-).refine(({ model_picker: picker, router, users }) => !picker ||
-  (picker.models.every((model) => router.models.includes(model)) && picker.choosers.every((user) => users.includes(user))),
-);
+).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
+// The health beat is what keeps the picker's router list fresh, so a picker needs it.
+  .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined);
 
 export type Config = z.infer<typeof schema>;
 

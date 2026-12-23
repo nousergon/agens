@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { loadConfig, loadRole } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { Health } from './health.js';
-import { probe, router } from './router.js';
+import { catalog, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { slack } from './slack.js';
@@ -28,10 +28,12 @@ async function main() {
   const role = loadRole(config);
   const state = new State(config);
   try {
-    const answer = router(config, role, () => state.getPick()?.model ?? null);
+    const models = catalog(config);
+    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable);
     if (command === 'serve') {
-      const health = config.health_path ? new Health(config.health_path, config, state, probe(config.router)) : undefined;
-      const transport = slack(config, state, (connected) => { if (health) health.connected = connected; });
+      const health = config.health_path
+        ? new Health(config.health_path, config, state, models) : undefined;
+      const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
       await transport.start(new Runtime(config, state, answer, transport.send));
       return;
