@@ -97,7 +97,9 @@ Persistent=true
 
 [Install]
 WantedBy=timers.target
-``` The database and outbox contain reply text. Keep them in an operator-controlled directory.
+```
+
+The database and outbox contain reply text. Keep them in an operator-controlled directory.
 
 ## Run the image
 
