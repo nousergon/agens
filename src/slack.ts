@@ -1,14 +1,16 @@
 import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
+import { WebClient } from '@slack/web-api';
 import type { BlockAction, types } from '@slack/bolt';
-import { slackTokens } from './config.js';
+import { slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
-import { slackReply } from './events.js';
+import { slackPost, slackReply } from './events.js';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 import { models } from './router.js';
 import type { Catalog } from './router.js';
 import { log } from './runtime.js';
 import type { History, Runtime, Send } from './runtime.js';
+import type { JobSlack } from './job.js';
 import type { State } from './state.js';
 import type { Turn } from './router.js';
 
@@ -142,6 +144,41 @@ export function threadHistory(config: Config, client: RepliesClient): History {
       dropped: turns.length - kept });
     return history;
   };
+}
+
+type MembersPage = { members?: string[]; response_metadata?: { next_cursor?: string } };
+// The Web API methods a job calls, so a test can supply them without a network.
+export type JobClient = {
+  conversations: { members: (args: { channel: string; limit: number; cursor?: string }) => Promise<MembersPage> };
+  chat: { postMessage: (args: ReturnType<typeof slackPost>) => Promise<unknown> };
+};
+
+// A channel with more members than these pages is refused as unreadable.
+const memberPages = 10;
+
+export function jobSlack(client: JobClient): JobSlack {
+  return {
+    async members(channel, signal) {
+      const members: string[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < memberPages; page++) {
+        if (signal.aborted) throw new FixedError('slack_members_failed', signal.reason);
+        const response = await boundary('slack_members_failed', () =>
+          client.conversations.members({ channel, limit: 200, ...(cursor ? { cursor } : {}) }));
+        members.push(...response.members ?? []);
+        cursor = response.response_metadata?.next_cursor || undefined;
+        if (!cursor) return members;
+      }
+      throw new FixedError('slack_members_failed');
+    },
+    post: (channel, reply) =>
+      boundary('slack_send_failed', async () => { await client.chat.postMessage(slackPost(channel, reply)); }),
+  };
+}
+
+export function webClient(config: Config): WebClient {
+  return new WebClient(slackBotToken(config), { logger, logLevel: LogLevel.ERROR, retryConfig: { retries: 0 },
+    rejectRateLimitedCalls: true, timeout: 30_000 });
 }
 
 export function slack(config: Config, state: State, catalog: Catalog,

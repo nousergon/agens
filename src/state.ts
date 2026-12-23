@@ -3,12 +3,12 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
-import type { Event, Kind } from './events.js';
+import type { Kind } from './events.js';
 
 export type Status = 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
 export type Result = {
   event_id: string;
-  kind: Kind;
+  kind: Kind | 'job';
   status: Status;
   reply: string | null;
   seconds: number | null;
@@ -50,12 +50,15 @@ export class State {
     }
   }
 
-  claim(event: Event): boolean {
-    const inserted = this.db.prepare(
-      "INSERT INTO events (event_id, kind, status) VALUES (?, ?, 'unfinished') ON CONFLICT DO NOTHING",
-    ).run(event.event_id, event.kind);
+  // A job run that failed before any send is claimed again, so a retry with the same run id can
+  // still post; 'failed' is only ever written before delivery starts. Events are never retaken.
+  claim(record: { event_id: string; kind: Result['kind'] }): boolean {
+    const inserted = this.db.prepare(`INSERT INTO events (event_id, kind, status) VALUES (?, ?, 'unfinished')
+      ON CONFLICT (event_id) DO UPDATE SET status = 'unfinished', reply = NULL, seconds = NULL, served = NULL, error = NULL
+      WHERE events.kind = 'job' AND events.status = 'failed'`,
+    ).run(record.event_id, record.kind);
     if (inserted.changes !== 1) return false;
-    this.active.add(event.event_id);
+    this.active.add(record.event_id);
     return true;
   }
 
@@ -70,12 +73,14 @@ export class State {
 
   // A reply that will never reach the user: refused, undelivered, abandoned at its deadline, or
   // left unfinished by a process that stopped. Only events this process is working on are in flight.
+  // Scheduled jobs run in their own process, whose exit status is their signal; counted here, a
+  // job still running would read as failed.
   outcomes(): { delivered: number; failed: number } {
     return this.db.prepare(`SELECT
       COUNT(*) FILTER (WHERE status = 'delivered') AS delivered,
       COUNT(*) FILTER (WHERE status = 'failed' OR (status IN ('delivery_unknown', 'unfinished')
         AND event_id NOT IN (SELECT value FROM json_each(?)))) AS failed
-      FROM events`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
+      FROM events WHERE kind != 'job'`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
   }
 
   getPick(): Pick | null {

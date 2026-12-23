@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import http, { createServer } from 'node:http';
@@ -17,6 +16,7 @@ import { log, Runtime } from '../src/runtime.js';
 import { slack, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
+import { cli } from './child.js';
 
 const token = 'synthetic-bot-token-never-logged';
 const appToken = 'synthetic-app-token-never-logged';
@@ -26,17 +26,6 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
 });
-
-// Run the CLI from source in its own process, sending every HTTPS request to the local endpoint.
-const hooks = `
-import http from 'node:http';
-import https from 'node:https';
-import { registerHooks } from 'node:module';
-registerHooks({ resolve: (specifier, context, next) => next(context.parentURL?.endsWith('.ts') &&
-  specifier.startsWith('.') ? specifier.replace(/\\.js$/, '.ts') : specifier, context) });
-https.request = (options, callback) => http.request({ ...options, protocol: 'http:', host: '127.0.0.1',
-  hostname: '127.0.0.1', port: Number(process.env.EXAMPLE_SLACK_PORT), agent: false }, callback);
-`;
 
 // 'reset' resets every connection. 'drop' connects Socket Mode, drops the connection, then refuses the token.
 async function endpoint(mode: 'reset' | 'drop'): Promise<{ port: number; close: () => Promise<void> }> {
@@ -84,26 +73,13 @@ function config(dir: string, port: number) {
 
 async function serve(mode: 'reset' | 'drop', dir: string) {
   const { port, close } = await endpoint(mode);
-  writeFileSync(join(dir, 'hooks.mjs'), hooks);
   writeFileSync(join(dir, 'config.json'), JSON.stringify(config(dir, port)));
-  const stryker = (globalThis as { __stryker__?: { activeMutant?: string } }).__stryker__;
-  const child = spawn(process.execPath, ['--experimental-transform-types', '--no-warnings', '--import',
-    join(dir, 'hooks.mjs'), 'src/cli.ts', 'serve', '--config', join(dir, 'config.json')], {
-    timeout: 20_000, killSignal: 'SIGKILL',
-    // A non-default rejection mode must not bypass the fatal handler.
-    env: { PATH: process.env.PATH, NODE_OPTIONS: '--unhandled-rejections=warn', EXAMPLE_KEY: routerKey, EXAMPLE_BOT_TOKEN: token,
-      EXAMPLE_APP_TOKEN: appToken, EXAMPLE_SLACK_PORT: String(port),
-      // Mutation testing reaches the child through the variable its instrumented code reads.
-      ...(stryker?.activeMutant === undefined ? {} : { __STRYKER_ACTIVE_MUTANT__: stryker.activeMutant }) },
-  });
-  let output = '';
-  child.stdout.on('data', (chunk) => { output += chunk; });
-  child.stderr.on('data', (chunk) => { output += chunk; });
   try {
-    const code = await new Promise((resolve) => child.on('close', resolve));
-    return { code, output };
+    // A non-default rejection mode must not bypass the fatal handler.
+    return await cli(dir, port, ['serve', '--config', join(dir, 'config.json')], {
+      NODE_OPTIONS: '--unhandled-rejections=warn', EXAMPLE_KEY: routerKey, EXAMPLE_BOT_TOKEN: token,
+      EXAMPLE_APP_TOKEN: appToken });
   } finally {
-    child.kill('SIGKILL');
     await close();
   }
 }
@@ -146,11 +122,14 @@ it('slack failures at start or after connecting never log a credential', async (
     expect(lines(start.output)).toEqual([expect.objectContaining({ event: 'command_failed',
       error: 'slack_start_failed', name: 'Error', code: 'slack_webapi_request_error' })]);
     expect(drop.code).toBe(1);
-    expect(lines(drop.output)).toEqual([
-      expect.objectContaining({ event: 'socket_mode_started' }),
+    const [first, ...rest] = lines(drop.output);
+    expect(first).toEqual(expect.objectContaining({ event: 'socket_mode_started' }));
+    // The SDK's error line and the rejection are written in the same tick; either may come first.
+    expect(rest).toHaveLength(2);
+    expect(rest).toEqual(expect.arrayContaining([
       expect.objectContaining({ event: 'slack_sdk_error' }),
       expect.objectContaining({ event: 'uncaught_exception', origin: 'unhandledRejection', error: 'unexpected_error',
-        name: 'Error', code: 'slack_webapi_platform_error', platform: 'invalid_auth' })]);
+        name: 'Error', code: 'slack_webapi_platform_error', platform: 'invalid_auth' })]));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
