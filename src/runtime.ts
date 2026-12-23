@@ -35,6 +35,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   const result: Result = { event_id: work.record.event_id, kind: work.record.kind, status: 'unfinished', reply: null, seconds: null, served: null, error: null };
   const started = performance.now();
   let headers: Record<string, string> | undefined;
+  let steps: number | undefined;
   let cause: ReturnType<typeof failure> | undefined;
   const finish = (status: Result['status'], error: string | null) => {
     result.status = status;
@@ -43,7 +44,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     state.save(result);
     state.done(result.event_id);
     log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, error,
-      cause, router_headers: headers });
+      cause, router_headers: headers, steps });
     return result;
   };
 
@@ -57,13 +58,15 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   }
   if (signal.aborted) return finish('unfinished', 'deadline');
   try {
-    const reply = await answer(turns, signal);
+    const reply = await answer(turns, signal, work.record.event_id);
     result.reply = reply.reply;
     result.served = reply.served;
     headers = reply.headers;
+    steps = reply.steps;
   } catch (error) {
     cause = failure(error);
-    return signal.aborted ? finish('unfinished', 'deadline') : finish('failed', 'router_request_failed');
+    if (signal.aborted) return finish('unfinished', 'deadline');
+    return finish('failed', cause.error === 'tool_step_limit' ? cause.error : 'router_request_failed');
   }
   if (signal.aborted) return finish('unfinished', 'deadline');
   if (!result.reply || !result.served) return finish('failed', 'incomplete_router_response');

@@ -34,7 +34,7 @@ async function privateChannel(config: Config, slack: JobSlack, channel: string, 
   }
 }
 
-// One scheduled post, exactly once per run id: a rerun returns the recorded result and posts nothing.
+// One scheduled post, at most once per run ID: a rerun returns the recorded result and posts nothing.
 export function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
                     signal: AbortSignal): Promise<Result> {
   return run(state, answer, {
