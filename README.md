@@ -49,13 +49,55 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `policy_context_path`, `policy_context_sha256` | Optional pinned policy file and SHA-256. Supply both to prepend it to the role. |
 | `state_path` | Writable SQLite database path. Keep this across restarts. |
 | `*_env` credentials | Each names an environment variable. When `NAME_FILE` is set, the value is read from that file instead (the Docker secrets convention), so it can live on a tmpfs rather than in the environment. |
-| `health_path` | Optional. In serve mode, a JSON file replaced every 20 seconds with `updated` (epoch seconds), `connected` (Socket Mode), `inference_available` (the router lists models for this key; the same read refreshes the picker list), `jobs` (`delivered`; `failed` counts refused, undelivered and timed-out replies) and `model` (`active` and its `source`, `pick` or `config`). A supervisor treats a stale file as down. |
+| `health_path` | Optional. In serve mode, a JSON file replaced every 20 seconds with `updated` (epoch seconds), `connected` (Socket Mode), `inference_available` (the router lists models for this key; the same read refreshes the picker list), `jobs` (`delivered`; `failed` counts refused, undelivered and timed-out replies; scheduled posts are not counted, their command's exit status is their signal) and `model` (`active` and its `source`, `pick` or `config`). A supervisor treats a stale file as down. |
 | `router.base_url`, `router.key_env`, `router.models` | OpenAI-compatible API base URL, environment variable with the instance key, and ordered model IDs. Supply at least one ID. Subsequent IDs are sent as LiteLLM fallbacks. Use HTTPS for remote routers. |
 | `model_picker` | Optional `{choosers, hide}`. Each chooser must be in `users`, and `health_path` must be set, because the health beat keeps the list fresh. The App Home dropdown lists the models the router returns for this key (`GET /models`), less any id that a `hide` pattern (a regular expression matched against the whole id) matches; the list is re-read when the tab opens and when health beats. A chooser's pick is stored in the database and leads the next request's chain, with `router.models` as fallbacks. A pick the router no longer lists is ignored. |
 | `slack.bot_token_env`, `slack.app_token_env` | Token environment variable names for Socket Mode. |
+| `jobs` | Optional. Scheduled posts, keyed by a name matching `^[a-z][a-z0-9-]*$`. Each is `{channel, prompt_path, prompt_sha256}`: the channel must be in `channels`, and the prompt is pinned like the role brief. See [Scheduled posts](#scheduled-posts). |
 | `thread_history.max_messages`, `thread_history.max_chars` | Optional. When set, a reply inside a thread also sends the thread's earlier messages to the model: those from this bot as assistant turns and those from allowed users as user turns. Messages from anyone else are never sent. The newest messages are kept within at most `max_messages` (1–200) and `max_chars` (1000–200000, counting the current message). When absent, only the current message is sent and Slack history is never read. A thread longer than 1,000 replies (5 pages of 200) cannot be read in full. If the thread cannot be read, the event fails with `thread_history_failed` and no reply is sent. Needs the history scopes above. |
 
-Relative file paths resolve from the process's working directory. The database and outbox contain reply text. Keep them in an operator-controlled directory.
+Relative file paths resolve from the process's working directory.
+
+### Scheduled posts
+
+The agent posts unasked when an operator's scheduler runs the one-shot job command. Agens holds no schedule.
+
+```sh
+node dist/cli.js job --config /path/to/config.json --job weekly-report --run-id 2026-12-23
+```
+
+The command sends the job's pinned prompt as the only user turn, with the role as the system prompt, through the same router and `router.models` chain. An App Home pick is not applied: the command does not read the router's model list. It posts the reply as a new top-level message in the job's channel, as plain text escaped like a reply. `--run-id` (1–128 of `A-Za-z0-9:._-`) makes a run exactly-once: the database records `job:<name>:<run-id>`, and a rerun with the same ID returns the recorded result and posts nothing. A crash during the send leaves `delivery_unknown`, which is never retried.
+
+Before the model call the command reads the channel's members and refuses with `job_channel_not_private` unless every member is the bot or listed in `users`, and the bot is listed. A failed read is a refusal too. An unknown job, a bad run ID or a prompt that does not match its pin is refused before anything is recorded. The command exits 0 when the post is delivered, now or by an earlier run with the same ID, and 1 otherwise. It logs `job_started` and `job_finished` (`job`, `run_id`, `status`, `error`, `seconds`, `served`), or `claim_held` for a rerun, without prompt or reply text.
+
+It needs the bot token only, plus the `chat:write` scope and `channels:read` (public channels) or `groups:read` (private channels) for `conversations.members`. Reinstall the app after adding scopes, and invite the bot to the channel. Use the same `state_path` as the serving instance, or a separate one; SQLite claims are safe across processes.
+
+An example systemd pair. The run ID is the UTC date, so a retry or a second start on the same day posts once.
+
+```ini
+# agens-weekly-report.service
+[Unit]
+Description=Agens weekly report
+OnFailure=notify-operator@%n.service
+
+[Service]
+Type=oneshot
+User=agens
+WorkingDirectory=/opt/agens
+EnvironmentFile=/etc/agens/env
+ExecStart=/bin/sh -c 'exec node dist/cli.js job --config /etc/agens/config.json --job weekly-report --run-id "$(date -u +%%Y-%%m-%%d)"'
+
+# agens-weekly-report.timer
+[Unit]
+Description=Run the Agens weekly report
+
+[Timer]
+OnCalendar=Mon *-*-* 09:00:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+``` The database and outbox contain reply text. Keep them in an operator-controlled directory.
 
 ## Run the image
 
