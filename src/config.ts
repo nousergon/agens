@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { z } from 'zod';
 import { FixedError } from './errors.js';
+import type { Code } from './errors.js';
 
 const nonempty = z.string().trim().min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
@@ -24,6 +25,7 @@ const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
 // A hostname the sandbox's proxy may reach, optionally a `*.` wildcard: no scheme, port or path.
 const host = z.string().regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/);
 const absolute = z.string().startsWith('/');
+const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
   workspace: id,
@@ -61,6 +63,8 @@ const schema = z.object({
     env: z.record(envName, envName).default({}),
     read_paths: z.array(absolute).default(['/usr', '/etc']),
   }).optional(),
+  // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
+  jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
@@ -69,7 +73,8 @@ const schema = z.object({
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
 // The router key and the Slack tokens never enter the sandbox, whatever name they are given there.
   .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
-    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {})].includes(from)));
+    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {})].includes(from)))
+  .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)));
 
 export type Config = z.infer<typeof schema>;
 
@@ -83,11 +88,11 @@ export function loadConfig(path: string): Config {
   return parsed.data;
 }
 
-function pinnedFile(path: string, sha256: string): string {
+export function pinnedFile(path: string, sha256: string, code: Code = 'role_pin_mismatch'): string {
   const bytes = readFileSync(path);
   const contents = bytes.toString('utf8');
   if (!contents.trim() || createHash('sha256').update(bytes).digest('hex') !== sha256) {
-    throw new FixedError('role_pin_mismatch');
+    throw new FixedError(code);
   }
   return contents;
 }
@@ -112,8 +117,18 @@ export function secret(name: string): string {
   return value;
 }
 
-export function slackTokens(config: Config) {
+function slackNames(config: Config) {
   const parsed = slack.safeParse(config.slack);
   if (!parsed.success) throw new FixedError('invalid_slack_config');
-  return { token: secret(parsed.data.bot_token_env), appToken: secret(parsed.data.app_token_env) };
+  return parsed.data;
+}
+
+export function slackTokens(config: Config) {
+  const names = slackNames(config);
+  return { token: secret(names.bot_token_env), appToken: secret(names.app_token_env) };
+}
+
+// The job command calls the Web API only, so it needs no app-level token.
+export function slackBotToken(config: Config): string {
+  return secret(slackNames(config).bot_token_env);
 }

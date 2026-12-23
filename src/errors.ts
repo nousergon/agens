@@ -6,7 +6,8 @@ import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
   'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed', 'bash_proxy_missing',
-  'bash_sandbox_unavailable', 'bash_run_failed', 'tool_step_limit', 'invalid_questions'] as const;
+  'bash_sandbox_unavailable', 'bash_run_failed', 'tool_step_limit', 'invalid_questions', 'unknown_job',
+  'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private'] as const;
 export type Code = typeof codes[number];
 
 // The diagnostic values a log line may carry. A value outside these lists logs as 'other'.

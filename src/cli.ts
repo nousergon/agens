@@ -5,10 +5,11 @@ import { loadConfig, loadRole } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
 import { Health } from './health.js';
+import { job, loadJob } from './job.js';
 import { catalog, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { slack } from './slack.js';
+import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
 
 function required(flag: string | boolean | undefined): string {
@@ -19,12 +20,13 @@ function required(flag: string | boolean | undefined): string {
 async function main() {
   process.umask(0o077);
   const [command, ...args] = process.argv.slice(2);
-  if (command !== 'serve' && command !== 'script' && command !== 'eval') throw new FixedError('invalid_command');
+  if (!['serve', 'script', 'job', 'eval'].includes(command!)) throw new FixedError('invalid_command');
   const { values } = parseArgs({ args, options: { config: { type: 'string' },
     ...(command === 'script' ? {
       events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
       'deadline-seconds': { type: 'string' },
     } as const : {}),
+    ...(command === 'job' ? { job: { type: 'string' }, 'run-id': { type: 'string' } } as const : {}),
     ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
   } });
   const config = loadConfig(required(values.config));
@@ -39,12 +41,17 @@ async function main() {
     }
     return;
   }
+  const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id'])) : undefined;
   const state = new State(config);
   const toolbox = await connect(config).catch((error: unknown) => { state.close(); throw error; });
   try {
     const models = catalog(config);
     const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox);
-    if (command === 'serve') {
+    if (spec) {
+      // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
+      const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(120_000));
+      if (result.status !== 'delivered') process.exitCode = 1;
+    } else if (command === 'serve') {
       const health = config.health_path
         ? new Health(config.health_path, config, state, models) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
@@ -55,10 +62,11 @@ async function main() {
       }
       await transport.start(new Runtime(config, state, answer, transport.send, transport.history));
       return;
+    } else {
+      // Script events are never threaded; there is no earlier thread to read.
+      const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)), async () => []);
+      await script(runtime, config, required(values.events), required(values.results), Number(values['deadline-seconds']));
     }
-    // Script events are never threaded; there is no earlier thread to read.
-    const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)), async () => []);
-    await script(runtime, config, required(values.events), required(values.results), Number(values['deadline-seconds']));
   } catch (error) {
     state.close();
     await toolbox?.close();

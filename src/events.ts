@@ -51,9 +51,14 @@ export function admit(config: Config, input: unknown): Event | undefined {
 }
 
 export function slackReply(event: Event, reply: string) {
+  return slackPost(event.channel, reply, event.thread);
+}
+
+// Plain text with Slack's three escapes, so a reply can never mention, link or format.
+export function slackPost(channel: string, reply: string, thread?: string) {
   return {
-    channel: event.channel,
-    thread_ts: event.thread,
+    channel,
+    ...thread === undefined ? {} : { thread_ts: thread },
     text: reply.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
     mrkdwn: false,
     unfurl_links: false,

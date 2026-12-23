@@ -42,6 +42,10 @@ it('runs the script contract through the same runtime without reading Slack cred
       { event_id: 'example-mention', kind: 'mention', status: 'delivered', reply: 'Hello in channel', served: 'example-model' },
       { event_id: 'example-command', kind: 'dm', status: 'delivered', reply: 'settle unknown', served: 'example-model' },
     ]);
+    // Results carry the outcome record only, never the admitted event's text or Slack metadata.
+    for (const result of JSON.parse(readFileSync(results, 'utf8'))) {
+      expect(Object.keys(result).sort()).toEqual(['error', 'event_id', 'kind', 'reply', 'seconds', 'served', 'status']);
+    }
     const sent = readFileSync(output, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(sent).toEqual(expect.arrayContaining([
       expect.objectContaining({ channel: 'DUREADER', text: 'Hello' }),

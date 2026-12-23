@@ -52,18 +52,59 @@ describe('Slack admission', () => {
     expect(answer).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
   });
+});
 
-  it('strips the configured mention and preserves the reply thread', async () => {
+describe('thread history', () => {
+  const caps = { max_messages: 20, max_chars: 10_000 };
+  const earlier = [{ role: 'user', content: 'Earlier' }, { role: 'assistant', content: 'Earlier reply' }] as const;
+
+  it('a top-level mention starts a thread, so no history read is spent on it', async () => {
+    config.thread_history = caps;
+    const answer = model();
+    const history = vi.fn(async () => [...earlier]);
+    const result = await new Runtime(config, state, answer, vi.fn(), history)
+      .receive({ ...envelope, event: { ...envelope.event, thread_ts: undefined, type: 'app_mention', channel: 'CEXAMPLE', text: '<@UBOT> Hello' } }, signal);
+    expect(history).not.toHaveBeenCalled();
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal, 'example-event');
+    expect(result).toMatchObject({ status: 'delivered' });
+  });
+
+  it('a threaded reply reaches the model after the earlier turns, so it is not answered out of context', async () => {
+    config.thread_history = caps;
+    const answer = model();
+    const history = vi.fn(async () => [...earlier]);
+    await new Runtime(config, state, answer, vi.fn(), history).receive(envelope, signal);
+    expect(history).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
+      threaded: true }), signal);
+    expect(answer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], signal, 'example-event');
+  });
+
+  it('an unreadable thread fails closed instead of answering as if the thread were empty', async () => {
+    config.thread_history = caps;
     const answer = model();
     const send = vi.fn();
-    const runtime = new Runtime(config, state, answer, send, none);
-    const mention = { ...envelope, event: { ...envelope.event, type: 'app_mention',
-      channel: 'CEXAMPLE', text: '<@UBOT> Hello' } };
-    const result = await runtime.receive(mention, signal);
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal, 'example-event');
-    expect(send).toHaveBeenCalledWith(expect.objectContaining({ channel: 'CEXAMPLE', thread: '120.456789' }),
-      'Hello back.');
-    expect(result).toMatchObject({ kind: 'mention', status: 'delivered', served: 'example-served' });
+    const info = vi.spyOn(log, 'info');
+    try {
+      const history = vi.fn(async () => { throw new FixedError('slack_history_failed'); });
+      expect(await new Runtime(config, state, answer, send, history).receive(envelope, signal))
+        .toMatchObject({ status: 'failed', error: 'thread_history_failed' });
+      expect(answer).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(info).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'reply_finished',
+        error: 'thread_history_failed', cause: { error: 'slack_history_failed' } }));
+    } finally {
+      info.mockRestore();
+    }
+  });
+
+  it('a deadline during the history read ends the event unfinished without calling the model', async () => {
+    config.thread_history = caps;
+    const cancel = new AbortController();
+    const answer = model();
+    const history = vi.fn(async () => { cancel.abort(); return [...earlier]; });
+    expect(await new Runtime(config, state, answer, vi.fn(), history).receive(envelope, cancel.signal))
+      .toMatchObject({ status: 'unfinished', error: 'deadline' });
+    expect(answer).not.toHaveBeenCalled();
   });
 });
 

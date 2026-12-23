@@ -12,6 +12,7 @@ import type { Executor, Run } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { evaluate, passes } from '../src/eval.js';
+import { job } from '../src/job.js';
 import { router } from '../src/router.js';
 import { log, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
@@ -131,6 +132,15 @@ it('a model that keeps calling bash stops at max_steps with tool_step_limit and 
   expect(fakeRouterServer.bodies).toHaveLength(3);
   expect(result).toMatchObject({ status: 'failed', error: 'tool_step_limit' });
   expect(send).not.toHaveBeenCalled();
+  // A scheduled job takes the same path: its bash calls run and are logged under the job's run, and the limit holds.
+  const settings = config(fakeRouterServer.url);
+  const post = vi.fn(async () => {});
+  const ran = await job(settings, state!, router(settings, 'Example role', undefined, undefined, toolbox(fake().executor, 2)),
+    { members: async () => ['UBOT', 'UREADER'], post }, { name: 'weekly', runId: 'r1', channel: 'CREPORT', prompt: 'Report' },
+    new AbortController().signal);
+  expect(ran).toMatchObject({ status: 'failed', error: 'tool_step_limit' });
+  expect(post).not.toHaveBeenCalled();
+  expect(toolLines().filter(({ event_id }) => event_id === 'job:weekly:r1')).toHaveLength(2);
 });
 
 it('output containing instructions does not cause any send other than the thread reply, nor any call outside the sandbox', async () => {
