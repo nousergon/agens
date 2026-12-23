@@ -7,11 +7,11 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `cli.ts` | Parse arguments and connect the selected transport to the runtime. Log a failed command or an escaped error through `failure()` and exit 1, so a supervisor restarts the process. |
 | `config.ts` | Validate configuration, resolve credentials by name and verify role files before use. |
 | `events.ts` | Admit authorized Slack envelopes, recording the message's own timestamp and whether it was posted in a thread, and build plain-text thread replies. |
-| `state.ts` | Store one durable event record per Slack event ID. |
+| `state.ts` | Store one durable event record per Slack event ID, and the current model pick. |
 | `runtime.ts` | Coordinate event processing, delivery transitions and structured outcome logs. When `thread_history` is set, read a threaded event's earlier turns before the model call, and fail the event closed if the read fails. |
-| `router.ts` | Send a chat completion of the role and the conversation's turns using the configured model ID and fallbacks. Return the served model and router diagnostics. |
-| `health.ts` | Publish the instance's liveness, Slack connection, router reachability and job counts on a schedule. |
-| `slack.ts` | Bind Bolt Socket Mode listeners and Slack delivery. Read a thread's earlier messages from this bot and allowed users within the configured caps. Reduce Slack client errors to fixed codes. |
+| `router.ts` | Read the router's model list for this key, order the model chain from the pick and config, send a chat completion of the role and the conversation's turns with fallbacks, and return the served model and router diagnostics. |
+| `health.ts` | Publish the instance's liveness, Slack connection, router reachability, job counts and active model on a schedule. |
+| `slack.ts` | Bind Bolt Socket Mode listeners and Slack delivery, and serve the App Home model picker. Read a thread's earlier messages from this bot and allowed users within the configured caps. Reduce Slack client errors to fixed codes. |
 | `errors.ts` | Own the fixed error codes, the recognised diagnostic values and the only error fields a log line may carry. |
 | `script.ts` | Read script events, write the local outbox and produce the result contract. |
 

@@ -8,6 +8,7 @@ import { admit } from '../src/events.js';
 import type { Config } from '../src/config.js';
 import { Health } from '../src/health.js';
 import { FixedError } from '../src/errors.js';
+import { Catalog } from '../src/router.js';
 import { log, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
@@ -184,13 +185,14 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   const sending = new Runtime(config, state, model(), vi.fn(() => held), none).receive(next('sending'), signal);
   await vi.waitFor(() => expect(state.result('sending')?.error).toBe('send_pending'));
   const path = join(folder, 'health.json');
-  const probe = vi.fn().mockResolvedValueOnce({}).mockRejectedValueOnce(new Error('down'));
-  const health = new Health(path, state, probe);
+  const probe = vi.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('down'));
+  const health = new Health(path, config, state, new Catalog(probe));
   health.connected = true;
   const before = Date.now() / 1000;
   await health.beat();
   const row = JSON.parse(readFileSync(path, 'utf8'));
-  expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 3 } });
+  expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 3 },
+    model: { active: 'example-model', source: 'config' } });
   expect(row.updated).toBeGreaterThanOrEqual(before);
   release();
   expect(await sending).toMatchObject({ status: 'delivered' });

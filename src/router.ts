@@ -1,6 +1,7 @@
 import OpenAI from 'openai';
 import { secret } from './config.js';
 import type { Config } from './config.js';
+import { log } from './runtime.js';
 import type { ChatCompletionCreateParamsNonStreaming } from 'openai/resources/chat/completions';
 
 type RouterHeaders = Record<string, string>;
@@ -28,16 +29,54 @@ function client(config: Config['router']): OpenAI {
     logLevel: 'off' });
 }
 
-// Listing models proves the router answers this key without spending a completion.
-export function probe(config: Config['router']) {
-  const api = client(config);
-  return (signal: AbortSignal) => api.models.list({ signal });
+// The router's own model list for this key, less the ids model_picker.hide matches. It is read
+// when health beats and when the Home tab opens; a failed read keeps the last good list. Before
+// the first good read nothing is known to be pickable.
+export class Catalog {
+  private ids: readonly string[] | null = null;
+  private readonly hide: RegExp[];
+
+  constructor(private readonly list: (signal: AbortSignal) => Promise<readonly string[]>, hide: readonly string[] = []) {
+    this.hide = hide.map((pattern) => new RegExp(`^(?:${pattern})$`));
+  }
+
+  async refresh(signal: AbortSignal): Promise<readonly string[]> {
+    const ids = (await this.list(signal)).filter((id) => !this.hide.some((pattern) => pattern.test(id)));
+    this.ids = [...new Set(ids)].sort();
+    return this.ids;
+  }
+
+  get pickable(): readonly string[] | null {
+    return this.ids;
+  }
 }
 
-export function router(config: Config['router'], role: string): Router {
-  const api = client(config);
-  const [model, ...fallbacks] = config.models;
+export function catalog(config: Config): Catalog {
+  const api = client(config.router);
+  return new Catalog(async (signal) => {
+    const ids: string[] = [];
+    for await (const model of api.models.list({ signal })) ids.push(model.id);
+    return ids;
+  }, config.model_picker?.hide);
+}
+
+// The picked model leads and the rest of the configured list stays as fallbacks. A pick the router
+// no longer lists is ignored, so the config order applies; so is any pick while the list is unknown.
+export function models(config: Config, pick: string | null, pickable: readonly string[] | null) {
+  if (pick === null || !config.model_picker || !pickable?.includes(pick)) {
+    return { chain: config.router.models, source: 'config' as const };
+  }
+  return { chain: [pick, ...config.router.models.filter((model) => model !== pick)], source: 'pick' as const };
+}
+
+export function router(config: Config, role: string, pick: () => string | null = () => null,
+                       pickable: () => readonly string[] | null = () => null): Router {
+  const api = client(config.router);
   return async (turns, signal) => {
+    const picked = pick();
+    const listed = pickable();
+    const { chain: [model, ...fallbacks], source } = models(config, picked, listed);
+    if (picked !== null && listed !== null && source === 'config') log.warn({ event: 'model_pick_stale' });
     const body: ChatCompletionCreateParamsNonStreaming & { fallbacks: string[] } = {
       model,
       fallbacks,

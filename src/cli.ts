@@ -3,7 +3,7 @@ import { parseArgs } from 'node:util';
 import { loadConfig, loadRole } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { Health } from './health.js';
-import { probe, router } from './router.js';
+import { catalog, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { slack } from './slack.js';
@@ -25,29 +25,27 @@ async function main() {
     } as const : {}),
   } });
   const config = loadConfig(required(values.config));
-  const answer = router(config.router, loadRole(config));
-  if (command === 'serve') {
-    const state = new State(config);
-    const health = config.health_path ? new Health(config.health_path, state, probe(config.router)) : undefined;
-    const transport = slack(config, (connected) => { if (health) health.connected = connected; });
-    try {
-      health?.start(20);
-      await transport.start(new Runtime(config, state, answer, transport.send, transport.history));
-    } catch (error) {
-      state.close();
-      throw error;
-    }
-    return;
-  }
-
+  const role = loadRole(config);
   const state = new State(config);
   try {
+    const models = catalog(config);
+    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable);
+    if (command === 'serve') {
+      const health = config.health_path
+        ? new Health(config.health_path, config, state, models) : undefined;
+      const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
+      health?.start(20);
+      await transport.start(new Runtime(config, state, answer, transport.send, transport.history));
+      return;
+    }
     // Script events are never threaded; there is no earlier thread to read.
     const runtime = new Runtime(config, state, answer, outbox(required(values.outbox)), async () => []);
     await script(runtime, config, required(values.events), required(values.results), Number(values['deadline-seconds']));
-  } finally {
+  } catch (error) {
     state.close();
+    throw error;
   }
+  state.close();
 }
 
 // An escaped error never reaches Node's default handler, which prints the whole error. A
