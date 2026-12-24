@@ -61,9 +61,11 @@ beforeEach(() => {
   mkdirSync(join(folder, 'inbox'));
   // A stand-in for gitleaks: it finds a leak when a staged change contains LEAK, and fails to run when one contains BROKEN.
   mkdirSync(join(folder, 'bin'));
-  writeFileSync(join(folder, 'bin', 'gitleaks'), '#!/bin/sh\nif [ "$1" = stdin ]; then text=$(cat); else\n'
-    + 'for last; do :; done\ntext=$(git -C "$last" diff --cached); fi\n'
-    + 'case "$text" in *BROKEN*) exit 2;; *LEAK*) exit 1;; esac\nexit 0\n');
+  // Like gitleaks's generic key rule, it reads `= "` before a key, which JSON escaping would turn into `= \\"`. It
+  // exits with the status given by --exit-code for a finding and 1 for its own failure, as gitleaks does.
+  writeFileSync(join(folder, 'bin', 'gitleaks'), '#!/bin/sh\ncode=1; prev=\nfor a; do [ "$prev" = --exit-code ] && code=$a; prev=$a; done\n'
+    + 'if [ "$1" = stdin ]; then text=$(cat); else\nfor last; do :; done\ntext=$(git -C "$last" diff --cached); fi\n'
+    + 'case "$text" in *BROKEN*) exit 1;; *LEAK*|*\'= "SECRET\'*) exit "$code";; esac\nexit 0\n');
   chmodSync(join(folder, 'bin', 'gitleaks'), 0o755);
   vi.stubEnv('PATH', `${join(folder, 'bin')}:${process.env.PATH ?? ''}`);
   config = {
@@ -342,6 +344,9 @@ it('a note with a secret is refused when it is written, and nothing is left in t
     .toThrow('wiki_secret_found');
   expect(() => addNote(config.wiki, { fact: 'Scanner BROKEN here.', source: 'deploy log', date: '2026-12-22' }))
     .toThrow('wiki_scan_failed');
+  // A quoted key is scanned as written: its JSON form would hide it from the key rule.
+  expect(() => addNote(config.wiki, { fact: 'api_key = "SECRETVALUE"', source: 'deploy log', date: '2026-12-22' }))
+    .toThrow('wiki_secret_found');
   expect(existsSync(join(folder, 'inbox', 'gen')) ? inbox('gen') : []).toEqual([]);
 });
 
