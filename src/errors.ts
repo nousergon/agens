@@ -18,7 +18,7 @@ export type Code = typeof codes[number];
 const sdkCodes = new Set<unknown>([
   ...Object.values(WebApiErrorCode), ...Object.values(SocketModeErrorCode), ...Object.values(BoltErrorCode),
   'ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOTDIR', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN',
-  'ENOTFOUND', 'ABORT_ERR', 'ERR_SQLITE_ERROR',
+  'ENOTFOUND', 'ENOSPC', 'ABORT_ERR', 'ERR_SQLITE_ERROR',
 ]);
 // Error strings that Slack's Web API documents.
 const platformErrors = new Set<unknown>([

@@ -1,7 +1,9 @@
 import { renameSync, writeFileSync } from 'node:fs';
 import type { Config } from './config.js';
+import { failure } from './errors.js';
 import { models } from './router.js';
 import type { Catalog } from './router.js';
+import { log } from './runtime.js';
 import type { State } from './state.js';
 
 // One JSON file, replaced atomically on a schedule, so a supervisor can tell a live,
@@ -35,7 +37,17 @@ export class Health {
   }
 
   start(seconds: number): void {
-    const tick = () => { this.beat().catch(() => {}).finally(() => setTimeout(tick, seconds * 1000).unref()); };
+    let failing = false;
+    const tick = () => {
+      this.beat()
+        // A failing beat never stops the next one; it is logged once until a beat works again.
+        .then(() => { failing = false; })
+        .catch((error: unknown) => {
+          if (!failing) log.error({ event: 'health_write_failed', ...failure(error) });
+          failing = true;
+        })
+        .finally(() => setTimeout(tick, seconds * 1000).unref());
+    };
     tick();
   }
 }
