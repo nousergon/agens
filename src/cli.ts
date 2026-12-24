@@ -1,7 +1,8 @@
 import process from 'node:process';
 import { parseArgs } from 'node:util';
+import { actCommand } from './act.js';
 import { connect } from './bash.js';
-import { loadConfig, loadRole } from './config.js';
+import { loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
 import { Health } from './health.js';
@@ -25,7 +26,7 @@ async function main() {
     return;
   }
   const [command, ...args] = process.argv.slice(2);
-  if (!['serve', 'script', 'job', 'eval'].includes(command!)) throw new FixedError('invalid_command');
+  if (!['serve', 'script', 'job', 'eval', 'act'].includes(command!)) throw new FixedError('invalid_command');
   const { values } = parseArgs({ args, options: { config: { type: 'string' },
     ...(command === 'script' ? {
       events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
@@ -36,6 +37,11 @@ async function main() {
   } });
   const configPath = required(values.config);
   const config = loadConfig(configPath);
+  if (command === 'act') {
+    if (!await actCommand(config)) process.exitCode = 1;
+    return;
+  }
+  refuseReadableWriteToken(config);
   const role = loadRole(config);
   if (command === 'eval') {
     const toolbox = await connect(config, configPath);
@@ -66,7 +72,7 @@ async function main() {
       if (toolbox) for (const signal of ['SIGTERM', 'SIGINT'] as const) {
         process.once(signal, () => { void toolbox.close().finally(() => process.kill(process.pid, signal)); });
       }
-      await transport.start(new Runtime(config, state, answer, transport.send, transport.history));
+      await transport.start(new Runtime(config, state, answer, transport.send, transport.history, transport.offer));
       return;
     } else {
       // Script events are never threaded; there is no earlier thread to read.

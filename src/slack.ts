@@ -1,6 +1,7 @@
 import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
 import { WebClient } from '@slack/web-api';
 import type { BlockAction, types } from '@slack/bolt';
+import { card, collect, decide, keepCards } from './approve.js';
 import { slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
 import { slackPost, slackReply } from './events.js';
@@ -9,7 +10,8 @@ import type { Code } from './errors.js';
 import { models } from './router.js';
 import type { Catalog } from './router.js';
 import { log } from './runtime.js';
-import type { History, Runtime, Send } from './runtime.js';
+import type { History, Offer, Runtime, Send } from './runtime.js';
+import { Proposals } from './proposal.js';
 import type { JobSlack } from './job.js';
 import type { State } from './state.js';
 import type { Turn } from './router.js';
@@ -198,8 +200,11 @@ export function slack(config: Config, state: State, catalog: Catalog,
   });
   const send: Send = (event, reply) =>
     boundary('slack_send_failed', async () => { await app.client.chat.postMessage(slackReply(event, reply)); });
+  const proposals = config.approvals ? new Proposals(config.state_path) : undefined;
+  const offer: Offer | undefined = proposals && ((event) => collect(config, proposals, app.client, event));
   return {
     send,
+    offer,
     history: threadHistory(config, app.client),
     async start(runtime: Runtime) {
       app.error(async () => { log.error({ event: 'slack_listener_failed' }); });
@@ -218,8 +223,19 @@ export function slack(config: Config, state: State, catalog: Catalog,
           }
         });
       }
+      if (proposals) {
+        for (const action of ['proposal_approve', 'proposal_reject']) {
+          app.action<BlockAction>(action, async ({ ack, body, client }) => {
+            await ack();
+            const row = decide(config, proposals, body);
+            if (row?.card_ts) await client.chat.update({ channel: row.channel, ts: row.card_ts, ...card(row) });
+          });
+        }
+      }
       await boundary('slack_start_failed', async () => { await app.init(); await app.start(); });
       log.info({ event: 'socket_mode_started' });
+      // Cards whose post failed are posted at start and on an interval, with or without new events.
+      if (proposals) keepCards(proposals, app.client);
     },
   };
 }

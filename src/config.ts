@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync } from 'node:fs';
+import { accessSync, constants, readFileSync, realpathSync } from 'node:fs';
 import { relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { FixedError } from './errors.js';
@@ -17,6 +17,7 @@ function compiles(pattern: string): boolean {
     return false;
   }
 }
+const text = (max: number) => z.string().max(max).regex(/\S/);
 // A local or HTTPS endpoint, with no credentials, query or fragment in the URL.
 const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
   const url = new URL(value);
@@ -40,6 +41,8 @@ export function outside(path: string, root: string): boolean {
   return rel === '..' || rel.startsWith(`..${sep}`);
 }
 const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
+// owner/name, never '.' or '..' as the name, so a repo can never step outside its API path.
+export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
   workspace: id,
@@ -91,6 +94,25 @@ const schema = z.object({
   }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
+  // Writes outside Slack. Only `agens act` reads github_token_file; a process that calls the model
+  // refuses to start while it can read that file.
+  approvals: z.strictObject({
+    approvers: z.tuple([id], id),
+    repos: z.tuple([repoName], repoName),
+    outbox_path: nonempty,
+    expire_minutes: z.int().min(1).max(10_080),
+    github_token_file: nonempty,
+    github_api_url: endpoint.default('https://api.github.com'),
+    // Off unless enabled: PR comments to these track inboxes run without a tap, up to max_per_hour.
+    unattended: z.strictObject({
+      enabled: z.boolean(),
+      inboxes: z.array(z.strictObject({ repo: repoName, number: z.int().min(1) })),
+      max_per_hour: z.int().min(1).max(1000).default(30),
+      // The header's first word and last clause, around the proposal id and hash.
+      tag: z.string().regex(/^[a-z][a-z0-9-]*$/).default('agent-instruction'),
+      attribution: text(200).default("the agent's own words, not a person's approval"),
+    }).optional(),
+  }).optional(),
   // The shared teammates wiki. This teammate's inbox is inbox_path/author; consolidation's prompt is pinned like a job's.
   wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
     author: jobName }).optional(),
@@ -110,6 +132,7 @@ const schema = z.object({
   .refine(({ bash }) => !bash || ![...Object.keys(bash.env), bash.github_app?.target].some((name) =>
     ['PATH', 'HOME', 'LANG'].includes(name ?? '')))
   .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
+  .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)))
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
 // where cleaning it would delete the notes.
   .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)));
@@ -118,6 +141,19 @@ export type Config = z.infer<typeof schema>;
 
 export function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, 'utf8'));
+}
+
+// The write token belongs to `agens act` alone. A process that calls the model, and any sandbox it
+// starts as the same user, must not be able to read it, so the file must be unreadable to this uid.
+export function refuseReadableWriteToken(config: Config): void {
+  const path = config.approvals?.github_token_file;
+  if (!path) return;
+  try {
+    accessSync(path, constants.R_OK);
+  } catch {
+    return;
+  }
+  throw new FixedError('write_token_readable');
 }
 
 export function loadConfig(path: string): Config {
