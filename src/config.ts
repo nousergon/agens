@@ -116,8 +116,9 @@ const schema = z.object({
   }).optional(),
   // The shared teammates wiki. This teammate's inbox is inbox_path/author; consolidation's prompt is pinned like a job's.
   // secret_scan_config is the gitleaks rules file every consolidation scans its staged pages with before it pushes.
+  // notes_bytes caps the teammates' notes added to each request, newest first.
   wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
-    author: jobName, secret_scan_config: nonempty }).optional(),
+    author: jobName, secret_scan_config: nonempty, notes_bytes: z.int().min(0).max(65_536).default(8192) }).optional(),
   // Track leads fired as Claude Code routines. Only `agens lead` reads token_file and github_token_file; a process
   // that calls the model refuses to start while it can read either. A track's lease is held from the fire until its
   // run's own "stopped at" line, by one of `authors`, or a person's settle.
@@ -149,7 +150,10 @@ const schema = z.object({
   .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)))
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
 // where cleaning it would delete the notes.
-  .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)));
+  .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)))
+// The sandbox writes only its workdir, so keeping the two apart means no command can change any teammate's note.
+  .refine(({ wiki, bash }) => !wiki || !bash
+    || (outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path)));
 
 export type Config = z.infer<typeof schema>;
 

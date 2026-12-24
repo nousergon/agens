@@ -13,7 +13,7 @@ import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
-import { wiki } from './wiki.js';
+import { sharedNotes, wiki } from './wiki.js';
 
 function required(flag: string | boolean | undefined): string {
   if (typeof flag !== 'string' || !flag) throw new FixedError('missing_argument');
@@ -63,7 +63,10 @@ async function main() {
   const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
   try {
     const models = catalog(config);
-    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox);
+    // The day's notes from every teammate, read for each request.
+    const shared = config.wiki;
+    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox,
+      shared ? () => sharedNotes(shared) : undefined);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
       const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(120_000));

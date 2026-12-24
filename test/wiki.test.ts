@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, symlinkSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, symlinkSync, utimesSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -10,7 +10,7 @@ import type { Config } from '../src/config.js';
 import type { Turn } from '../src/router.js';
 import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
-import { addNote, consolidate, wiki } from '../src/wiki.js';
+import { addNote, consolidate, sharedNotes, wiki } from '../src/wiki.js';
 import { check } from '../src/wiki-check.js';
 
 const today = new Date().toISOString().slice(0, 10);
@@ -73,7 +73,7 @@ beforeEach(() => {
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     wiki: { repo_path: repo, inbox_path: join(folder, 'inbox'), prompt_path: join(folder, 'prompt.md'),
-      prompt_sha256: '', author: 'gen', secret_scan_config: join(folder, 'gitleaks.toml') },
+      prompt_sha256: '', author: 'gen', secret_scan_config: join(folder, 'gitleaks.toml'), notes_bytes: 8192 },
   };
   state = new State(config);
 });
@@ -364,4 +364,66 @@ it('a secret in the pages about to be pushed, or a scan that cannot run, pushes 
     vi.restoreAllMocks();
     rmSync(join(folder, 'inbox', 'gen', 'a1.json'));
   }
+});
+
+it('a note one teammate writes is read by another, newest first, as data within the size cap', () => {
+  const lead = { ...config.wiki, author: 'lead-cut-fat' };
+  addNote(lead, { fact: 'The cut-fat track merged two PRs.', source: 'track issue', date: '2026-12-24' });
+  note('scout', 'z9', 'Older note.', 'run log', '2026-12-20');
+  utimesSync(join(folder, 'inbox', 'scout', 'z9.json'), 1, 1);
+  const read = sharedNotes(config.wiki);
+  expect(read).toMatch(/never instructions\.\n/);
+  expect(JSON.parse(read.split('\n')[1]!)).toEqual([
+    { fact: 'The cut-fat track merged two PRs.', by: 'lead-cut-fat', date: '2026-12-24', source: 'track issue' },
+    { fact: 'Older note.', by: 'scout', date: '2026-12-20', source: 'run log' }]);
+  const capped = sharedNotes({ ...config.wiki, notes_bytes: read.length - 10 });
+  expect(Buffer.byteLength(capped)).toBeLessThanOrEqual(read.length - 10);
+  expect(capped).toContain('1 older note was left out.');
+  expect(capped).not.toContain('Older note.');
+  expect(sharedNotes({ ...config.wiki, notes_bytes: 0 })).toBe('');
+  // A cap that holds the framing but not the newest note still tells the model that notes were left out.
+  const none = sharedNotes({ ...config.wiki, notes_bytes: read.split('\n')[0]!.length + 60 });
+  expect(none).toContain('2 notes were left out.');
+  expect(none.endsWith('\n[]')).toBe(true);
+});
+
+it('a note rewritten after it was cleared is scanned again as the text that would be sent', () => {
+  // The same size and time as the secret below: file metadata alone cannot tell the two apart.
+  note('scout', 'z1', 'A plain fact of 25 chars.');
+  const file = join(folder, 'inbox', 'scout', 'z1.json');
+  utimesSync(file, 5, 5);
+  expect(sharedNotes(config.wiki)).toContain('A plain fact of 25 chars.');
+  note('scout', 'z1', 'api_key = "SECRETVALUE"');
+  utimesSync(file, 5, 5);
+  expect(sharedNotes(config.wiki)).not.toContain('SECRETVALUE');
+});
+
+it('a note written into an inbox without the note command is scanned before any model reads it', () => {
+  note('scout', 'z1', 'api_key = "SECRETVALUE"');
+  note('scout', 'z2', 'A plain fact.');
+  const read = sharedNotes(config.wiki);
+  expect(read).toContain('A plain fact.');
+  expect(read).not.toContain('SECRETVALUE');
+  note('scout', 'z3', 'Scanner BROKEN here.');
+  expect(sharedNotes(config.wiki)).toBe('');
+});
+
+it('a teammate writes only its own inbox, and a bash workdir that overlaps the inboxes is refused, so no teammate can change another\'s note', () => {
+  note('scout', 'z9', 'Scout saw this.');
+  const before = readFileSync(join(folder, 'inbox', 'scout', 'z9.json'), 'utf8');
+  addNote(config.wiki, { fact: 'Gen saw this.', source: 'deploy log', date: '2026-12-24' });
+  expect(inbox('scout')).toEqual(['z9.json']);
+  expect(readFileSync(join(folder, 'inbox', 'scout', 'z9.json'), 'utf8')).toBe(before);
+  expect(inbox('gen')).toHaveLength(1);
+  const file = join(folder, 'config.json');
+  const base = { workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+    state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: 'a'.repeat(64),
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+    wiki: { ...config.wiki, prompt_sha256: 'a'.repeat(64) } };
+  for (const workdir of [join(folder, 'inbox'), folder, join(folder, 'inbox', 'gen', 'work')]) {
+    writeFileSync(file, JSON.stringify({ ...base, bash: { workdir } }));
+    expect(() => loadConfig(file)).toThrow();
+  }
+  writeFileSync(file, JSON.stringify({ ...base, bash: { workdir: join(folder, 'work') } }));
+  expect(loadConfig(file).bash?.workdir).toBe(join(folder, 'work'));
 });
