@@ -58,10 +58,10 @@ async function main() {
   const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
   try {
     const models = catalog(config);
-    // The day's notes from every teammate follow the role, re-read for each request, so the role's prefix still caches.
+    // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    const system = shared ? () => [role, sharedNotes(shared)].filter(Boolean).join('\n\n') : role;
-    const answer = router(config, system, () => state.getPick()?.model ?? null, () => models.pickable, toolbox);
+    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox,
+      shared ? () => sharedNotes(shared) : undefined);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
       const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(120_000));

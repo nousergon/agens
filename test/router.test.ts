@@ -193,6 +193,20 @@ it('the next request starts with the picked model and keeps the rest as fallback
   });
 });
 
+it('the shared notes go as their own system message after the role, read again for each request', async () => {
+  const requests = mockRouter();
+  const config = loadConfig(configFile(['example-primary-id']));
+  let notes = '';
+  const answer = router(config, 'Example role', undefined, undefined, undefined, () => notes);
+  await answer(hello, new AbortController().signal);
+  notes = 'Teammates notes [{"fact":"x"}]';
+  await answer(hello, new AbortController().signal);
+  expect(requests.map(({ messages }) => messages)).toEqual([
+    [{ role: 'system', content: 'Example role' }, { role: 'user', content: 'Hello' }],
+    [{ role: 'system', content: 'Example role' }, { role: 'system', content: notes }, { role: 'user', content: 'Hello' }],
+  ]);
+});
+
 it('a pick the router no longer lists falls back to config order', async () => {
   const requests = mockRouter();
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);

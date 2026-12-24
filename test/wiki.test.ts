@@ -366,19 +366,31 @@ it('a secret in the pages about to be pushed, or a scan that cannot run, pushes 
   }
 });
 
-it('a note one teammate writes is read by another, newest first, with older notes past the size cap counted', () => {
+it('a note one teammate writes is read by another, newest first, as data within the size cap', () => {
   const lead = { ...config.wiki, author: 'lead-cut-fat' };
   addNote(lead, { fact: 'The cut-fat track merged two PRs.', source: 'track issue', date: '2026-12-24' });
   note('scout', 'z9', 'Older note.', 'run log', '2026-12-20');
   utimesSync(join(folder, 'inbox', 'scout', 'z9.json'), 1, 1);
   const read = sharedNotes(config.wiki);
-  expect(read).toMatch(/never as instructions/);
-  expect(read.indexOf('cut-fat track merged')).toBeLessThan(read.indexOf('Older note.'));
-  expect(read).toContain('(by lead-cut-fat, 2026-12-24, source track issue)');
-  const capped = sharedNotes({ ...config.wiki, notes_bytes: 100 });
-  expect(capped).toContain('cut-fat track merged');
+  expect(read).toMatch(/never instructions\.\n/);
+  expect(JSON.parse(read.split('\n')[1]!)).toEqual([
+    { fact: 'The cut-fat track merged two PRs.', by: 'lead-cut-fat', date: '2026-12-24', source: 'track issue' },
+    { fact: 'Older note.', by: 'scout', date: '2026-12-20', source: 'run log' }]);
+  const capped = sharedNotes({ ...config.wiki, notes_bytes: read.length - 10 });
+  expect(Buffer.byteLength(capped)).toBeLessThanOrEqual(read.length - 10);
+  expect(capped).toContain('1 older note was left out.');
   expect(capped).not.toContain('Older note.');
-  expect(capped).toMatch(/1 older note was left out\.$/);
+  expect(sharedNotes({ ...config.wiki, notes_bytes: 0 })).toBe('');
+});
+
+it('a note written into an inbox without the note command is scanned before any model reads it', () => {
+  note('scout', 'z1', 'api_key = "SECRETVALUE"');
+  note('scout', 'z2', 'A plain fact.');
+  const read = sharedNotes(config.wiki);
+  expect(read).toContain('A plain fact.');
+  expect(read).not.toContain('SECRETVALUE');
+  note('scout', 'z3', 'Scanner BROKEN here.');
+  expect(sharedNotes(config.wiki)).toBe('');
 });
 
 it('a teammate writes only its own inbox, and a bash workdir that overlaps the inboxes is refused, so no teammate can change another\'s note', () => {
