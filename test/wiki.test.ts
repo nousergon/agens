@@ -381,6 +381,21 @@ it('a note one teammate writes is read by another, newest first, as data within 
   expect(capped).toContain('1 older note was left out.');
   expect(capped).not.toContain('Older note.');
   expect(sharedNotes({ ...config.wiki, notes_bytes: 0 })).toBe('');
+  // A cap that holds the framing but not the newest note still tells the model that notes were left out.
+  const none = sharedNotes({ ...config.wiki, notes_bytes: read.split('\n')[0]!.length + 60 });
+  expect(none).toContain('2 notes were left out.');
+  expect(none.endsWith('\n[]')).toBe(true);
+});
+
+it('a note rewritten after it was cleared is scanned again as the text that would be sent', () => {
+  // The same size and time as the secret below: file metadata alone cannot tell the two apart.
+  note('scout', 'z1', 'A plain fact of 25 chars.');
+  const file = join(folder, 'inbox', 'scout', 'z1.json');
+  utimesSync(file, 5, 5);
+  expect(sharedNotes(config.wiki)).toContain('A plain fact of 25 chars.');
+  note('scout', 'z1', 'api_key = "SECRETVALUE"');
+  utimesSync(file, 5, 5);
+  expect(sharedNotes(config.wiki)).not.toContain('SECRETVALUE');
 });
 
 it('a note written into an inbox without the note command is scanned before any model reads it', () => {
