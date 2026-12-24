@@ -113,3 +113,16 @@ it('a process that calls the model refuses to start while it can read a lead tok
   writeFileSync(leads.token_file, 'secret-token\n');
   expect(() => refuseReadableWriteToken(loadConfig(file))).toThrow('write_token_readable');
 });
+
+it('a check that read a running fire never overwrites a settle that landed while it waited', async () => {
+  const run = await fire(leads, fires, ok, 7, 0);
+  const slow = async () => { settle(fires, run.fire_id, 1); return []; };
+  expect(await check(leads, fires, slow, 10 * 60 * MIN)).toBe(true);
+  expect(fires.get(run.fire_id)!.status).toBe('ended');
+  expect((await fire(leads, fires, ok, 7, 2)).status).toBe('running');
+});
+
+it('a missing routine token is refused before any lease is taken', async () => {
+  expect(() => routine(leads)).toThrow('missing_credential');
+  expect(fires.live()).toEqual([]);
+});

@@ -46,9 +46,14 @@ export class Fires {
       VALUES (?, ?, 'delivery_unknown', ?)`).run(fire, track, now).changes === 1;
   }
 
-  set(fire: string, status: Status, fields: { session_url?: string; ended_at?: number; error?: string } = {}): void {
-    this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?, error = ?
-      WHERE fire_id = ?`).run(status, fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fire);
+  // Moves a fire only from a state it is still in, so a check that read an old state cannot overwrite a newer one
+  // (a settle that landed while it waited on GitHub). False when the fire had already moved.
+  move(fire: string, from: readonly Status[], status: Status,
+       fields: { session_url?: string; ended_at?: number; error?: string } = {}): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
+      error = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
+      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fire, JSON.stringify(from))
+      .changes === 1;
   }
 
   live(): Fire[] {
@@ -77,14 +82,15 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, track: 
   try {
     const { session_url } = await routine(JSON.stringify({ track: `${leads.repo}#${track}`, fire: id }),
       AbortSignal.timeout(60_000));
-    fires.set(id, 'running', { session_url });
+    fires.move(id, ['delivery_unknown'], 'running', { session_url });
     log.info({ event: 'lead_fired', fire: id, track });
   } catch (error) {
     const cause = failure(error);
     // A refusal or a limit created no session, so the lease is released; any other failure may have created one.
     const status = cause.error === 'routine_refused' ? 'failed'
       : cause.error === 'routine_limited' ? 'refused' : 'delivery_unknown';
-    fires.set(id, status, { error: cause.error, ...status !== 'delivery_unknown' ? { ended_at: now } : {} });
+    fires.move(id, ['delivery_unknown'], status,
+      { error: cause.error, ...status !== 'delivery_unknown' ? { ended_at: now } : {} });
     log.warn({ event: 'lead_fire_failed', fire: id, track, status, ...cause });
   }
   return fires.get(id)!;
@@ -115,16 +121,18 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, now 
     }
     const stopped = seen.find((comment) => line('stopped at', run.fire_id).test(comment.body));
     if (stopped) {
-      fires.set(run.fire_id, 'ended', { ended_at: stopped.at });
-      log.info({ event: 'lead_ended', ...fields(run) });
+      if (fires.move(run.fire_id, ['running'], 'ended', { ended_at: stopped.at })) {
+        log.info({ event: 'lead_ended', ...fields(run) });
+      }
       continue;
     }
     const last = Math.max(run.fired_at, ...seen.filter((comment) => comment.body.includes(` · fire ${run.fire_id}`))
       .map((comment) => comment.at));
     if (now - last > leads.silent_minutes * 60_000) {
-      ok = false;
-      fires.set(run.fire_id, 'silent', { error: 'no_stopped_line' });
-      log.warn({ event: 'lead_silent', ...fields(run) });
+      if (fires.move(run.fire_id, ['running'], 'silent', { error: 'no_stopped_line' })) {
+        ok = false;
+        log.warn({ event: 'lead_silent', ...fields(run) });
+      }
     }
   }
   return ok;
@@ -135,7 +143,8 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, now 
 export function settle(fires: Fires, id: string, now = Date.now()): void {
   const run = fires.get(id);
   if (!run || !['delivery_unknown', 'silent', 'running'].includes(run.status)) throw new FixedError('unknown_fire');
-  fires.set(id, 'ended', { ended_at: now, ...run.error ? { error: run.error } : {} });
+  if (!fires.move(id, ['delivery_unknown', 'silent', 'running'], 'ended',
+    { ended_at: now, ...run.error ? { error: run.error } : {} })) throw new FixedError('unknown_fire');
   log.info({ event: 'lead_settled', ...fields(run), was: run.status });
 }
 
@@ -151,15 +160,16 @@ function secret(path: string): string {
 }
 
 // The Claude Code routine fire endpoint: one new session per successful call, no idempotency key.
+// The token is read here, before any lease is taken, so a missing credential leaves no unsettled fire behind.
 export function routine(leads: Leads): Routine {
+  const token = secret(leads.token_file);
   return async (text, signal) => {
     let response: Response;
     try {
       response = await fetch(leads.fire_url, { method: 'POST', signal, body: JSON.stringify({ text }), headers: {
-        authorization: `Bearer ${secret(leads.token_file)}`, 'anthropic-version': '2023-06-01',
+        authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01',
         'anthropic-beta': 'experimental-cc-routine-2026-04-01', 'content-type': 'application/json' } });
     } catch (error) {
-      if (error instanceof FixedError) throw error;
       throw new FixedError('routine_unconfirmed', error);
     }
     if (response.status === 429) throw new FixedError('routine_limited', response);
