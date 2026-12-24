@@ -100,6 +100,21 @@ function git(wiki: Wiki, code: Code, args: string[], env: Record<string, string>
   }
 }
 
+// The pages a run is about to push go through gitleaks (rules from the operator's file) first: a hit, or a scan that
+// cannot run, pushes nothing and keeps every note, so the run fails and its alert names the note to remove. The finding
+// is never logged; gitleaks redacts it and its output is dropped.
+function scan(wiki: Wiki, runId: string): void {
+  try {
+    execFileSync('gitleaks', ['git', '--pre-commit', '--staged', '--redact', '--no-banner', '--log-level', 'error',
+      '--config', wiki.secret_scan_config, wiki.repo_path], { stdio: 'ignore', timeout: 120_000 });
+  } catch (error) {
+    const found = (error as { status?: number | null }).status === 1;
+    git(wiki, 'wiki_sync_failed', ['reset', '-q', '--hard', '@{upstream}']);
+    log.info({ event: found ? 'wiki_secret_found' : 'wiki_scan_failed', run_id: runId });
+    throw new FixedError(found ? 'wiki_secret_found' : 'wiki_scan_failed', error);
+  }
+}
+
 // A kernel advisory lock (SQLite's fcntl locking) on a file in the clone's git directory, held for
 // the whole run. The kernel releases it when the process exits, so a crash never leaves it stale.
 function lock(wiki: Wiki): DatabaseSync {
@@ -268,6 +283,7 @@ export async function consolidate(wiki: Wiki, state: State, answer: Router, runI
     if (merged.length) {
       if (check(readPages(wiki.repo_path)).length) throw new FixedError('wiki_check_failed');
       git(wiki, 'wiki_commit_failed', ['add', '-A']);
+      scan(wiki, runId);
       git(wiki, 'wiki_commit_failed', ['commit', '-q', '-m', `Merge ${merged.length} notes\n\nRun ${runId}`], {
         GIT_AUTHOR_NAME: wiki.author, GIT_AUTHOR_EMAIL: `${wiki.author}@agens.invalid`,
         GIT_COMMITTER_NAME: wiki.author, GIT_COMMITTER_EMAIL: `${wiki.author}@agens.invalid` });

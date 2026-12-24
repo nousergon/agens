@@ -311,7 +311,7 @@ it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, 
     state_path: join(dir, 'state.db'), health_path: join(dir, 'health.json'),
     jobs: { weekly: { channel: 'CEXAMPLE', prompt_path: files.prompt, prompt_sha256: '0'.repeat(64) } },
     wiki: { repo_path: join(dir, 'wiki'), inbox_path: join(dir, 'inbox'), prompt_path: files.wiki,
-      prompt_sha256: '0'.repeat(64), author: 'gen' } },
+      prompt_sha256: '0'.repeat(64), author: 'gen', secret_scan_config: join(dir, 'gitleaks.toml') } },
     // Even under a read path, the runtime's own files and the directories of its config and prompts stay hidden.
     settings(join(dir, 'work'), { env: { GH_TOKEN: 'EXAMPLE_GH' }, allow_hosts: ['loopback.example'],
       read_paths: [...settings(dir).read_paths, dir] }), files.config);
