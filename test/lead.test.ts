@@ -21,7 +21,7 @@ beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-lead-'));
   fires = new Fires(join(folder, 'state.db'));
   leads = { repo: 'example/strategy', fire_url: 'https://api.example/fire', token_file: join(folder, 'routine'),
-    github_token_file: join(folder, 'github'), github_api_url: 'https://api.github.example', authors: ['lead-bot'],
+    authors: ['lead-bot'],
     silent_minutes: 60 };
 });
 
@@ -116,10 +116,16 @@ it('the fire request carries the run\'s text and the routine headers, and reads 
 
 it('a process that calls the model refuses to start while it can read a lead token', () => {
   const file = join(folder, 'config.json');
-  writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'],
-    channels: [], state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'),
-    context_sha256: 'a'.repeat(64), router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY',
-      models: ['example-model'] }, leads }));
+  const write = (issues: string) => writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE',
+    bot_user: 'UBOT', users: ['UREADER'], channels: [], state_path: join(folder, 'state.db'),
+    context_path: join(folder, 'role.md'), context_sha256: 'a'.repeat(64), router: { base_url:
+      'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] }, leads,
+    bash: { workdir: join(folder, 'work'), github_app: { app_id_env: 'APP_ID', private_key_env: 'APP_KEY',
+      owner: 'example', permissions: { [issues]: 'read' } } } }));
+  // The lead reads track comments with the App's token, so an App without issues read is refused at load.
+  write('contents');
+  expect(() => loadConfig(file)).toThrow('invalid_config');
+  write('issues');
   writeFileSync(leads.token_file, 'secret-token\n');
   expect(() => refuseReadableWriteToken(loadConfig(file))).toThrow('write_token_readable');
 });

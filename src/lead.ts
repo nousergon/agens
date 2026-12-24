@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
+import { API, installationToken } from './github.js';
 import { log } from './runtime.js';
 
 type Leads = NonNullable<Config['leads']>;
@@ -200,13 +201,13 @@ function reach(leads: Leads): Reach {
 }
 
 // The track issue's comments since a time, through GitHub's REST API (`since` filters by update time).
-function comments(leads: Leads): Comments {
+function comments(leads: Leads, token: () => Promise<string>): Comments {
   return async (track, since, signal) => {
     const out: Comment[] = [];
     for (let page = 1; page <= 10; page++) {
-      const response = await fetch(`${leads.github_api_url.replace(/\/$/, '')}/repos/${leads.repo}/issues/${track}`
-        + `/comments?since=${new Date(since).toISOString()}&per_page=100&page=${page}`, { signal, headers: {
-        authorization: `Bearer ${secret(leads.github_token_file)}`, accept: 'application/vnd.github+json',
+      const response = await fetch(`${API}/repos/${leads.repo}/issues/${track}/comments`
+        + `?since=${new Date(since).toISOString()}&per_page=100&page=${page}`, { signal, headers: {
+        authorization: `Bearer ${await token()}`, accept: 'application/vnd.github+json',
         'x-github-api-version': '2022-11-28', 'user-agent': 'agens' } }).catch((error: unknown) => {
         throw new FixedError('github_unconfirmed', error);
       });
@@ -245,7 +246,7 @@ export async function lead(args: string[]): Promise<boolean> {
       settle(fires, values.fire);
       return true;
     }
-    return await check(config.leads, fires, comments(config.leads));
+    return await check(config.leads, fires, comments(config.leads, installationToken(config.bash!.github_app!)));
   } finally {
     fires.close();
   }

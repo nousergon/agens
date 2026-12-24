@@ -7,7 +7,7 @@ export type GithubApp = NonNullable<NonNullable<Config['bash']>['github_app']>;
 type Fetch = typeof fetch;
 
 // GitHub's REST API. A token is reused until this many seconds before it expires; GitHub issues them for an hour.
-const API = 'https://api.github.com';
+export const API = 'https://api.github.com';
 const MARGIN_S = 10 * 60;
 const headers = (token: string) => ({ Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`,
   'X-GitHub-Api-Version': '2022-11-28' });
