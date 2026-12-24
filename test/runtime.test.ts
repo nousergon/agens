@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -184,4 +184,30 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   }
   await health.beat();
   expect(JSON.parse(readFileSync(path, 'utf8')).inference_available).toBe(false);
+});
+
+it('a failing health beat logs once until a beat works again, and the beat keeps running', async () => {
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  const directory = join(folder, 'missing');
+  const path = join(directory, 'health.json');
+  const health = new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])));
+  const beat = vi.spyOn(health, 'beat');
+  health.start(0.01);
+  // The health folder is gone: every beat fails with ENOENT and is logged once.
+  await vi.waitFor(() => expect(beat.mock.calls.length).toBeGreaterThanOrEqual(3));
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(error).toHaveBeenLastCalledWith({ event: 'health_write_failed', error: 'unexpected_error', name: 'Error',
+    code: 'ENOENT' });
+  // The folder comes back: a beat works, and the file is written.
+  mkdirSync(directory);
+  await vi.waitFor(() => expect(existsSync(path)).toBe(true));
+  expect(JSON.parse(readFileSync(path, 'utf8')).inference_available).toBe(true);
+  // It fails again: the next failure logs once more, and the beat keeps running.
+  rmSync(directory, { recursive: true });
+  await vi.waitFor(() => expect(error).toHaveBeenCalledTimes(2));
+  const calls = beat.mock.calls.length;
+  await vi.waitFor(() => expect(beat.mock.calls.length).toBeGreaterThan(calls));
+  expect(error).toHaveBeenCalledTimes(2);
+  error.mockRestore();
+  beat.mockRestore();
 });
