@@ -13,6 +13,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `bash.ts` | Start the sandbox at launch and refuse the start if it cannot isolate a probe command; run each `bash` call in it with the configured environment, timeout, memory and 16 KiB output caps; log one `tool_call` line per call without the command or its output. |
 | `eval.ts` | Validate a question file, ask each question through the router and bash loop once per model with no fallbacks, check each reply, and write the result table. Never touches Slack or state. |
 | `job.ts` | Resolve a configured job and its pinned prompt, refuse a channel whose members are not all this bot and allowed users, and run one post per job name and run ID. |
+| `github.ts` | Exchange the GitHub App's key for a short-lived token with read permissions only, for the sandbox. |
 | `health.ts` | Publish the instance's liveness, Slack connection, router reachability, job counts and active model on a schedule. |
 | `slack.ts` | Bind Bolt Socket Mode listeners and Slack delivery, serve the App Home model picker and pass Approve card clicks to `approve.ts`. Read a thread's earlier messages from this bot and allowed users within the configured caps. Read a channel's members and post a job's reply through the Web API. Reduce Slack client errors to fixed codes. |
 | `proposal.ts` | The closed schema of proposable actions, reading and removing a conversation's proposal files, and the proposal store with its frozen content and one-shot transitions. |
