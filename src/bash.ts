@@ -211,5 +211,5 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
 export async function connect(config: Config, configPath: string): Promise<Toolbox | undefined> {
   if (!config.bash) return undefined;
   return toolbox(await sandbox(config, config.bash, configPath), config.bash.max_steps,
-    config.wiki ? noteTool(config.wiki) : {});
+    config.wiki ? noteTool(config.wiki, () => Object.values(config.bash!.env).map((from) => secret(from))) : {});
 }

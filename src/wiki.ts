@@ -69,7 +69,9 @@ export function addNote(wiki: Wiki, note: { fact: string | undefined; source: st
 
 // The model's one way to write a note: this teammate's own inbox only, through addNote's schema and secret scan. The
 // reply is a fixed word or code; the inbox path never reaches the model. The note itself is logged by its author only.
-export function noteTool(wiki: Wiki): ToolSet {
+// `held` returns the credential values the sandbox can print (`bash.env`). A pattern scan misses an opaque one, so
+// any note that contains one is refused by exact value, as CI systems mask the secrets they inject.
+export function noteTool(wiki: Wiki, held: () => string[]): ToolSet {
   return {
     note: tool({
       description: 'Save one fact for your teammates to read: one line of fact (with a number or status where it has one) '
@@ -77,6 +79,9 @@ export function noteTool(wiki: Wiki): ToolSet {
       inputSchema: z.object({ fact: z.string(), source: z.string() }),
       execute: ({ fact, source }) => {
         try {
+          if (held().some((value) => value.length >= 8 && (fact.includes(value) || source.includes(value)))) {
+            throw new FixedError('wiki_secret_found');
+          }
           addNote(wiki, { fact, source, date: today() });
           log.info({ event: 'wiki_note_added', author: wiki.author, via: 'tool' });
           return { result: 'noted' };
