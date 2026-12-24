@@ -20,6 +20,7 @@
     "@slack/web-api": "^7.19.0",
     "ai": "^7.1.18",
     "pino": "^10.0.0",
+    "universal-github-app-jwt": "^2.2.2",
     "zod": "^4.0.0"
   },
   "devDependencies": {

@@ -187,6 +187,17 @@ function writeConfig(bash: object, slack?: object) {
   return path;
 }
 
+it('a GitHub App gives the sandbox only a read token: its credentials cannot be passed in, nor its target name reused', () => {
+  const github_app = { app_id_env: 'EXAMPLE_APP_ID', private_key_env: 'EXAMPLE_APP_KEY', owner: 'example-org',
+    permissions: { contents: 'read' } };
+  expect(loadConfig(writeConfig({ workdir: '/w', github_app })).bash!.github_app).toEqual({ ...github_app, target: 'GH_TOKEN' });
+  for (const bash of [{ env: { KEY: 'EXAMPLE_APP_KEY' } }, { env: { ID: 'EXAMPLE_APP_ID' } }, { env: { GH_TOKEN: 'EXAMPLE_GH' } },
+    { github_app: { ...github_app, permissions: { contents: 'write' } } }, { github_app: { ...github_app, permissions: {} } },
+    { github_app: { ...github_app, owner: 'a/b' } }, { github_app: { ...github_app, target: 'PATH' } }, { env: { HOME: 'EXAMPLE_GH' } }]) {
+    expect(() => loadConfig(writeConfig({ workdir: '/w', github_app, ...bash })), JSON.stringify(bash)).toThrow('invalid_config');
+  }
+});
+
 it('bash env cannot pass the router key or a Slack token into the sandbox under another name', () => {
   const slack = { bot_token_env: 'EXAMPLE_BOT', app_token_env: 'EXAMPLE_APP' };
   expect(loadConfig(writeConfig({ workdir: '/w', env: { GH_TOKEN: 'EXAMPLE_GH' } }, slack)).bash!.env)
@@ -328,6 +339,26 @@ it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, 
     // A path outside the workdir is at most an empty scratch cover for one call; nothing reaches the host.
     await run(`touch ${join(dir, 'outside')}`);
     expect(existsSync(join(dir, 'outside'))).toBe(false);
+  } finally {
+    await executor.close();
+  }
+}, 30_000);
+
+it.skipIf(!isolation)('each call gets the GitHub App\'s token under its target name; the start mints none', async () => {
+  vi.stubEnv('EXAMPLE_APP_ID', '123');
+  vi.stubEnv('EXAMPLE_APP_KEY', 'unused');
+  const token = vi.fn(async () => 'ghs_example');
+  vi.doMock('../src/github.js', () => ({ installationToken: () => token }));
+  onTestFinished(() => { vi.doUnmock('../src/github.js'); vi.resetModules(); });
+  vi.resetModules();
+  const { sandbox: fresh } = await import('../src/bash.js');
+  const executor = await fresh(config('https://router.example/v1'), settings(join(dir, 'work'), { github_app: {
+    app_id_env: 'EXAMPLE_APP_ID', private_key_env: 'EXAMPLE_APP_KEY', owner: 'example-org', permissions: { contents: 'read' },
+    target: 'GH_TOKEN' } }), join(dir, 'config.json'));
+  try {
+    expect(token).not.toHaveBeenCalled();
+    expect((await executor.run('printf %s "$GH_TOKEN"', new AbortController().signal)).stdout).toBe('ghs_example');
+    expect(token).toHaveBeenCalledTimes(1);
   } finally {
     await executor.close();
   }

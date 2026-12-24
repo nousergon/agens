@@ -37,4 +37,4 @@ These come from the first version of the first agent built this way. A new failu
 10. **Bench-only code made a benchmark pass.** Each agent declares its own bench cases, and no runtime code exists only for a test.
 11. **Extra Slack apps per environment added setup with no benefit.** Each agent has one Slack app. Staging runs scripted events in a bench slot.
 12. **Plain channel replies were silently ignored.** The runtime admits DMs and channel mentions from configured users. Allowed channels are explicit in config.
-13. **Test code outgrew product code.** Tests stay only if they are the only thing that catches some bug; checked by mutation testing on every change.
+13. **Test code outgrew product code.** Tests stay only if they are the only thing that catches some bug; checked by mutation testing every night.
