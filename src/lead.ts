@@ -16,9 +16,10 @@ export type Fire = { fire_id: string; track: number; status: Status; session_url
   ended_at: number | null; error: string | null };
 export type Comment = { body: string; author: string; at: number };
 
-// The two outside calls, injected so tests need no network.
+// The outside calls, injected so tests need no network.
 export type Routine = (text: string, signal: AbortSignal) => Promise<{ session_url: string }>;
 export type Comments = (track: number, since: number, signal: AbortSignal) => Promise<Comment[]>;
+export type Reach = (signal: AbortSignal) => Promise<void>;
 
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
 
@@ -72,9 +73,17 @@ export class Fires {
 const fields = (fire: Fire | { fire_id: string; track: number }) => ({ fire: fire.fire_id, track: fire.track });
 
 // Fires one run for a track. The text names the track and the fire id; the run treats it as untrusted data.
-export async function fire(leads: Leads, fires: Fires, routine: Routine, track: number,
-                           now = Date.now()): Promise<Fire> {
+// A fire first proves the routine's host answers, before it takes the lease: a fire request that cannot connect
+// would otherwise leave a `delivery_unknown` fire that only a person can settle.
+export async function fire(leads: Leads, fires: Fires, routine: Routine, track: number, now: number,
+                           reach: Reach): Promise<Fire> {
   const id = randomBytes(8).toString('hex');
+  try {
+    await reach(AbortSignal.timeout(15_000));
+  } catch (error) {
+    log.warn({ event: 'lead_unreachable', track, ...failure(error) });
+    throw new FixedError('routine_unreachable');
+  }
   if (!fires.begin(id, track, now)) {
     log.warn({ event: 'lead_running', track });
     throw new FixedError('lead_running');
@@ -183,6 +192,13 @@ export function routine(leads: Leads): Routine {
   };
 }
 
+// Any HTTP answer from the fire URL's origin proves the route (egress, proxy, DNS, TLS); no credential is sent.
+function reach(leads: Leads): Reach {
+  return async (signal) => {
+    await fetch(new URL(leads.fire_url).origin, { method: 'HEAD', signal });
+  };
+}
+
 // The track issue's comments since a time, through GitHub's REST API (`since` filters by update time).
 function comments(leads: Leads): Comments {
   return async (track, since, signal) => {
@@ -221,7 +237,8 @@ export async function lead(args: string[]): Promise<boolean> {
     if (command === 'fire') {
       const track = Number(values.track);
       if (!Number.isInteger(track) || track < 1) throw new FixedError('missing_argument');
-      return (await fire(config.leads, fires, routine(config.leads), track)).status === 'running';
+      return (await fire(config.leads, fires, routine(config.leads), track, Date.now(), reach(config.leads))).status
+        === 'running';
     }
     if (command === 'settle') {
       if (typeof values.fire !== 'string') throw new FixedError('missing_argument');
