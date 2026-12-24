@@ -11,6 +11,7 @@ import { z } from 'zod';
 import { secret } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
+import { installationToken } from './github.js';
 import { log } from './runtime.js';
 
 type Settings = NonNullable<Config['bash']>;
@@ -117,9 +118,10 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   // The seccomp helper runs inside the namespace, so its directory must stay readable there.
   const runtimeRoot = dirname(createRequire(import.meta.url).resolve('@anthropic-ai/sandbox-runtime/package.json'));
   const denied = runtimeFiles(config, configPath);
-  const run = async (command: string, signal: AbortSignal, event_id?: string, record = true): Promise<Run> => {
+  const run = async (command: string, signal: AbortSignal, event_id?: string, record = true,
+    minted: Record<string, string> = {}): Promise<Run> => {
     const env = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: workdir, LANG: 'C.UTF-8',
-      ...Object.fromEntries(Object.entries(settings.env).map(([name, from]) => [name, secret(from)])) };
+      ...Object.fromEntries(Object.entries(settings.env).map(([name, from]) => [name, secret(from)])), ...minted };
     const script = `ulimit -v ${settings.memory_mb * 1024} || exit 125\n${command}`;
     // The runtime records each refused connection under this call's key.
     const commandId = randomBytes(16).toString('base64url');
@@ -145,6 +147,11 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
       SandboxManager.cleanupAfterCommand();
     }
   };
+  // A model's call gets the App's token; the start probes run without one, so a missing App never blocks the start.
+  const app = settings.github_app;
+  const token = app && installationToken(app);
+  const call = async (command: string, signal: AbortSignal, event_id?: string) =>
+    run(command, signal, event_id, true, app && token ? { [app.target]: await token() } : {});
   let step = 'dependencies';
   let exit: number | null | undefined;
   let reason = 'other';
@@ -180,7 +187,7 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
     }
     // With hosts allowed, the proxy must answer: a host filter that drops loopback traffic would otherwise leave each
     // call to time out. With none, the sandbox has no use for it.
-    if (settings.allow_hosts.length === 0) return { run, close: () => SandboxManager.reset() };
+    if (settings.allow_hosts.length === 0) return { run: call, close: () => SandboxManager.reset() };
     step = 'proxy';
     const answer = await run('curl -sS --connect-timeout 2 -m 2 -o /dev/null -w "%{http_connect}" https://start-probe.invalid',
       AbortSignal.timeout(30_000), undefined, false);
@@ -196,7 +203,7 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
     await SandboxManager.reset();
     throw error instanceof FixedError ? error : new FixedError('bash_sandbox_unavailable', error);
   }
-  return { run, close: () => SandboxManager.reset() };
+  return { run: call, close: () => SandboxManager.reset() };
 }
 
 export async function connect(config: Config, configPath: string): Promise<Toolbox | undefined> {
