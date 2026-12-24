@@ -10,7 +10,7 @@ import type { Config } from '../src/config.js';
 import type { Turn } from '../src/router.js';
 import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
-import { addNote, consolidate, sharedNotes, wiki } from '../src/wiki.js';
+import { addNote, consolidate, noteTool, sharedNotes, wiki } from '../src/wiki.js';
 import { check } from '../src/wiki-check.js';
 
 const today = new Date().toISOString().slice(0, 10);
@@ -426,4 +426,16 @@ it('a teammate writes only its own inbox, and a bash workdir that overlaps the i
   }
   writeFileSync(file, JSON.stringify({ ...base, bash: { workdir: join(folder, 'work') } }));
   expect(loadConfig(file).bash?.workdir).toBe(join(folder, 'work'));
+});
+
+it('the note tool writes only this teammate\'s inbox, refuses a secret, and never shows the model a path', async () => {
+  const { note: write } = noteTool(config.wiki);
+  const call = (input: { fact: string; source: string }) =>
+    write!.execute!(input, { toolCallId: 't', messages: [], context: {} }) as Promise<unknown>;
+  expect(await call({ fact: 'The sweep landed 12 items.', source: 'sweep report' })).toEqual({ result: 'noted' });
+  expect(inbox('gen')).toHaveLength(1);
+  expect(await call({ fact: 'api_key = "SECRETVALUE"', source: 'deploy log' })).toEqual({ error: 'wiki_secret_found' });
+  expect(await call({ fact: 'two\nlines', source: 'x' })).toEqual({ error: 'invalid_note' });
+  expect(inbox('gen')).toHaveLength(1);
+  expect(JSON.stringify(sharedNotes(config.wiki))).toContain('The sweep landed 12 items.');
 });

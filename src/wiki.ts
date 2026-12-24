@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
+import { tool } from 'ai';
+import type { ToolSet } from 'ai';
 import { z } from 'zod';
 import { loadConfig, outside, pinnedFile, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
@@ -63,6 +65,29 @@ export function addNote(wiki: Wiki, note: { fact: string | undefined; source: st
   scanText(wiki, `${parsed.data.fact}\n${parsed.data.source}`);
   writeFileSync(join(dir, `.${stem}.tmp`), JSON.stringify(parsed.data) + '\n', { flag: 'wx' });
   renameSync(join(dir, `.${stem}.tmp`), join(dir, `${stem}.json`));
+}
+
+// The model's one way to write a note: this teammate's own inbox only, through addNote's schema and secret scan. The
+// reply is a fixed word or code; the inbox path never reaches the model. The note itself is logged by its author only.
+export function noteTool(wiki: Wiki): ToolSet {
+  return {
+    note: tool({
+      description: 'Save one fact for your teammates to read: one line of fact (with a number or status where it has one) '
+        + 'and one line saying where it came from. Never a key, token, account number or personal detail.',
+      inputSchema: z.object({ fact: z.string(), source: z.string() }),
+      execute: ({ fact, source }) => {
+        try {
+          addNote(wiki, { fact, source, date: today() });
+          log.info({ event: 'wiki_note_added', author: wiki.author, via: 'tool' });
+          return { result: 'noted' };
+        } catch (error) {
+          const { error: code } = failure(error);
+          log.warn({ event: 'wiki_note_refused', author: wiki.author, error: code });
+          return { error: code };
+        }
+      },
+    }),
+  };
 }
 
 function json(path: string): unknown {
