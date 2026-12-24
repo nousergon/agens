@@ -18,7 +18,7 @@ const schema = z.discriminatedUnion('kind', [
 ]);
 export type Action = z.infer<typeof schema>;
 
-export const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
+const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
 // The stored bytes, in a fixed key order: the card, the approval and the executor all read these.
 function canonical(action: Action): string {
@@ -73,7 +73,7 @@ function readOne(path: string, repos: readonly string[]): Intake {
   return { content: canonical(parsed.data), action: parsed.data };
 }
 
-export type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknown' | 'done' | 'failed';
+type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknown' | 'done' | 'failed';
 export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;

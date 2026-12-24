@@ -17,7 +17,7 @@ import { log } from './runtime.js';
 type Settings = NonNullable<Config['bash']>;
 
 // Bytes kept of each stream; the rest is read and dropped, and the run is marked truncated.
-export const OUTPUT_CAP = 16 * 1024;
+const OUTPUT_CAP = 16 * 1024;
 
 // A run killed by its timeout or by the event's deadline has no exit code.
 export type Run = { exit: number | null; stdout: string; stderr: string; truncated: boolean; timed_out: boolean };
