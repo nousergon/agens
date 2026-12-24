@@ -72,7 +72,7 @@ export function models(config: Config, pick: string | null, pickable: readonly s
 
 // No SDK telemetry, retries or warning output: a warning can carry request data, and the router
 // owns retries through its fallbacks.
-export function router(config: Config, role: string, pick: () => string | null = () => null,
+export function router(config: Config, role: string | (() => string), pick: () => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox): Router {
   const provider = createOpenAICompatible({ name: 'router', baseURL: config.router.base_url,
     apiKey: secret(config.router.key_env) });
@@ -83,7 +83,7 @@ export function router(config: Config, role: string, pick: () => string | null =
     if (picked !== null && listed !== null && source === 'config') log.warn({ event: 'model_pick_stale' });
     const result = await generateText({
       model: provider(model!),
-      system: role,
+      system: typeof role === 'string' ? role : role(),
       messages: turns.map(({ role, content }) => ({ role, content })),
       ...(toolbox ? { tools: toolbox.tools(event_id), stopWhen: isStepCount(toolbox.max_steps) } : {}),
       providerOptions: { router: { fallbacks } },
