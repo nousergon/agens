@@ -46,7 +46,7 @@ const invalid = () => new FixedError('wiki_invalid_reply');
 const today = () => new Date().toISOString().slice(0, 10);
 
 // This teammate's own inbox: the only wiki path a teammate writes, and writing it needs no credential.
-export const inbox = (wiki: Wiki) => join(wiki.inbox_path, wiki.author);
+const inbox = (wiki: Wiki) => join(wiki.inbox_path, wiki.author);
 
 // Maildir delivery: write under a name readers skip, then rename into place, so a reader never sees
 // half a note and no note is ever overwritten.

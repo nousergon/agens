@@ -90,7 +90,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
 
 // Whether Slack accepts the card as rendered. Sections are split to fit; a body too long to fit in
 // the block limit cannot be shown whole, so it is refused before it is stored.
-export function fits(rendered: { text: string; blocks: unknown[] }): boolean {
+function fits(rendered: { text: string; blocks: unknown[] }): boolean {
   return rendered.blocks.length <= BLOCKS && rendered.text.length <= TEXT;
 }
 
@@ -148,7 +148,7 @@ const posting = new Set<string>();
 const CARD_LATE = 10 * 60_000;
 
 // Posts every stored card still missing. Returns false when any post failed.
-export async function reconcile(store: Proposals, client: CardClient, now: number): Promise<boolean> {
+async function reconcile(store: Proposals, client: CardClient, now: number): Promise<boolean> {
   let ok = true;
   for (const row of store.uncarded(now)) {
     if (posting.has(row.id)) continue;

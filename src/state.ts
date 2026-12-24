@@ -5,7 +5,7 @@ import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import type { Kind } from './events.js';
 
-export type Status = 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
+type Status = 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
 export type Result = {
   event_id: string;
   kind: Kind | 'job';
