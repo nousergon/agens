@@ -26,6 +26,8 @@ const platformErrors = new Set<unknown>([
   'missing_scope', 'not_allowed_token_type', 'channel_not_found', 'not_in_channel', 'is_archived',
   'msg_too_long', 'no_text', 'invalid_arguments', 'request_timeout', 'service_unavailable', 'internal_error',
   'fatal_error',
+  // The model router's error type when this key's budget is spent (LiteLLM's `budget_exceeded`).
+  'budget_exceeded',
 ]);
 const names = new Set<unknown>(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError',
   // The AI SDK's own error classes.
@@ -43,7 +45,11 @@ function diagnose(error: unknown): Diagnosis {
   const fields: Fields = typeof error === 'object' && error !== null ? error : {};
   const diagnosis: Diagnosis = { name: error instanceof Error ? known(names, fields.name) : 'other' };
   if (fields.code != null) diagnosis.code = known(sdkCodes, fields.code);
-  if (fields.data?.error != null) diagnosis.platform = known(platformErrors, fields.data.error);
+  // Slack puts its error string here; an OpenAI-compatible API puts an object whose `type` names the error.
+  const platform = fields.data?.error;
+  if (platform != null) {
+    diagnosis.platform = known(platformErrors, typeof platform === 'object' ? (platform as { type?: unknown }).type : platform);
+  }
   const status = fields.statusCode ?? fields.status;
   if (typeof status === 'number') {
     diagnosis.status = status >= 400 && status < 500 ? '4xx' : status >= 500 && status < 600 ? '5xx' : 'other';
