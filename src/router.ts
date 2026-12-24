@@ -73,7 +73,8 @@ export function models(config: Config, pick: string | null, pickable: readonly s
 // No SDK telemetry, retries or warning output: a warning can carry request data, and the router
 // owns retries through its fallbacks.
 export function router(config: Config, role: string, pick: () => string | null = () => null,
-                       pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox): Router {
+                       pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
+                       context: () => string = () => ''): Router {
   const provider = createOpenAICompatible({ name: 'router', baseURL: config.router.base_url,
     apiKey: secret(config.router.key_env) });
   return async (turns, signal, event_id) => {
@@ -81,9 +82,12 @@ export function router(config: Config, role: string, pick: () => string | null =
     const listed = pickable();
     const { chain: [model, ...fallbacks], source } = models(config, picked, listed);
     if (picked !== null && listed !== null && source === 'config') log.warn({ event: 'model_pick_stale' });
+    const shared = context();
     const result = await generateText({
       model: provider(model!),
-      system: role,
+      // The shared notes are read for each request and sent as their own system message after the role, so the role's
+      // prefix still caches and this data stays apart from the role's instructions.
+      system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
       messages: turns.map(({ role, content }) => ({ role, content })),
       ...(toolbox ? { tools: toolbox.tools(event_id), stopWhen: isStepCount(toolbox.max_steps) } : {}),
       providerOptions: { router: { fallbacks } },
