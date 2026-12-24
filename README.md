@@ -35,7 +35,7 @@ EXAMPLE_ROUTER_KEY=demo node dist/cli.js script --config local/config.json \
 cat local/results.json
 ```
 
-Use a fresh database and outbox to repeat the script with the same event IDs. Each result records `event_id`, `kind`, `status`, `reply`, `seconds`, `served` and `error`. Possible statuses are `delivered`, `failed`, `cancelled`, `delivery_unknown` and `unfinished`. Script mode reads the router key and runs without Slack credentials.
+Use a fresh database and outbox to repeat the script with the same event IDs. Each result records `event_id`, `kind`, `status`, `reply`, `seconds`, `served`, `error` and `steps`, the number of model steps the reply took (more than one means it used a tool; `null` when no model answered). Possible statuses are `delivered`, `failed`, `cancelled`, `delivery_unknown` and `unfinished`. Script mode reads the router key and runs without Slack credentials.
 
 ## Run in Slack
 

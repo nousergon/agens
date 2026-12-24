@@ -4,8 +4,7 @@ import { readJson } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import { slackReply } from './events.js';
-import type { Send, Runtime } from './runtime.js';
-import type { Result } from './state.js';
+import type { Outcome, Send, Runtime } from './runtime.js';
 
 const eventsSchema = z.array(z.object({
   event_id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/),
@@ -51,10 +50,10 @@ export async function script(runtime: Runtime, config: Config, eventsPath: strin
   if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 1800) throw new FixedError('invalid_deadline');
 
   const signal = AbortSignal.timeout(Math.ceil(seconds * 1000));
-  const results = await Promise.all(events.map(async (event): Promise<Result> =>
+  const results = await Promise.all(events.map(async (event): Promise<Outcome> =>
     await runtime.receive(envelope(config, event), signal) ?? {
       event_id: event.event_id, kind: event.kind, status: signal.aborted ? 'unfinished' : 'failed',
-      reply: null, seconds: null, served: null, error: signal.aborted ? 'deadline' : 'not_admitted',
+      reply: null, seconds: null, served: null, error: signal.aborted ? 'deadline' : 'not_admitted', steps: null,
     },
   ));
   writeFileSync(resultsPath, JSON.stringify(results) + '\n', { mode: 0o600 });
