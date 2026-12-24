@@ -1,0 +1,115 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
+import type { Config } from '../src/config.js';
+import { FixedError } from '../src/errors.js';
+import { check, fire, Fires, routine, settle } from '../src/lead.js';
+import type { Comment, Routine } from '../src/lead.js';
+
+let folder: string;
+let fires: Fires;
+let leads: NonNullable<Config['leads']>;
+const MIN = 60_000;
+const ok: Routine = async () => ({ session_url: 'https://claude.ai/code/session_x' });
+
+beforeEach(() => {
+  folder = mkdtempSync(join(tmpdir(), 'agens-lead-'));
+  fires = new Fires(join(folder, 'state.db'));
+  leads = { repo: 'example/strategy', fire_url: 'https://api.example/fire', token_file: join(folder, 'routine'),
+    github_token_file: join(folder, 'github'), github_api_url: 'https://api.github.example', authors: ['lead-bot'],
+    silent_minutes: 60 };
+});
+
+afterEach(() => {
+  fires.close();
+  rmSync(folder, { recursive: true, force: true });
+});
+
+it('a track is never fired twice while a run holds its lease, even from a second process', async () => {
+  const first = await fire(leads, fires, ok, 7, 0);
+  expect(first.status).toBe('running');
+  const other = new Fires(join(folder, 'state.db'));
+  await expect(fire(leads, other, ok, 7, 1)).rejects.toThrow('lead_running');
+  other.close();
+  expect((await fire(leads, fires, ok, 8, 2)).status).toBe('running');
+});
+
+it('a fire whose answer is lost holds the lease and is never repeated; only a person frees it', async () => {
+  const lost: Routine = async () => { throw new FixedError('routine_unconfirmed'); };
+  const run = await fire(leads, fires, lost, 7, 0);
+  expect(run.status).toBe('delivery_unknown');
+  await expect(fire(leads, fires, ok, 7, 1)).rejects.toThrow('lead_running');
+  expect(await check(leads, fires, async () => [], 10 * 60 * MIN)).toBe(false);
+  settle(fires, run.fire_id, 2);
+  expect((await fire(leads, fires, ok, 7, 3)).status).toBe('running');
+});
+
+it('a refused or rate-limited fire created no session, so the lease is free again', async () => {
+  for (const code of ['routine_refused', 'routine_limited'] as const) {
+    const run = await fire(leads, fires, async () => { throw new FixedError(code); }, 7, 0);
+    expect(run.status).toBe(code === 'routine_refused' ? 'failed' : 'refused');
+  }
+  expect((await fire(leads, fires, ok, 7, 1)).status).toBe('running');
+});
+
+it('only the run\'s own "stopped at" line, by a configured author, ends it and frees the lease', async () => {
+  const run = await fire(leads, fires, ok, 7, 0);
+  const said = (body: string, author = 'lead-bot', at = MIN): Comment => ({ body, author, at });
+  const forged = [said(`stopped at · fire ${run.fire_id} · #3 · done`, 'someone'),
+    said('stopped at · fire 0000000000000000 · #3 · done'),
+    said(`a stop was requested for fire ${run.fire_id}`)];
+  expect(await check(leads, fires, async () => forged, 2 * MIN)).toBe(true);
+  expect(fires.get(run.fire_id)!.status).toBe('running');
+  await expect(fire(leads, fires, ok, 7, 3)).rejects.toThrow('lead_running');
+  expect(await check(leads, fires, async () => [...forged, said(`stopped at · fire ${run.fire_id} · #3 · done`)], 4 * MIN))
+    .toBe(true);
+  expect(fires.get(run.fire_id)!.status).toBe('ended');
+});
+
+it('a run with no line of its own for silent_minutes alerts once and starts no replacement', async () => {
+  const run = await fire(leads, fires, ok, 7, 0);
+  const progress: Comment[] = [{ body: `progress · fire ${run.fire_id} · #3 · done`, author: 'lead-bot', at: 50 * MIN }];
+  expect(await check(leads, fires, async () => progress, 100 * MIN)).toBe(true);
+  expect(await check(leads, fires, async () => progress, 111 * MIN)).toBe(false);
+  expect(fires.get(run.fire_id)!.status).toBe('silent');
+  await expect(fire(leads, fires, ok, 7, 112 * MIN)).rejects.toThrow('lead_running');
+});
+
+it('the fire request carries the run\'s text and the routine headers, and reads the session link', async () => {
+  let seen: { headers: Record<string, unknown>; body: string } | undefined;
+  const server = createServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk: Buffer) => { body += chunk.toString(); });
+    request.on('end', () => {
+      seen = { headers: request.headers, body };
+      response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ type: 'routine_fire',
+        claude_code_session_id: 'session_x', claude_code_session_url: 'https://claude.ai/code/session_x' }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  writeFileSync(leads.token_file, 'secret-token\n');
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/fire`;
+  try {
+    expect(await routine({ ...leads, fire_url: url })('{"track":"example/strategy#7"}', AbortSignal.timeout(5000)))
+      .toEqual({ session_url: 'https://claude.ai/code/session_x' });
+  } finally {
+    server.close();
+  }
+  expect(seen!.headers.authorization).toBe('Bearer secret-token');
+  expect(seen!.headers['anthropic-version']).toBe('2023-06-01');
+  expect(JSON.parse(seen!.body)).toEqual({ text: '{"track":"example/strategy#7"}' });
+});
+
+it('a process that calls the model refuses to start while it can read a lead token', () => {
+  const file = join(folder, 'config.json');
+  writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'],
+    channels: [], state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'),
+    context_sha256: 'a'.repeat(64), router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY',
+      models: ['example-model'] }, leads }));
+  writeFileSync(leads.token_file, 'secret-token\n');
+  expect(() => refuseReadableWriteToken(loadConfig(file))).toThrow('write_token_readable');
+});

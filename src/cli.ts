@@ -12,6 +12,7 @@ import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
+import { lead } from './lead.js';
 import { wiki } from './wiki.js';
 
 function required(flag: string | boolean | undefined): string {
@@ -23,6 +24,10 @@ async function main() {
   process.umask(0o077);
   if (process.argv[2] === 'wiki') {
     if (!await wiki(process.argv.slice(3))) process.exitCode = 1;
+    return;
+  }
+  if (process.argv[2] === 'lead') {
+    if (!await lead(process.argv.slice(3))) process.exitCode = 1;
     return;
   }
   const [command, ...args] = process.argv.slice(2);
