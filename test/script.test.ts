@@ -44,7 +44,7 @@ it('runs the script contract through the same runtime without reading Slack cred
     ]);
     // Results carry the outcome record only, never the admitted event's text or Slack metadata.
     for (const result of JSON.parse(readFileSync(results, 'utf8'))) {
-      expect(Object.keys(result).sort()).toEqual(['error', 'event_id', 'kind', 'reply', 'seconds', 'served', 'status']);
+      expect(Object.keys(result).sort()).toEqual(['error', 'event_id', 'kind', 'reply', 'seconds', 'served', 'status', 'steps']);
     }
     const sent = readFileSync(output, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     expect(sent).toEqual(expect.arrayContaining([
@@ -52,6 +52,36 @@ it('runs the script contract through the same runtime without reading Slack cred
       expect.objectContaining({ channel: 'CEXAMPLE', text: 'Hello in channel' }),
       expect.objectContaining({ channel: 'DUREADER', text: 'settle unknown' }),
     ]));
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
+it('a script result counts the model steps its reply took, so a bench can see that a tool was used', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agens-script-'));
+  const events = join(dir, 'events.json');
+  const results = join(dir, 'results.json');
+  const config: Config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
+    state_path: ':memory:', context_path: 'role.md', context_sha256: 'unused',
+    router: { base_url: 'https://router.example/v1', models: ['example-model'], key_env: 'EXAMPLE_KEY' },
+    slack: { bot_token_env: 'MISSING_BOT_TOKEN', app_token_env: 'MISSING_APP_TOKEN' },
+  };
+  const state = new State(config);
+  try {
+    writeFileSync(events, JSON.stringify([
+      { event_id: 'looked-up', kind: 'dm', text: 'Which pull requests are open?' },
+      { event_id: 'no-tools', kind: 'dm', text: 'Hello' },
+    ]));
+    const answer = vi.fn(async (turns: readonly Turn[]) =>
+      ({ reply: 'ok', served: 'example-model', ...(turns[0]!.content === 'Hello' ? {} : { steps: 2 }) }));
+    await script(new Runtime(config, state, answer, outbox(join(dir, 'outbox.jsonl')), async () => []), config, events,
+      results, 1);
+    expect(JSON.parse(readFileSync(results, 'utf8'))).toMatchObject([
+      { event_id: 'looked-up', status: 'delivered', steps: 2 },
+      { event_id: 'no-tools', status: 'delivered', steps: null },
+    ]);
   } finally {
     state.close();
     rmSync(dir, { recursive: true });

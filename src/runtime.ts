@@ -37,17 +37,20 @@ export const NOTICES = {
   model: 'I could not get an answer from my model service just now. Please try again in a few minutes.',
 } as const;
 
-export async function run(state: State, answer: Router, work: Work, signal: AbortSignal): Promise<Result> {
+// A finished event's record plus the model steps its reply took (null when no model answered), which a script
+// caller reads to see whether the reply used a tool. Steps are not stored.
+export type Outcome = Result & { steps: number | null };
+
+export async function run(state: State, answer: Router, work: Work, signal: AbortSignal): Promise<Outcome> {
   if (!state.claim(work.record)) {
     const held = state.result(work.record.event_id)!;
     log.info({ event: 'claim_held', ...work.fields, status: held.status, error: held.error });
-    return held;
+    return { ...held, steps: null };
   }
 
-  const result: Result = { event_id: work.record.event_id, kind: work.record.kind, status: 'unfinished', reply: null, seconds: null, served: null, error: null };
+  const result: Outcome = { event_id: work.record.event_id, kind: work.record.kind, status: 'unfinished', reply: null, seconds: null, served: null, error: null, steps: null };
   const started = performance.now();
   let headers: Record<string, string> | undefined;
-  let steps: number | undefined;
   let cause: ReturnType<typeof failure> | undefined;
   const finish = (status: Result['status'], error: string | null) => {
     result.status = status;
@@ -56,7 +59,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     state.save(result);
     state.done(result.event_id);
     log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, error,
-      cause, router_headers: headers, steps });
+      cause, router_headers: headers, steps: result.steps ?? undefined });
     return result;
   };
 
@@ -77,7 +80,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
-      steps = reply.steps;
+      result.steps = reply.steps ?? null;
       break;
     } catch (error) {
       cause = failure(error);
@@ -113,7 +116,7 @@ export class Runtime {
   constructor(private readonly config: Config, private readonly state: State, private readonly answer: Router,
               private readonly send: Send, private readonly history: History, private readonly offer?: Offer) {}
 
-  async receive(envelope: unknown, signal: AbortSignal): Promise<Result | undefined> {
+  async receive(envelope: unknown, signal: AbortSignal): Promise<Outcome | undefined> {
     const event = admit(this.config, envelope);
     if (!event || signal.aborted) return;
     const result = await run(this.state, this.answer, {
