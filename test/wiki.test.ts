@@ -61,8 +61,9 @@ beforeEach(() => {
   mkdirSync(join(folder, 'inbox'));
   // A stand-in for gitleaks: it finds a leak when a staged change contains LEAK, and fails to run when one contains BROKEN.
   mkdirSync(join(folder, 'bin'));
-  writeFileSync(join(folder, 'bin', 'gitleaks'), '#!/bin/sh\nfor last; do :; done\ndiff=$(git -C "$last" diff --cached)\n'
-    + 'case "$diff" in *BROKEN*) exit 2;; *LEAK*) exit 1;; esac\nexit 0\n');
+  writeFileSync(join(folder, 'bin', 'gitleaks'), '#!/bin/sh\nif [ "$1" = stdin ]; then text=$(cat); else\n'
+    + 'for last; do :; done\ntext=$(git -C "$last" diff --cached); fi\n'
+    + 'case "$text" in *BROKEN*) exit 2;; *LEAK*) exit 1;; esac\nexit 0\n');
   chmodSync(join(folder, 'bin', 'gitleaks'), 0o755);
   vi.stubEnv('PATH', `${join(folder, 'bin')}:${process.env.PATH ?? ''}`);
   config = {
@@ -334,6 +335,14 @@ it('a run that stopped after recording its merge but before the push leaves the 
   expect(answer).toHaveBeenCalledTimes(1);
   expect(remote('deploys.md')).toMatch(/id: gen\/a1\)/);
   expect(inbox('gen')).toEqual([]);
+});
+
+it('a note with a secret is refused when it is written, and nothing is left in the inbox', () => {
+  expect(() => addNote(config.wiki, { fact: 'Key LEAK here.', source: 'deploy log', date: '2026-12-22' }))
+    .toThrow('wiki_secret_found');
+  expect(() => addNote(config.wiki, { fact: 'Scanner BROKEN here.', source: 'deploy log', date: '2026-12-22' }))
+    .toThrow('wiki_scan_failed');
+  expect(existsSync(join(folder, 'inbox', 'gen')) ? inbox('gen') : []).toEqual([]);
 });
 
 it('a secret in the pages about to be pushed, or a scan that cannot run, pushes nothing and keeps the note', async () => {

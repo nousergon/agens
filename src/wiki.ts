@@ -58,6 +58,8 @@ export function addNote(wiki: Wiki, note: { fact: string | undefined; source: st
   mkdirSync(dir, { recursive: true });
   // An author inbox linked into the clone would be emptied by the clean before its notes merge.
   if (!outside(dir, wiki.repo_path)) throw new FixedError('invalid_config');
+  // Every teammate reads the day's notes, so a secret is refused before it is written, not only before the push.
+  scanText(wiki, JSON.stringify(parsed.data));
   writeFileSync(join(dir, `.${stem}.tmp`), JSON.stringify(parsed.data) + '\n', { flag: 'wx' });
   renameSync(join(dir, `.${stem}.tmp`), join(dir, `${stem}.json`));
 }
@@ -103,6 +105,15 @@ function git(wiki: Wiki, code: Code, args: string[], env: Record<string, string>
 // The pages a run is about to push go through gitleaks (rules from the operator's file) first: a hit, or a scan that
 // cannot run, pushes nothing and keeps every note, so the run fails and its alert names the note to remove. The finding
 // is never logged; gitleaks redacts it and its output is dropped.
+function scanText(wiki: Wiki, text: string): void {
+  try {
+    execFileSync('gitleaks', ['stdin', '--redact', '--no-banner', '--log-level', 'error', '--config', wiki.secret_scan_config],
+      { input: text, stdio: ['pipe', 'ignore', 'ignore'], timeout: 60_000 });
+  } catch (error) {
+    throw new FixedError((error as { status?: number | null }).status === 1 ? 'wiki_secret_found' : 'wiki_scan_failed', error);
+  }
+}
+
 function scan(wiki: Wiki, runId: string): void {
   try {
     execFileSync('gitleaks', ['git', '--pre-commit', '--staged', '--redact', '--no-banner', '--log-level', 'error',
