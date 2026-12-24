@@ -54,12 +54,15 @@ export function slackReply(event: Event, reply: string) {
   return slackPost(event.channel, reply, event.thread);
 }
 
+// Slack's three escapes, so text can never mention or link.
+export const escape = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
 // Plain text with Slack's three escapes, so a reply can never mention, link or format.
 export function slackPost(channel: string, reply: string, thread?: string) {
   return {
     channel,
     ...thread === undefined ? {} : { thread_ts: thread },
-    text: reply.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;'),
+    text: escape(reply),
     mrkdwn: false,
     unfurl_links: false,
     unfurl_media: false,

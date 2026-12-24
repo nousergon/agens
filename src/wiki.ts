@@ -6,7 +6,7 @@ import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { loadConfig, outside, pinnedFile } from './config.js';
+import { loadConfig, outside, pinnedFile, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
@@ -303,6 +303,8 @@ export async function wiki(args: string[]): Promise<boolean> {
   }
   if (command !== 'note' && command !== 'consolidate') throw new FixedError('invalid_command');
   const config = loadConfig(arg(values.config));
+  // Consolidation calls the model, so it refuses to start while it can read the write token.
+  if (command === 'consolidate') refuseReadableWriteToken(config);
   if (!config.wiki) throw new FixedError('wiki_not_configured');
   if (command === 'note') {
     addNote(config.wiki, { fact: values.fact, source: values.source, date: values.date ?? today() });
