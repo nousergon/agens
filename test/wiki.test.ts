@@ -30,7 +30,7 @@ let state: State;
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...identity } }).trim();
-const bare = () => join(folder, 'wiki-teammates.git');
+const bare = () => join(folder, 'agens-wiki.git');
 const remote = (file: string) => git(bare(), 'show', `main:${file}`) + '\n';
 function note(author: string, stem: string, fact: string, source = 'deploy log', date = '2026-12-22') {
   mkdirSync(join(folder, 'inbox', author), { recursive: true });
@@ -59,12 +59,21 @@ beforeEach(() => {
   git(repo, 'push', '-q', 'origin', 'HEAD:main');
   git(repo, 'branch', '-q', '--set-upstream-to', 'origin/main');
   mkdirSync(join(folder, 'inbox'));
+  // A stand-in for gitleaks: it finds a leak when a staged change contains LEAK, and fails to run when one contains BROKEN.
+  mkdirSync(join(folder, 'bin'));
+  // Like gitleaks's generic key rule, it reads `= "` before a key, which JSON escaping would turn into `= \\"`. It
+  // exits with the status given by --exit-code for a finding and 1 for its own failure, as gitleaks does.
+  writeFileSync(join(folder, 'bin', 'gitleaks'), '#!/bin/sh\ncode=1; prev=\nfor a; do [ "$prev" = --exit-code ] && code=$a; prev=$a; done\n'
+    + 'if [ "$1" = stdin ]; then text=$(cat); else\nfor last; do :; done\ntext=$(git -C "$last" diff --cached); fi\n'
+    + 'case "$text" in *BROKEN*) exit 1;; *LEAK*|*\'= "SECRET\'*) exit "$code";; esac\nexit 0\n');
+  chmodSync(join(folder, 'bin', 'gitleaks'), 0o755);
+  vi.stubEnv('PATH', `${join(folder, 'bin')}:${process.env.PATH ?? ''}`);
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     wiki: { repo_path: repo, inbox_path: join(folder, 'inbox'), prompt_path: join(folder, 'prompt.md'),
-      prompt_sha256: '', author: 'gen' },
+      prompt_sha256: '', author: 'gen', secret_scan_config: join(folder, 'gitleaks.toml') },
   };
   state = new State(config);
 });
@@ -73,6 +82,7 @@ afterEach(() => {
   state.close();
   rmSync(folder, { recursive: true });
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
 });
 
 it('check names each broken rule by a fixed code, so a bad page never reaches the wiki unnoticed', () => {
@@ -327,4 +337,31 @@ it('a run that stopped after recording its merge but before the push leaves the 
   expect(answer).toHaveBeenCalledTimes(1);
   expect(remote('deploys.md')).toMatch(/id: gen\/a1\)/);
   expect(inbox('gen')).toEqual([]);
+});
+
+it('a note with a secret is refused when it is written, and nothing is left in the inbox', () => {
+  expect(() => addNote(config.wiki, { fact: 'Key LEAK here.', source: 'deploy log', date: '2026-12-22' }))
+    .toThrow('wiki_secret_found');
+  expect(() => addNote(config.wiki, { fact: 'Scanner BROKEN here.', source: 'deploy log', date: '2026-12-22' }))
+    .toThrow('wiki_scan_failed');
+  // A quoted key is scanned as written: its JSON form would hide it from the key rule.
+  expect(() => addNote(config.wiki, { fact: 'api_key = "SECRETVALUE"', source: 'deploy log', date: '2026-12-22' }))
+    .toThrow('wiki_secret_found');
+  expect(existsSync(join(folder, 'inbox', 'gen')) ? inbox('gen') : []).toEqual([]);
+});
+
+it('a secret in the pages about to be pushed, or a scan that cannot run, pushes nothing and keeps the note', async () => {
+  for (const [fact, code] of [['Key LEAK here.', 'wiki_secret_found'], ['Scanner BROKEN here.', 'wiki_scan_failed']]) {
+    note('gen', 'a1', fact!);
+    const seen = lines();
+    const answer = model({ gen: { placements: [{ note: 'gen/a1', page: 'deploys' }] } });
+    await expect(consolidate(config.wiki, state, answer, `scan-${code}`)).rejects.toThrow(code);
+    expect(seen).toContainEqual({ event: code, run_id: `scan-${code}` });
+    expect(JSON.stringify(seen)).not.toContain(fact);
+    expect(git(bare(), 'rev-list', '--count', 'main')).toBe('1');
+    expect(git(repo, 'status', '--porcelain')).toBe('');
+    expect(inbox('gen')).toEqual(['a1.json']);
+    vi.restoreAllMocks();
+    rmSync(join(folder, 'inbox', 'gen', 'a1.json'));
+  }
 });

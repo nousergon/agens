@@ -58,6 +58,9 @@ export function addNote(wiki: Wiki, note: { fact: string | undefined; source: st
   mkdirSync(dir, { recursive: true });
   // An author inbox linked into the clone would be emptied by the clean before its notes merge.
   if (!outside(dir, wiki.repo_path)) throw new FixedError('invalid_config');
+  // Every teammate reads the day's notes, so a secret is refused before it is written, not only before the push.
+  // The fields as written, not their JSON: escaping puts a backslash before a quote, which hides a quoted key.
+  scanText(wiki, `${parsed.data.fact}\n${parsed.data.source}`);
   writeFileSync(join(dir, `.${stem}.tmp`), JSON.stringify(parsed.data) + '\n', { flag: 'wx' });
   renameSync(join(dir, `.${stem}.tmp`), join(dir, `${stem}.json`));
 }
@@ -96,6 +99,35 @@ function git(wiki: Wiki, code: Code, args: string[], env: Record<string, string>
     return execFileSync('git', ['-C', wiki.repo_path, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env } });
   } catch (error) {
+    throw new FixedError(code, error);
+  }
+}
+
+// The pages a run is about to push go through gitleaks (rules from the operator's file) first: a hit, or a scan that
+// cannot run, pushes nothing and keeps every note, so the run fails and its alert names the note to remove. The finding
+// is never logged; gitleaks redacts it and its output is dropped.
+// gitleaks exits 1 for its own failures too (a config it cannot load), so a finding is given its own exit status.
+const FOUND = 3;
+const scanArgs = (wiki: Wiki) => ['--redact', '--no-banner', '--log-level', 'error', '--exit-code', String(FOUND),
+  '--config', wiki.secret_scan_config];
+const found = (error: unknown) => (error as { status?: number | null }).status === FOUND;
+
+function scanText(wiki: Wiki, text: string): void {
+  try {
+    execFileSync('gitleaks', ['stdin', ...scanArgs(wiki)], { input: text, stdio: ['pipe', 'ignore', 'ignore'], timeout: 60_000 });
+  } catch (error) {
+    throw new FixedError(found(error) ? 'wiki_secret_found' : 'wiki_scan_failed', error);
+  }
+}
+
+function scan(wiki: Wiki, runId: string): void {
+  try {
+    execFileSync('gitleaks', ['git', '--pre-commit', '--staged', ...scanArgs(wiki), wiki.repo_path],
+      { stdio: 'ignore', timeout: 120_000 });
+  } catch (error) {
+    const code = found(error) ? 'wiki_secret_found' : 'wiki_scan_failed';
+    git(wiki, 'wiki_sync_failed', ['reset', '-q', '--hard', '@{upstream}']);
+    log.info({ event: code, run_id: runId });
     throw new FixedError(code, error);
   }
 }
@@ -268,6 +300,7 @@ export async function consolidate(wiki: Wiki, state: State, answer: Router, runI
     if (merged.length) {
       if (check(readPages(wiki.repo_path)).length) throw new FixedError('wiki_check_failed');
       git(wiki, 'wiki_commit_failed', ['add', '-A']);
+      scan(wiki, runId);
       git(wiki, 'wiki_commit_failed', ['commit', '-q', '-m', `Merge ${merged.length} notes\n\nRun ${runId}`], {
         GIT_AUTHOR_NAME: wiki.author, GIT_AUTHOR_EMAIL: `${wiki.author}@agens.invalid`,
         GIT_COMMITTER_NAME: wiki.author, GIT_COMMITTER_EMAIL: `${wiki.author}@agens.invalid` });
