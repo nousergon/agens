@@ -10,7 +10,8 @@ const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid
   'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private', 'approvals_not_configured',
   'write_token_readable', 'github_refused', 'github_unconfirmed', 'invalid_note',
   'wiki_not_configured', 'wiki_locked', 'wiki_invalid_reply', 'wiki_check_failed', 'wiki_secret_found', 'wiki_scan_failed', 'wiki_sync_failed',
-  'wiki_commit_failed', 'wiki_push_failed'] as const;
+  'wiki_commit_failed', 'wiki_push_failed', 'leads_not_configured', 'lead_running', 'routine_refused', 'routine_limited',
+  'routine_unconfirmed', 'unknown_fire'] as const;
 export type Code = typeof codes[number];
 
 // The diagnostic values a log line may carry. A value outside these lists logs as 'other'.

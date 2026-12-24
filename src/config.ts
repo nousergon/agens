@@ -42,6 +42,7 @@ export function outside(path: string, root: string): boolean {
 }
 const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
 // owner/name, never '.' or '..' as the name, so a repo can never step outside its API path.
+const login = z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/);
 export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
@@ -118,6 +119,18 @@ const schema = z.object({
   // notes_bytes caps the teammates' notes added to each request, newest first.
   wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
     author: jobName, secret_scan_config: nonempty, notes_bytes: z.int().min(0).max(65_536).default(8192) }).optional(),
+  // Track leads fired as Claude Code routines. Only `agens lead` reads token_file and github_token_file; a process
+  // that calls the model refuses to start while it can read either. A track's lease is held from the fire until its
+  // run's own "stopped at" line, by one of `authors`, or a person's settle.
+  leads: z.strictObject({
+    repo: repoName,
+    fire_url: endpoint,
+    token_file: nonempty,
+    github_token_file: nonempty,
+    github_api_url: endpoint.default('https://api.github.com'),
+    authors: z.tuple([login], login),
+    silent_minutes: z.int().min(10).max(2880).default(240),
+  }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
@@ -151,14 +164,15 @@ export function readJson(path: string): unknown {
 // The write token belongs to `agens act` alone. A process that calls the model, and any sandbox it
 // starts as the same user, must not be able to read it, so the file must be unreadable to this uid.
 export function refuseReadableWriteToken(config: Config): void {
-  const path = config.approvals?.github_token_file;
-  if (!path) return;
-  try {
-    accessSync(path, constants.R_OK);
-  } catch {
-    return;
+  for (const path of [config.approvals?.github_token_file, config.leads?.token_file, config.leads?.github_token_file]) {
+    if (!path) continue;
+    try {
+      accessSync(path, constants.R_OK);
+    } catch {
+      continue;
+    }
+    throw new FixedError('write_token_readable');
   }
-  throw new FixedError('write_token_readable');
 }
 
 export function loadConfig(path: string): Config {

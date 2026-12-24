@@ -1,0 +1,235 @@
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { parseArgs } from 'node:util';
+import { loadConfig } from './config.js';
+import type { Config } from './config.js';
+import { failure, FixedError } from './errors.js';
+import { log } from './runtime.js';
+
+type Leads = NonNullable<Config['leads']>;
+// `delivery_unknown`: recorded before the fire request and kept when its answer is lost. The fire call takes no
+// idempotency key, so such a fire is never repeated; a person settles it. `silent`: no "stopped at" line within
+// `silent_minutes` of the run's last line. Both hold the lease, so no second run starts.
+type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 'failed';
+export type Fire = { fire_id: string; track: number; status: Status; session_url: string | null; fired_at: number;
+  ended_at: number | null; error: string | null };
+export type Comment = { body: string; author: string; at: number };
+
+// The two outside calls, injected so tests need no network.
+export type Routine = (text: string, signal: AbortSignal) => Promise<{ session_url: string }>;
+export type Comments = (track: number, since: number, signal: AbortSignal) => Promise<Comment[]>;
+
+const LIVE = `('delivery_unknown', 'running', 'silent')`;
+
+// One fire per row; the partial unique index is the lease: at most one live fire per track, whatever
+// process or restart asks.
+export class Fires {
+  private readonly db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`
+      PRAGMA busy_timeout = 5000;
+      PRAGMA journal_mode = WAL;
+      CREATE TABLE IF NOT EXISTS lead_fires (
+        fire_id TEXT PRIMARY KEY, track INTEGER NOT NULL, status TEXT NOT NULL, session_url TEXT,
+        fired_at REAL NOT NULL, ended_at REAL, error TEXT
+      ) STRICT;
+      CREATE UNIQUE INDEX IF NOT EXISTS lead_lease ON lead_fires (track) WHERE status IN ${LIVE};
+    `);
+  }
+
+  // Takes the track's lease and records the fire before any request. False when a fire already holds it.
+  begin(fire: string, track: number, now: number): boolean {
+    return this.db.prepare(`INSERT OR IGNORE INTO lead_fires (fire_id, track, status, fired_at)
+      VALUES (?, ?, 'delivery_unknown', ?)`).run(fire, track, now).changes === 1;
+  }
+
+  // Moves a fire only from a state it is still in, so a check that read an old state cannot overwrite a newer one
+  // (a settle that landed while it waited on GitHub). False when the fire had already moved.
+  move(fire: string, from: readonly Status[], status: Status,
+       fields: { session_url?: string; ended_at?: number; error?: string } = {}): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
+      error = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
+      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fire, JSON.stringify(from))
+      .changes === 1;
+  }
+
+  live(): Fire[] {
+    return this.db.prepare(`SELECT * FROM lead_fires WHERE status IN ${LIVE} ORDER BY fired_at`).all() as Fire[];
+  }
+
+  get(fire: string): Fire | undefined {
+    return this.db.prepare('SELECT * FROM lead_fires WHERE fire_id = ?').get(fire) as Fire | undefined;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
+
+const fields = (fire: Fire | { fire_id: string; track: number }) => ({ fire: fire.fire_id, track: fire.track });
+
+// Fires one run for a track. The text names the track and the fire id; the run treats it as untrusted data.
+export async function fire(leads: Leads, fires: Fires, routine: Routine, track: number,
+                           now = Date.now()): Promise<Fire> {
+  const id = randomBytes(8).toString('hex');
+  if (!fires.begin(id, track, now)) {
+    log.warn({ event: 'lead_running', track });
+    throw new FixedError('lead_running');
+  }
+  try {
+    const { session_url } = await routine(JSON.stringify({ track: `${leads.repo}#${track}`, fire: id }),
+      AbortSignal.timeout(60_000));
+    fires.move(id, ['delivery_unknown'], 'running', { session_url });
+    log.info({ event: 'lead_fired', fire: id, track });
+  } catch (error) {
+    const cause = failure(error);
+    // A refusal or a limit created no session, so the lease is released; any other failure may have created one.
+    const status = cause.error === 'routine_refused' ? 'failed'
+      : cause.error === 'routine_limited' ? 'refused' : 'delivery_unknown';
+    fires.move(id, ['delivery_unknown'], status,
+      { error: cause.error, ...status !== 'delivery_unknown' ? { ended_at: now } : {} });
+    log.warn({ event: 'lead_fire_failed', fire: id, track, status, ...cause });
+  }
+  return fires.get(id)!;
+}
+
+// A run's line names its fire: "stopped at · fire <id> · ...". Only lines by a configured author count.
+const line = (kind: string, id: string) => new RegExp(`^${kind} · fire ${id}(?: ·|$)`, 'm');
+
+// Settles each running fire from its track issue: its "stopped at" line ends it and frees the lease; no line of its
+// own for `silent_minutes` marks it silent, once, and keeps the lease. Returns false when any fire is silent or
+// unsettled, or a read failed: the exit status is the alert.
+export async function check(leads: Leads, fires: Fires, comments: Comments, now = Date.now()): Promise<boolean> {
+  let ok = true;
+  for (const run of fires.live()) {
+    if (run.status !== 'running') {
+      ok = false;
+      log.warn({ event: run.status === 'silent' ? 'lead_silent' : 'lead_fire_unsettled', ...fields(run) });
+      continue;
+    }
+    let seen: Comment[];
+    try {
+      seen = (await comments(run.track, run.fired_at, AbortSignal.timeout(30_000)))
+        .filter((comment) => leads.authors.includes(comment.author));
+    } catch (error) {
+      ok = false;
+      log.warn({ event: 'lead_check_failed', ...fields(run), ...failure(error) });
+      continue;
+    }
+    const stopped = seen.find((comment) => line('stopped at', run.fire_id).test(comment.body));
+    if (stopped) {
+      if (fires.move(run.fire_id, ['running'], 'ended', { ended_at: stopped.at })) {
+        log.info({ event: 'lead_ended', ...fields(run) });
+      }
+      continue;
+    }
+    const last = Math.max(run.fired_at, ...seen.filter((comment) => comment.body.includes(` · fire ${run.fire_id}`))
+      .map((comment) => comment.at));
+    if (now - last > leads.silent_minutes * 60_000) {
+      if (fires.move(run.fire_id, ['running'], 'silent', { error: 'no_stopped_line' })) {
+        ok = false;
+        log.warn({ event: 'lead_silent', ...fields(run) });
+      }
+    }
+  }
+  return ok;
+}
+
+// A person's word on a fire that holds its lease without a "stopped at" line: it ended (archived or seen over),
+// which frees the lease. Nothing else frees it.
+export function settle(fires: Fires, id: string, now = Date.now()): void {
+  const run = fires.get(id);
+  if (!run || !['delivery_unknown', 'silent', 'running'].includes(run.status)) throw new FixedError('unknown_fire');
+  if (!fires.move(id, ['delivery_unknown', 'silent', 'running'], 'ended',
+    { ended_at: now, ...run.error ? { error: run.error } : {} })) throw new FixedError('unknown_fire');
+  log.info({ event: 'lead_settled', ...fields(run), was: run.status });
+}
+
+function secret(path: string): string {
+  let value: string | undefined;
+  try {
+    value = readFileSync(path, 'utf8').trim();
+  } catch {
+    value = undefined;
+  }
+  if (!value) throw new FixedError('missing_credential');
+  return value;
+}
+
+// The Claude Code routine fire endpoint: one new session per successful call, no idempotency key.
+// The token is read here, before any lease is taken, so a missing credential leaves no unsettled fire behind.
+export function routine(leads: Leads): Routine {
+  const token = secret(leads.token_file);
+  return async (text, signal) => {
+    let response: Response;
+    try {
+      response = await fetch(leads.fire_url, { method: 'POST', signal, body: JSON.stringify({ text }), headers: {
+        authorization: `Bearer ${token}`, 'anthropic-version': '2023-06-01',
+        'anthropic-beta': 'experimental-cc-routine-2026-04-01', 'content-type': 'application/json' } });
+    } catch (error) {
+      throw new FixedError('routine_unconfirmed', error);
+    }
+    if (response.status === 429) throw new FixedError('routine_limited', response);
+    if (response.status >= 400 && response.status < 500) throw new FixedError('routine_refused', response);
+    const url: unknown = (await response.json().catch(() => ({})) as { claude_code_session_url?: unknown })
+      .claude_code_session_url;
+    if (!response.ok || typeof url !== 'string' || !/^https:\/\/[^\s<>|]+$/.test(url)) {
+      throw new FixedError('routine_unconfirmed', response);
+    }
+    return { session_url: url };
+  };
+}
+
+// The track issue's comments since a time, through GitHub's REST API (`since` filters by update time).
+function comments(leads: Leads): Comments {
+  return async (track, since, signal) => {
+    const out: Comment[] = [];
+    for (let page = 1; page <= 10; page++) {
+      const response = await fetch(`${leads.github_api_url.replace(/\/$/, '')}/repos/${leads.repo}/issues/${track}`
+        + `/comments?since=${new Date(since).toISOString()}&per_page=100&page=${page}`, { signal, headers: {
+        authorization: `Bearer ${secret(leads.github_token_file)}`, accept: 'application/vnd.github+json',
+        'x-github-api-version': '2022-11-28', 'user-agent': 'agens' } }).catch((error: unknown) => {
+        throw new FixedError('github_unconfirmed', error);
+      });
+      const rows: unknown = response.ok ? await response.json().catch(() => null) : null;
+      if (!Array.isArray(rows)) throw new FixedError('github_unconfirmed', response);
+      for (const row of rows as { body?: unknown; user?: { login?: unknown }; created_at?: unknown }[]) {
+        if (typeof row.body === 'string' && typeof row.user?.login === 'string' && typeof row.created_at === 'string') {
+          out.push({ body: row.body, author: row.user.login, at: Date.parse(row.created_at) });
+        }
+      }
+      if (rows.length < 100) return out;
+    }
+    throw new FixedError('github_unconfirmed');
+  };
+}
+
+// `agens lead fire --track N`, `agens lead check`, `agens lead settle --fire ID`. Exits 1 on any unsettled outcome.
+export async function lead(args: string[]): Promise<boolean> {
+  const [command, ...rest] = args;
+  const { values } = parseArgs({ args: rest, options: { config: { type: 'string' }, track: { type: 'string' },
+    fire: { type: 'string' } } });
+  if (!['fire', 'check', 'settle'].includes(command ?? '')) throw new FixedError('invalid_command');
+  if (typeof values.config !== 'string') throw new FixedError('missing_argument');
+  const config = loadConfig(values.config);
+  if (!config.leads) throw new FixedError('leads_not_configured');
+  const fires = new Fires(config.state_path);
+  try {
+    if (command === 'fire') {
+      const track = Number(values.track);
+      if (!Number.isInteger(track) || track < 1) throw new FixedError('missing_argument');
+      return (await fire(config.leads, fires, routine(config.leads), track)).status === 'running';
+    }
+    if (command === 'settle') {
+      if (typeof values.fire !== 'string') throw new FixedError('missing_argument');
+      settle(fires, values.fire);
+      return true;
+    }
+    return await check(config.leads, fires, comments(config.leads));
+  } finally {
+    fires.close();
+  }
+}
