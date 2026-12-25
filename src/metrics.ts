@@ -13,6 +13,7 @@ type Settings = NonNullable<Config['metrics']>;
 
 // Kept of one answer; the rest is never fetched, or dropped, and the answer is marked truncated.
 const MAX_ROWS = 1000;
+const BATCH = 50;
 const OUTPUT_CAP = 16 * 1024;
 const CONNECT_MS = 15_000;
 // Each value as Postgres prints it: no rounded numbers, no dates moved to this process's time zone.
@@ -29,24 +30,29 @@ function connection(url: URL) {
 }
 
 async function query(client: Client, sql: string, timeout_s: number): Promise<Answer> {
+  await client.connect();
   // Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters.
   await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000}`);
-  // A cursor uses the extended protocol, which takes one statement, and fetches no more rows than it is asked for.
+  // A cursor uses the extended protocol, which takes one statement, and holds one batch of rows at a time.
   const cursor = client.query(new Cursor<(string | null)[]>(sql, [], { rowMode: 'array', types: AS_TEXT }));
-  const { rows: found, columns } = await new Promise<{ rows: (string | null)[][]; columns: string[] }>((done, fail) => {
-    cursor.read(MAX_ROWS + 1, (error, rows, result) => {
+  const read = () => new Promise<{ found: (string | null)[][]; names: string[] }>((done, fail) => {
+    cursor.read(BATCH, (error, found, result) => {
       if (error) fail(error);
-      else done({ rows, columns: result.fields.map(({ name }) => name) });
+      else done({ found, names: result.fields.map(({ name }) => name) });
     });
   });
   const rows: (string | null)[][] = [];
-  let size = Buffer.byteLength(JSON.stringify(columns));
-  for (const row of found.slice(0, MAX_ROWS)) {
-    size += Buffer.byteLength(JSON.stringify(row)) + 1;
-    if (size > OUTPUT_CAP) break;
-    rows.push(row);
+  let size = 0;
+  for (;;) {
+    const { found, names } = await read();
+    if (rows.length === 0) size = Buffer.byteLength(JSON.stringify(names));
+    for (const row of found) {
+      size += Buffer.byteLength(JSON.stringify(row)) + 1;
+      if (size > OUTPUT_CAP || rows.length === MAX_ROWS) return { columns: names, rows, truncated: true };
+      rows.push(row);
+    }
+    if (found.length < BATCH) return { columns: names, rows, truncated: false };
   }
-  return { columns, rows, truncated: rows.length < found.length };
 }
 
 // The model's one way to read metrics: a query runs in this process, so the sandbox holds neither the login nor a way
@@ -66,33 +72,30 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
           rows: answer?.rows.length ?? null, ms: Math.round(performance.now() - started),
           truncated: answer?.truncated ?? false, outcome });
         let client: Client | undefined;
-        let connected = false;
-        // Ending a client whose query is running drops the connection. The server's own limit comes first, so this
-        // clock ends only a call whose connection went silent.
-        const stop = () => void client?.end().catch(() => {});
-        const clock = setTimeout(stop, CONNECT_MS + (settings.timeout_s + 5) * 1000);
-        abortSignal?.addEventListener('abort', stop, { once: true });
+        // The server's own limit comes first, so this clock ends only a call whose connection went silent. The race is
+        // needed because a client that is ended while it connects never settles its connect.
+        const clock = AbortSignal.timeout(CONNECT_MS + (settings.timeout_s + 5) * 1000);
+        const signal = abortSignal ? AbortSignal.any([abortSignal, clock]) : clock;
+        const stopped = new Promise<never>((_, fail) => signal.addEventListener('abort',
+          () => fail(signal.reason as Error), { once: true }));
+        stopped.catch(() => {}); // the clock may fire after the call has ended
         try {
           client = new Client(connection(new URL(secret(settings.url_env))));
           client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
-          await client.connect();
-          connected = true;
-          const answer = await query(client, sql, settings.timeout_s);
+          const answer = await Promise.race([query(client, sql, settings.timeout_s), stopped]);
           log.info(line('ok', answer));
           return answer;
         } catch (error) {
           abortSignal?.throwIfAborted();
-          // Postgres refused this query and kept the connection: its message is the model's to act on.
-          if (connected && error instanceof DatabaseError && error.severity === 'ERROR') {
+          // Postgres refused this query, not the connection (FATAL): its message is the model's to act on.
+          if (error instanceof DatabaseError && error.severity === 'ERROR') {
             log.info(line('failed'));
             return { error: error.message, code: error.code };
           }
           log.warn({ ...line('error'), ...failure(error) });
           return { error: 'metrics_unreachable' };
         } finally {
-          clearTimeout(clock);
-          abortSignal?.removeEventListener('abort', stop);
-          stop();
+          void client?.end().catch(() => {});
         }
       },
     }),

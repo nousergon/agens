@@ -79,6 +79,14 @@ it.skipIf(!available)('a large answer is cut and marked, so it can neither fill 
   await expect(ask('SELECT 1 FROM generate_series(1, 1000)')).resolves.toMatchObject({ rows: { length: 1000 }, truncated: false });
 });
 
+it('a reply that runs out of time is not held by a database that never answers the connection', async () => {
+  const silent = createServer(() => {});
+  await new Promise<void>((done) => silent.listen(0, '127.0.0.1', done));
+  vi.stubEnv('METRICS_URL', `postgresql://reader:x@127.0.0.1:${(silent.address() as AddressInfo).port}/postgres`);
+  await expect(ask('SELECT 1', 30, AbortSignal.timeout(200))).rejects.toThrow();
+  silent.close();
+});
+
 it.skipIf(!available)('a reply that runs out of time stops waiting for its query at once', async () => {
   const deadline = new AbortController();
   const asked = ask('SELECT pg_sleep(60)', 60, deadline.signal);
