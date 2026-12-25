@@ -1,7 +1,7 @@
 import { tool } from 'ai';
 import type { ToolSet } from 'ai';
 import { Client, DatabaseError } from 'pg';
-import type { CustomTypesConfig } from 'pg';
+import type { CustomTypesConfig, QueryResult } from 'pg';
 import Cursor from 'pg-cursor';
 import { z } from 'zod';
 import { LOOPBACK, secret } from './config.js';
@@ -26,6 +26,8 @@ const WRAP = ['SELECT * FROM (', '\n) AS answer'] as const;
 
 class TooLarge extends Error {}
 
+// The database process of one connection.
+type Backend = { pid: number; since: string };
 type Answer = { columns: string[]; rows: (string | null)[][]; truncated: boolean };
 
 // The URL's own TLS parameters are not used: every connection off this host is encrypted and its certificate checked.
@@ -39,9 +41,24 @@ function connection(url: URL) {
 
 async function open(client: Client, timeout_s: number) {
   await client.connect();
-  // Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters. The second one
-  // makes the database notice within a second that this side has gone, and drop the query; the first ends it at the latest.
-  await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000}; SET LOCAL client_connection_check_interval = 1000`);
+  // The database's own limit, for when this process dies: a query can switch it off or catch it. Set in the transaction, not
+  // at connect, because a connection pooler refuses unknown startup parameters.
+  const results = await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000};
+    SELECT pid, extract(epoch FROM backend_start)::text AS since FROM pg_stat_activity WHERE pid = pg_backend_pid()`) as unknown as QueryResult<Backend>[];
+  return results.at(-1)!.rows[0]!;
+}
+
+// What ends a query at the call's deadline: the database process that runs it is stopped from a second connection, which
+// the same login may do. Nothing in a query can prevent or catch that. The start time keeps a reused process id safe.
+async function terminate({ pid, since }: Backend, url: URL) {
+  const client = new Client({ ...connection(url), query_timeout: CONNECT_MS });
+  client.on('error', () => {});
+  try {
+    await client.connect();
+    await client.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::text = $2', [pid, since]);
+  } finally {
+    void client.end().catch(() => {});
+  }
 }
 
 function query(client: Client, sql: string): Promise<Answer> {
@@ -93,7 +110,9 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
           rows: answer?.rows.length ?? null, ms: Math.round(performance.now() - started),
           truncated: answer?.truncated ?? false, outcome });
         let client: Client | undefined;
-        let connected = false;
+        let url: URL | undefined;
+        let backend: Backend | undefined;
+        let ended = false;
         let too_large = false;
         // One clock for the whole call, from connecting to the last row. The race is needed because a client that is
         // ended while it connects never settles its connect.
@@ -104,10 +123,10 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
         stopped.catch(() => {}); // the clock may fire after the call has ended
         try {
           signal.throwIfAborted(); // an abort that came first fires no event
-          client = new Client(connection(new URL(secret(settings.url_env))));
+          url = new URL(secret(settings.url_env));
+          client = new Client(connection(url));
           client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
-          await Promise.race([open(client, settings.timeout_s), stopped]);
-          connected = true;
+          backend = await Promise.race([open(client, settings.timeout_s), stopped]);
           const { stream } = client.connection;
           let received = 0;
           stream.on('data', (chunk: Buffer) => {
@@ -115,9 +134,11 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             if (received > READ_CAP) { too_large = true; stream.destroy(); }
           });
           const answer = await Promise.race([query(client, sql), stopped]);
+          ended = true;
           log.info(line('ok', answer));
           return answer;
         } catch (error) {
+          ended = error instanceof DatabaseError;
           if (abortSignal?.aborted) {
             log.warn(line('stopped'));
             throw error;
@@ -132,7 +153,7 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             return { error: 'the answer is too large: select fewer or shorter columns' };
           }
           // Postgres refused this query, so the model can correct it. Class 08 is a lost connection, 57P a server that stops.
-          if (connected && error instanceof DatabaseError && !/^(08|57P)/.test(error.code ?? '')) {
+          if (backend && error instanceof DatabaseError && !/^(08|57P)/.test(error.code ?? '')) {
             log.info(line('failed'));
             return refusal(error, sql);
           }
@@ -142,6 +163,11 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
           return { error: 'metrics_unreachable' };
         } finally {
           void client?.end().catch(() => {});
+          // Not waited for: the reply goes on while the query is stopped.
+          if (url && backend && !ended) void terminate(backend, url).catch((error: unknown) => {
+            log.warn({ event: 'metrics_left_running', event_id, ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
+            fail('metrics_left_running');
+          });
         }
       },
     }),

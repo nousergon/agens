@@ -115,7 +115,7 @@ it('a reply that runs out of time is not held by a database that never answers t
   silent.close();
 });
 
-it.skipIf(!available)('a reply that runs out of time stops waiting for its query at once, and the database drops the query, whatever the query set', async () => {
+it.skipIf(!available)('a reply that runs out of time stops waiting for its query at once, and the query is stopped, whatever it set or caught', async () => {
   const deadline = new AbortController();
   const asked = ask('SELECT pg_sleep(60)', 60, deadline.signal);
   const running = () => owner(`SELECT count(*) FROM pg_stat_activity WHERE usename = 'reader'`).trim();
@@ -124,11 +124,27 @@ it.skipIf(!available)('a reply that runs out of time stops waiting for its query
   await expect(asked).rejects.toThrow();
   await vi.waitFor(() => expect(running()).toBe('0'), 5000);
   expect(warn.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(['stopped']);
-  const unbound = `WITH a AS MATERIALIZED (SELECT set_config('statement_timeout', '0', true), set_config('client_connection_check_interval', '0', true))
+  const unbound = `WITH a AS MATERIALIZED (SELECT set_config('statement_timeout', '0', true))
     SELECT CASE WHEN n > 60 THEN pg_sleep(60)::text END FROM a, generate_series(1, 100) AS n`;
   await expect(ask(unbound, 2)).resolves.toEqual({ error: 'no answer within 2 s' });
   await vi.waitFor(() => expect(running()).toBe('0'), 5000);
-}, 15_000);
+  owner(`CREATE FUNCTION shown.stubborn() RETURNS int LANGUAGE plpgsql AS $$ BEGIN
+    LOOP BEGIN PERFORM pg_sleep(60); EXCEPTION WHEN query_canceled THEN NULL; END; END LOOP; END $$`);
+  const started = performance.now();
+  await expect(ask('SELECT shown.stubborn()', 2)).resolves.toEqual({ error: 'no answer within 2 s' });
+  expect(performance.now() - started).toBeLessThan(3000);
+  await vi.waitFor(() => expect(running()).toBe('0'), 5000);
+}, 20_000);
+
+it.skipIf(!available)('a query that could not be stopped is logged and counted', async () => {
+  owner('ALTER ROLE reader CONNECTION LIMIT 1');
+  const failed = vi.fn<(reason: string) => void>();
+  await metricsTool({ url_env: 'METRICS_URL', timeout_s: 1 }, 'example-event', failed).metrics!
+    .execute!({ sql: 'SELECT shown.stubborn()' }, { toolCallId: 'x', messages: [], context: {} });
+  await vi.waitFor(() => expect(failed.mock.calls).toEqual([['metrics_left_running']]), 5000);
+  expect(warn.mock.calls.at(-1)![0]).toMatchObject({ event: 'metrics_left_running', event_id: 'example-event', code: '53300' });
+  owner(`ALTER ROLE reader CONNECTION LIMIT -1; SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'reader'`);
+});
 
 it.skipIf(!available)('a login is never sent over a connection that is not encrypted, even when the URL turns encryption off', async () => {
   vi.stubEnv('METRICS_URL', `postgresql://reader:p%40ss@127.0.0.2:${port}/postgres?sslmode=disable`);
