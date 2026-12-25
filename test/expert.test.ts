@@ -115,3 +115,13 @@ it('a page with a secret, a broken outline or a bad agent name is refused and le
   expect(() => publishExpert({ ...paths(write(good()), 'run-5'), agent: '../index' })).toThrow('expert_path_refused');
   expect(git(bare(), 'rev-parse', 'main')).toBe(head);
 });
+
+it('a run refuses to publish when an earlier expert commit wrote outside its own folder, so a misused key is seen', () => {
+  publishExpert(paths(write(good())));
+  writeFileSync(join(repo, 'index.md'), 'changed\n');
+  git(repo, 'add', '-A');
+  execFileSync('git', ['commit', '-q', '-m', 'stray'], { cwd: repo, env: { ...process.env, ...identity,
+    GIT_AUTHOR_NAME: 'neo-expert', GIT_COMMITTER_NAME: 'neo-expert' } });
+  git(repo, 'push', '-q', 'origin', 'HEAD:main');
+  expect(() => publishExpert(paths(write(good('2027-01-05')), 'run-2'))).toThrow('expert_path_refused');
+});

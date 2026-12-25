@@ -106,6 +106,20 @@ function changedShare(repo: string, page: string, before: string): number {
   return Math.round(Math.min(1, Math.max(added ?? 0, deleted ?? 0) / Math.max(old, 1)) * 1000) / 1000;
 }
 
+// Every earlier commit by an expert writer touched only its own folder. The credential can push anywhere in the repo,
+// so this program checks its own history on each run and fails loudly if a commit strayed.
+function strayCommits(repo: string): string[] {
+  const history = git(repo, 'wiki_sync_failed', ['log', '--format=%x00%H %an', '--name-only', '@{upstream}']);
+  const stray: string[] = [];
+  for (const entry of history.split('\0').filter(Boolean)) {
+    const [head, ...files] = entry.trim().split('\n').filter(Boolean);
+    const [hash, author] = (head ?? '').split(' ');
+    const writer = /^([a-z][a-z0-9-]{0,31})-expert$/.exec(author ?? '');
+    if (writer && files.some((file) => !file.startsWith(`experts/${writer[1]}/`))) stray.push(hash!);
+  }
+  return stray;
+}
+
 // Checks the agent's file, commits it as the only change to experts/<agent>/index.md, pushes, and writes the console's
 // rendering to `out`: <agent>.md, <agent>.diff and index.json. Refuses everything else with a fixed code.
 export function publishExpert(paths: Paths): { commit: string | null; changed_share: number } {
@@ -122,6 +136,11 @@ export function publishExpert(paths: Paths): { commit: string | null; changed_sh
   git(repo, 'wiki_sync_failed', ['fetch', '-q']);
   git(repo, 'wiki_sync_failed', ['reset', '-q', '--hard', '@{upstream}']);
   git(repo, 'wiki_sync_failed', ['clean', '-q', '-fd']);
+  const stray = strayCommits(repo);
+  if (stray.length) {
+    log.info({ event: 'expert_stray_commits', run_id: runId, agent, commits: stray });
+    throw new FixedError('expert_path_refused');
+  }
   const page = `experts/${agent}/index.md`;
   const target = join(repo, page);
   const before = existsSync(target) ? readFileSync(target, 'utf8') : '';
