@@ -151,7 +151,10 @@ it('a config that hands the metrics login to the sandbox, or has no tool loop to
 
 it('a database that refuses the login or cannot be reached is reported as unreachable, never as an empty answer, without its address', async () => {
   vi.stubEnv('METRICS_URL', `postgresql://reader:p%40ss@localhost:${await freePort()}/postgres`);
-  await expect(ask('SELECT 1')).resolves.toEqual({ error: 'metrics_unreachable' });
+  const unreachable = vi.fn<(reason: string) => void>();
+  await expect(metricsTool({ url_env: 'METRICS_URL', timeout_s: 30 }, 'example-event', unreachable).metrics!
+    .execute!({ sql: 'SELECT 1' }, { toolCallId: 'x', messages: [], context: {} })).resolves.toEqual({ error: 'metrics_unreachable' });
+  expect(unreachable.mock.calls).toEqual([['metrics_unreachable']]); // the heartbeat's count of calls that could not run
   vi.stubEnv('METRICS_URL', undefined);
   await expect(ask('SELECT 1')).resolves.toEqual({ error: 'metrics_unreachable' });
   expect(warn.mock.calls.map(([line]) => line)).toMatchObject([{ outcome: 'error', code: 'ECONNREFUSED' }, { error: 'missing_credential' }]);

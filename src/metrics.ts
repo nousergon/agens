@@ -7,6 +7,7 @@ import { z } from 'zod';
 import { secret } from './config.js';
 import type { Config } from './config.js';
 import { failure } from './errors.js';
+import type { Fail } from './bash.js';
 import { log } from './runtime.js';
 
 type Settings = NonNullable<Config['metrics']>;
@@ -65,7 +66,7 @@ async function query(client: Client, sql: string, timeout_s: number): Promise<An
 // The model's one way to read metrics: a query runs in this process, so the sandbox holds neither the login nor a way
 // to the database. What it may read is the login's own grants; the rest here bounds one call. The connection closes with the
 // call, so a database that sleeps when idle can. The log line never carries the query, a row or Postgres's message.
-export function metricsTool(settings: Settings, event_id?: string): ToolSet {
+export function metricsTool(settings: Settings, event_id?: string, fail: Fail = () => {}): ToolSet {
   return {
     metrics: tool({
       description: 'Run one read-only SQL query (SELECT, WITH or VALUES) on the metrics database (PostgreSQL) and get {columns, rows, truncated}, '
@@ -124,6 +125,7 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
           }
           // Of a refusal by Postgres, its fixed five-character code, such as 28P01 for a wrong password.
           log.warn({ ...line('error'), ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
+          fail('metrics_unreachable');
           return { error: 'metrics_unreachable' };
         } finally {
           void client?.end().catch(() => {});
