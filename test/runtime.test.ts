@@ -184,6 +184,11 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   }
   await health.beat();
   expect(JSON.parse(readFileSync(path, 'utf8')).inference_available).toBe(false);
+  // With a toolbox, the beat carries its recent tool failures, which the supervisor turns red past its limit.
+  const failures = { failed: 2, window_s: 3600, last: 'github_token_failed' };
+  const tools = { tools: () => ({}), max_steps: 1, close: async () => {}, failures: () => failures };
+  await new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])), tools).beat();
+  expect(JSON.parse(readFileSync(path, 'utf8')).tools).toEqual(failures);
 });
 
 it('a failing health beat logs once until a beat works again, and the beat keeps running', async () => {

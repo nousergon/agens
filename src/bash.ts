@@ -23,14 +23,28 @@ const OUTPUT_CAP = 16 * 1024;
 // A run killed by its timeout or by the event's deadline has no exit code.
 export type Run = { exit: number | null; stdout: string; stderr: string; truncated: boolean; timed_out: boolean };
 export type Executor = { run(command: string, signal: AbortSignal, event_id?: string): Promise<Run>; close(): Promise<void> };
-export type Toolbox = { tools(event_id?: string): ToolSet; max_steps: number; close(): Promise<void> };
+export type Toolbox = { tools(event_id?: string): ToolSet; max_steps: number; close(): Promise<void>;
+  failures(now?: number): ToolFailures };
+// Calls the tool itself could not run (the sandbox failed, or no GitHub token), in the last FAILURE_WINDOW_S.
+// A command that exits non-zero or times out is a result for the model, not a tool failure.
+type ToolFailures = { failed: number; window_s: number; last?: string };
+export const FAILURE_WINDOW_S = 3600;
 
 // The one tool. Its output is untrusted text that goes back to the model and nowhere else. The log line
 // carries the exit code, duration and truncation, never the command or its output.
-export function toolbox(executor: Executor, max_steps: number, extra: ToolSet = {}): Toolbox {
+export function toolbox(executor: Executor, max_steps: number, extra: ToolSet = {}, clock = () => Date.now()): Toolbox {
+  const failed: { at: number; reason: string }[] = [];
+  const recent = (now: number) => {
+    while (failed.length > 0 && now - failed[0]!.at > FAILURE_WINDOW_S * 1000) failed.shift();
+    return failed;
+  };
   return {
     max_steps,
     close: () => executor.close(),
+    failures: (now = clock()) => {
+      const kept = recent(now);
+      return { failed: kept.length, window_s: FAILURE_WINDOW_S, ...kept.length > 0 && { last: kept.at(-1)!.reason } };
+    },
     tools: (event_id) => ({
       ...extra,
       bash: tool({
@@ -48,6 +62,10 @@ export function toolbox(executor: Executor, max_steps: number, extra: ToolSet = 
             return run;
           } catch (error) {
             log.info({ ...line({ exit: null, truncated: false }, 'error'), ...failure(error) });
+            // The reason is a fixed code: a token failure keeps its own, anything else is bash_run_failed.
+            const reason = error instanceof FixedError ? error.message : 'bash_run_failed';
+            const at = clock();
+            recent(at).push({ at, reason });
             throw new FixedError('bash_run_failed', error);
           }
         },

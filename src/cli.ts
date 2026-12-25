@@ -73,7 +73,7 @@ async function main() {
       if (result.status !== 'delivered') process.exitCode = 1;
     } else if (command === 'serve') {
       const health = config.health_path
-        ? new Health(config.health_path, config, state, models) : undefined;
+        ? new Health(config.health_path, config, state, models, toolbox) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
       // Stop the sandbox's proxy, then let the signal take its default course.

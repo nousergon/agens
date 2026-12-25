@@ -11,10 +11,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
-import { capture, sandbox, toolbox } from '../src/bash.js';
+import { capture, FAILURE_WINDOW_S, sandbox, toolbox } from '../src/bash.js';
 import type { Executor, Run } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
+import { FixedError } from '../src/errors.js';
 import { evaluate, passes } from '../src/eval.js';
 import { job } from '../src/job.js';
 import { router } from '../src/router.js';
@@ -129,6 +130,27 @@ it('a failed, timed-out or crashed bash call is logged by outcome and reaches th
     { exit: null, truncated: false, outcome: 'error', error: 'unexpected_error', code: 'ENOENT' },
   ]);
   expect(JSON.stringify(info.mock.calls)).not.toContain('secret-detail');
+});
+
+it('a call the tool could not run counts as a tool failure for an hour; a failed command does not', async () => {
+  let now = 1_000_000;
+  const results: (() => Partial<Run>)[] = [() => ({ exit: 1 }), () => ({ exit: null, timed_out: true }),
+    () => { throw new Error('crashed'); }, () => { throw new FixedError('github_token_failed'); }];
+  const tools = toolbox(fake(() => results.shift()!()).executor, 5, {}, () => now);
+  const bash = tools.tools('example-event').bash!;
+  const call = (command: string) => bash.execute!({ command }, { toolCallId: 'x', messages: [], context: {} });
+  await call('exits 1');
+  await call('times out');
+  expect(tools.failures()).toEqual({ failed: 0, window_s: FAILURE_WINDOW_S });
+  await expect(call('sandbox gone')).rejects.toThrow('bash_run_failed');
+  now += 1000;
+  await expect(call('needs a token')).rejects.toThrow('bash_run_failed');
+  // A token failure keeps its own code; each failure leaves the count an hour after it happened.
+  expect(tools.failures()).toEqual({ failed: 2, window_s: FAILURE_WINDOW_S, last: 'github_token_failed' });
+  now += FAILURE_WINDOW_S * 1000 - 500;
+  expect(tools.failures()).toEqual({ failed: 1, window_s: FAILURE_WINDOW_S, last: 'github_token_failed' });
+  now += 1000;
+  expect(tools.failures()).toEqual({ failed: 0, window_s: FAILURE_WINDOW_S });
 });
 
 it('a model that keeps calling bash stops at max_steps with tool_step_limit and tells the person, without retrying', async () => {
