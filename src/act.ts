@@ -149,8 +149,17 @@ export async function actCommand(config: Config): Promise<boolean> {
   new State(config).close();
   const store = new Proposals(config.state_path);
   try {
-    return await act(config, store, github(approvals.github_api_url, token(approvals.github_token_file)), webClient(config));
+    // With no write token, only lead starts are ever proposed: act only shows their outcomes.
+    const client = approvals.github_token_file ? github(approvals.github_api_url, token(approvals.github_token_file))
+      : unwritable;
+    return await act(config, store, client, webClient(config));
   } finally {
     store.close();
   }
 }
+
+// The GitHub client of an `act` with no write token: any write it is asked for fails closed.
+const unwritable: GitHub = {
+  post: () => Promise.reject(new FixedError('missing_credential')),
+  target: () => Promise.reject(new FixedError('missing_credential')),
+};

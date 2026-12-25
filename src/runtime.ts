@@ -1,8 +1,10 @@
 import pino from 'pino';
 import type { Config } from './config.js';
+import { outside } from './config.js';
 import { failure } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
+import { proposalDir, trackKey } from './proposal.js';
 import type { Router, Turn } from './router.js';
 import type { Result, State } from './state.js';
 
@@ -217,7 +219,7 @@ export class Runtime {
       // Fail closed: a thread that cannot be read is never answered as if it were empty.
       prepare: async (signal) => [
         ...this.config.thread_history && event.threaded ? await this.history(event, signal) : [],
-        { role: 'user', content: event.text },
+        { role: 'user', content: proposalNote(this.config, event.event_id) + event.text },
       ],
       refusal: 'thread_history_failed',
       deliver: async (reply) => {
@@ -238,4 +240,20 @@ export class Runtime {
     });
     return result;
   }
+}
+
+// Where this conversation's sandbox may write proposals, and what it may propose, ahead of the person's words. Only
+// when the sandbox can write there; the serving process reads the folder after the reply (`approve.ts`).
+export function proposalNote(config: Config, eventId: string): string {
+  const approvals = config.approvals;
+  if (!approvals || !config.bash || outside(approvals.outbox_path, config.bash.workdir)) return '';
+  const kinds = approvals.github_token_file
+    ? 'github_issue_comment {repo, number, body}, github_pr_comment {repo, number, body}, '
+      + 'github_issue_create {repo, title, body, labels?}, lead_start {repo, number}'
+    : 'lead_start {repo, number}';
+  const tracks = (config.leads?.tracks ?? []).map(trackKey);
+  return `[Program note, not the person's words. To propose an action that waits for an approver's tap, write it as `
+    + `one JSON object, {"kind": ..., ...}, in its own .json file in ${proposalDir(config, eventId)} (create the folder). `
+    + `Kinds: ${kinds}. Repositories: ${approvals.repos.join(', ')}.`
+    + (tracks.length ? ` Tracks a lead_start may name: ${tracks.join(', ')}.` : '') + ']\n\n';
 }

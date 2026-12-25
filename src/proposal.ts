@@ -41,7 +41,7 @@ export function proposalDir(config: Config, eventId: string): string {
 }
 
 export type Intake = { content: string; action: Action }
-  | { refused: 'proposal_unreadable' | 'proposal_invalid' | 'repo_not_allowed' | 'track_not_listed' };
+  | { refused: 'proposal_unreadable' | 'proposal_invalid' | 'repo_not_allowed' | 'track_not_listed' | 'kind_not_enabled' };
 
 // A track's key, as `leads.tracks` lists it and the lead table records it.
 export const trackKey = (track: { repo: string; number: number }) => `${track.repo}#${track.number}`;
@@ -50,7 +50,7 @@ export const trackKey = (track: { repo: string; number: number }) => `${track.re
 // refused. Only a regular file is read: a link or a device could point the card at text the model
 // was never given.
 // A lead start is admitted only for a track in `tracks`.
-export function readProposals(dir: string, repos: readonly string[], tracks: readonly string[] = []):
+export function readProposals(dir: string, repos: readonly string[], tracks: readonly string[] = [], writes = true):
   { path: string; intake: Intake }[] {
   let names: string[];
   try {
@@ -58,10 +58,10 @@ export function readProposals(dir: string, repos: readonly string[], tracks: rea
   } catch {
     return [];
   }
-  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), repos, tracks) }));
+  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), repos, tracks, writes) }));
 }
 
-function readOne(path: string, repos: readonly string[], tracks: readonly string[]): Intake {
+function readOne(path: string, repos: readonly string[], tracks: readonly string[], writes: boolean): Intake {
   let raw: string;
   let fd: number | undefined;
   try {
@@ -81,6 +81,7 @@ function readOne(path: string, repos: readonly string[], tracks: readonly string
     return { refused: 'proposal_invalid' };
   }
   if (!parsed.success) return { refused: 'proposal_invalid' };
+  if (!writes && parsed.data.kind !== 'lead_start') return { refused: 'kind_not_enabled' };
   if (!repos.includes(parsed.data.repo)) return { refused: 'repo_not_allowed' };
   if (parsed.data.kind === 'lead_start' && !tracks.includes(trackKey(parsed.data))) return { refused: 'track_not_listed' };
   return { content: canonical(parsed.data), action: parsed.data };

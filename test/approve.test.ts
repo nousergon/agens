@@ -10,7 +10,7 @@ import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
-import { log, Runtime } from '../src/runtime.js';
+import { log, proposalNote, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -312,4 +312,27 @@ describe('unattended track inboxes', () => {
     await offered({ 'f.json': { ...inbox, body: 'Four.' } }, now + 3_600_001);
     expect(pending()).toMatchObject({ status: 'approved', decided_by: 'unattended' });
   });
+});
+
+it('without a write token only a lead start is admitted; any other kind is refused at intake', async () => {
+  const { github_token_file: _file, ...rest } = config.approvals!;
+  void _file;
+  config.approvals = rest;
+  config.leads = { tracks: [{ repo: 'example/queue', number: 3, fire_url: 'https://fire.example/x',
+    token_file: join(folder, 'routine') }], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
+  const slack = await offered({ 'a.json': comment, 'b.json': { kind: 'lead_start', repo: 'example/queue', number: 3 } });
+  expect(slack.postMessage.mock.calls.map(([args]) => args.text)).toContain('Proposal refused: kind_not_enabled');
+  expect(store.expire(Number.MAX_SAFE_INTEGER).map((row) => row.kind)).toEqual(['lead_start']);
+});
+
+it('the person\'s words follow a program note naming the conversation\'s own proposal folder, only when its sandbox can write there', () => {
+  config.bash = { workdir: folder } as Config['bash'];
+  const note = proposalNote(config, event.event_id);
+  expect(note).toContain(proposalDir(config, event.event_id));
+  expect(note).toContain('github_issue_comment');
+  const { github_token_file: _file, ...rest } = config.approvals!;
+  void _file;
+  expect(proposalNote({ ...config, approvals: rest }, event.event_id)).toMatch(/Kinds: lead_start \{repo, number\}\./);
+  expect(proposalNote({ ...config, bash: { workdir: join(folder, 'elsewhere') } as Config['bash'] }, event.event_id)).toBe('');
+  expect(proposalNote({ ...config, approvals: undefined } as unknown as Config, event.event_id)).toBe('');
 });
