@@ -37,7 +37,8 @@ beforeAll(async () => {
   run('pg_ctl', '-D', join(dir, 'data'), '-w', '-l', join(dir, 'log'), '-o', `-p ${port} -c listen_addresses=127.0.0.1,127.0.0.2 -k ''`, 'start');
   owner(`CREATE SCHEMA shown; CREATE TABLE shown.cost (day date, usd numeric, note text);
     INSERT INTO shown.cost VALUES ('2026-01-02', 12345678901234567.89, NULL); CREATE TABLE private (key text);
-    CREATE ROLE reader LOGIN PASSWORD 'p@ss'; GRANT USAGE ON SCHEMA shown TO reader; GRANT SELECT ON shown.cost TO reader`);
+    CREATE ROLE reader LOGIN PASSWORD 'p@ss'; GRANT USAGE ON SCHEMA shown TO reader; GRANT SELECT ON shown.cost TO reader;
+    CREATE ROLE stopper LOGIN IN ROLE reader`);
 }, 60_000);
 afterAll(() => {
   if (!available) return;
@@ -49,10 +50,12 @@ beforeEach(() => {
   info = vi.spyOn(log, 'info').mockImplementation(() => log);
   warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   vi.stubEnv('METRICS_URL', `postgresql://reader:p%40ss@127.0.0.1:${port}/postgres?sslmode=require`);
+  vi.stubEnv('METRICS_STOP_URL', `postgresql://stopper:x@127.0.0.1:${port}/postgres`);
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
-const ask = (sql: string, timeout_s = 30, abortSignal?: AbortSignal) => metricsTool({ url_env: 'METRICS_URL', timeout_s }, 'example-event')
+const LOGINS = { url_env: 'METRICS_URL', stop_url_env: 'METRICS_STOP_URL' };
+const ask = (sql: string, timeout_s = 30, abortSignal?: AbortSignal) => metricsTool({ ...LOGINS, timeout_s }, 'example-event')
   .metrics!.execute!({ sql }, { toolCallId: 'x', messages: [], context: {}, ...(abortSignal ? { abortSignal } : {}) });
 
 const running = () => owner(`SELECT count(*) FROM pg_stat_activity WHERE usename = 'reader'`).trim();
@@ -139,9 +142,9 @@ it.skipIf(!available)('a reply that runs out of time stops waiting for its query
 }, 20_000);
 
 it.skipIf(!available)('queries that all run out of time at once are all stopped within a small connection limit, and none is counted as left', async () => {
-  owner('ALTER ROLE reader CONNECTION LIMIT 3');
+  owner('ALTER ROLE reader CONNECTION LIMIT 2');
   const failed = vi.fn<(reason: string) => void>();
-  const { execute } = metricsTool({ url_env: 'METRICS_URL', timeout_s: 1 }, 'example-event', failed).metrics!;
+  const { execute } = metricsTool({ ...LOGINS, timeout_s: 1 }, 'example-event', failed).metrics!;
   const waits = new AbortController();
   const calls = [1, 2, 3].map(() => execute!({ sql: 'SELECT shown.stubborn()' }, { toolCallId: 'x', messages: [], context: {} }));
   const waiting = execute!({ sql: 'SELECT 1' }, { toolCallId: 'x', messages: [], context: {}, abortSignal: waits.signal });
@@ -167,14 +170,39 @@ it.skipIf(!available)('a query that a dead process left behind, with its time li
   owner('ALTER ROLE reader RESET role');
 }, 20_000);
 
+it.skipIf(!available)('a query that kills every process it may signal is still stopped, by its own call or by the next after its process died', async () => {
+  owner(`CREATE FUNCTION shown.hostile() RETURNS int LANGUAGE plpgsql AS $$ BEGIN LOOP BEGIN PERFORM pg_sleep(0.001), pg_stat_clear_snapshot();
+    PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid(); EXCEPTION WHEN OTHERS THEN
+    BEGIN PERFORM pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND usename = session_user; EXCEPTION WHEN OTHERS THEN NULL; END;
+    END; END LOOP; END $$`);
+  await expect(ask('SELECT shown.hostile()', 2)).resolves.toEqual({ error: 'no answer within 2 s' });
+  await vi.waitFor(() => expect(running()).toBe('0'), 5000);
+  spawn(join(bin!, 'psql'), ['-h', '127.0.0.1', '-p', String(port), '-U', 'reader', '-d', 'postgres', '-c', 'SELECT shown.hostile()'], { stdio: 'ignore' });
+  await vi.waitFor(() => expect(running()).toBe('1'), 5000);
+  await new Promise((done) => setTimeout(done, 1500));
+  await expect(ask('SELECT 1', 1)).resolves.toMatchObject({ rows: [['1']] });
+  await vi.waitFor(() => expect(running()).toBe('0'), 5000);
+}, 20_000);
+
+it.skipIf(!available)('no query runs under a stopping login that could not stop it, or that it could stop', async () => {
+  owner('CREATE ROLE other LOGIN');
+  for (const login of ['reader', 'other']) {
+    vi.stubEnv('METRICS_STOP_URL', `postgresql://${login}:x@127.0.0.1:${port}/postgres`);
+    await expect(ask('SELECT 1')).resolves.toEqual({ error: 'metrics_unreachable' });
+  }
+  expect(warn.mock.calls.map(([line]) => line)).toMatchObject(Array(2).fill({ outcome: 'error', error: 'metrics_stop_login' }));
+});
+
 it.skipIf(!available)('a query that could not be stopped is logged and counted', async () => {
-  owner('ALTER ROLE reader CONNECTION LIMIT 1');
   const failed = vi.fn<(reason: string) => void>();
-  await metricsTool({ url_env: 'METRICS_URL', timeout_s: 1 }, 'example-event', failed).metrics!
+  const asked = metricsTool({ ...LOGINS, timeout_s: 1 }, 'example-event', failed).metrics!
     .execute!({ sql: 'SELECT shown.stubborn()' }, { toolCallId: 'x', messages: [], context: {} });
+  await vi.waitFor(() => expect(running()).toBe('1'));
+  owner(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'stopper'`);
+  await expect(asked).resolves.toEqual({ error: 'no answer within 1 s' });
   await vi.waitFor(() => expect(failed.mock.calls).toEqual([['metrics_left_running']]), 5000);
-  expect(warn.mock.calls.at(-1)![0]).toMatchObject({ event: 'metrics_left_running', event_id: 'example-event', code: '53300' });
-  owner(`ALTER ROLE reader CONNECTION LIMIT -1; SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'reader'`);
+  expect(warn.mock.calls.at(-1)![0]).toMatchObject({ event: 'metrics_left_running', event_id: 'example-event' });
+  owner(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'reader'`);
 });
 
 it.skipIf(!available)('a login is never sent over a connection that is not encrypted, even when the URL turns encryption off', async () => {
@@ -188,19 +216,19 @@ it('a config that hands the metrics login to the sandbox, or has no tool loop to
     writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
       context_path: 'role.md', context_sha256: '0'.repeat(64), state_path: 'state.db',
       router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example'] },
-      metrics: { url_env: 'METRICS_URL' }, ...extra }));
+      metrics: LOGINS, ...extra }));
     return loadConfig(file);
   };
-  expect(load({ bash: { workdir: '/work' } }).metrics).toEqual({ url_env: 'METRICS_URL', timeout_s: 30 });
+  expect(load({ bash: { workdir: '/work' } }).metrics).toEqual({ ...LOGINS, timeout_s: 30 });
   expect(() => load({})).toThrow('invalid_config');
-  expect(() => load({ bash: { workdir: '/work', env: { URL: 'METRICS_URL' } } })).toThrow('invalid_config');
+  for (const URL of Object.values(LOGINS)) expect(() => load({ bash: { workdir: '/work', env: { URL } } })).toThrow('invalid_config');
   rmSync(dirname(file), { recursive: true });
 });
 
 it('a database that refuses the login or cannot be reached is reported as unreachable, never as an empty answer, without its address', async () => {
   vi.stubEnv('METRICS_URL', `postgresql://reader:p%40ss@localhost:${await freePort()}/postgres`);
   const unreachable = vi.fn<(reason: string) => void>();
-  await expect(metricsTool({ url_env: 'METRICS_URL', timeout_s: 30 }, 'example-event', unreachable).metrics!
+  await expect(metricsTool({ ...LOGINS, timeout_s: 30 }, 'example-event', unreachable).metrics!
     .execute!({ sql: 'SELECT 1' }, { toolCallId: 'x', messages: [], context: {} })).resolves.toEqual({ error: 'metrics_unreachable' });
   expect(unreachable.mock.calls).toEqual([['metrics_unreachable']]); // the heartbeat's count of calls that could not run
   vi.stubEnv('METRICS_URL', 'postgresql://127.0.0.1/postgres'); // no login of its own, so none is taken from the environment

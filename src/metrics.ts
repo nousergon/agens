@@ -20,19 +20,17 @@ const NEAR = 80;
 // Read from the database before a call ends, since one value alone can be hundreds of megabytes.
 const READ_CAP = 4 * 1024 * 1024;
 const CONNECT_MS = 15_000;
+const STOP_MS = 10_000;
 // Each value as Postgres prints it: no rounded numbers, no dates moved to this process's time zone.
 const AS_TEXT = { getTypeParser: () => (value: unknown) => value } as unknown as CustomTypesConfig;
 const WRAP = ['SELECT * FROM (', '\n) AS answer'] as const;
-
-// A login set to act as another role could neither see nor stop its own processes.
-const AS_LOGIN = 'SET ROLE NONE';
 
 class TooLarge extends Error {}
 
 // The database process of one connection.
 type Backend = { pid: number; since: string };
-// One call runs at a time in this process, until its query is over or stopped: then the login's connection limit always has
-// room for the connection that stops a query, also when a model asks several queries at once.
+// One call runs at a time in this process, until its query is over or stopped, so queries that a model asks at once never
+// pass the login's connection limit.
 let ahead: Promise<unknown> = Promise.resolve();
 
 type Answer = { columns: string[]; rows: (string | null)[][]; truncated: boolean };
@@ -49,36 +47,48 @@ function aborted(signal: AbortSignal): Promise<never> {
 // The URL's own TLS parameters are not used: every connection off this host is encrypted and its certificate checked.
 function connection(url: URL) {
   // The client would fill a missing part from this process's own environment.
-  if (!url.username || !url.password || url.pathname.length < 2) throw new FixedError('missing_credential');
+  if (!url.hostname || !url.username || !url.password || url.pathname.length < 2) throw new FixedError('missing_credential');
   return { host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || 5432), database: decodeURIComponent(url.pathname.slice(1)),
     user: decodeURIComponent(url.username), password: decodeURIComponent(url.password),
     ssl: LOOPBACK.includes(url.hostname) ? false : { rejectUnauthorized: true }, application_name: 'agens', connectionTimeoutMillis: CONNECT_MS };
 }
 
-async function open(client: Client, timeout_s: number, event_id?: string) {
+function connected(url_env: string, limits = {}) {
+  const client = new Client({ ...connection(new URL(secret(url_env))), ...limits });
+  client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
+  return client;
+}
+
+// The transaction and the time limit are set here, not at connect, because a connection pooler refuses unknown startup
+// parameters. A login set to act as another role could not see the start time of its own process.
+async function begin(client: Client, timeout_s: number) {
   await client.connect();
-  // Both limits are for a process that died during a query and so never stopped it. The database's own clock ends most such
-  // queries, but a query can switch it off or catch it. So each call first stops what this login still runs from a call that
-  // must be over. Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters.
-  const results = await client.query(`BEGIN READ ONLY; ${AS_LOGIN}; SET LOCAL statement_timeout = ${timeout_s * 1000};
-    SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = session_user AND xact_start < now() - interval '${timeout_s} s';
+  const results = await client.query(`BEGIN READ ONLY; SET LOCAL ROLE NONE; SET LOCAL statement_timeout = ${timeout_s * 1000};
     SELECT pid, extract(epoch FROM backend_start)::text AS since FROM pg_stat_activity WHERE pid = pg_backend_pid()`) as unknown as QueryResult<Backend>[];
-  if (results[3]!.rowCount) log.warn({ event: 'metrics_left_over_stopped', event_id, count: results[3]!.rowCount });
   return results.at(-1)!.rows[0]!;
 }
 
-// What ends a query at the call's deadline: the database process that runs it is stopped from a second connection, which
-// the same login may do. Nothing in a query can prevent or catch that. The start time keeps a reused process id safe.
-async function terminate({ pid, since }: Backend, url: URL) {
-  const client = new Client({ ...connection(url), query_timeout: CONNECT_MS });
-  client.on('error', () => {});
-  try {
-    await client.connect();
-    await client.query(AS_LOGIN);
-    await client.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::text = $2', [pid, since]);
-  } finally {
-    void client.end().catch(() => {});
-  }
+// The connection that ends a query on time. Its login may signal the reading login's processes and not the other way
+// round, so nothing in a query can prevent, catch or outlast it; both are checked before a query runs. The database's own
+// time limit is only for a process that died during a query and so never stopped it, and a query can switch that limit off:
+// so each call first stops what the reading login still runs from a call that must be over.
+async function watch(stopper: Client, reader: string, timeout_s: number, event_id?: string) {
+  await stopper.connect();
+  const { rows } = await stopper.query<{ one_way: boolean }>(
+    `SELECT pg_has_role(oid, 'USAGE') AND NOT pg_has_role(oid, session_user, 'MEMBER')
+      AND NOT pg_has_role(oid, 'pg_signal_backend', 'MEMBER') AS one_way FROM pg_roles WHERE rolname = $1`, [reader]);
+  if (!rows[0]?.one_way) throw new FixedError('metrics_stop_login');
+  const left = await stopper.query<{ stopped: boolean }>(`SELECT pg_terminate_backend(pid, ${STOP_MS}) AS stopped FROM pg_stat_activity
+    WHERE usename = $1 AND xact_start < now() - make_interval(secs => $2)`, [reader, timeout_s]);
+  const count = left.rows.filter(({ stopped }) => stopped).length;
+  if (count) log.warn({ event: 'metrics_left_over_stopped', event_id, count });
+}
+
+// The start time keeps a reused process id safe. The database answers once the process is gone, or false after STOP_MS.
+async function stop(stopper: Client, { pid, since }: Backend) {
+  const { rows } = await stopper.query<{ gone: boolean }>(`SELECT pg_terminate_backend(pid, ${STOP_MS}) AS gone FROM pg_stat_activity
+    WHERE pid = $1 AND extract(epoch FROM backend_start)::text = $2`, [pid, since]);
+  if (rows.some(({ gone }) => !gone)) throw new FixedError('metrics_left_running');
 }
 
 function query(client: Client, sql: string): Promise<Answer> {
@@ -116,7 +126,7 @@ function refusal({ code, position }: DatabaseError, sql: string) {
 }
 
 // The model's one way to read metrics: a query runs in this process, so the sandbox holds neither the login nor a way
-// to the database. What it may read is the login's own grants; the rest here bounds one call. The connection closes with the
+// to the database. What it may read is the login's own grants; the rest here bounds one call. The connections close with the
 // call, so a database that sleeps when idle can. The log line never carries the query, a row or Postgres's message.
 export function metricsTool(settings: Settings, event_id?: string, fail: Fail = () => {}): ToolSet {
   return {
@@ -134,7 +144,7 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             rows: answer?.rows.length ?? null, ms: Math.round(performance.now() - started),
             truncated: answer?.truncated ?? false, outcome });
           let client: Client | undefined;
-          let url: URL | undefined;
+          let stopper: Client | undefined;
           let backend: Backend | undefined;
           let ended = false;
           let too_large = false;
@@ -145,10 +155,11 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
           const stopped = aborted(signal);
           try {
             signal.throwIfAborted();
-            url = new URL(secret(settings.url_env));
-            client = new Client(connection(url));
-            client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
-            backend = await Promise.race([open(client, settings.timeout_s, event_id), stopped]);
+            client = connected(settings.url_env);
+            stopper = connected(settings.stop_url_env, { query_timeout: CONNECT_MS });
+            // First, because a query left behind could end the reading login's new connection.
+            await Promise.race([watch(stopper, client.user!, settings.timeout_s, event_id), stopped]);
+            backend = await Promise.race([begin(client, settings.timeout_s), stopped]);
             const { stream } = client.connection;
             let received = 0;
             stream.on('data', (chunk: Buffer) => {
@@ -185,11 +196,13 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             return { error: 'metrics_unreachable' };
           } finally {
             void client?.end().catch(() => {});
+            const close = () => { void stopper?.end().catch(() => {}); };
             // The next call waits for this, but the reply goes on.
-            if (url && backend && !ended) stopping = terminate(backend, url).catch((error: unknown) => {
+            if (stopper && backend && !ended) stopping = stop(stopper, backend).catch((error: unknown) => {
               log.warn({ event: 'metrics_left_running', event_id, ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
               fail('metrics_left_running');
-            });
+            }).finally(close);
+            else close();
           }
         };
         const answer = ahead.then(call);
