@@ -13,7 +13,6 @@ type Settings = NonNullable<Config['metrics']>;
 
 // Kept of one answer; the rest is never fetched, or dropped, and the answer is marked truncated.
 const MAX_ROWS = 1000;
-const BATCH = 50;
 const OUTPUT_CAP = 16 * 1024;
 // A message quotes the value it is about, which can be the whole query.
 const ERROR_CAP = 1000;
@@ -37,32 +36,30 @@ function connection(url: URL) {
 
 async function query(client: Client, sql: string, timeout_s: number): Promise<Answer> {
   // Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters. The second one
-  // makes the database notice within a second that this side has gone, and drop the query.
+  // makes the database notice within a second that this side has gone, and drop the query; the first ends it at the latest.
   await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000}; SET LOCAL client_connection_check_interval = 1000`);
   // As a subquery the statement can only be a query: a COPY, which the cursor cannot take, or a command is a syntax error.
-  // The extended protocol takes one statement, and the cursor holds one batch of rows at a time.
+  // The extended protocol takes one statement, and the cursor stops the database after the rows it asked for.
   const wrapped = `SELECT * FROM (${sql.replace(/[;\s]+$/, '')}\n) AS answer`;
   const cursor = client.query(new Cursor<(string | null)[]>(wrapped, [], { rowMode: 'array', types: AS_TEXT }));
-  const read = () => new Promise<{ found: (string | null)[][]; names: string[] }>((done, fail) => {
-    cursor.read(BATCH, (error, found, result) => {
-      if (error) fail(error);
-      else done({ found, names: result.fields.map(({ name }) => name) });
+  // One read, because the database stops its clock between reads, and a query may change its own settings: a later read
+  // would then run without a time limit. One row more than an answer holds shows that there are more.
+  return new Promise((done, fail) => {
+    cursor.read(MAX_ROWS + 1, (error, found, result) => {
+      if (error) { fail(error); return; }
+      const columns = result.fields.map(({ name }) => name);
+      const rows: (string | null)[][] = [];
+      // The whole answer as the model gets it, with its braces and keys.
+      let size = Buffer.byteLength(JSON.stringify({ columns, rows, truncated: false }));
+      if (size > OUTPUT_CAP) { fail(new TooLarge()); return; }
+      for (const row of found) {
+        size += Buffer.byteLength(JSON.stringify(row)) + 1;
+        if (size > OUTPUT_CAP || rows.length === MAX_ROWS) break;
+        rows.push(row);
+      }
+      done({ columns, rows, truncated: rows.length < found.length });
     });
   });
-  const rows: (string | null)[][] = [];
-  let size = 0;
-  for (;;) {
-    const { found, names } = await read();
-    // The whole answer as the model gets it, with its braces and keys.
-    if (rows.length === 0) size = Buffer.byteLength(JSON.stringify({ columns: names, rows, truncated: false }));
-    if (size > OUTPUT_CAP) throw new TooLarge();
-    for (const row of found) {
-      size += Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (size > OUTPUT_CAP || rows.length === MAX_ROWS) return { columns: names, rows, truncated: true };
-      rows.push(row);
-    }
-    if (found.length < BATCH) return { columns: names, rows, truncated: false };
-  }
 }
 
 // The model's one way to read metrics: a query runs in this process, so the sandbox holds neither the login nor a way
@@ -84,7 +81,7 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
         let client: Client | undefined;
         let connected = false;
         let too_large = false;
-        // One clock for the whole call, from connecting to the last batch. The race is needed because a client that is
+        // One clock for the whole call, from connecting to the last row. The race is needed because a client that is
         // ended while it connects never settles its connect.
         const clock = AbortSignal.timeout(settings.timeout_s * 1000);
         const signal = abortSignal ? AbortSignal.any([abortSignal, clock]) : clock;
@@ -107,8 +104,12 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
           log.info(line('ok', answer));
           return answer;
         } catch (error) {
-          abortSignal?.throwIfAborted();
-          if (clock.aborted) {
+          if (abortSignal?.aborted) {
+            log.warn(line('stopped'));
+            throw error;
+          }
+          // 57014: the database's own clock ended the query first.
+          if (clock.aborted || (error instanceof DatabaseError && error.code === '57014')) {
             log.warn(line('timed_out'));
             return { error: `no answer within ${settings.timeout_s} s` };
           }
@@ -121,7 +122,8 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
             log.info(line('failed'));
             return { error: error.message.slice(0, ERROR_CAP), code: error.code };
           }
-          log.warn({ ...line('error'), ...failure(error) });
+          // Of a refusal by Postgres, its fixed five-character code, such as 28P01 for a wrong password.
+          log.warn({ ...line('error'), ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
           return { error: 'metrics_unreachable' };
         } finally {
           void client?.end().catch(() => {});

@@ -96,7 +96,7 @@ it.skipIf(!available)('a large answer is cut and marked, so it can neither fill 
   await expect(ask(`SELECT '${'x'.repeat(50_000)}'::int`)).resolves.toEqual({ code: '22P02', error: expect.stringMatching(/^.{1000}$/s) });
 });
 
-it.skipIf(!available)('a query that takes too long ends on time, also when each of its batches comes quickly', async () => {
+it.skipIf(!available)('a query that takes too long ends on time, also when each of its rows comes quickly', async () => {
   for (const sql of ['SELECT pg_sleep(30)', 'SELECT pg_sleep(0.02) FROM generate_series(1, 900)']) {
     const started = performance.now();
     await expect(ask(sql, 2)).resolves.toEqual({ error: 'no answer within 2 s' });
@@ -114,7 +114,7 @@ it('a reply that runs out of time is not held by a database that never answers t
   silent.close();
 });
 
-it.skipIf(!available)('a reply that runs out of time stops waiting for its query at once, and the database drops the query', async () => {
+it.skipIf(!available)('a reply that runs out of time stops waiting for its query at once, and the database drops the query, whatever the query set', async () => {
   const deadline = new AbortController();
   const asked = ask('SELECT pg_sleep(60)', 60, deadline.signal);
   const running = () => owner(`SELECT count(*) FROM pg_stat_activity WHERE usename = 'reader'`).trim();
@@ -122,7 +122,12 @@ it.skipIf(!available)('a reply that runs out of time stops waiting for its query
   deadline.abort();
   await expect(asked).rejects.toThrow();
   await vi.waitFor(() => expect(running()).toBe('0'), 5000);
-});
+  expect(warn.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(['stopped']);
+  const unbound = `WITH a AS MATERIALIZED (SELECT set_config('statement_timeout', '0', true), set_config('client_connection_check_interval', '0', true))
+    SELECT CASE WHEN n > 60 THEN pg_sleep(60)::text END FROM a, generate_series(1, 100) AS n`;
+  await expect(ask(unbound, 2)).resolves.toEqual({ error: 'no answer within 2 s' });
+  await vi.waitFor(() => expect(running()).toBe('0'), 5000);
+}, 15_000);
 
 it.skipIf(!available)('a login is never sent over a connection that is not encrypted, even when the URL turns encryption off', async () => {
   vi.stubEnv('METRICS_URL', `postgresql://reader:p%40ss@127.0.0.2:${port}/postgres?sslmode=disable`);
