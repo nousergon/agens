@@ -1,11 +1,12 @@
 import process from 'node:process';
-import { parseArgs } from 'node:util';
 import { actCommand } from './act.js';
 import { connect } from './bash.js';
 import { loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
 import { Health } from './health.js';
+import { asked, COMMAND_NAMES, helpText, parsed } from './help.js';
+import type { Command } from './help.js';
 import { job, loadJob } from './job.js';
 import { catalog, router } from './router.js';
 import { log, Runtime } from './runtime.js';
@@ -15,13 +16,19 @@ import { State } from './state.js';
 import { lead } from './lead.js';
 import { sharedNotes, wiki } from './wiki.js';
 
-function required(flag: string | boolean | undefined): string {
+type Flag = string | boolean | (string | boolean)[] | undefined;
+
+function required(flag: Flag): string {
   if (typeof flag !== 'string' || !flag) throw new FixedError('missing_argument');
   return flag;
 }
 
 async function main() {
   process.umask(0o077);
+  if (asked(process.argv.slice(2))) {
+    process.stdout.write(helpText());
+    return;
+  }
   if (process.argv[2] === 'wiki') {
     if (!await wiki(process.argv.slice(3))) process.exitCode = 1;
     return;
@@ -31,15 +38,8 @@ async function main() {
     return;
   }
   const [command, ...args] = process.argv.slice(2);
-  if (!['serve', 'script', 'job', 'eval', 'act'].includes(command!)) throw new FixedError('invalid_command');
-  const { values } = parseArgs({ args, options: { config: { type: 'string' },
-    ...(command === 'script' ? {
-      events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
-      'deadline-seconds': { type: 'string' },
-    } as const : {}),
-    ...(command === 'job' ? { job: { type: 'string' }, 'run-id': { type: 'string' } } as const : {}),
-    ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
-  } });
+  if (!COMMAND_NAMES.includes(command as Command)) throw new FixedError('invalid_command');
+  const values = parsed(args, command as Command);
   const configPath = required(values.config);
   const config = loadConfig(configPath);
   if (command === 'act') {
@@ -106,6 +106,9 @@ function fatal(error: unknown, origin: string): never {
 process.on('uncaughtException', fatal);
 process.on('unhandledRejection', (error) => fatal(error, 'unhandledRejection'));
 await main().catch((error: unknown) => {
-  log.error({ event: 'command_failed', ...failure(error) });
+  const failed = failure(error);
+  log.error({ event: 'command_failed', ...failed });
+  // A command line to correct is also shown to the person who ran it, as the fixed code alone.
+  if (failed.error === 'invalid_command') process.stderr.write(`${failed.error}\n`);
   process.exitCode = 1;
 });

@@ -1,11 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
-import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { API, installationToken } from './github.js';
+import { parsed } from './help.js';
 import { log } from './runtime.js';
 
 type Leads = NonNullable<Config['leads']>;
@@ -228,9 +228,8 @@ function comments(leads: Leads, token: () => Promise<string>): Comments {
 // `agens lead fire --track N`, `agens lead check`, `agens lead settle --fire ID`. Exits 1 on any unsettled outcome.
 export async function lead(args: string[]): Promise<boolean> {
   const [command, ...rest] = args;
-  const { values } = parseArgs({ args: rest, options: { config: { type: 'string' }, track: { type: 'string' },
-    fire: { type: 'string' } } });
   if (!['fire', 'check', 'settle'].includes(command ?? '')) throw new FixedError('invalid_command');
+  const values = parsed(rest, ('lead ' + command) as 'lead fire' | 'lead check' | 'lead settle');
   if (typeof values.config !== 'string') throw new FixedError('missing_argument');
   const config = loadConfig(values.config);
   if (!config.leads) throw new FixedError('leads_not_configured');

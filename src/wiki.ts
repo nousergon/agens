@@ -12,6 +12,7 @@ import { loadConfig, outside, pinnedFile, refuseReadableWriteToken } from './con
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import type { Code } from './errors.js';
+import { parsed } from './help.js';
 import { runId as runIdPattern } from './job.js';
 import { router } from './router.js';
 import type { Router } from './router.js';
@@ -405,7 +406,7 @@ export async function consolidate(wiki: Wiki, state: State, answer: Router, runI
   }
 }
 
-function arg(value: string | boolean | undefined): string {
+function arg(value: string | boolean | (string | boolean)[] | undefined): string {
   if (typeof value !== 'string' || !value) throw new FixedError('missing_argument');
   return value;
 }
@@ -414,24 +415,25 @@ function arg(value: string | boolean | undefined): string {
 // --run-id`. Returns whether the command succeeded.
 export async function wiki(args: string[]): Promise<boolean> {
   const [command, ...rest] = args;
-  const { values } = parseArgs({ args: rest, options: { config: { type: 'string' }, dir: { type: 'string' },
-    'run-id': { type: 'string' }, fact: { type: 'string' }, source: { type: 'string' }, date: { type: 'string' } } });
   if (command === 'check') {
+    const { values } = parseArgs({ args: rest, options: { dir: { type: 'string' } } });
     const failures = check(readPages(arg(values.dir)));
     log.info({ event: 'wiki_check_finished', failures });
     return !failures.length;
   }
   if (command !== 'note' && command !== 'consolidate') throw new FixedError('invalid_command');
+  const values = parsed(rest, command === 'note' ? 'wiki note' : 'wiki consolidate');
   const config = loadConfig(arg(values.config));
   // Consolidation calls the model, so it refuses to start while it can read the write token.
   if (command === 'consolidate') refuseReadableWriteToken(config);
   if (!config.wiki) throw new FixedError('wiki_not_configured');
   if (command === 'note') {
-    addNote(config.wiki, { fact: values.fact, source: values.source, date: values.date ?? today() });
+    addNote(config.wiki, { fact: values.fact as string | undefined, source: values.source as string | undefined,
+      date: (values.date as string | undefined) ?? today() });
     log.info({ event: 'wiki_note_added', author: config.wiki.author });
     return true;
   }
-  const runId = arg(values['run-id']);
+  const runId = arg(values['run-id'] as string | undefined);
   if (!runIdPattern.test(runId)) throw new FixedError('invalid_run_id');
   const prompt = pinnedFile(config.wiki.prompt_path, config.wiki.prompt_sha256, 'prompt_pin_mismatch');
   const state = new State(config);
