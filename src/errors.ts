@@ -62,17 +62,20 @@ function diagnose(error: unknown): Diagnosis {
 export class FixedError extends Error {
   override readonly name = 'FixedError';
   readonly diagnosis: Diagnosis | undefined;
+  // The config's own place names, already checked by the caller against what a log line may carry.
+  readonly fields: string[] | undefined;
 
-  constructor(message: Code, cause?: unknown) {
+  constructor(message: Code, cause?: unknown, fields?: string[]) {
     super(message);
     if (cause !== undefined) this.diagnosis = diagnose(cause);
+    if (fields !== undefined) this.fields = fields;
   }
 }
 
 // The only fields any error contributes to a log line.
 export function failure(error: unknown) {
   if (error instanceof FixedError && codes.includes(error.message as Code)) {
-    return { error: error.message, ...error.diagnosis };
+    return { error: error.message, ...(error.fields ? { fields: error.fields } : {}), ...error.diagnosis };
   }
   return { error: 'unexpected_error', ...diagnose(error) };
 }

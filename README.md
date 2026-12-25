@@ -60,7 +60,7 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `approvals` | Optional. Writes outside Slack, each behind an Approve card. `approvers` (each in `users`), `repos` (the allowed `owner/name` targets, matched exactly), `outbox_path` (the proposal directory), `expire_minutes` (1–10080), `github_token_file` (the file holding the write token, read only by `agens act`) and `github_api_url` (default `https://api.github.com`). `unattended` is optional and off unless `enabled` is true: `{enabled, inboxes: [{repo, number}], max_per_hour (default 30), tag, attribution}`. See [Approved actions](#approved-actions). |
 | `leads` | Optional. Track leads fired as Claude Code routines: `{repo, fire_url, token_file, authors, silent_minutes}`. `repo` holds the track issues, `fire_url` is the routine's fire URL and `token_file` its token; only `agens lead` reads that file. The lead reads track comments with `bash.github_app`'s short-lived read token, so that App must grant `issues: read`. `authors` lists the GitHub logins whose lines count as the run's own. `silent_minutes` defaults to 240. See [Track leads](#track-leads). |
 
-Relative file paths resolve from the process's working directory.
+Relative file paths resolve from the process's working directory. A config the start refuses logs `invalid_config` with `fields`, the path of each place that is wrong (at most ten), so the rule at fault can be found without guessing.
 
 ### Scheduled posts
 
