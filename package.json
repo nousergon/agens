@@ -11,8 +11,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . && knip",
-    "test": "vitest run",
-    "check:publication": "node scripts/check-publication.mjs"
+    "test": "vitest run"
   },
   "dependencies": {
     "@ai-sdk/openai-compatible": "^3.0.111",
