@@ -21,6 +21,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `act.ts` | The executor: expire undecided proposals, perform each approved one at most once through GitHub's REST API, and show the outcome on its card. The only reader of the write token. |
 | `errors.ts` | Own the fixed error codes, the recognised diagnostic values and the only error fields a log line may carry. |
 | `wiki.ts` | Add a note to this teammate's inbox. Consolidate the shared wiki: lock, start from the remote branch, one model call per inbox through the shared lifecycle, write fact lines from the notes themselves, check, one commit and push per run, then delete the merged notes. |
+| `tools/merged-prs` | Count the pull requests merged across an organization in one fixed local-time window, reading every page of one search, and print the window, count, completeness, per-repository counts and query. Installed on the image's PATH for the bash sandbox. |
 | `expert.ts` | Publish one teammate's expert page without a model: check its outline, scan it, commit only `experts/<agent>/index.md`, push, and write the reader's copy, diff and index. |
 | `wiki-check.ts` | Parse and render pages and check the wiki's rules without a model, naming each failure by a fixed code. |
 | `script.ts` | Read script events, write the local outbox and produce the result contract. |
