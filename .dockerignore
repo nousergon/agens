@@ -5,3 +5,4 @@
 !tsconfig.json
 !tsconfig.build.json
 !src/
+!tools/merged-prs
