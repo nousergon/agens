@@ -8,19 +8,20 @@ import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
 import { check, fire, Fires, routine, settle } from '../src/lead.js';
-import type { Comment, Routine } from '../src/lead.js';
+import type { Comment, Reach, Routine } from '../src/lead.js';
 
 let folder: string;
 let fires: Fires;
 let leads: NonNullable<Config['leads']>;
 const MIN = 60_000;
 const ok: Routine = async () => ({ session_url: 'https://claude.ai/code/session_x' });
+const up: Reach = async () => {};
 
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-lead-'));
   fires = new Fires(join(folder, 'state.db'));
   leads = { repo: 'example/strategy', fire_url: 'https://api.example/fire', token_file: join(folder, 'routine'),
-    github_token_file: join(folder, 'github'), github_api_url: 'https://api.github.example', authors: ['lead-bot'],
+    authors: ['lead-bot'],
     silent_minutes: 60 };
 });
 
@@ -29,54 +30,63 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
+it('a route that cannot reach the routine host fires nothing and leaves the lease free', async () => {
+  let called = false;
+  const down: Reach = async () => { throw new TypeError('fetch failed'); };
+  await expect(fire(leads, fires, async () => { called = true; return { session_url: 'https://x' }; }, 7, 0, down))
+    .rejects.toThrow('routine_unreachable');
+  expect([called, fires.live()]).toEqual([false, []]);
+  expect((await fire(leads, fires, ok, 7, 1, up)).status).toBe('running');
+});
+
 it('a track is never fired twice while a run holds its lease, even from a second process', async () => {
-  const first = await fire(leads, fires, ok, 7, 0);
+  const first = await fire(leads, fires, ok, 7, 0, up);
   expect(first.status).toBe('running');
   const other = new Fires(join(folder, 'state.db'));
-  await expect(fire(leads, other, ok, 7, 1)).rejects.toThrow('lead_running');
+  await expect(fire(leads, other, ok, 7, 1, up)).rejects.toThrow('lead_running');
   other.close();
-  expect((await fire(leads, fires, ok, 8, 2)).status).toBe('running');
+  expect((await fire(leads, fires, ok, 8, 2, up)).status).toBe('running');
 });
 
 it('a fire whose answer is lost holds the lease and is never repeated; only a person frees it', async () => {
   const lost: Routine = async () => { throw new FixedError('routine_unconfirmed'); };
-  const run = await fire(leads, fires, lost, 7, 0);
+  const run = await fire(leads, fires, lost, 7, 0, up);
   expect(run.status).toBe('delivery_unknown');
-  await expect(fire(leads, fires, ok, 7, 1)).rejects.toThrow('lead_running');
+  await expect(fire(leads, fires, ok, 7, 1, up)).rejects.toThrow('lead_running');
   expect(await check(leads, fires, async () => [], 10 * 60 * MIN)).toBe(false);
   settle(fires, run.fire_id, 2);
-  expect((await fire(leads, fires, ok, 7, 3)).status).toBe('running');
+  expect((await fire(leads, fires, ok, 7, 3, up)).status).toBe('running');
 });
 
 it('a refused or rate-limited fire created no session, so the lease is free again', async () => {
   for (const code of ['routine_refused', 'routine_limited'] as const) {
-    const run = await fire(leads, fires, async () => { throw new FixedError(code); }, 7, 0);
+    const run = await fire(leads, fires, async () => { throw new FixedError(code); }, 7, 0, up);
     expect(run.status).toBe(code === 'routine_refused' ? 'failed' : 'refused');
   }
-  expect((await fire(leads, fires, ok, 7, 1)).status).toBe('running');
+  expect((await fire(leads, fires, ok, 7, 1, up)).status).toBe('running');
 });
 
 it('only the run\'s own "stopped at" line, by a configured author, ends it and frees the lease', async () => {
-  const run = await fire(leads, fires, ok, 7, 0);
+  const run = await fire(leads, fires, ok, 7, 0, up);
   const said = (body: string, author = 'lead-bot', at = MIN): Comment => ({ body, author, at });
   const forged = [said(`stopped at · fire ${run.fire_id} · #3 · done`, 'someone'),
     said('stopped at · fire 0000000000000000 · #3 · done'),
     said(`a stop was requested for fire ${run.fire_id}`)];
   expect(await check(leads, fires, async () => forged, 2 * MIN)).toBe(true);
   expect(fires.get(run.fire_id)!.status).toBe('running');
-  await expect(fire(leads, fires, ok, 7, 3)).rejects.toThrow('lead_running');
+  await expect(fire(leads, fires, ok, 7, 3, up)).rejects.toThrow('lead_running');
   expect(await check(leads, fires, async () => [...forged, said(`stopped at · fire ${run.fire_id} · #3 · done`)], 4 * MIN))
     .toBe(true);
   expect(fires.get(run.fire_id)!.status).toBe('ended');
 });
 
 it('a run with no line of its own for silent_minutes alerts once and starts no replacement', async () => {
-  const run = await fire(leads, fires, ok, 7, 0);
+  const run = await fire(leads, fires, ok, 7, 0, up);
   const progress: Comment[] = [{ body: `progress · fire ${run.fire_id} · #3 · done`, author: 'lead-bot', at: 50 * MIN }];
   expect(await check(leads, fires, async () => progress, 100 * MIN)).toBe(true);
   expect(await check(leads, fires, async () => progress, 111 * MIN)).toBe(false);
   expect(fires.get(run.fire_id)!.status).toBe('silent');
-  await expect(fire(leads, fires, ok, 7, 112 * MIN)).rejects.toThrow('lead_running');
+  await expect(fire(leads, fires, ok, 7, 112 * MIN, up)).rejects.toThrow('lead_running');
 });
 
 it('the fire request carries the run\'s text and the routine headers, and reads the session link', async () => {
@@ -106,20 +116,26 @@ it('the fire request carries the run\'s text and the routine headers, and reads 
 
 it('a process that calls the model refuses to start while it can read a lead token', () => {
   const file = join(folder, 'config.json');
-  writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'],
-    channels: [], state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'),
-    context_sha256: 'a'.repeat(64), router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY',
-      models: ['example-model'] }, leads }));
+  const write = (issues: string) => writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE',
+    bot_user: 'UBOT', users: ['UREADER'], channels: [], state_path: join(folder, 'state.db'),
+    context_path: join(folder, 'role.md'), context_sha256: 'a'.repeat(64), router: { base_url:
+      'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] }, leads,
+    bash: { workdir: join(folder, 'work'), github_app: { app_id_env: 'APP_ID', private_key_env: 'APP_KEY',
+      owner: 'example', permissions: { [issues]: 'read' } } } }));
+  // The lead reads track comments with the App's token, so an App without issues read is refused at load.
+  write('contents');
+  expect(() => loadConfig(file)).toThrow('invalid_config');
+  write('issues');
   writeFileSync(leads.token_file, 'secret-token\n');
   expect(() => refuseReadableWriteToken(loadConfig(file))).toThrow('write_token_readable');
 });
 
 it('a check that read a running fire never overwrites a settle that landed while it waited', async () => {
-  const run = await fire(leads, fires, ok, 7, 0);
+  const run = await fire(leads, fires, ok, 7, 0, up);
   const slow = async () => { settle(fires, run.fire_id, 1); return []; };
   expect(await check(leads, fires, slow, 10 * 60 * MIN)).toBe(true);
   expect(fires.get(run.fire_id)!.status).toBe('ended');
-  expect((await fire(leads, fires, ok, 7, 2)).status).toBe('running');
+  expect((await fire(leads, fires, ok, 7, 2, up)).status).toBe('running');
 });
 
 it('a missing routine token is refused before any lease is taken', async () => {
