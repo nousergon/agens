@@ -42,10 +42,29 @@ export class Fires {
     `);
   }
 
-  // Takes the track's lease and records the fire before any request. False when a fire already holds it.
-  begin(fire: string, track: number, now: number): boolean {
-    return this.db.prepare(`INSERT OR IGNORE INTO lead_fires (fire_id, track, status, fired_at)
-      VALUES (?, ?, 'delivery_unknown', ?)`).run(fire, track, now).changes === 1;
+  // Takes the track's lease and records the fire before any request, in one statement, so two processes can never
+  // pass the limit together. 'running': a fire already holds this track. 'limit': `max` runs are live already; the
+  // refusal is recorded as its own row, so every hit is counted.
+  begin(fire: string, track: number, now: number, max: number): 'ok' | 'running' | 'limit' {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const live = this.db.prepare(`SELECT track FROM lead_fires WHERE status IN ${LIVE}`).all() as { track: number }[];
+      let result: 'ok' | 'running' | 'limit' = 'ok';
+      if (live.some((row) => row.track === track)) result = 'running';
+      else if (live.length >= max) {
+        result = 'limit';
+        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error)
+          VALUES (?, ?, 'refused', ?, ?, 'lead_limit')`).run(fire, track, now, now);
+      } else {
+        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at)
+          VALUES (?, ?, 'delivery_unknown', ?)`).run(fire, track, now);
+      }
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   // Moves a fire only from a state it is still in, so a check that read an old state cannot overwrite a newer one
@@ -85,9 +104,14 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, track: 
     log.warn({ event: 'lead_unreachable', track, ...failure(error) });
     throw new FixedError('routine_unreachable');
   }
-  if (!fires.begin(id, track, now)) {
+  const begun = fires.begin(id, track, now, leads.max_live);
+  if (begun === 'running') {
     log.warn({ event: 'lead_running', track });
     throw new FixedError('lead_running');
+  }
+  if (begun === 'limit') {
+    log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
+    throw new FixedError('lead_limit');
   }
   try {
     const { session_url } = await routine(JSON.stringify({ track: `${leads.repo}#${track}`, fire: id }),
