@@ -79,7 +79,7 @@ export function noteTool(wiki: Wiki, held: () => string[]): ToolSet {
       inputSchema: z.object({ fact: z.string(), source: z.string() }),
       execute: ({ fact, source }) => {
         try {
-          if (held().some((value) => value.length >= 8 && (fact.includes(value) || source.includes(value)))) {
+          if (held().some((value) => value !== '' && (fact.includes(value) || source.includes(value)))) {
             throw new FixedError('wiki_secret_found');
           }
           addNote(wiki, { fact, source, date: today() });
