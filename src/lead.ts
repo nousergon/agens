@@ -42,6 +42,20 @@ export class Fires {
       ) STRICT;
       CREATE UNIQUE INDEX IF NOT EXISTS lead_lease ON lead_fires (track) WHERE status IN ${LIVE};
     `);
+    // A table from before tracks spanned repositories keyed a track by its number alone. Its rows cannot be given a
+    // repository, so an empty one is replaced and one holding fires is refused for a person to settle and clear.
+    const track = (this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string; type: string }[])
+      .find((column) => column.name === 'track');
+    if (track?.type === 'INTEGER') {
+      if ((this.db.prepare('SELECT COUNT(*) AS n FROM lead_fires').get() as { n: number }).n > 0) {
+        this.db.close();
+        throw new FixedError('lead_state_outdated');
+      }
+      this.db.exec('DROP TABLE lead_fires');
+      this.db.exec(`CREATE TABLE lead_fires (fire_id TEXT PRIMARY KEY, track TEXT NOT NULL, status TEXT NOT NULL,
+        session_url TEXT, fired_at REAL NOT NULL, ended_at REAL, error TEXT) STRICT;
+        CREATE UNIQUE INDEX lead_lease ON lead_fires (track) WHERE status IN ${LIVE};`);
+    }
   }
 
   // Takes the track's lease and records the fire before any request, in one statement, so two processes can never

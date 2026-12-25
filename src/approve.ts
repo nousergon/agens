@@ -50,7 +50,7 @@ export function header(config: Config, row: Row): string {
 function outcome(row: Row): string {
   const by = row.decided_by === UNATTENDED ? 'a track inbox, without a tap' : `<@${row.decided_by}>`;
   switch (row.status) {
-    case 'approved': return `Approved by ${by}. Waiting for the executor.`;
+    case 'approved': return `Approved by ${by}. Waiting for the ${row.kind === 'lead_start' ? 'lead unit' : 'executor'}.`;
     case 'rejected': return `Rejected by ${by}.`;
     case 'expired': return 'Expired without a decision.';
     case 'done': return `Done (approved by ${by}): <${row.url}>`;

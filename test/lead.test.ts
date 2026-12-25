@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
@@ -170,4 +171,21 @@ it('an approved start past the live-lead limit, or for a track since unlisted, s
   expect([proposals.get(limited), proposals.get(unlisted)]).toMatchObject([
     { status: 'failed', error: 'lead_limit' }, { status: 'failed', error: 'track_not_listed' }]);
   proposals.close();
+});
+
+it('a lead table from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
+  fires.close();
+  const path = join(folder, 'old.db');
+  const make = (rows: boolean) => {
+    const db = new DatabaseSync(path);
+    db.exec(`DROP TABLE IF EXISTS lead_fires; CREATE TABLE lead_fires (fire_id TEXT PRIMARY KEY, track INTEGER NOT NULL,
+      status TEXT NOT NULL, session_url TEXT, fired_at REAL NOT NULL, ended_at REAL, error TEXT) STRICT;`);
+    if (rows) db.exec("INSERT INTO lead_fires VALUES ('f', 7, 'running', NULL, 0, NULL, NULL)");
+    db.close();
+  };
+  make(true);
+  expect(() => new Fires(path)).toThrow('lead_state_outdated');
+  make(false);
+  fires = new Fires(path);
+  expect(fires.begin('g', 'example/strategy#7', 0, 1)).toBe('ok');
 });

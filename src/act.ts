@@ -68,13 +68,16 @@ const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo
 export async function act(config: Config, store: Proposals, gh: GitHub, client: CardClient,
                           now = Date.now()): Promise<boolean> {
   let ok = true;
-  const show = async (row: Row) => {
-    if (!row.card_ts) return;
+  // True when the card now shows the row.
+  const show = async (row: Row): Promise<boolean> => {
+    if (!row.card_ts) return false;
     try {
       await client.chat.update({ channel: row.channel, ts: row.card_ts, ...card(row) });
+      return true;
     } catch (error) {
       ok = false;
       log.warn({ event: 'card_update_failed', ...fields(row), ...failure(error) });
+      return false;
     }
   };
   for (const row of store.expire(now)) {
@@ -122,10 +125,8 @@ export async function act(config: Config, store: Proposals, gh: GitHub, client: 
     await show(store.get(row.id)!);
   }
   // The lead unit has no Slack token, so its outcomes reach their cards here.
-  for (const row of store.unshown()) {
-    const before: boolean = ok;
-    await show(row);
-    if (ok === before) store.setShown(row.id, row.status);
+  for (const row of store.unshown(now)) {
+    if (await show(row)) store.setShown(row);
   }
   return ok;
 }

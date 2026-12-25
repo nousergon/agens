@@ -242,6 +242,11 @@ it('a lead start for a listed track is tapped, started by the lead unit alone, a
   update.mockClear();
   expect(await act(config, store, gh(send), slack)).toBe(true);
   expect([send.mock.calls.length, update.mock.calls.length, store.get(row!.id)!.status]).toEqual([0, 0, 'approved']);
+  // A claimed start still in flight is not shown as an outcome.
+  expect(store.claim(row!.id)).toBe(true);
+  expect(store.unshown(Date.now())).toEqual([]);
+  (store as unknown as { db: { prepare: (sql: string) => { run: (...a: unknown[]) => void } } }).db
+    .prepare("UPDATE proposals SET status = 'approved', error = NULL WHERE id = ?").run(row!.id);
   const fires = new Fires(config.state_path);
   const sent: string[] = [];
   const runner = () => ({ reach: async () => {},
@@ -252,6 +257,12 @@ it('a lead start for a listed track is tapped, started by the lead unit alone, a
   expect(sent.map((text) => (JSON.parse(text) as { track: string }).track)).toEqual(['example/queue#12']);
   expect(store.get(row!.id)).toMatchObject({ status: 'done', url: 'https://claude.ai/code/session_x' });
   fires.close();
+  // A failed card update is retried on the next pass, then shown once, even in a pass that already failed.
+  await approved('Earlier write');
+  const refused = vi.fn(async () => { throw new FixedError('github_refused'); });
+  update.mockResolvedValueOnce({ ok: true }).mockRejectedValueOnce(new Error('slack down'));
+  expect(await act(config, store, gh(refused), slack)).toBe(false);
+  update.mockClear();
   expect(await act(config, store, gh(send), slack)).toBe(true);
   expect(await act(config, store, gh(send), slack)).toBe(true);
   expect(update).toHaveBeenCalledTimes(1);

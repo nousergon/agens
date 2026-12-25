@@ -93,6 +93,8 @@ export type Row = {
   url: string | null; error: string | null; shown: string | null;
 };
 export const UNATTENDED = 'unattended';
+// Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
+const IN_FLIGHT_MS = 15 * 60_000;
 
 // Proposals share the state database. Content is frozen by a trigger once stored, so what a card
 // showed is what an approval binds to and what the executor sends.
@@ -112,7 +114,14 @@ export class Proposals {
     `);
     // The status a lead start's card last showed: the lead unit finishes it, and `agens act` updates its card.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
-    if (!columns.some((column) => column.name === 'shown')) this.db.exec('ALTER TABLE proposals ADD COLUMN shown TEXT');
+    if (!columns.some((column) => column.name === 'shown')) {
+      try {
+        this.db.exec('ALTER TABLE proposals ADD COLUMN shown TEXT');
+      } catch (error) {
+        // Another process opening the same database added it first.
+        if (!String(error).includes('duplicate column')) throw error;
+      }
+    }
     this.db.exec(`CREATE TRIGGER IF NOT EXISTS proposals_frozen BEFORE UPDATE OF id, kind, repo, content, sha256
       ON proposals BEGIN SELECT RAISE(ABORT, 'proposal_frozen'); END;`);
   }
@@ -166,14 +175,18 @@ export class Proposals {
       ORDER BY decided_at, rowid`).all(kind === 'lead_start' ? 1 : 0) as Row[];
   }
 
-  // Lead starts the lead unit finished whose card does not show that yet.
-  unshown(): Row[] {
+  // Lead starts whose card does not show their outcome yet. A start claimed and still in flight (`send_pending`) is
+  // left alone until the lead unit's run could no longer be going, then shown as unknown. `shown` records the status
+  // and error a card showed, so a later outcome still reaches it.
+  unshown(now: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND card_ts IS NOT NULL
-      AND status IN ('done', 'failed', 'delivery_unknown') AND shown IS NOT status ORDER BY rowid`).all() as Row[];
+      AND (status IN ('done', 'failed')
+        OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?)))
+      AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS) as Row[];
   }
 
-  setShown(id: string, status: string): void {
-    this.db.prepare('UPDATE proposals SET shown = ? WHERE id = ?').run(status, id);
+  setShown(row: Row): void {
+    this.db.prepare('UPDATE proposals SET shown = ? WHERE id = ?').run(`${row.status}:${row.error ?? ''}`, row.id);
   }
 
   // Claim before send: the row says delivery_unknown until the outcome is written, so a crash
