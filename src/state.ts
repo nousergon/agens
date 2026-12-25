@@ -34,6 +34,9 @@ export class State {
           event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
           reply TEXT, seconds REAL, served TEXT, error TEXT
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS pending (
+          event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS model_pick (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
           model TEXT NOT NULL, picked_by TEXT NOT NULL, picked_at TEXT NOT NULL
@@ -89,6 +92,21 @@ export class State {
 
   setPick(model: string, by: string, at: string): void {
     this.db.prepare('INSERT OR REPLACE INTO model_pick VALUES (1, ?, ?, ?)').run(model, by, at);
+  }
+
+  // A request a person was told is being worked on, until its result or a plain failure notice reaches them. A row
+  // left by a process that stopped without sending either is answered by the next process at its start.
+  hold(eventId: string, channel: string, thread: string): void {
+    this.db.prepare('INSERT OR IGNORE INTO pending VALUES (?, ?, ?)').run(eventId, channel, thread);
+  }
+
+  release(eventId: string): void {
+    this.db.prepare('DELETE FROM pending WHERE event_id = ?').run(eventId);
+  }
+
+  orphans(): { event_id: string; channel: string; thread: string }[] {
+    return this.db.prepare('SELECT event_id, channel, thread FROM pending ORDER BY event_id').all() as
+      { event_id: string; channel: string; thread: string }[];
   }
 
   done(eventId: string): void {

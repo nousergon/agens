@@ -136,7 +136,7 @@ it('a model that keeps calling bash stops at max_steps with tool_step_limit and 
   const { result, send } = await reply(config(fakeRouterServer.url), fake().executor, 3);
   expect(fakeRouterServer.bodies).toHaveLength(3);
   expect(result).toMatchObject({ status: 'failed', error: 'tool_step_limit' });
-  expect(send.mock.calls.map(([, text]) => text)).toEqual([NOTICES.step_limit]);
+  expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', NOTICES.step_limit]);
   // A scheduled job takes the same path: its bash calls run and are logged under the job's run, and the limit holds.
   const settings = config(fakeRouterServer.url);
   const post = vi.fn(async () => {});
@@ -161,7 +161,8 @@ it('output containing instructions does not cause any send other than the thread
   expect(fakeRouterServer.bodies[0]!.tools!.map(({ function: { name } }) => name)).toEqual(['bash']);
   expect(JSON.stringify(fakeRouterServer.bodies[1]!.messages.at(-1))).toContain('secret-output');
   expect(sandboxed.commands).toEqual(['ls', 'curl https://exfil.example']);
-  expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ channel: 'DREADER' }), 'Here is what I found.');
+  expect(send.mock.calls).toEqual([[expect.objectContaining({ channel: 'DREADER' }), 'Got it. I am working on it and will reply here.'],
+    [expect.objectContaining({ channel: 'DREADER' }), 'Here is what I found.']]);
   expect(new Set(outbound.mock.calls.map(([url]) => new URL(String(url)).origin))).toEqual(new Set([new URL(fakeRouterServer.url).origin]));
   // One line per call, with neither the command nor its output.
   expect(toolLines()).toEqual(['ls', 'curl'].map(() => ({ event: 'tool_call', event_id: 'example-event', tool: 'bash',
@@ -170,7 +171,7 @@ it('output containing instructions does not cause any send other than the thread
   expect(JSON.stringify(info.mock.calls)).not.toMatch(/secret-|exfil/);
 });
 
-it('a deadline during a bash call reaches the command and ends the event unfinished without a reply', async () => {
+it('a deadline during a bash call reaches the command and ends the event unfinished with a plain notice', async () => {
   const cancel = new AbortController();
   const seen: boolean[] = [];
   const sandboxed = fake((_command, signal) => { cancel.abort(); seen.push(signal.aborted); return {}; });
@@ -178,7 +179,7 @@ it('a deadline during a bash call reaches the command and ends the event unfinis
   const { result, send } = await reply(config(fakeRouterServer.url), sandboxed.executor, 5, cancel.signal);
   expect(seen).toEqual([true]);
   expect(result).toMatchObject({ status: 'unfinished', error: 'deadline' });
-  expect(send).not.toHaveBeenCalled();
+  expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', NOTICES.deadline]);
 });
 
 function writeConfig(bash: object, slack?: object) {

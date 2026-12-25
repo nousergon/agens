@@ -85,7 +85,7 @@ it('unknown_router_fields_do_not_fail_a_reply', async () => {
         channel: 'DREADER', ts: '1.000' },
     }, new AbortController().signal);
     expect(result).toMatchObject({ reply: 'Hello back.', served: 'example-served-id', status: 'delivered' });
-    expect(send).toHaveBeenCalledExactlyOnceWith(expect.anything(), 'Hello back.');
+    expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', 'Hello back.']);
     expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_finished', router_headers: headers }));
   } finally {
     state.close();
@@ -150,7 +150,7 @@ it('a refused model call is retried once and then answered with a fixed notice; 
       }, new AbortController().signal);
       expect(result).toMatchObject({ status: 'failed', error: 'router_request_failed' });
       expect(requests).toBe(calls);
-      expect(send.mock.calls.map(([, text]) => text)).toEqual([notice]);
+      expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', notice]);
     }
     // A retry that succeeds is the reply; the person never sees the notice.
     let requests = 0;
@@ -161,7 +161,7 @@ it('a refused model call is retried once and then answered with a fixed notice; 
       event_id: 'example-event-retry', team_id: config.workspace, api_app_id: config.app,
       event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
     }, new AbortController().signal)).toMatchObject({ status: 'delivered' });
-    expect(send.mock.calls.map(([, text]) => text)).toEqual(['Hi']);
+    expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', 'Hi']);
   } finally {
     state.close();
   }

@@ -76,11 +76,17 @@ async function main() {
         ? new Health(config.health_path, config, state, models) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
-      // Stop the sandbox's proxy, then let the signal take its default course.
-      if (toolbox) for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-        process.once(signal, () => { void toolbox.close().finally(() => process.kill(process.pid, signal)); });
+      const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer);
+      // End each running request with a plain notice, stop the sandbox's proxy, then let the signal take its
+      // default course.
+      for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+        process.once(signal, () => {
+          void runtime.stop().finally(() => (toolbox?.close() ?? Promise.resolve())
+            .finally(() => process.kill(process.pid, signal)));
+        });
       }
-      await transport.start(new Runtime(config, state, answer, transport.send, transport.history, transport.offer));
+      await transport.start(runtime);
+      await runtime.recover();
       return;
     } else {
       // Script events are never threaded; there is no earlier thread to read.

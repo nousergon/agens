@@ -9,7 +9,7 @@ import type { Config } from '../src/config.js';
 import { Health } from '../src/health.js';
 import { FixedError } from '../src/errors.js';
 import { Catalog } from '../src/router.js';
-import { log, Runtime } from '../src/runtime.js';
+import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -22,6 +22,8 @@ const envelope = {
 };
 const signal = new AbortController().signal;
 const none = async () => [];
+const ACK = 'Got it. I am working on it and will reply here.';
+const texts = (send: { mock: { calls: unknown[][] } }) => send.mock.calls.map((call) => call[1]);
 const model = () => vi.fn(async () => ({ reply: 'Hello back.', served: 'example-served' }));
 
 beforeEach(() => {
@@ -65,7 +67,7 @@ describe('thread history', () => {
     const result = await new Runtime(config, state, answer, vi.fn(), history)
       .receive({ ...envelope, event: { ...envelope.event, thread_ts: undefined, type: 'app_mention', channel: 'CEXAMPLE', text: '<@UBOT> Hello' } }, signal);
     expect(history).not.toHaveBeenCalled();
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], signal, 'example-event');
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-event');
     expect(result).toMatchObject({ status: 'delivered' });
   });
 
@@ -75,11 +77,12 @@ describe('thread history', () => {
     const history = vi.fn(async () => [...earlier]);
     await new Runtime(config, state, answer, vi.fn(), history).receive(envelope, signal);
     expect(history).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
-      threaded: true }), signal);
-    expect(answer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], signal, 'example-event');
+      threaded: true }), expect.any(AbortSignal));
+    expect(answer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], expect.any(AbortSignal),
+      'example-event');
   });
 
-  it('an unreadable thread fails closed instead of answering as if the thread were empty', async () => {
+  it('an unreadable thread fails closed, and the person is told so instead of hearing nothing', async () => {
     config.thread_history = caps;
     const answer = model();
     const send = vi.fn();
@@ -89,7 +92,7 @@ describe('thread history', () => {
       expect(await new Runtime(config, state, answer, send, history).receive(envelope, signal))
         .toMatchObject({ status: 'failed', error: 'thread_history_failed' });
       expect(answer).not.toHaveBeenCalled();
-      expect(send).not.toHaveBeenCalled();
+      expect(texts(send)).toEqual([ACK, NOTICES.history]);
       expect(info).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'reply_finished',
         error: 'thread_history_failed', cause: { error: 'slack_history_failed' } }));
     } finally {
@@ -110,7 +113,7 @@ describe('thread history', () => {
 
 it('never repeats a send across connections, concurrently or after an uncertain delivery', async () => {
   const answer = model();
-  const send = vi.fn(async () => { throw new Error('connection lost'); });
+  const send = vi.fn(async (_event: unknown, text: string) => { if (text !== ACK) throw new Error('connection lost'); });
   const reopened = new State(config);
   try {
     await Promise.all([new Runtime(config, state, answer, send, none).receive(envelope, signal),
@@ -118,20 +121,20 @@ it('never repeats a send across connections, concurrently or after an uncertain 
     expect(await new Runtime(config, reopened, answer, send, none).receive(envelope, signal))
       .toMatchObject({ status: 'delivery_unknown', error: 'delivery_unconfirmed' });
     expect(answer).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenCalledTimes(1);
+    expect(texts(send)).toEqual([ACK, 'Hello back.']);
   } finally {
     reopened.close();
   }
 });
 
-it('records an unknown serving model as a failure before delivery', async () => {
+it('records an unknown serving model as a failure and sends a notice, never the unverified reply', async () => {
   const send = vi.fn();
   const runtime = new Runtime(config, state, async () => ({ reply: 'Hello', served: null }), send, none);
   expect(await runtime.receive(envelope, signal)).toMatchObject({ status: 'failed', error: 'incomplete_router_response' });
-  expect(send).not.toHaveBeenCalled();
+  expect(texts(send)).toEqual([ACK, NOTICES.model]);
 });
 
-it('ends an aborted model request without sending a reply', async () => {
+it('a request past its deadline is acknowledged at once and then ended with a plain notice, never in silence', async () => {
   const cancel = new AbortController();
   const send = vi.fn();
   const runtime = new Runtime(config, state, async () => {
@@ -139,7 +142,35 @@ it('ends an aborted model request without sending a reply', async () => {
     return { reply: 'Hello', served: 'example-served' };
   }, send, none);
   expect(await runtime.receive(envelope, cancel.signal)).toMatchObject({ status: 'unfinished', error: 'deadline' });
-  expect(send).not.toHaveBeenCalled();
+  expect(texts(send)).toEqual([ACK, NOTICES.deadline]);
+  expect(state.orphans()).toEqual([]);
+});
+
+it('a stop ends a running request with the restart notice, and a crash leaves it for the next process', async () => {
+  const send = vi.fn();
+  let started = () => {};
+  const running = new Promise<void>((resolve) => { started = resolve; });
+  const answer = vi.fn(async (_turns: unknown, inner: AbortSignal) => {
+    started();
+    await new Promise((_resolve, reject) => { inner.addEventListener('abort', () => reject(new Error('aborted'))); });
+    return { reply: 'late', served: 'x' };
+  });
+  const runtime = new Runtime(config, state, answer, send, none);
+  const result = runtime.receive(envelope, signal);
+  await running;
+  await runtime.stop();
+  expect(await result).toMatchObject({ status: 'unfinished', error: 'deadline' });
+  expect(texts(send)).toEqual([ACK, NOTICES.restart]);
+  expect(await runtime.receive({ ...envelope, event_id: 'after-stop' }, signal)).toBeUndefined();
+
+  // A process killed mid-request leaves its row; the next one answers it once at start.
+  state.hold('killed', 'DREADER', '120.456789');
+  const next = vi.fn();
+  await new Runtime(config, state, model(), next, none).recover();
+  await new Runtime(config, state, model(), next, none).recover();
+  expect(next).toHaveBeenCalledTimes(1);
+  expect(next).toHaveBeenCalledWith(expect.objectContaining({ channel: 'DREADER', thread: '120.456789' }),
+    NOTICES.restart);
 });
 
 it('rejects a role edit when the configured SHA-256 still pins the old content', () => {
@@ -161,7 +192,9 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   state.claim(admit(config, next('in-flight'))!);
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });
-  const sending = new Runtime(config, state, model(), vi.fn(() => held), none).receive(next('sending'), signal);
+  const sending = new Runtime(config, state, model(), vi.fn(async (_event: unknown, text: string) => {
+    if (text !== ACK) await held;
+  }), none).receive(next('sending'), signal);
   await vi.waitFor(() => expect(state.result('sending')?.error).toBe('send_pending'));
   const path = join(folder, 'health.json');
   const probe = vi.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('down'));

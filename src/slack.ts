@@ -2,7 +2,7 @@ import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
 import { WebClient } from '@slack/web-api';
 import type { BlockAction, types } from '@slack/bolt';
 import { card, collect, decide, keepCards } from './approve.js';
-import { slackBotToken, slackTokens } from './config.js';
+import { REPLY_DEADLINE_S, slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
 import { slackPost, slackReply } from './events.js';
 import { FixedError } from './errors.js';
@@ -208,8 +208,9 @@ export function slack(config: Config, state: State, catalog: Catalog,
     history: threadHistory(config, app.client),
     async start(runtime: Runtime) {
       app.error(async () => { log.error({ event: 'slack_listener_failed' }); });
-      app.event('message', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(120_000)); });
-      app.event('app_mention', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(120_000)); });
+      const deadline = (config.reply_deadline_s ?? REPLY_DEADLINE_S) * 1000;
+      app.event('message', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
+      app.event('app_mention', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
       if (config.model_picker) {
         app.event('app_home_opened', async ({ event, client }) => {
           if (event.tab !== 'home') return;
