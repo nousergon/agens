@@ -134,14 +134,15 @@ With `bash` set, the model has the tool `bash`, for event replies and scheduled 
 
 With `metrics` set, the model also has a `metrics` tool: it takes `{sql}`, one PostgreSQL statement, and returns `{columns, rows, truncated}` with each value as PostgreSQL prints it. At most 1,000 rows and 16 KiB come back.
 
-- **What it may read** is decided by the login's grants and nothing else. Create a login for agents alone and grant it `SELECT` on the schema meant for them:
+- **What it may read** is decided by the login's grants and nothing else. A session can lift its own time limit and read-only default, so the grants are the guard. Put them in one role, and give each agent a login of its own in it, so that one can be switched off and each query has a name:
 
   ```sql
-  CREATE ROLE agents_read LOGIN PASSWORD '...' CONNECTION LIMIT 3;
-  ALTER ROLE agents_read SET default_transaction_read_only = on;
+  CREATE ROLE agents_read NOLOGIN;
   GRANT USAGE ON SCHEMA reporting TO agents_read;
   GRANT SELECT ON ALL TABLES IN SCHEMA reporting TO agents_read;
-  ALTER DEFAULT PRIVILEGES IN SCHEMA reporting GRANT SELECT ON TABLES TO agents_read;
+  -- Later tables too; name the role that creates them, or they are missing without a word.
+  ALTER DEFAULT PRIVILEGES FOR ROLE reporting_writer IN SCHEMA reporting GRANT SELECT ON TABLES TO agents_read;
+  CREATE ROLE example_agent LOGIN PASSWORD '...' CONNECTION LIMIT 3 IN ROLE agents_read;
   ```
 
 - **Credentials.** The query runs in the agent process, so the sandbox holds neither the login nor a way to the database, and a config that passes `url_env` to the sandbox is refused. Every connection to another host is encrypted and its certificate checked, whatever the URL says. The rows go to the model, which can use them in a later `bash` call and so send them to `allow_hosts`.
