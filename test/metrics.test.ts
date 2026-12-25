@@ -1,0 +1,118 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import process from 'node:process';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { loadConfig } from '../src/config.js';
+import { metricsTool } from '../src/metrics.js';
+import { log } from '../src/runtime.js';
+
+// A throwaway PostgreSQL, as the machine's own packages install it. initdb refuses root, so root skips these.
+const versions = '/usr/lib/postgresql';
+const bin = existsSync(versions) ? join(versions, readdirSync(versions).sort().at(-1)!, 'bin') : undefined;
+const available = bin !== undefined && existsSync(join(bin, 'initdb')) && process.getuid?.() !== 0;
+const run = (program: string, ...args: string[]) => execFileSync(join(bin!, program), args, { stdio: 'pipe' }).toString();
+let dir: string;
+let port: number;
+let info: { mock: { calls: unknown[][] } };
+let warn: { mock: { calls: unknown[][] } };
+
+const freePort = async () => {
+  const server = createServer();
+  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+  const { port: free } = server.address() as AddressInfo;
+  await new Promise((done) => server.close(done));
+  return free;
+};
+const owner = (sql: string) => run('psql', '-h', '127.0.0.1', '-p', String(port), '-U', 'owner', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-Atqc', sql);
+
+beforeAll(async () => {
+  if (!available) return;
+  dir = mkdtempSync(join(tmpdir(), 'agens-pg-'));
+  port = await freePort();
+  run('initdb', '-D', join(dir, 'data'), '-U', 'owner', '--auth=trust', '--no-sync');
+  run('pg_ctl', '-D', join(dir, 'data'), '-w', '-l', join(dir, 'log'), '-o', `-p ${port} -c listen_addresses=127.0.0.1,127.0.0.2 -k ''`, 'start');
+  owner(`CREATE SCHEMA shown; CREATE TABLE shown.cost (day date, usd numeric, note text);
+    INSERT INTO shown.cost VALUES ('2026-01-02', 12345678901234567.89, NULL); CREATE TABLE private (key text);
+    CREATE ROLE reader LOGIN PASSWORD 'p@ss'; GRANT USAGE ON SCHEMA shown TO reader; GRANT SELECT ON shown.cost TO reader`);
+}, 60_000);
+afterAll(() => {
+  if (!available) return;
+  run('pg_ctl', '-D', join(dir, 'data'), '-m', 'immediate', 'stop');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  info = vi.spyOn(log, 'info').mockImplementation(() => log);
+  warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  vi.stubEnv('METRICS_URL', `postgresql://reader:p%40ss@127.0.0.1:${port}/postgres?sslmode=require`);
+});
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+const ask = (sql: string, timeout_s = 30, abortSignal?: AbortSignal) => metricsTool({ url_env: 'METRICS_URL', timeout_s }, 'example-event')
+  .metrics!.execute!({ sql }, { toolCallId: 'x', messages: [], context: {}, ...(abortSignal ? { abortSignal } : {}) });
+
+it.skipIf(!available)('a metrics answer keeps each number and date exactly as the database prints it, names its columns even without rows, and leaves no connection open', async () => {
+  await expect(ask('SELECT day, usd, note FROM shown.cost')).resolves.toEqual({ columns: ['day', 'usd', 'note'],
+    rows: [['2026-01-02', '12345678901234567.89', null]], truncated: false });
+  await expect(ask('SELECT day FROM shown.cost WHERE false')).resolves.toEqual({ columns: ['day'], rows: [], truncated: false });
+  await vi.waitFor(() => expect(owner(`SELECT count(*) FROM pg_stat_activity WHERE usename = 'reader'`).trim()).toBe('0'));
+  expect(info.mock.calls[0]![0]).toMatchObject({ event: 'tool_call', event_id: 'example-event', tool: 'metrics', rows: 1, outcome: 'ok' });
+  expect(JSON.stringify(info.mock.calls)).not.toMatch(/shown|12345678901234567/);
+});
+
+it.skipIf(!available)('a query that writes, leaves the granted schema, chains statements or overruns its time is refused with the database\'s reason, which the log never carries', async () => {
+  owner('GRANT INSERT ON shown.cost TO reader');
+  const refusals: [string, string][] = [['INSERT INTO shown.cost VALUES (now())', '25006'], ['SELECT key FROM private', '42501'],
+    ['SELECT 1; DROP TABLE shown.cost', '42601'], ['SELECT pg_sleep(30)', '57014']];
+  for (const [sql, code] of refusals) await expect(ask(sql, 1)).resolves.toMatchObject({ code, error: expect.any(String) });
+  expect(info.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(Array(4).fill('failed'));
+  expect(JSON.stringify(info.mock.calls)).not.toMatch(/private|read-only/);
+});
+
+it.skipIf(!available)('a large answer is cut and marked, so it can neither fill memory nor the model\'s context', async () => {
+  await expect(ask('SELECT generate_series(1, 100000000)')).resolves.toMatchObject({ rows: { length: 1000 }, truncated: true });
+  await expect(ask(`SELECT repeat('x', 5000) FROM generate_series(1, 9)`)).resolves.toMatchObject({ rows: { length: 3 }, truncated: true });
+  await expect(ask('SELECT 1 FROM generate_series(1, 1000)')).resolves.toMatchObject({ rows: { length: 1000 }, truncated: false });
+});
+
+it.skipIf(!available)('a reply that runs out of time stops waiting for its query at once', async () => {
+  const deadline = new AbortController();
+  const asked = ask('SELECT pg_sleep(60)', 60, deadline.signal);
+  const running = () => owner(`SELECT count(*) FROM pg_stat_activity WHERE usename = 'reader'`).trim();
+  await vi.waitFor(() => expect(running()).toBe('1'));
+  deadline.abort();
+  await expect(asked).rejects.toThrow();
+});
+
+it.skipIf(!available)('a login is never sent over a connection that is not encrypted, even when the URL turns encryption off', async () => {
+  vi.stubEnv('METRICS_URL', `postgresql://reader:p%40ss@127.0.0.2:${port}/postgres?sslmode=disable`);
+  await expect(ask('SELECT 1')).resolves.toEqual({ error: 'metrics_unreachable' });
+});
+
+it('a config that hands the metrics login to the sandbox, or has no tool loop to run the tool in, is refused', () => {
+  const file = join(mkdtempSync(join(tmpdir(), 'agens-metrics-config-')), 'config.json');
+  const load = (extra: object) => {
+    writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+      context_path: 'role.md', context_sha256: '0'.repeat(64), state_path: 'state.db',
+      router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example'] },
+      metrics: { url_env: 'METRICS_URL' }, ...extra }));
+    return loadConfig(file);
+  };
+  expect(load({ bash: { workdir: '/work' } }).metrics).toEqual({ url_env: 'METRICS_URL', timeout_s: 30 });
+  expect(() => load({})).toThrow('invalid_config');
+  expect(() => load({ bash: { workdir: '/work', env: { URL: 'METRICS_URL' } } })).toThrow('invalid_config');
+  rmSync(dirname(file), { recursive: true });
+});
+
+it('a database that refuses the login or cannot be reached is reported as unreachable, never as an empty answer, without its address', async () => {
+  vi.stubEnv('METRICS_URL', `postgresql://reader:p%40ss@localhost:${await freePort()}/postgres`);
+  await expect(ask('SELECT 1')).resolves.toEqual({ error: 'metrics_unreachable' });
+  vi.stubEnv('METRICS_URL', undefined);
+  await expect(ask('SELECT 1')).resolves.toEqual({ error: 'metrics_unreachable' });
+  expect(warn.mock.calls.map(([line]) => line)).toMatchObject([{ outcome: 'error', code: 'ECONNREFUSED' }, { error: 'missing_credential' }]);
+  expect(JSON.stringify(warn.mock.calls)).not.toMatch(/reader|p@ss|localhost/);
+});

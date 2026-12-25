@@ -93,6 +93,8 @@ const schema = z.object({
     read_paths: z.array(absolute).default(['/usr', '/etc/ssl', '/etc/ca-certificates', '/etc/resolv.conf',
       '/etc/nsswitch.conf', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives']),
   }).optional(),
+  // The credential variable whose value is the PostgreSQL URL of a read-only login, for the `metrics` tool.
+  metrics: z.strictObject({ url_env: envName, timeout_s: z.int().min(1).max(300).default(30) }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
   // Writes outside Slack. Only `agens act` reads github_token_file; a process that calls the model
@@ -137,9 +139,11 @@ const schema = z.object({
 ).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
-// The router key, the Slack tokens and the GitHub App's credentials never enter the sandbox, whatever name they are given there.
-  .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
-    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {}), bash.github_app?.app_id_env,
+// The metrics tool runs in the same tool loop as bash.
+  .refine(({ bash, metrics }) => !metrics || bash !== undefined)
+// The router key, the Slack tokens, the metrics login and the GitHub App's credentials never enter the sandbox, whatever name they are given there.
+  .refine(({ bash, metrics, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
+    [router.key_env, metrics?.url_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {}), bash.github_app?.app_id_env,
       bash.github_app?.private_key_env].includes(from)))
 // The minted token is the only value its name carries into the sandbox, and no entry replaces the variables the
 // sandbox sets itself.

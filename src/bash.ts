@@ -12,6 +12,7 @@ import { secret } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { installationToken } from './github.js';
+import { metricsTool } from './metrics.js';
 import { log } from './runtime.js';
 import { noteTool } from './wiki.js';
 
@@ -25,14 +26,14 @@ export type Run = { exit: number | null; stdout: string; stderr: string; truncat
 export type Executor = { run(command: string, signal: AbortSignal, event_id?: string): Promise<Run>; close(): Promise<void> };
 export type Toolbox = { tools(event_id?: string): ToolSet; max_steps: number; close(): Promise<void> };
 
-// The one tool. Its output is untrusted text that goes back to the model and nowhere else. The log line
+// The sandboxed tool, with the instance's other tools beside it. Its output is untrusted text that goes back to the model and nowhere else. The log line
 // carries the exit code, duration and truncation, never the command or its output.
-export function toolbox(executor: Executor, max_steps: number, extra: ToolSet = {}): Toolbox {
+export function toolbox(executor: Executor, max_steps: number, extra: (event_id?: string) => ToolSet = () => ({})): Toolbox {
   return {
     max_steps,
     close: () => executor.close(),
     tools: (event_id) => ({
-      ...extra,
+      ...extra(event_id),
       bash: tool({
         description: 'Run a bash script in this agent\'s sandbox. The working directory persists between calls; '
           + 'the rest of the filesystem is read-only. Only allow-listed hosts are reachable. stdout and stderr '
@@ -210,6 +211,8 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
 
 export async function connect(config: Config, configPath: string): Promise<Toolbox | undefined> {
   if (!config.bash) return undefined;
-  return toolbox(await sandbox(config, config.bash, configPath), config.bash.max_steps,
-    config.wiki ? noteTool(config.wiki, () => Object.values(config.bash!.env).map((from) => secret(from))) : {});
+  const { bash, metrics, wiki } = config;
+  const note = wiki ? noteTool(wiki, () => Object.values(bash.env).map((from) => secret(from))) : {};
+  return toolbox(await sandbox(config, bash, configPath), bash.max_steps,
+    (event_id) => ({ ...note, ...(metrics ? metricsTool(metrics, event_id) : {}) }));
 }
