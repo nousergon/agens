@@ -52,6 +52,8 @@ it('runs the script contract through the same runtime without reading Slack cred
       expect.objectContaining({ channel: 'CEXAMPLE', text: 'Hello in channel' }),
       expect.objectContaining({ channel: 'DUREADER', text: 'settle unknown' }),
     ]));
+    // Script mode writes only the replies: no acknowledgement line per event.
+    expect(sent).toHaveLength(3);
   } finally {
     state.close();
     rmSync(dir, { recursive: true });

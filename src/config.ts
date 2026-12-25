@@ -141,6 +141,9 @@ const schema = z.object({
     max_live: z.int().min(1).max(10).default(1),
   }).optional(),
   slack: z.unknown().optional(),
+  // How long one Slack request may run before it stops with a plain notice. The backstop on a stuck request; the
+  // step limit and the router's budget bound its cost.
+  reply_deadline_s: z.int().min(60).max(1800).optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
 // A lead reads its track's comments with the App's token, so the App must grant issues read.
@@ -169,6 +172,8 @@ const schema = z.object({
     || (outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path)));
 
 export type Config = z.infer<typeof schema>;
+// A Slack request's deadline when `reply_deadline_s` is not set.
+export const REPLY_DEADLINE_S = 120;
 
 export function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, 'utf8'));
