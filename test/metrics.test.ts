@@ -77,7 +77,7 @@ it.skipIf(!available)('a query that writes, leaves the granted schema, or chains
 it.skipIf(!available)('a statement the cursor cannot take, or one value too large for memory, is refused and never ends the agent', async () => {
   await expect(ask('COPY (SELECT 1) TO STDOUT')).resolves.toMatchObject({ code: '42601' });
   await expect(ask('SELECT 1) AS answer; COPY (SELECT 1) TO STDOUT; SELECT * FROM (SELECT 1')).resolves.toMatchObject({ code: '42601' });
-  await expect(ask(`SELECT repeat('x', 200000000)`)).resolves.toEqual({ error: expect.stringContaining('bytes read') });
+  await expect(ask(`SELECT repeat('x', 200000000)`)).resolves.toEqual({ error: expect.stringContaining('too large') });
   await expect(ask('WITH a AS (SELECT 1 AS n) SELECT n, n FROM a -- the same twice')).resolves.toMatchObject({ rows: [['1', '1']] });
   await expect(ask('SELECT 1; \n')).resolves.toMatchObject({ rows: [['1']] });
 });
@@ -91,6 +91,9 @@ it.skipIf(!available)('a large answer is cut and marked, so it can neither fill 
     expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(16 * 1024);
   }
   await expect(ask('SELECT 1 FROM generate_series(1, 1000)')).resolves.toMatchObject({ rows: { length: 1000 }, truncated: false });
+  const names = Array.from({ length: 400 }, (_, n) => `1 AS ${'x'.repeat(50)}${n}`);
+  await expect(ask(`SELECT ${names.join()} WHERE false`)).resolves.toEqual({ error: expect.stringContaining('too large') });
+  await expect(ask(`SELECT '${'x'.repeat(50_000)}'::int`)).resolves.toEqual({ code: '22P02', error: expect.stringMatching(/^.{1000}$/s) });
 });
 
 it.skipIf(!available)('a query that takes too long ends on time, also when each of its batches comes quickly', async () => {
@@ -107,6 +110,7 @@ it('a reply that runs out of time is not held by a database that never answers t
   await new Promise<void>((done) => silent.listen(0, '127.0.0.1', done));
   vi.stubEnv('METRICS_URL', `postgresql://reader:x@127.0.0.1:${(silent.address() as AddressInfo).port}/postgres`);
   await expect(ask('SELECT 1', 30, AbortSignal.timeout(200))).rejects.toThrow();
+  await expect(ask('SELECT 1', 30, AbortSignal.abort())).rejects.toThrow();
   silent.close();
 });
 

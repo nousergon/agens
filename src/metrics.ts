@@ -15,12 +15,16 @@ type Settings = NonNullable<Config['metrics']>;
 const MAX_ROWS = 1000;
 const BATCH = 50;
 const OUTPUT_CAP = 16 * 1024;
+// A message quotes the value it is about, which can be the whole query.
+const ERROR_CAP = 1000;
 // Read from the database before a call ends, since one value alone can be hundreds of megabytes.
 const READ_CAP = 4 * 1024 * 1024;
 const CONNECT_MS = 15_000;
 // Each value as Postgres prints it: no rounded numbers, no dates moved to this process's time zone.
 const AS_TEXT = { getTypeParser: () => (value: unknown) => value } as unknown as CustomTypesConfig;
 const LOOPBACK = ['127.0.0.1', '[::1]', 'localhost'];
+
+class TooLarge extends Error {}
 
 type Answer = { columns: string[]; rows: (string | null)[][]; truncated: boolean };
 
@@ -51,6 +55,7 @@ async function query(client: Client, sql: string, timeout_s: number): Promise<An
     const { found, names } = await read();
     // The whole answer as the model gets it, with its braces and keys.
     if (rows.length === 0) size = Buffer.byteLength(JSON.stringify({ columns: names, rows, truncated: false }));
+    if (size > OUTPUT_CAP) throw new TooLarge();
     for (const row of found) {
       size += Buffer.byteLength(JSON.stringify(row)) + 1;
       if (size > OUTPUT_CAP || rows.length === MAX_ROWS) return { columns: names, rows, truncated: true };
@@ -87,6 +92,7 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
           () => fail(signal.reason as Error), { once: true }));
         stopped.catch(() => {}); // the clock may fire after the call has ended
         try {
+          signal.throwIfAborted(); // an abort that came first fires no event
           client = new Client(connection(new URL(secret(settings.url_env))));
           client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
           await Promise.race([client.connect(), stopped]);
@@ -106,14 +112,14 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
             log.warn(line('timed_out'));
             return { error: `no answer within ${settings.timeout_s} s` };
           }
-          if (too_large) {
+          if (too_large || error instanceof TooLarge) {
             log.info(line('failed'));
-            return { error: `more than ${READ_CAP} bytes read: select fewer or shorter columns` };
+            return { error: 'the answer is too large: select fewer or shorter columns' };
           }
           // Postgres refused this query, not the login or the connection (FATAL): its message is the model's to act on.
           if (connected && error instanceof DatabaseError && error.severity === 'ERROR') {
             log.info(line('failed'));
-            return { error: error.message, code: error.code };
+            return { error: error.message.slice(0, ERROR_CAP), code: error.code };
           }
           log.warn({ ...line('error'), ...failure(error) });
           return { error: 'metrics_unreachable' };
