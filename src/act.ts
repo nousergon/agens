@@ -3,7 +3,7 @@ import { card, header, inbox } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
-import { parse, Proposals, UNATTENDED } from './proposal.js';
+import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
 import { log } from './runtime.js';
 import { webClient } from './slack.js';
@@ -65,7 +65,8 @@ const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo
 
 // One pass: expire undecided proposals, then perform each approved one at most once and show its
 // outcome on its card. Returns false when any action or card update did not succeed.
-export async function act(config: Config, store: Proposals, gh: GitHub, client: CardClient,
+// `gh` is undefined with no write token: an approved GitHub row is then refused unsent.
+export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient,
                           now = Date.now()): Promise<boolean> {
   let ok = true;
   // True when the card now shows the row.
@@ -88,10 +89,10 @@ export async function act(config: Config, store: Proposals, gh: GitHub, client: 
     const action = parse(row.content);
     if (action.kind === 'lead_start') continue;
     // Config may have changed since the tap: a repo or inbox removed since then is refused unsent.
-    let refusal = !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
+    let refusal = !gh ? 'github_token_missing' : !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
       : row.decided_by === UNATTENDED && !inbox(config, action) ? 'unattended_not_allowed' : undefined;
     try {
-      refusal ??= await targetRefusal(gh, action);
+      refusal ??= await targetRefusal(gh!, action);
     } catch (error) {
       ok = false;
       log.warn({ event: 'target_check_failed', ...fields(row), ...failure(error) });
@@ -113,7 +114,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub, client: 
     let url: string | null = null;
     let cause: ReturnType<typeof failure> | undefined;
     try {
-      url = await gh.post(action, AbortSignal.timeout(30_000));
+      url = await gh!.post(action, AbortSignal.timeout(30_000));
     } catch (error) {
       cause = failure(error);
       outcome = cause.error === 'github_refused' ? 'failed' : 'delivery_unknown';
@@ -149,7 +150,9 @@ export async function actCommand(config: Config): Promise<boolean> {
   new State(config).close();
   const store = new Proposals(config.state_path);
   try {
-    return await act(config, store, github(approvals.github_api_url, token(approvals.github_token_file)), webClient(config));
+    // With no write token, only lead starts are proposed: act shows their outcomes and refuses any GitHub row unsent.
+    const client = writesEnabled(config) ? github(approvals.github_api_url, token(approvals.github_token_file!)) : undefined;
+    return await act(config, store, client, webClient(config));
   } finally {
     store.close();
   }

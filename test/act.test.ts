@@ -163,7 +163,7 @@ it('a write token file the model process could read stops it from starting, and 
     writeFileSync(path, JSON.stringify({ ...config, context_sha256: createHash('sha256').update(role).digest('hex'),
       approvals: { ...config.approvals, github_api_url: `http://127.0.0.1:${port}` } }));
     const env = { EXAMPLE_KEY: 'k', EXAMPLE_BOT_TOKEN: 'b', EXAMPLE_APP_TOKEN: 'a' };
-    writeFileSync(config.approvals!.github_token_file, 'synthetic-write-token\n', { mode: 0o600 });
+    writeFileSync(config.approvals!.github_token_file!, 'synthetic-write-token\n', { mode: 0o600 });
     for (const command of [['serve'], ['script'], ['wiki', 'consolidate', '--run-id', 'r-1']]) {
       const refused = await cli(folder, port, [...command, '--config', path], env);
       expect(refused.code).toBe(1);

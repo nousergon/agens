@@ -35,13 +35,28 @@ function canonical(action: Action): string {
 
 export const parse = (content: string): Action => schema.parse(JSON.parse(content));
 
+// Whether GitHub writes may be proposed: only with a write token for `agens act`. Without one, lead starts only.
+export const writesEnabled = (config: Config): boolean => !!config.approvals?.github_token_file;
+
+// The kinds intake admits under this config, each with its fields as the schema states them (`?` when optional).
+export function proposable(config: Config): string[] {
+  const tracks = (config.leads?.tracks.length ?? 0) > 0;
+  return schema.options.flatMap((option) => {
+    const kind = option.shape.kind.value;
+    if (kind === 'lead_start' ? !tracks : !writesEnabled(config)) return [];
+    const fields = Object.entries(option.shape).filter(([name]) => name !== 'kind')
+      .map(([name, field]) => field.safeParse(undefined).success ? `${name}?` : name);
+    return [`${kind} {${fields.join(', ')}}`];
+  });
+}
+
 // A conversation's own proposal directory. A sandbox can write here with no credential.
 export function proposalDir(config: Config, eventId: string): string {
   return join(config.approvals!.outbox_path, sha256(eventId).slice(0, 32));
 }
 
 export type Intake = { content: string; action: Action }
-  | { refused: 'proposal_unreadable' | 'proposal_invalid' | 'repo_not_allowed' | 'track_not_listed' };
+  | { refused: 'proposal_unreadable' | 'proposal_invalid' | 'repo_not_allowed' | 'track_not_listed' | 'kind_not_enabled' };
 
 // A track's key, as `leads.tracks` lists it and the lead table records it.
 export const trackKey = (track: { repo: string; number: number }) => `${track.repo}#${track.number}`;
@@ -50,7 +65,7 @@ export const trackKey = (track: { repo: string; number: number }) => `${track.re
 // refused. Only a regular file is read: a link or a device could point the card at text the model
 // was never given.
 // A lead start is admitted only for a track in `tracks`.
-export function readProposals(dir: string, repos: readonly string[], tracks: readonly string[] = []):
+export function readProposals(dir: string, repos: readonly string[], tracks: readonly string[] = [], writes = true):
   { path: string; intake: Intake }[] {
   let names: string[];
   try {
@@ -58,10 +73,10 @@ export function readProposals(dir: string, repos: readonly string[], tracks: rea
   } catch {
     return [];
   }
-  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), repos, tracks) }));
+  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), repos, tracks, writes) }));
 }
 
-function readOne(path: string, repos: readonly string[], tracks: readonly string[]): Intake {
+function readOne(path: string, repos: readonly string[], tracks: readonly string[], writes: boolean): Intake {
   let raw: string;
   let fd: number | undefined;
   try {
@@ -81,6 +96,7 @@ function readOne(path: string, repos: readonly string[], tracks: readonly string
     return { refused: 'proposal_invalid' };
   }
   if (!parsed.success) return { refused: 'proposal_invalid' };
+  if (!writes && parsed.data.kind !== 'lead_start') return { refused: 'kind_not_enabled' };
   if (!repos.includes(parsed.data.repo)) return { refused: 'repo_not_allowed' };
   if (parsed.data.kind === 'lead_start' && !tracks.includes(trackKey(parsed.data))) return { refused: 'track_not_listed' };
   return { content: canonical(parsed.data), action: parsed.data };
