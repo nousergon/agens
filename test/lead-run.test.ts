@@ -41,7 +41,7 @@ beforeEach(() => {
     bash: { workdir: join(folder, 'work') } as Config['bash'],
     leads: { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
       run: { brief_path: join(folder, 'brief.md'), brief_sha256: createHash('sha256').update(brief).digest('hex'),
-        timeout_s: 600, out_path: join(folder, 'out') } },
+        timeout_s: 600, out_path: join(folder, 'out'), model: 'example-flash', max_steps: 50 } },
   };
   state = new State(config);
   fires = new Fires(config.state_path);

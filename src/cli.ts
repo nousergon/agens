@@ -4,6 +4,7 @@ import { parseArgs } from 'node:util';
 import { actCommand } from './act.js';
 import { connect } from './bash.js';
 import { forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
+import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
 import { publishCommand } from './expert.js';
@@ -56,9 +57,8 @@ async function main() {
   // share a clone. The fire id is checked before it names a folder.
   const fireId = command === 'lead-run' ? required(values.fire) : undefined;
   if (fireId !== undefined && !/^[0-9a-f]{16}$/.test(fireId)) throw new FixedError('unknown_fire');
-  const config = command === 'job' ? forJob(loaded, required(values.job))
-    : fireId !== undefined && loaded.bash ? { ...loaded, bash: { ...loaded.bash, workdir: join(loaded.bash.workdir, 'leads', fireId) } }
-    : loaded;
+  const config: Config = command === 'job' ? forJob(loaded, required(values.job))
+    : fireId !== undefined ? forLeadRun(loaded, fireId) : loaded;
   if (command === 'act') {
     if (!await actCommand(config)) process.exitCode = 1;
     return;
@@ -82,7 +82,9 @@ async function main() {
     const models = catalog(config);
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox,
+    // A lead run uses its configured model alone, never the teammate's pick.
+    const pick = command === 'lead-run' ? () => null : () => state.getPick()?.model ?? null;
+    const answer = router(config, role, pick, () => models.pickable, toolbox,
       shared ? () => sharedNotes(shared) : undefined);
     if (command === 'lead-run') {
       if (!toolbox) throw new FixedError('leads_not_configured');
@@ -142,3 +144,13 @@ await main().catch((error: unknown) => {
   log.error({ event: 'command_failed', ...failure(error) });
   process.exitCode = 1;
 });
+
+// A lead run's settings: the run's own model and step limit, its own sandbox folder, and no shared notes.
+function forLeadRun(loaded: Config, fireId: string): Config {
+  const run = loaded.leads?.run;
+  if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
+  const { wiki: _wiki, ...rest } = loaded;
+  void _wiki;
+  return { ...rest, router: { ...loaded.router, models: [run.model] },
+    bash: { ...loaded.bash, workdir: join(loaded.bash.workdir, 'leads', fireId), max_steps: run.max_steps } };
+}
