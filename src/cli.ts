@@ -15,8 +15,8 @@ import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
-import { Fires, lead } from './lead.js';
-import { leadRun } from './lead-run.js';
+import { lead } from './lead.js';
+import { leadRunCommand } from './lead-run.js';
 import { sharedNotes, wiki } from './wiki.js';
 
 function required(flag: string | boolean | undefined): string {
@@ -63,6 +63,10 @@ async function main() {
     if (!await actCommand(config)) process.exitCode = 1;
     return;
   }
+  if (command === 'lead-run') {
+    if (!await leadRunCommand(config, configPath, fireId!)) process.exitCode = 1;
+    return;
+  }
   refuseReadableWriteToken(config);
   const role = loadRole(config);
   if (command === 'eval') {
@@ -82,19 +86,9 @@ async function main() {
     const models = catalog(config);
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    // A lead run uses its configured model alone, never the teammate's pick.
-    const pick = command === 'lead-run' ? () => null : () => state.getPick()?.model ?? null;
-    const answer = router(config, role, pick, () => models.pickable, toolbox,
+    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox,
       shared ? () => sharedNotes(shared) : undefined);
-    if (command === 'lead-run') {
-      if (!toolbox) throw new FixedError('leads_not_configured');
-      const fires = new Fires(config.state_path);
-      try {
-        if (!await leadRun(config, fires, state, answer, toolbox, fireId!)) process.exitCode = 1;
-      } finally {
-        fires.close();
-      }
-    } else if (spec) {
+    if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
       const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
       if (result.status !== 'delivered') process.exitCode = 1;
@@ -145,12 +139,10 @@ await main().catch((error: unknown) => {
   process.exitCode = 1;
 });
 
-// A lead run's settings: the run's own model and step limit, its own sandbox folder, and no shared notes.
+// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
 function forLeadRun(loaded: Config, fireId: string): Config {
   const run = loaded.leads?.run;
   if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
-  const { wiki: _wiki, ...rest } = loaded;
-  void _wiki;
-  return { ...rest, router: { ...loaded.router, models: [run.model] },
+  return { ...loaded, router: { ...loaded.router, models: [run.model] },
     bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
 }

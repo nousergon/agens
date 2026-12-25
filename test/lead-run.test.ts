@@ -7,7 +7,7 @@ import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { check, Fires, queue } from '../src/lead.js';
-import { CLONE, leadRun, MAX_BUNDLE } from '../src/lead-run.js';
+import { CLONE, leadRun, leadRunCommand, MAX_BUNDLE } from '../src/lead-run.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -160,4 +160,15 @@ it('a lead run folder or result folder inside the teammate\'s sandbox folder is 
   }
   writeFileSync(path, JSON.stringify({ ...base, bash, leads: config.leads }));
   expect(loadConfig(path).leads!.run!.workdir).toBe(join(folder, 'leads'));
+});
+
+it('a fire is run at most once: a second start is refused and settles nothing, and a failed setup frees the track', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  // The role file is missing, so setup fails after the fire was taken.
+  await expect(leadRunCommand(config, join(folder, 'config.json'), run.fire_id)).rejects.toThrow();
+  expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['failed', []]);
+  const next = queue(config.leads!, fires, track, 1);
+  expect(fires.claimRun(next.fire_id, 2)).toBe(true);
+  await expect(leadRunCommand(config, join(folder, 'config.json'), next.fire_id)).rejects.toThrow('lead_run_held');
+  expect(fires.get(next.fire_id)!.status).toBe('running');
 });

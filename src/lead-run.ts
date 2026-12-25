@@ -1,15 +1,17 @@
 import { constants, closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
+import { connect } from './bash.js';
 import type { Toolbox } from './bash.js';
-import { pinnedFile } from './config.js';
+import { loadRole, pinnedFile, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
-import type { Fires } from './lead.js';
+import { Fires } from './lead.js';
 import { trackKey } from './proposal.js';
+import { router } from './router.js';
 import type { Router } from './router.js';
 import { log, run } from './runtime.js';
-import type { State } from './state.js';
+import { State } from './state.js';
 
 // The largest branch bundle a run hands the host; the operator's bot refuses bigger ones.
 export const MAX_BUNDLE = 4 << 20;
@@ -33,6 +35,38 @@ function parseReply(text: string): z.infer<typeof reply> {
     return reply.parse(JSON.parse(body));
   } catch {
     throw new FixedError('lead_reply_invalid');
+  }
+}
+
+// `agens lead run --fire ID`: takes the fire for its one run before anything else, so a second start of the same
+// fire is refused (`lead_run_held`) and settles nothing. Any failure after that, setup included, fails the fire with
+// its code, so the track's lease is freed rather than held until a person settles it.
+export async function leadRunCommand(config: Config, configPath: string, fireId: string): Promise<boolean> {
+  const fires = new Fires(config.state_path);
+  try {
+    if (!fires.claimRun(fireId, Date.now())) throw new FixedError('lead_run_held');
+    let state: State | undefined;
+    let toolbox: Toolbox | undefined;
+    try {
+      refuseReadableWriteToken(config);
+      const role = loadRole(config);
+      state = new State(config);
+      toolbox = await connect(config, configPath);
+      if (!toolbox) throw new FixedError('leads_not_configured');
+      // The run's configured model alone, never the teammate's pick, and no shared notes.
+      return await leadRun(config, fires, state, router(config, role, () => null, () => null, toolbox), toolbox, fireId);
+    } catch (error) {
+      const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
+      if (fires.move(fireId, ['running', 'silent'], 'failed', { ended_at: Date.now(), error: code })) {
+        log.warn({ event: 'lead_run_settled', fire: fireId, outcome: 'failed', error: code });
+      }
+      throw error;
+    } finally {
+      state?.close();
+      await toolbox?.close();
+    }
+  } finally {
+    fires.close();
   }
 }
 
@@ -81,6 +115,8 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
       }
     } catch (refused) {
       error = refused instanceof FixedError ? refused.message : 'lead_result_unwritten';
+      // A failed run hands the host nothing, not half a result.
+      for (const name of written) rmSync(join(settings.out_path, name), { force: true });
     }
   }
   const moved = fires.move(fireId, ['running', 'silent'], error ? 'failed' : 'ended',

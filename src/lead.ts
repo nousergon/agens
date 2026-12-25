@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
@@ -60,6 +60,22 @@ export class Fires {
         session_url TEXT, fired_at REAL NOT NULL, ended_at REAL, error TEXT) STRICT;
         CREATE UNIQUE INDEX lead_lease ON lead_fires (track) WHERE status IN ${LIVE};`);
     }
+    // When an api run took its fire: a fire is run at most once, whatever starts it twice.
+    const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
+    if (!columns.some((column) => column.name === 'run_claimed_at')) {
+      try {
+        this.db.exec('ALTER TABLE lead_fires ADD COLUMN run_claimed_at REAL');
+      } catch (error) {
+        // Another process opening the same database added it first.
+        if (!String(error).includes('duplicate column')) throw error;
+      }
+    }
+  }
+
+  // Takes a running fire for its one api run. False when it is not running or a run already took it.
+  claimRun(fire: string, now: number): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET run_claimed_at = ? WHERE fire_id = ? AND status = 'running'
+      AND run_claimed_at IS NULL`).run(now, fire).changes === 1;
   }
 
   // Takes the track's lease and records the fire before any request, in one statement, so two processes can never
@@ -158,6 +174,7 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
 export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>, now: number): Fire {
   const id = randomBytes(8).toString('hex');
   const track = trackKey(target);
+  const start = join(leads.run!.out_path, `start-${id}.json`);
   const begun = fires.begin(id, track, now, leads.max_live);
   if (begun === 'running') {
     log.warn({ event: 'lead_running', track });
@@ -169,8 +186,13 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
   }
   try {
     mkdirSync(leads.run!.out_path, { recursive: true, mode: 0o700 });
-    writeFileSync(join(leads.run!.out_path, `start-${id}.json`), JSON.stringify({ fire: id, track }) + '\n',
-      { flag: 'wx', mode: 0o600 });
+    try {
+      writeFileSync(start, JSON.stringify({ fire: id, track }) + '\n', { flag: 'wx', mode: 0o600 });
+    } catch (error) {
+      // A partly written start file must not reach the host.
+      rmSync(start, { force: true });
+      throw error;
+    }
     fires.move(id, ['delivery_unknown'], 'running');
     log.info({ event: 'lead_fired', fire: id, track, runner: 'api' });
   } catch (error) {
