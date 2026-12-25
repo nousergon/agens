@@ -319,7 +319,7 @@ it('a GitHub write proposed without a write token is refused at intake, so no ta
   const { github_token_file: _file, ...rest } = config.approvals!;
   void _file;
   config.approvals = rest;
-  config.leads = { tracks: [{ repo: 'example/queue', number: 3, fire_url: 'https://fire.example/x',
+  config.leads = { tracks: [{ runner: 'routine', repo: 'example/queue', number: 3, fire_url: 'https://fire.example/x',
     token_file: join(folder, 'routine') }], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
   const slack = await offered({ 'a.json': comment, 'b.json': { kind: 'lead_start', repo: 'example/queue', number: 3 } });
   expect(slack.postMessage.mock.calls.map(([args]) => args.text)).toContain('Proposal refused: kind_not_enabled');

@@ -1,8 +1,10 @@
 import process from 'node:process';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { actCommand } from './act.js';
 import { connect } from './bash.js';
 import { forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
+import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
 import { publishCommand } from './expert.js';
@@ -14,6 +16,7 @@ import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
+import { leadRunCommand } from './lead-run.js';
 import { sharedNotes, wiki } from './wiki.js';
 
 function required(flag: string | boolean | undefined): string {
@@ -31,25 +34,37 @@ async function main() {
     if (!await wiki(process.argv.slice(3))) process.exitCode = 1;
     return;
   }
-  if (process.argv[2] === 'lead') {
+  // `agens lead run --config X --fire ID` runs a model, so it shares the setup below; the other lead commands don't.
+  const leadRunCall = process.argv[2] === 'lead' && process.argv[3] === 'run';
+  if (process.argv[2] === 'lead' && !leadRunCall) {
     if (!await lead(process.argv.slice(3))) process.exitCode = 1;
     return;
   }
-  const [command, ...args] = process.argv.slice(2);
-  if (!['serve', 'script', 'job', 'eval', 'act'].includes(command!)) throw new FixedError('invalid_command');
+  const [command, ...args] = leadRunCall ? ['lead-run', ...process.argv.slice(4)] : process.argv.slice(2);
+  if (!['serve', 'script', 'job', 'eval', 'act', 'lead-run'].includes(command!)) throw new FixedError('invalid_command');
   const { values } = parseArgs({ args, options: { config: { type: 'string' },
     ...(command === 'script' ? {
       events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
       'deadline-seconds': { type: 'string' },
     } as const : {}),
     ...(command === 'job' ? { job: { type: 'string' }, 'run-id': { type: 'string' } } as const : {}),
+    ...(command === 'lead-run' ? { fire: { type: 'string' } } as const : {}),
     ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
   } });
   const configPath = required(values.config);
   const loaded = loadConfig(configPath);
-  const config = command === 'job' ? forJob(loaded, required(values.job)) : loaded;
+  // Each lead run gets its own sandbox folder, so two live runs, or a run and the teammate's own requests, never
+  // share a clone. The fire id is checked before it names a folder.
+  const fireId = command === 'lead-run' ? required(values.fire) : undefined;
+  if (fireId !== undefined && !/^[0-9a-f]{16}$/.test(fireId)) throw new FixedError('unknown_fire');
+  const config: Config = command === 'job' ? forJob(loaded, required(values.job))
+    : fireId !== undefined ? forLeadRun(loaded, fireId) : loaded;
   if (command === 'act') {
     if (!await actCommand(config)) process.exitCode = 1;
+    return;
+  }
+  if (command === 'lead-run') {
+    if (!await leadRunCommand(config, configPath, fireId!)) process.exitCode = 1;
     return;
   }
   refuseReadableWriteToken(config);
@@ -123,3 +138,11 @@ await main().catch((error: unknown) => {
   log.error({ event: 'command_failed', ...failure(error) });
   process.exitCode = 1;
 });
+
+// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
+function forLeadRun(loaded: Config, fireId: string): Config {
+  const run = loaded.leads?.run;
+  if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
+  return { ...loaded, router: { ...loaded.router, models: [run.model] },
+    bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
+}

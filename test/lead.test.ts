@@ -16,7 +16,7 @@ let folder: string;
 let fires: Fires;
 let leads: NonNullable<Config['leads']>;
 // Track N of the example repository: every test track shares the one fire URL and token file.
-let t: (n: number) => Track;
+let t: (n: number) => Extract<Track, { runner: 'routine' }>;
 const MIN = 60_000;
 const ok: Routine = async () => ({ session_url: 'https://claude.ai/code/session_x' });
 const up: Reach = async () => {};
@@ -24,7 +24,7 @@ const up: Reach = async () => {};
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-lead-'));
   fires = new Fires(join(folder, 'state.db'));
-  t = (n) => ({ repo: 'example/strategy', number: n, fire_url: 'https://api.example/fire',
+  t = (n) => ({ runner: 'routine', repo: 'example/strategy', number: n, fire_url: 'https://api.example/fire',
     token_file: join(folder, 'routine') });
   leads = { tracks: [t(7), t(8), t(9)], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
 });

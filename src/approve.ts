@@ -53,7 +53,7 @@ function outcome(row: Row): string {
     case 'approved': return `Approved by ${by}. Waiting for the ${row.kind === 'lead_start' ? 'lead unit' : 'executor'}.`;
     case 'rejected': return `Rejected by ${by}.`;
     case 'expired': return 'Expired without a decision.';
-    case 'done': return `Done (approved by ${by}): <${row.url}>`;
+    case 'done': return row.url ? `Done (approved by ${by}): <${row.url}>` : `Done (approved by ${by}).`;
     case 'failed': return `Failed: ${row.error}. Nothing was written.`;
     default: return `Outcome unknown: ${row.error}. Not retried; check the target before proposing again.`;
   }
