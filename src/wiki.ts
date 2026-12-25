@@ -227,8 +227,8 @@ function scan(wiki: Wiki, runId: string): void {
 
 // A kernel advisory lock (SQLite's fcntl locking) on a file in the clone's git directory, held for
 // the whole run. The kernel releases it when the process exits, so a crash never leaves it stale.
-function lock(wiki: Wiki): DatabaseSync {
-  const db = new DatabaseSync(join(wiki.repo_path, '.git', 'agens-wiki.lock'), { timeout: 0 });
+export function lock(repoPath: string): DatabaseSync {
+  const db = new DatabaseSync(join(repoPath, '.git', 'agens-wiki.lock'), { timeout: 0 });
   try {
     db.exec('BEGIN EXCLUSIVE');
   } catch (error) {
@@ -370,7 +370,7 @@ async function merge(wiki: Wiki, state: State, answer: Router, box: Inbox, runId
 // The wiki's only writer. It edits a fresh copy of the remote branch, checks it, and pushes exactly
 // one commit per run, so one revert undoes a run. Returns whether every inbox with notes merged.
 export async function consolidate(wiki: Wiki, state: State, answer: Router, runId: string): Promise<boolean> {
-  const held = lock(wiki);
+  const held = lock(wiki.repo_path);
   try {
     const boxes = readInboxes(wiki.inbox_path).filter((box) => box.notes.length);
     log.info({ event: 'wiki_consolidate_started', run_id: runId, inboxes: boxes.length,
