@@ -1,4 +1,5 @@
 import process from 'node:process';
+import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { actCommand } from './act.js';
 import { connect } from './bash.js';
@@ -51,7 +52,13 @@ async function main() {
   } });
   const configPath = required(values.config);
   const loaded = loadConfig(configPath);
-  const config = command === 'job' ? forJob(loaded, required(values.job)) : loaded;
+  // Each lead run gets its own sandbox folder, so two live runs, or a run and the teammate's own requests, never
+  // share a clone. The fire id is checked before it names a folder.
+  const fireId = command === 'lead-run' ? required(values.fire) : undefined;
+  if (fireId !== undefined && !/^[0-9a-f]{16}$/.test(fireId)) throw new FixedError('unknown_fire');
+  const config = command === 'job' ? forJob(loaded, required(values.job))
+    : fireId !== undefined && loaded.bash ? { ...loaded, bash: { ...loaded.bash, workdir: join(loaded.bash.workdir, 'leads', fireId) } }
+    : loaded;
   if (command === 'act') {
     if (!await actCommand(config)) process.exitCode = 1;
     return;
@@ -81,7 +88,7 @@ async function main() {
       if (!toolbox) throw new FixedError('leads_not_configured');
       const fires = new Fires(config.state_path);
       try {
-        if (!await leadRun(config, fires, state, answer, toolbox, required(values.fire))) process.exitCode = 1;
+        if (!await leadRun(config, fires, state, answer, toolbox, fireId!)) process.exitCode = 1;
       } finally {
         fires.close();
       }
