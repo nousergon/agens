@@ -97,7 +97,12 @@ const schema = z.object({
   // The credential variable whose value is the PostgreSQL URL of a read-only login, for the `metrics` tool.
   metrics: z.strictObject({ url_env: envName, timeout_s: z.int().min(1).max(300).default(30) }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
-  jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
+  // A job may add hosts and credentials to the sandbox and raise its own step and time limits; the live agent never
+  // gets them, because only `forJob` merges them in.
+  jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest,
+    timeout_s: z.int().min(10).max(3600).default(120),
+    bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
+      max_steps: z.int().min(1).max(50).optional() }).optional() })).optional(),
   // Writes outside Slack. Only `agens act` reads github_token_file; a process that calls the model
   // refuses to start while it can read that file.
   approvals: z.strictObject({
@@ -152,6 +157,7 @@ const schema = z.object({
   .refine(({ bash }) => !bash || ![...Object.keys(bash.env), bash.github_app?.target].some((name) =>
     ['PATH', 'HOME', 'LANG'].includes(name ?? '')))
   .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
+  .refine(({ jobs, bash }) => bash !== undefined || Object.values(jobs ?? {}).every((job) => !job.bash))
   .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)))
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
 // where cleaning it would delete the notes.
@@ -184,6 +190,19 @@ export function loadConfig(path: string): Config {
   const parsed = schema.safeParse(readJson(path));
   if (!parsed.success) throw new FixedError('invalid_config');
   return parsed.data;
+}
+
+// The config a job runs with: its own sandbox additions merged into the agent's, then every rule checked again, so a
+// job's credential is held to the same bounds as the agent's own.
+export function forJob(config: Config, name: string): Config {
+  const extra = config.jobs?.[name]?.bash;
+  if (!extra || !config.bash) return config;
+  const merged = schema.safeParse({ ...config, bash: { ...config.bash,
+    allow_hosts: [...new Set([...config.bash.allow_hosts, ...extra.allow_hosts])],
+    env: { ...config.bash.env, ...extra.env },
+    max_steps: extra.max_steps ?? config.bash.max_steps } });
+  if (!merged.success) throw new FixedError('invalid_config');
+  return merged.data;
 }
 
 export function pinnedFile(path: string, sha256: string, code: Code = 'role_pin_mismatch'): string {

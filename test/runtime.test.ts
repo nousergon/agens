@@ -173,6 +173,9 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 3 },
     model: { active: 'example-model', source: 'config' } });
   expect(row.updated).toBeGreaterThanOrEqual(before);
+  // The process start time stays put across beats; a supervisor reads a restart from it.
+  expect(row.started).toBeLessThanOrEqual(before);
+  expect(row.started).toBeGreaterThan(before - process.uptime() - 1);
   release();
   expect(await sending).toMatchObject({ status: 'delivered' });
   // A restart abandons the in-flight claim, and the new process counts it as failed.
