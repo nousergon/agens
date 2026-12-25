@@ -35,6 +35,21 @@ function canonical(action: Action): string {
 
 export const parse = (content: string): Action => schema.parse(JSON.parse(content));
 
+// Whether GitHub writes may be proposed: only with a write token for `agens act`. Without one, lead starts only.
+export const writesEnabled = (config: Config): boolean => !!config.approvals?.github_token_file;
+
+// The kinds intake admits under this config, each with its fields as the schema states them (`?` when optional).
+export function proposable(config: Config): string[] {
+  const tracks = (config.leads?.tracks.length ?? 0) > 0;
+  return schema.options.flatMap((option) => {
+    const kind = option.shape.kind.value;
+    if (kind === 'lead_start' ? !tracks : !writesEnabled(config)) return [];
+    const fields = Object.entries(option.shape).filter(([name]) => name !== 'kind')
+      .map(([name, field]) => field.safeParse(undefined).success ? `${name}?` : name);
+    return [`${kind} {${fields.join(', ')}}`];
+  });
+}
+
 // A conversation's own proposal directory. A sandbox can write here with no credential.
 export function proposalDir(config: Config, eventId: string): string {
   return join(config.approvals!.outbox_path, sha256(eventId).slice(0, 32));

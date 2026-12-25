@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
 import { failure } from './errors.js';
 import { escape, slackPost } from './events.js';
-import { parse, proposalDir, readProposals, trackKey, UNATTENDED } from './proposal.js';
+import { parse, proposalDir, readProposals, trackKey, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -124,7 +124,7 @@ export async function collect(config: Config, store: Proposals, client: CardClie
   const approvals = config.approvals!;
   const expires = now + approvals.expire_minutes * 60_000;
   for (const { path, intake } of readProposals(proposalDir(config, event.event_id), approvals.repos,
-    (config.leads?.tracks ?? []).map(trackKey), !!approvals.github_token_file)) {
+    (config.leads?.tracks ?? []).map(trackKey), writesEnabled(config))) {
     const refused = 'refused' in intake ? intake.refused
       : fits(card(draft(intake.content, expires))) ? undefined : 'proposal_too_large_for_card';
     if (refused) {

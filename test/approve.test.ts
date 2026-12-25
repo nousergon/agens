@@ -11,6 +11,7 @@ import type { Config } from '../src/config.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
 import { log, proposalNote, Runtime } from '../src/runtime.js';
+import type { Router } from '../src/router.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -314,7 +315,7 @@ describe('unattended track inboxes', () => {
   });
 });
 
-it('without a write token only a lead start is admitted; any other kind is refused at intake', async () => {
+it('a GitHub write proposed without a write token is refused at intake, so no tap can approve one', async () => {
   const { github_token_file: _file, ...rest } = config.approvals!;
   void _file;
   config.approvals = rest;
@@ -325,14 +326,31 @@ it('without a write token only a lead start is admitted; any other kind is refus
   expect(store.expire(Number.MAX_SAFE_INTEGER).map((row) => row.kind)).toEqual(['lead_start']);
 });
 
-it('the person\'s words follow a program note naming the conversation\'s own proposal folder, only when its sandbox can write there', () => {
-  config.bash = { workdir: folder } as Config['bash'];
-  const note = proposalNote(config, event.event_id);
-  expect(note).toContain(proposalDir(config, event.event_id));
-  expect(note).toContain('github_issue_comment');
+it('a GitHub write approved before its token was removed is refused unsent, never left stuck or reported unknown', async () => {
+  const slack = await offered({ 'a.json': comment });
+  const row = pending();
+  decide(config, store, click(row));
+  expect(await act(config, store, undefined, slack.client)).toBe(false);
+  expect(store.get(row.id)).toMatchObject({ status: 'failed', error: 'github_token_missing' });
+  expect(await act(config, store, undefined, slack.client)).toBe(true);
+});
+
+it('only a serving model is told its proposal folder, ahead of the person\'s words, and only kinds intake admits', async () => {
+  config.bash = { workdir: folder, max_steps: 1 } as Config['bash'];
+  const seen: string[] = [];
+  const model: Router = async (turns) => { seen.push(turns.at(-1)!.content); return { reply: 'ok', served: 'm' }; };
+  const envelope = (id: string) => ({ team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: id,
+    event: { type: 'app_mention', user: 'UREADER', channel: 'CWORK', text: '<@UBOT> hi', ts: '100.000001', thread_ts: '100.000001' } });
+  const state = new State(config);
+  await new Runtime(config, state, model, async () => {}, async () => [], async () => {}).receive(envelope('Ev-1'), new AbortController().signal);
+  await new Runtime(config, state, model, async () => {}, async () => []).receive(envelope('Ev-2'), new AbortController().signal);
+  state.close();
+  expect(seen[0]).toMatch(new RegExp(`^\\[Program note.*${proposalDir(config, 'Ev-1')}.*\\]\\n\\n.*hi$`, 's'));
+  expect(seen[0]).toContain('github_issue_create {repo, title, body, labels?}');
+  expect(seen[0]).not.toContain('lead_start');
+  expect(seen[1]).not.toContain('Program note');
   const { github_token_file: _file, ...rest } = config.approvals!;
   void _file;
-  expect(proposalNote({ ...config, approvals: rest }, event.event_id)).toMatch(/Kinds: lead_start \{repo, number\}\./);
-  expect(proposalNote({ ...config, bash: { workdir: join(folder, 'elsewhere') } as Config['bash'] }, event.event_id)).toBe('');
-  expect(proposalNote({ ...config, approvals: undefined } as unknown as Config, event.event_id)).toBe('');
+  expect(proposalNote({ ...config, approvals: rest }, 'Ev-1')).toBe('');
+  expect(proposalNote({ ...config, bash: { workdir: join(folder, 'elsewhere') } as Config['bash'] }, 'Ev-1')).toBe('');
 });
