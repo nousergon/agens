@@ -15,13 +15,14 @@ type Settings = NonNullable<Config['metrics']>;
 // Kept of one answer; the rest is never fetched, or dropped, and the answer is marked truncated.
 const MAX_ROWS = 1000;
 const OUTPUT_CAP = 16 * 1024;
-// A message quotes the value it is about, which can be the whole query.
-const ERROR_CAP = 1000;
+// Of the query, from the place where Postgres stopped reading it.
+const NEAR = 80;
 // Read from the database before a call ends, since one value alone can be hundreds of megabytes.
 const READ_CAP = 4 * 1024 * 1024;
 const CONNECT_MS = 15_000;
 // Each value as Postgres prints it: no rounded numbers, no dates moved to this process's time zone.
 const AS_TEXT = { getTypeParser: () => (value: unknown) => value } as unknown as CustomTypesConfig;
+const WRAP = ['SELECT * FROM (', '\n) AS answer'] as const;
 const LOOPBACK = ['127.0.0.1', '[::1]', 'localhost'];
 
 class TooLarge extends Error {}
@@ -41,7 +42,7 @@ async function query(client: Client, sql: string, timeout_s: number): Promise<An
   await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000}; SET LOCAL client_connection_check_interval = 1000`);
   // As a subquery the statement can only be a query: a COPY, which the cursor cannot take, or a command is a syntax error.
   // The extended protocol takes one statement, and the cursor stops the database after the rows it asked for.
-  const wrapped = `SELECT * FROM (${sql.replace(/[;\s]+$/, '')}\n) AS answer`;
+  const wrapped = WRAP.join(sql.replace(/[;\s]+$/, ''));
   const cursor = client.query(new Cursor<(string | null)[]>(wrapped, [], { rowMode: 'array', types: AS_TEXT }));
   // One read, because the database stops its clock between reads, and a query may change its own settings: a later read
   // would then run without a time limit. One row more than an answer holds shows that there are more.
@@ -63,6 +64,13 @@ async function query(client: Client, sql: string, timeout_s: number): Promise<An
   });
 }
 
+// What Postgres refused, without its message, which quotes values from the tables: its fixed five-character code, and the
+// model's own query from the place that the code is about.
+function refusal({ code, position }: DatabaseError, sql: string) {
+  const near = position ? [...sql].slice(Math.max(0, Number(position) - 1 - WRAP[0].length)).slice(0, NEAR).join('') : '';
+  return { error: 'the database refused the query', code, ...near && { near } };
+}
+
 // The model's one way to read metrics: a query runs in this process, so the sandbox holds neither the login nor a way
 // to the database. What it may read is the login's own grants; the rest here bounds one call. The connection closes with the
 // call, so a database that sleeps when idle can. The log line never carries the query, a row or Postgres's message.
@@ -71,7 +79,7 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
     metrics: tool({
       description: 'Run one read-only SQL query (SELECT, WITH or VALUES) on the metrics database (PostgreSQL) and get {columns, rows, truncated}, '
         + `each value as text. At most ${MAX_ROWS} rows and ${OUTPUT_CAP} bytes come back, so aggregate and filter in SQL. `
-        + 'information_schema.columns lists what you may read. {error} says what went wrong; after metrics_unreachable or '
+        + 'information_schema.columns lists what you may read. {error} says what went wrong, with the SQLSTATE as code and the query from the wrong place as near; after metrics_unreachable or '
         + 'no answer in time, the value is unknown.',
       inputSchema: z.object({ sql: z.string().min(1) }),
       execute: async ({ sql }, { abortSignal }) => {
@@ -118,10 +126,10 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             log.info(line('failed'));
             return { error: 'the answer is too large: select fewer or shorter columns' };
           }
-          // Postgres refused this query, not the login or the connection (FATAL): its message is the model's to act on.
+          // Postgres refused this query, not the login or the connection (FATAL), so the model can correct it.
           if (connected && error instanceof DatabaseError && error.severity === 'ERROR') {
             log.info(line('failed'));
-            return { error: error.message.slice(0, ERROR_CAP), code: error.code };
+            return refusal(error, sql);
           }
           // Of a refusal by Postgres, its fixed five-character code, such as 28P01 for a wrong password.
           log.warn({ ...line('error'), ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });

@@ -64,13 +64,14 @@ it.skipIf(!available)('a metrics answer keeps each number and date exactly as th
   expect(JSON.stringify(info.mock.calls)).not.toMatch(/shown|12345678901234567/);
 });
 
-it.skipIf(!available)('a query that writes, leaves the granted schema, or chains statements is refused with the database\'s reason, which the log never carries', async () => {
+it.skipIf(!available)('a query that writes, leaves the granted schema, or chains statements is refused with the database\'s code and the place in the query, never its message', async () => {
   owner(`GRANT INSERT ON shown.cost TO reader; CREATE FUNCTION shown.put() RETURNS int LANGUAGE sql
     AS 'INSERT INTO shown.cost VALUES (now()) RETURNING 1'`);
-  const refusals: [string, string][] = [['SELECT shown.put()', '25006'], ['INSERT INTO shown.cost VALUES (now())', '42601'], ['SELECT key FROM private', '42501'],
-    ['SELECT 1; DROP TABLE shown.cost', '42601']];
-  for (const [sql, code] of refusals) await expect(ask(sql)).resolves.toMatchObject({ code, error: expect.any(String) });
-  expect(info.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(Array(4).fill('failed'));
+  const refusals: [string, string, string?][] = [['SELECT shown.put()', '25006'], ['INSERT INTO shown.cost VALUES (now())', '42601', 'INTO shown.cost VALUES (now())'],
+    ['SELECT key FROM private', '42501'], ['SELECT 1; DROP TABLE shown.cost', '42601', '; DROP TABLE shown.cost'], ['SELECT day, eur FROM shown.cost', '42703', 'eur FROM shown.cost'],
+    ['SELECT note::int FROM (SELECT day::text AS note FROM shown.cost) AS t', '22P02']];
+  for (const [sql, code, near] of refusals) await expect(ask(sql)).resolves.toEqual({ error: 'the database refused the query', code, ...(near && { near }) });
+  expect(info.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(Array(refusals.length).fill('failed'));
   expect(JSON.stringify(info.mock.calls)).not.toMatch(/private|read-only/);
 });
 
@@ -93,7 +94,7 @@ it.skipIf(!available)('a large answer is cut and marked, so it can neither fill 
   await expect(ask('SELECT 1 FROM generate_series(1, 1000)')).resolves.toMatchObject({ rows: { length: 1000 }, truncated: false });
   const names = Array.from({ length: 400 }, (_, n) => `1 AS ${'x'.repeat(50)}${n}`);
   await expect(ask(`SELECT ${names.join()} WHERE false`)).resolves.toEqual({ error: expect.stringContaining('too large') });
-  await expect(ask(`SELECT '${'x'.repeat(50_000)}'::int`)).resolves.toEqual({ code: '22P02', error: expect.stringMatching(/^.{1000}$/s) });
+  await expect(ask(`SELECT '${'x'.repeat(50_000)}'::int`)).resolves.toEqual({ code: '22P02', error: 'the database refused the query', near: `'${'x'.repeat(79)}` });
 });
 
 it.skipIf(!available)('a query that takes too long ends on time, also when each of its rows comes quickly', async () => {
