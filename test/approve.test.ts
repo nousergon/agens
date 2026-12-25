@@ -115,7 +115,7 @@ it('a malformed, unlisted-repo, oversized or linked proposal file is refused wit
     .toEqual(['proposal_invalid', 'proposal_invalid', 'repo_not_allowed', 'proposal_invalid', 'proposal_unreadable']);
   expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ channel: 'CWORK', thread_ts: '100.000001',
     text: 'Proposal refused: proposal_unreadable' }));
-  expect(store.approved()).toEqual([]);
+  expect(store.approved('github')).toEqual([]);
   expect(store.expire(Number.MAX_SAFE_INTEGER)).toEqual([]);
   expect(['a', 'b', 'c', 'd', 'f'].some((name) => existsSync(join(dir, `${name}.json`)))).toBe(false);
   expect(existsSync(join(dir, 'e.txt'))).toBe(true);

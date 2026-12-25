@@ -12,6 +12,7 @@ import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
+import { Fires, start } from '../src/lead.js';
 import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -216,4 +217,53 @@ it('act refuses a comment whose number is the other type or missing, unsent, and
   expect(send).not.toHaveBeenCalled();
   expect(store.get(down!.id)).toMatchObject({ status: 'failed', error: 'target_type_mismatch' });
   expect(store.get(missing!.id)).toMatchObject({ status: 'failed', error: 'target_not_found' });
+});
+
+it('a lead start for a listed track is tapped, started by the lead unit alone, and its card shows the outcome once', async () => {
+  const track = { repo: 'example/queue', number: 12, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
+  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
+  const dir = proposalDir(config, 'Ev-2');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12 }));
+  writeFileSync(join(dir, 'b.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 13 }));
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  await collect(config, store, slack, { event_id: 'Ev-2', channel: 'CWORK', thread: '100.000001' });
+  // Only a listed track can be proposed.
+  expect(warn.mock.calls.map(([line]) => (line as { reason: string }).reason)).toEqual(['track_not_listed']);
+  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
+    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
+  expect(card(row!).blocks.some((block) => JSON.stringify(block).includes('Body'))).toBe(false);
+  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
+    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
+    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never);
+  // The executor never performs it: it holds no start key.
+  const send = vi.fn(async () => 'https://github.example/never');
+  update.mockClear();
+  expect(await act(config, store, gh(send), slack)).toBe(true);
+  expect([send.mock.calls.length, update.mock.calls.length, store.get(row!.id)!.status]).toEqual([0, 0, 'approved']);
+  // A claimed start still in flight is not shown as an outcome.
+  expect(store.claim(row!.id)).toBe(true);
+  expect(store.unshown(Date.now())).toEqual([]);
+  (store as unknown as { db: { prepare: (sql: string) => { run: (...a: unknown[]) => void } } }).db
+    .prepare("UPDATE proposals SET status = 'approved', error = NULL WHERE id = ?").run(row!.id);
+  const fires = new Fires(config.state_path);
+  const sent: string[] = [];
+  const runner = () => ({ reach: async () => {},
+    routine: async (text: string) => { sent.push(text); return { session_url: 'https://claude.ai/code/session_x' }; } });
+  expect(await start(config.leads, fires, store, runner)).toBe(true);
+  // Performed once: a second pass finds nothing approved.
+  expect(await start(config.leads, fires, store, runner)).toBe(true);
+  expect(sent.map((text) => (JSON.parse(text) as { track: string }).track)).toEqual(['example/queue#12']);
+  expect(store.get(row!.id)).toMatchObject({ status: 'done', url: 'https://claude.ai/code/session_x' });
+  fires.close();
+  // A failed card update is retried on the next pass, then shown once, even in a pass that already failed.
+  await approved('Earlier write');
+  const refused = vi.fn(async () => { throw new FixedError('github_refused'); });
+  update.mockResolvedValueOnce({ ok: true }).mockRejectedValueOnce(new Error('slack down'));
+  expect(await act(config, store, gh(refused), slack)).toBe(false);
+  update.mockClear();
+  expect(await act(config, store, gh(send), slack)).toBe(true);
+  expect(await act(config, store, gh(send), slack)).toBe(true);
+  expect(update).toHaveBeenCalledTimes(1);
 });

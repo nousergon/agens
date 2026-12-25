@@ -1,12 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 import { runId as runIdPattern } from './job.js';
 import { log } from './runtime.js';
-import { secretScan } from './wiki.js';
+import { lock, secretScan } from './wiki.js';
 
 // An agent's expert page: one markdown file it curates each week, committed by this program alone. The program calls
 // no model. It reads the one file the agent's job wrote, checks it, and commits only experts/<agent>/index.md.
@@ -29,7 +29,7 @@ const sections: readonly { title: string; required: boolean }[] = [
 ];
 
 export type OutlineFailure = 'too_large' | 'no_title' | 'no_last_checked' | 'unknown_section' | 'section_order'
-  | 'missing_section' | 'table' | 'html' | 'link_not_https' | 'change_without_source' | 'too_many_reads';
+  | 'missing_section' | 'table' | 'html' | 'code' | 'link_not_https' | 'change_without_source' | 'too_many_reads';
 
 const day = /\b\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b/;
 // Markdown links and bare URLs; a page renders only https links.
@@ -56,16 +56,18 @@ export function outline(text: string): OutlineFailure[] {
       seen.push(current);
       continue;
     }
+    // A page is prose and lists. A code fence would hide headings, items and links from these rules.
+    if (/^\s*(```|~~~)/.test(line)) failures.add('code');
     if (/^\s*\|/.test(line)) failures.add('table');
     if (/<[a-z!/]/i.test(line)) failures.add('html');
     for (const match of line.matchAll(urls)) {
-      if (!(match[1] ?? match[2] ?? '').startsWith('https://')) failures.add('link_not_https');
+      if (!/^https:\/\//i.test(match[1] ?? match[2] ?? '')) failures.add('link_not_https');
     }
-    const item = /^\s*[-*] /.test(line);
-    if (item && current === 'What changed recently' && !(/https:\/\//.test(line) && day.test(line))) {
+    const item = /^\s*(?:[-*+]|\d+[.)]) /.test(line);
+    if (item && current === 'What changed recently' && !(/https:\/\//i.test(line) && day.test(line))) {
       failures.add('change_without_source');
     }
-    if (item && /^[-*] /.test(line) && current === 'Must reads') reads += 1;
+    if (item && current === 'Must reads') reads += 1;
   }
   if (sections.some((section) => section.required && !seen.includes(section.title))) failures.add('missing_section');
   if (reads > maxReads) failures.add('too_many_reads');
@@ -123,7 +125,7 @@ function strayCommits(repo: string): string[] {
 // Checks the agent's file, commits it as the only change to experts/<agent>/index.md, pushes, and writes the console's
 // rendering to `out`: <agent>.md, <agent>.diff and index.json. Refuses everything else with a fixed code.
 export function publishExpert(paths: Paths): { commit: string | null; changed_share: number } {
-  const { repo, agent, out, runId } = paths;
+  const { repo, agent, runId } = paths;
   if (!agentName.test(agent)) throw new FixedError('expert_path_refused');
   if (!runIdPattern.test(runId)) throw new FixedError('invalid_run_id');
   const text = readFileSync(paths.file, 'utf8');
@@ -133,6 +135,17 @@ export function publishExpert(paths: Paths): { commit: string | null; changed_sh
     throw new FixedError('expert_outline_failed');
   }
   secretScan(paths.scan, text);
+  // The same lock as consolidation, so two writers never share a clone at once.
+  const held = lock(repo);
+  try {
+    return publishLocked(paths, text);
+  } finally {
+    held.close();
+  }
+}
+
+function publishLocked(paths: Paths, text: string): { commit: string | null; changed_share: number } {
+  const { repo, agent, out, runId } = paths;
   git(repo, 'wiki_sync_failed', ['fetch', '-q']);
   git(repo, 'wiki_sync_failed', ['reset', '-q', '--hard', '@{upstream}']);
   git(repo, 'wiki_sync_failed', ['clean', '-q', '-fd']);
@@ -143,6 +156,13 @@ export function publishExpert(paths: Paths): { commit: string | null; changed_sh
   }
   const page = `experts/${agent}/index.md`;
   const target = join(repo, page);
+  // A link committed in the wiki could point the write outside the clone.
+  for (const path of ['experts', `experts/${agent}`, page]) {
+    // lstat, not exists: a dangling link reads as absent to exists, and the write would follow it.
+    if (lstatSync(join(repo, path), { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new FixedError('expert_path_refused');
+    }
+  }
   const before = existsSync(target) ? readFileSync(target, 'utf8') : '';
   mkdirSync(join(repo, 'experts', agent), { recursive: true });
   writeFileSync(target, text);
