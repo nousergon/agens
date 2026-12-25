@@ -156,8 +156,10 @@ it('a database that refuses the login or cannot be reached is reported as unreac
   await expect(metricsTool({ url_env: 'METRICS_URL', timeout_s: 30 }, 'example-event', unreachable).metrics!
     .execute!({ sql: 'SELECT 1' }, { toolCallId: 'x', messages: [], context: {} })).resolves.toEqual({ error: 'metrics_unreachable' });
   expect(unreachable.mock.calls).toEqual([['metrics_unreachable']]); // the heartbeat's count of calls that could not run
+  vi.stubEnv('METRICS_URL', 'postgresql://127.0.0.1/postgres'); // no login of its own, so none is taken from the environment
+  await expect(ask('SELECT 1')).resolves.toEqual({ error: 'metrics_unreachable' });
   vi.stubEnv('METRICS_URL', undefined);
   await expect(ask('SELECT 1')).resolves.toEqual({ error: 'metrics_unreachable' });
-  expect(warn.mock.calls.map(([line]) => line)).toMatchObject([{ outcome: 'error', code: 'ECONNREFUSED' }, { error: 'missing_credential' }]);
+  expect(warn.mock.calls.map(([line]) => line)).toMatchObject([{ outcome: 'error', code: 'ECONNREFUSED' }, { error: 'missing_credential' }, { error: 'missing_credential' }]);
   expect(JSON.stringify(warn.mock.calls)).not.toMatch(/reader|p@ss|localhost/);
 });

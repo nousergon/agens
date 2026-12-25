@@ -18,10 +18,11 @@ function compiles(pattern: string): boolean {
   }
 }
 const text = (max: number) => z.string().max(max).regex(/\S/);
+export const LOOPBACK = ['127.0.0.1', '[::1]', 'localhost'];
 // A local or HTTPS endpoint, with no credentials, query or fragment in the URL.
 const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
   const url = new URL(value);
-  const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
+  const safeTransport = url.protocol === 'https:' || LOOPBACK.includes(url.hostname);
   return safeTransport && !url.username && !url.password && !url.search && !url.hash;
 });
 // A hostname the sandbox's proxy may reach, optionally a `*.` wildcard: no scheme, port or path.

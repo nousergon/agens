@@ -4,9 +4,9 @@ import { Client, DatabaseError } from 'pg';
 import type { CustomTypesConfig } from 'pg';
 import Cursor from 'pg-cursor';
 import { z } from 'zod';
-import { secret } from './config.js';
+import { LOOPBACK, secret } from './config.js';
 import type { Config } from './config.js';
-import { failure } from './errors.js';
+import { failure, FixedError } from './errors.js';
 import type { Fail } from './bash.js';
 import { log } from './runtime.js';
 
@@ -23,7 +23,6 @@ const CONNECT_MS = 15_000;
 // Each value as Postgres prints it: no rounded numbers, no dates moved to this process's time zone.
 const AS_TEXT = { getTypeParser: () => (value: unknown) => value } as unknown as CustomTypesConfig;
 const WRAP = ['SELECT * FROM (', '\n) AS answer'] as const;
-const LOOPBACK = ['127.0.0.1', '[::1]', 'localhost'];
 
 class TooLarge extends Error {}
 
@@ -31,15 +30,21 @@ type Answer = { columns: string[]; rows: (string | null)[][]; truncated: boolean
 
 // The URL's own TLS parameters are not used: every connection off this host is encrypted and its certificate checked.
 function connection(url: URL) {
+  // The client would fill a missing part from this process's own environment.
+  if (!url.username || !url.password || url.pathname.length < 2) throw new FixedError('missing_credential');
   return { host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || 5432), database: decodeURIComponent(url.pathname.slice(1)),
     user: decodeURIComponent(url.username), password: decodeURIComponent(url.password),
     ssl: !LOOPBACK.includes(url.hostname), application_name: 'agens', connectionTimeoutMillis: CONNECT_MS };
 }
 
-async function query(client: Client, sql: string, timeout_s: number): Promise<Answer> {
+async function open(client: Client, timeout_s: number) {
+  await client.connect();
   // Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters. The second one
   // makes the database notice within a second that this side has gone, and drop the query; the first ends it at the latest.
   await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000}; SET LOCAL client_connection_check_interval = 1000`);
+}
+
+function query(client: Client, sql: string): Promise<Answer> {
   // As a subquery the statement can only be a query: a COPY, which the cursor cannot take, or a command is a syntax error.
   // The extended protocol takes one statement, and the cursor stops the database after the rows it asked for.
   const wrapped = WRAP.join(sql.replace(/[;\s]+$/, ''));
@@ -101,7 +106,7 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
           signal.throwIfAborted(); // an abort that came first fires no event
           client = new Client(connection(new URL(secret(settings.url_env))));
           client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
-          await Promise.race([client.connect(), stopped]);
+          await Promise.race([open(client, settings.timeout_s), stopped]);
           connected = true;
           const { stream } = client.connection;
           let received = 0;
@@ -109,7 +114,7 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             received += chunk.length;
             if (received > READ_CAP) { too_large = true; stream.destroy(); }
           });
-          const answer = await Promise.race([query(client, sql, settings.timeout_s), stopped]);
+          const answer = await Promise.race([query(client, sql), stopped]);
           log.info(line('ok', answer));
           return answer;
         } catch (error) {
@@ -126,8 +131,8 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             log.info(line('failed'));
             return { error: 'the answer is too large: select fewer or shorter columns' };
           }
-          // Postgres refused this query, not the login or the connection (FATAL), so the model can correct it.
-          if (connected && error instanceof DatabaseError && error.severity === 'ERROR') {
+          // Postgres refused this query, so the model can correct it. Class 08 is a lost connection, 57P a server that stops.
+          if (connected && error instanceof DatabaseError && !/^(08|57P)/.test(error.code ?? '')) {
             log.info(line('failed'));
             return refusal(error, sql);
           }
