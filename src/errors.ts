@@ -20,6 +20,10 @@ const sdkCodes = new Set<unknown>([
   ...Object.values(WebApiErrorCode), ...Object.values(SocketModeErrorCode), ...Object.values(BoltErrorCode),
   'ENOENT', 'EACCES', 'EPERM', 'EISDIR', 'ENOTDIR', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN',
   'ENOTFOUND', 'ENOSPC', 'ABORT_ERR', 'ERR_SQLITE_ERROR',
+  // Network failures that Node and its `fetch` report, including from an error's `cause`.
+  'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET', 'CERT_HAS_EXPIRED', 'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'ERR_TLS_CERT_ALTNAME_INVALID',
 ]);
 // Error strings that Slack's Web API documents.
 const platformErrors = new Set<unknown>([
@@ -40,12 +44,30 @@ type Fields = { name?: unknown; code?: unknown; data?: { error?: unknown }; stat
 
 const known = (values: Set<unknown>, value: unknown) => values.has(value) ? value as string : 'other';
 
+// A `fetch` failure carries its code in `cause`, whose own cause may carry it too.
+// The chain is walked at most three levels down and stops if it circles back.
+function causedCode(error: unknown): unknown {
+  const seen = new Set<unknown>([error]);
+  let current: unknown = error;
+  for (let depth = 0; depth < 3; depth += 1) {
+    if (typeof current !== 'object' || current === null) return undefined;
+    const cause: unknown = (current as { cause?: unknown }).cause;
+    if (typeof cause !== 'object' || cause === null || seen.has(cause)) return undefined;
+    seen.add(cause);
+    const code = (cause as { code?: unknown }).code;
+    if (code != null) return code;
+    current = cause;
+  }
+  return undefined;
+}
+
 // Read only recognised values from an error. Nothing else on it, such as request config,
 // headers, bodies or message text, is read.
 function diagnose(error: unknown): Diagnosis {
   const fields: Fields = typeof error === 'object' && error !== null ? error : {};
   const diagnosis: Diagnosis = { name: error instanceof Error ? known(names, fields.name) : 'other' };
-  if (fields.code != null) diagnosis.code = known(sdkCodes, fields.code);
+  const code = fields.code ?? causedCode(error);
+  if (code != null) diagnosis.code = known(sdkCodes, code);
   // Slack puts its error string here; an OpenAI-compatible API puts an object whose `type` names the error.
   const platform = fields.data?.error;
   if (platform != null) {
