@@ -66,21 +66,21 @@ function connected(url_env: string, limits = {}) {
 async function begin(client: Client, timeout_s: number) {
   await client.connect();
   const results = await client.query(`BEGIN READ ONLY; SET LOCAL ROLE NONE; SET LOCAL statement_timeout = ${timeout_s * 1000};
-    SELECT pid, extract(epoch FROM backend_start)::text AS since FROM pg_stat_activity WHERE pid = pg_backend_pid()`) as unknown as QueryResult<Backend>[];
+    SELECT pid, extract(epoch FROM backend_start)::text AS since FROM pg_stat_get_activity(pg_backend_pid())`) as unknown as QueryResult<Backend>[];
   return results.at(-1)!.rows[0]!;
 }
 
 // The connection that ends a query on time. Its login may signal the reading login's processes and not the other way
 // round, so a query cannot end it; both are checked before a query runs. The database's own time limit is only for a
 // process that died during a query and so never stopped it, and a query can switch that limit off: so each call first
-// stops what the reading login still runs from a call that must be over. What cannot be stopped is reported on each call.
-// Both statements read the processes from the function under pg_stat_activity: the view needs locks on catalogs, for which a
-// query can leave no room.
+// stops what the reading login still runs from a call that must be over. What cannot be stopped is reported on each call:
+// as left running, or as unreachable when it also holds every lock there is, for then the server lets nobody in.
+// The statements use functions, not the views on them, which need locks on several catalogs.
 async function watch(stopper: Client, reader: string, timeout_s: number, left: (count: number) => void, event_id?: string) {
   await stopper.connect();
   const { rows: [role] } = await stopper.query<{ oid: number; one_way: boolean }>(
-    `SELECT oid, pg_has_role(oid, 'USAGE') AND NOT pg_has_role(oid, session_user, 'MEMBER')
-      AND NOT pg_has_role(oid, 'pg_signal_backend', 'MEMBER') AS one_way FROM pg_roles WHERE rolname = $1`, [reader]);
+    `SELECT oid::oid, pg_has_role(oid, 'USAGE') AND NOT pg_has_role(oid, session_user, 'MEMBER')
+      AND NOT pg_has_role(oid, 'pg_signal_backend', 'MEMBER') AS one_way FROM to_regrole(quote_ident($1)) AS oid`, [reader]);
   if (!role?.one_way) throw new FixedError('metrics_stop_login');
   const over = async () => (await stopper.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_get_activity(NULL)
     WHERE usesysid = $1 AND xact_start < now() - make_interval(secs => $2)`, [role.oid, timeout_s])).rowCount ?? 0;
