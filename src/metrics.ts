@@ -31,7 +31,8 @@ function connection(url: URL) {
 
 async function query(client: Client, sql: string, timeout_s: number): Promise<Answer> {
   await client.connect();
-  // Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters.
+  // Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters. It counts anew
+  // for each batch, so it only stops work the database would go on with after the call's own clock has ended the call.
   await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000}`);
   // A cursor uses the extended protocol, which takes one statement, and holds one batch of rows at a time.
   const cursor = client.query(new Cursor<(string | null)[]>(sql, [], { rowMode: 'array', types: AS_TEXT }));
@@ -45,7 +46,8 @@ async function query(client: Client, sql: string, timeout_s: number): Promise<An
   let size = 0;
   for (;;) {
     const { found, names } = await read();
-    if (rows.length === 0) size = Buffer.byteLength(JSON.stringify(names));
+    // The whole answer as the model gets it, with its braces and keys.
+    if (rows.length === 0) size = Buffer.byteLength(JSON.stringify({ columns: names, rows, truncated: false }));
     for (const row of found) {
       size += Buffer.byteLength(JSON.stringify(row)) + 1;
       if (size > OUTPUT_CAP || rows.length === MAX_ROWS) return { columns: names, rows, truncated: true };
@@ -63,8 +65,8 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
     metrics: tool({
       description: 'Run one read-only SQL query on the metrics database (PostgreSQL) and get {columns, rows, truncated}, '
         + `each value as text. At most ${MAX_ROWS} rows and ${OUTPUT_CAP} bytes come back, so aggregate and filter in SQL. `
-        + 'information_schema.columns lists what you may read. {error} says what went wrong; with metrics_unreachable, '
-        + 'the value is unknown.',
+        + 'information_schema.columns lists what you may read. {error} says what went wrong; after metrics_unreachable or '
+        + 'no answer in time, the value is unknown.',
       inputSchema: z.object({ sql: z.string().min(1) }),
       execute: async ({ sql }, { abortSignal }) => {
         const started = performance.now();
@@ -72,9 +74,9 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
           rows: answer?.rows.length ?? null, ms: Math.round(performance.now() - started),
           truncated: answer?.truncated ?? false, outcome });
         let client: Client | undefined;
-        // The server's own limit comes first, so this clock ends only a call whose connection went silent. The race is
-        // needed because a client that is ended while it connects never settles its connect.
-        const clock = AbortSignal.timeout(CONNECT_MS + (settings.timeout_s + 5) * 1000);
+        // One clock for the whole call, from connecting to the last batch. The race is needed because a client that is
+        // ended while it connects never settles its connect.
+        const clock = AbortSignal.timeout(settings.timeout_s * 1000);
         const signal = abortSignal ? AbortSignal.any([abortSignal, clock]) : clock;
         const stopped = new Promise<never>((_, fail) => signal.addEventListener('abort',
           () => fail(signal.reason as Error), { once: true }));
@@ -87,6 +89,10 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
           return answer;
         } catch (error) {
           abortSignal?.throwIfAborted();
+          if (clock.aborted) {
+            log.warn(line('timed_out'));
+            return { error: `no answer within ${settings.timeout_s} s` };
+          }
           // Postgres refused this query, not the connection (FATAL): its message is the model's to act on.
           if (error instanceof DatabaseError && error.severity === 'ERROR') {
             log.info(line('failed'));

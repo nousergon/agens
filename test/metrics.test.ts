@@ -64,19 +64,33 @@ it.skipIf(!available)('a metrics answer keeps each number and date exactly as th
   expect(JSON.stringify(info.mock.calls)).not.toMatch(/shown|12345678901234567/);
 });
 
-it.skipIf(!available)('a query that writes, leaves the granted schema, chains statements or overruns its time is refused with the database\'s reason, which the log never carries', async () => {
+it.skipIf(!available)('a query that writes, leaves the granted schema, or chains statements is refused with the database\'s reason, which the log never carries', async () => {
   owner('GRANT INSERT ON shown.cost TO reader');
   const refusals: [string, string][] = [['INSERT INTO shown.cost VALUES (now())', '25006'], ['SELECT key FROM private', '42501'],
-    ['SELECT 1; DROP TABLE shown.cost', '42601'], ['SELECT pg_sleep(30)', '57014']];
-  for (const [sql, code] of refusals) await expect(ask(sql, 1)).resolves.toMatchObject({ code, error: expect.any(String) });
-  expect(info.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(Array(4).fill('failed'));
+    ['SELECT 1; DROP TABLE shown.cost', '42601']];
+  for (const [sql, code] of refusals) await expect(ask(sql)).resolves.toMatchObject({ code, error: expect.any(String) });
+  expect(info.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(Array(3).fill('failed'));
   expect(JSON.stringify(info.mock.calls)).not.toMatch(/private|read-only/);
 });
 
 it.skipIf(!available)('a large answer is cut and marked, so it can neither fill memory nor the model\'s context', async () => {
   await expect(ask('SELECT generate_series(1, 100000000)')).resolves.toMatchObject({ rows: { length: 1000 }, truncated: true });
   await expect(ask(`SELECT repeat('x', 5000) FROM generate_series(1, 9)`)).resolves.toMatchObject({ rows: { length: 3 }, truncated: true });
+  // Rows of one byte more each time, so one of them ends where the answer's own braces and keys no longer fit.
+  for (let width = 340; width < 400; width++) {
+    const answer = await ask(`SELECT repeat('x', ${width}) FROM generate_series(1, 100)`);
+    expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(16 * 1024);
+  }
   await expect(ask('SELECT 1 FROM generate_series(1, 1000)')).resolves.toMatchObject({ rows: { length: 1000 }, truncated: false });
+});
+
+it.skipIf(!available)('a query that takes too long ends on time, also when each of its batches comes quickly', async () => {
+  for (const sql of ['SELECT pg_sleep(30)', 'SELECT pg_sleep(0.02) FROM generate_series(1, 900)']) {
+    const started = performance.now();
+    await expect(ask(sql, 2)).resolves.toEqual({ error: 'no answer within 2 s' });
+    expect(performance.now() - started).toBeLessThan(3000);
+  }
+  await vi.waitFor(() => expect(owner(`SELECT count(*) FROM pg_stat_activity WHERE usename = 'reader'`).trim()).toBe('0'), 5000);
 });
 
 it('a reply that runs out of time is not held by a database that never answers the connection', async () => {
