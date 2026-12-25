@@ -64,7 +64,7 @@ export function outline(text: string): OutlineFailure[] {
       if (!/^https:\/\//i.test(match[1] ?? match[2] ?? '')) failures.add('link_not_https');
     }
     const item = /^\s*(?:[-*+]|\d+[.)]) /.test(line);
-    if (item && current === 'What changed recently' && !(/https:\/\//.test(line) && day.test(line))) {
+    if (item && current === 'What changed recently' && !(/https:\/\//i.test(line) && day.test(line))) {
       failures.add('change_without_source');
     }
     if (item && current === 'Must reads') reads += 1;
@@ -158,7 +158,8 @@ function publishLocked(paths: Paths, text: string): { commit: string | null; cha
   const target = join(repo, page);
   // A link committed in the wiki could point the write outside the clone.
   for (const path of ['experts', `experts/${agent}`, page]) {
-    if (existsSync(join(repo, path)) && lstatSync(join(repo, path)).isSymbolicLink()) {
+    // lstat, not exists: a dangling link reads as absent to exists, and the write would follow it.
+    if (lstatSync(join(repo, path), { throwIfNoEntry: false })?.isSymbolicLink()) {
       throw new FixedError('expert_path_refused');
     }
   }

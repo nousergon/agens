@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -136,6 +136,18 @@ it('a run refuses to write through a link committed in the wiki, and waits for n
   } finally {
     held.close();
   }
+});
+
+it('a run refuses a link at the page itself, even one whose target does not exist yet', () => {
+  publishExpert(paths(write(good())));
+  const outside = join(folder, 'outside.md');
+  rmSync(join(repo, 'experts', 'neo', 'index.md'));
+  symlinkSync(outside, join(repo, 'experts', 'neo', 'index.md'));
+  git(repo, 'add', '-A');
+  execFileSync('git', ['commit', '-q', '-m', 'link'], { cwd: repo, env: { ...process.env, ...identity } });
+  git(repo, 'push', '-q', 'origin', 'HEAD:main');
+  expect(() => publishExpert(paths(write(good('2027-01-05')), 'run-2'))).toThrow('expert_path_refused');
+  expect(existsSync(outside)).toBe(false);
 });
 
 it('a run refuses to publish when an earlier expert commit wrote outside its own folder, so a misused key is seen', () => {
