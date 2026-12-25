@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { outline, publishExpert } from '../src/expert.js';
+import { lock } from '../src/wiki.js';
 
 const identity = { GIT_AUTHOR_NAME: 'seed', GIT_AUTHOR_EMAIL: 'seed@example.invalid', GIT_COMMITTER_NAME: 'seed',
   GIT_COMMITTER_EMAIL: 'seed@example.invalid' };
@@ -84,6 +85,11 @@ it('a page in the outline passes, and each broken rule fails with its own code, 
   const reads = Array.from({ length: 11 }, (_, i) => `- [Read ${i}](https://example.org/${i}): why.`).join('\n');
   expect(outline(good().replace(/## Must reads\n[^\n]+/, `## Must reads\n${reads}`))).toContain('too_many_reads');
   expect(outline(good().replace('## My view', '## Ready to try\n- one health number per product\n\n## My view'))).toEqual([]);
+  // A fence would hide structure from these rules; ordered and "+" items count like "-" items.
+  expect(outline(`${good()}\`\`\`\n## Thoughts\n\`\`\`\n`)).toContain('code');
+  const ordered = Array.from({ length: 11 }, (_, i) => `${i + 1}. [Read ${i}](https://example.org/${i}): why.`).join('\n');
+  expect(outline(good().replace(/## Must reads\n[^\n]+/, `## Must reads\n${ordered}`))).toContain('too_many_reads');
+  expect(outline(good().replace('https://example.org/book', 'HTTPS://example.org/book'))).toEqual([]);
 });
 
 it('curation commits only the agent\'s page, measures how much changed, and writes what the console reads', () => {
@@ -114,6 +120,34 @@ it('a page with a secret, a broken outline or a bad agent name is refused and le
   expect(() => publishExpert(paths(write(good().replace('## Analysis', '## Notes')), 'run-4'))).toThrow('expert_outline_failed');
   expect(() => publishExpert({ ...paths(write(good()), 'run-5'), agent: '../index' })).toThrow('expert_path_refused');
   expect(git(bare(), 'rev-parse', 'main')).toBe(head);
+});
+
+it('a run refuses to write through a link committed in the wiki, and waits for no other writer of the clone', () => {
+  publishExpert(paths(write(good())));
+  rmSync(join(repo, 'experts', 'neo'), { recursive: true });
+  symlinkSync(folder, join(repo, 'experts', 'neo'));
+  git(repo, 'add', '-A');
+  execFileSync('git', ['commit', '-q', '-m', 'link'], { cwd: repo, env: { ...process.env, ...identity } });
+  git(repo, 'push', '-q', 'origin', 'HEAD:main');
+  expect(() => publishExpert(paths(write(good('2027-01-05')), 'run-2'))).toThrow('expert_path_refused');
+  const held = lock(repo);
+  try {
+    expect(() => publishExpert(paths(write(good('2027-01-12')), 'run-3'))).toThrow('wiki_locked');
+  } finally {
+    held.close();
+  }
+});
+
+it('a run refuses a link at the page itself, even one whose target does not exist yet', () => {
+  publishExpert(paths(write(good())));
+  const outside = join(folder, 'outside.md');
+  rmSync(join(repo, 'experts', 'neo', 'index.md'));
+  symlinkSync(outside, join(repo, 'experts', 'neo', 'index.md'));
+  git(repo, 'add', '-A');
+  execFileSync('git', ['commit', '-q', '-m', 'link'], { cwd: repo, env: { ...process.env, ...identity } });
+  git(repo, 'push', '-q', 'origin', 'HEAD:main');
+  expect(() => publishExpert(paths(write(good('2027-01-05')), 'run-2'))).toThrow('expert_path_refused');
+  expect(existsSync(outside)).toBe(false);
 });
 
 it('a run refuses to publish when an earlier expert commit wrote outside its own folder, so a misused key is seen', () => {
