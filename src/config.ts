@@ -121,22 +121,22 @@ const schema = z.object({
   // notes_bytes caps the teammates' notes added to each request, newest first.
   wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
     author: jobName, secret_scan_config: nonempty, notes_bytes: z.int().min(0).max(65_536).default(8192) }).optional(),
-  // Track leads fired as Claude Code routines. Only `agens lead` reads token_file and github_token_file; a process
-  // that calls the model refuses to start while it can read either. A track's lease is held from the fire until its
-  // run's own "stopped at" line, by one of `authors`, or a person's settle.
+  // Track leads fired as Claude Code routines. Only `agens lead` reads token_file; a process that calls the model
+  // refuses to start while it can read it. Track comments are read with `bash.github_app`'s read-only token. A
+  // track's lease is held from the fire until its run's own "stopped at" line, by one of `authors`, or a person's
+  // settle.
   leads: z.strictObject({
     repo: repoName,
     fire_url: endpoint,
     token_file: nonempty,
-    github_token_file: nonempty,
-    github_api_url: endpoint.default('https://api.github.com'),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
   }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
-).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
+// A lead reads its track's comments with the App's token, so the App must grant issues read.
+).refine(({ leads, bash }) => !leads || bash?.github_app?.permissions.issues === 'read').refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
 // The metrics tool runs in the same tool loop as bash.
@@ -168,7 +168,7 @@ export function readJson(path: string): unknown {
 // The write token belongs to `agens act` alone. A process that calls the model, and any sandbox it
 // starts as the same user, must not be able to read it, so the file must be unreadable to this uid.
 export function refuseReadableWriteToken(config: Config): void {
-  for (const path of [config.approvals?.github_token_file, config.leads?.token_file, config.leads?.github_token_file]) {
+  for (const path of [config.approvals?.github_token_file, config.leads?.token_file]) {
     if (!path) continue;
     try {
       accessSync(path, constants.R_OK);

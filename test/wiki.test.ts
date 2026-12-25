@@ -429,7 +429,7 @@ it('a teammate writes only its own inbox, and a bash workdir that overlaps the i
 });
 
 it('the note tool writes only this teammate\'s inbox, refuses a secret or a held credential, and never shows the model a path', async () => {
-  const { note: write } = noteTool(config.wiki, () => ['opaque-sandbox-credential']);
+  const { note: write } = noteTool(config.wiki, () => ['opaque-sandbox-credential', 'k7Q']);
   const call = (input: { fact: string; source: string }) =>
     write!.execute!(input, { toolCallId: 't', messages: [], context: {} }) as Promise<unknown>;
   expect(await call({ fact: 'The sweep landed 12 items.', source: 'sweep report' })).toEqual({ result: 'noted' });
@@ -437,6 +437,8 @@ it('the note tool writes only this teammate\'s inbox, refuses a secret or a held
   expect(await call({ fact: 'api_key = "SECRETVALUE"', source: 'deploy log' })).toEqual({ error: 'wiki_secret_found' });
   // A credential the sandbox holds is refused by its exact value, though no pattern matches it.
   expect(await call({ fact: 'The id is opaque-sandbox-credential.', source: 'env' })).toEqual({ error: 'wiki_secret_found' });
+  // However short: a credential is refused by its value, never by a length that guesses it is not one.
+  expect(await call({ fact: 'The code is k7Q.', source: 'env' })).toEqual({ error: 'wiki_secret_found' });
   expect(await call({ fact: 'two\nlines', source: 'x' })).toEqual({ error: 'invalid_note' });
   expect(inbox('gen')).toHaveLength(1);
   expect(JSON.stringify(sharedNotes(config.wiki))).toContain('The sweep landed 12 items.');
