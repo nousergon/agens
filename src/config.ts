@@ -18,10 +18,11 @@ function compiles(pattern: string): boolean {
   }
 }
 const text = (max: number) => z.string().max(max).regex(/\S/);
+export const LOOPBACK = ['127.0.0.1', '[::1]', 'localhost'];
 // A local or HTTPS endpoint, with no credentials, query or fragment in the URL.
 const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
   const url = new URL(value);
-  const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
+  const safeTransport = url.protocol === 'https:' || LOOPBACK.includes(url.hostname);
   return safeTransport && !url.username && !url.password && !url.search && !url.hash;
 });
 // A hostname the sandbox's proxy may reach, optionally a `*.` wildcard: no scheme, port or path.
@@ -93,6 +94,9 @@ const schema = z.object({
     read_paths: z.array(absolute).default(['/usr', '/etc/ssl', '/etc/ca-certificates', '/etc/resolv.conf',
       '/etc/nsswitch.conf', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives']),
   }).optional(),
+  // The credential variables whose values are the PostgreSQL URLs of a read-only login and of the login that may stop its
+  // queries, for the `metrics` tool.
+  metrics: z.strictObject({ url_env: envName, stop_url_env: envName, timeout_s: z.int().min(1).max(300).default(30) }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   // A job may add hosts and credentials to the sandbox and raise its own step and time limits; the live agent never
   // gets them, because only `forJob` merges them in.
@@ -150,9 +154,11 @@ const schema = z.object({
   .refine(({ leads, approvals }) => !leads || !approvals || leads.tracks.every(({ repo }) => approvals.repos.includes(repo))).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
-// The router key, the Slack tokens and the GitHub App's credentials never enter the sandbox, whatever name they are given there.
-  .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
-    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {}), bash.github_app?.app_id_env,
+// The metrics tool runs in the same tool loop as bash.
+  .refine(({ bash, metrics }) => !metrics || bash !== undefined)
+// The router key, the Slack tokens, the metrics logins and the GitHub App's credentials never enter the sandbox, whatever name they are given there.
+  .refine(({ bash, metrics, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
+    [router.key_env, metrics?.url_env, metrics?.stop_url_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {}), bash.github_app?.app_id_env,
       bash.github_app?.private_key_env].includes(from)))
 // The minted token is the only value its name carries into the sandbox, and no entry replaces the variables the
 // sandbox sets itself.

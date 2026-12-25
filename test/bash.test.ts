@@ -136,7 +136,7 @@ it('a call the tool could not run counts as a tool failure for an hour; a failed
   let now = 1_000_000;
   const results: (() => Partial<Run>)[] = [() => ({ exit: 1 }), () => ({ exit: null, timed_out: true }),
     () => { throw new Error('crashed'); }, () => { throw new FixedError('github_token_failed'); }];
-  const tools = toolbox(fake(() => results.shift()!()).executor, 5, {}, () => now);
+  const tools = toolbox(fake(() => results.shift()!()).executor, 5, undefined, () => now);
   const bash = tools.tools('example-event').bash!;
   const call = (command: string) => bash.execute!({ command }, { toolCallId: 'x', messages: [], context: {} });
   await call('exits 1');
