@@ -54,10 +54,13 @@ function connection(url: URL) {
 
 async function open(client: Client, timeout_s: number) {
   await client.connect();
-  // The database's own limit, for when this process dies: a query can switch it off or catch it. Set in the transaction, not
-  // at connect, because a connection pooler refuses unknown startup parameters.
+  // Both limits are for a process that died during a query and so never stopped it. The database's own clock ends most such
+  // queries, but a query can switch it off or catch it. So each call first stops what this login still runs from a call that
+  // must be over. Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters.
   const results = await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000};
+    SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = current_user AND xact_start < now() - interval '${timeout_s} s';
     SELECT pid, extract(epoch FROM backend_start)::text AS since FROM pg_stat_activity WHERE pid = pg_backend_pid()`) as unknown as QueryResult<Backend>[];
+  if (results[2]!.rowCount) log.warn({ event: 'metrics_left_over_stopped', count: results[2]!.rowCount });
   return results.at(-1)!.rows[0]!;
 }
 

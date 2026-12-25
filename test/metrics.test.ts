@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import type { AddressInfo } from 'node:net';
@@ -151,6 +151,17 @@ it.skipIf(!available)('queries that all run out of time at once are all stopped 
   await expect(ask('SELECT 1 AS one')).resolves.toMatchObject({ rows: [['1']] });
   expect(failed).not.toHaveBeenCalled();
   owner('ALTER ROLE reader CONNECTION LIMIT -1');
+}, 20_000);
+
+it.skipIf(!available)('a query that a dead process left behind, with its time limit off, is stopped by the next call', async () => {
+  spawn(join(bin!, 'psql'), ['-h', '127.0.0.1', '-p', String(port), '-U', 'reader', '-d', 'postgres', '-c', 'SELECT shown.stubborn()'], { stdio: 'ignore' });
+  await vi.waitFor(() => expect(running()).toBe('1'), 5000);
+  await expect(ask('SELECT 1')).resolves.toMatchObject({ rows: [['1']] }); // still within its time, so it may be another process's call
+  await vi.waitFor(() => expect(running()).toBe('1'), 5000);
+  await expect(ask('SELECT pg_sleep(1.5)', 2)).resolves.toMatchObject({ truncated: false });
+  await expect(ask('SELECT 1', 1)).resolves.toMatchObject({ rows: [['1']] });
+  await vi.waitFor(() => expect(running()).toBe('0'), 5000);
+  expect(warn.mock.calls).toEqual([[{ event: 'metrics_left_over_stopped', count: 1 }]]);
 }, 20_000);
 
 it.skipIf(!available)('a query that could not be stopped is logged and counted', async () => {
