@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Toolbox } from '../src/bash.js';
+import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { check, Fires, queue } from '../src/lead.js';
 import { CLONE, leadRun, MAX_BUNDLE } from '../src/lead-run.js';
@@ -28,6 +29,7 @@ const sandbox = (write: (path: string) => void, exit = 0) => {
     failures: () => ({ failed: 0, window_s: 0, last: '' }) } as unknown as Toolbox & { exec: typeof exec };
 };
 const out = () => config.leads!.run!.out_path;
+const BUNDLE = `# v2 git bundle\n${'a'.repeat(40)} refs/heads/deepseek/lead-7/12\n\nPACK`;
 
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-lead-run-'));
@@ -41,7 +43,7 @@ beforeEach(() => {
     bash: { workdir: join(folder, 'work') } as Config['bash'],
     leads: { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
       run: { brief_path: join(folder, 'brief.md'), brief_sha256: createHash('sha256').update(brief).digest('hex'),
-        timeout_s: 600, out_path: join(folder, 'out'), model: 'example-flash', max_steps: 50 } },
+        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), model: 'example-flash', max_steps: 50 } },
   };
   state = new State(config);
   fires = new Fires(config.state_path);
@@ -68,11 +70,11 @@ it('an api start takes the lease and leaves a start file for the host; an unwrit
 
 it('a run writes its branch bundle and result for the host, then ends its fire', async () => {
   const run = queue(config.leads!, fires, track, 0);
-  const box = sandbox((path) => writeFileSync(path, 'bundle'));
+  const box = sandbox((path) => writeFileSync(path, BUNDLE));
   expect(await leadRun(config, fires, state, answer('```json\n' + reply() + '\n```'), box, run.fire_id)).toBe(true);
   expect(box.exec.mock.calls[0]![0]).toBe(`git -C ${CLONE} bundle create ../${run.fire_id}.bundle `
     + 'origin/main..deepseek/lead-7/12');
-  expect(readFileSync(join(out(), `${run.fire_id}.bundle`), 'utf8')).toBe('bundle');
+  expect(readFileSync(join(out(), `${run.fire_id}.bundle`), 'utf8')).toBe(BUNDLE);
   expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject(
     { fire: run.fire_id, track: 'example/strategy#7', item: 12, branch: 'deepseek/lead-7/12' });
   expect(fires.get(run.fire_id)!.status).toBe('ended');
@@ -85,7 +87,7 @@ it.each([
   ['a result with extra fields', reply({ repo: 'example/other' }), 'lead_reply_invalid'],
 ])('a run whose reply names %s hands the host nothing and fails its fire', async (_, text, code) => {
   const run = queue(config.leads!, fires, track, 0);
-  const box = sandbox((path) => writeFileSync(path, 'bundle'));
+  const box = sandbox((path) => writeFileSync(path, BUNDLE));
   expect(await leadRun(config, fires, state, answer(text), box, run.fire_id)).toBe(false);
   expect(box.exec).not.toHaveBeenCalled();
   expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
@@ -97,6 +99,9 @@ it.each([
     'lead_bundle_failed'],
   ['a bundle over the size limit', (path: string) => writeFileSync(path, Buffer.alloc(MAX_BUNDLE + 1)),
     'lead_bundle_refused'],
+  ['a file planted in place of the bundle', (path: string) => writeFileSync(path, 'not a bundle'), 'lead_bundle_refused'],
+  ['a bundle carrying another ref', (path: string) => writeFileSync(path,
+    BUNDLE.replace('\n\n', `\n${'b'.repeat(40)} refs/heads/main\n\n`)), 'lead_bundle_refused'],
 ])('%s is never copied out', async (_, write, code) => {
   const run = queue(config.leads!, fires, track, 0);
   expect(await leadRun(config, fires, state, answer(reply()), sandbox(write), run.fire_id)).toBe(false);
@@ -119,4 +124,40 @@ it('an api run still going past its deadline and margin is called stopped and ke
   expect(await check(config.leads!, fires, none, (600 + 600) * 1000)).toBe(true);
   expect(await check(config.leads!, fires, none, (600 + 601) * 1000)).toBe(false);
   expect([fires.get(run.fire_id)!.status, fires.live().length]).toEqual(['silent', 1]);
+});
+
+it('a brief that is missing or changed fails the run closed and frees the track, before any model call', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  writeFileSync(config.leads!.run!.brief_path, 'changed');
+  const model = answer(reply());
+  expect(await leadRun(config, fires, state, model, sandbox(() => {}), run.fire_id)).toBe(false);
+  expect(model).not.toHaveBeenCalled();
+  expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['failed', []]);
+});
+
+it('a fire settled by a person while the model worked gets nothing to push', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const box = sandbox((path) => { writeFileSync(path, BUNDLE); fires.move(run.fire_id, ['running'], 'ended', { ended_at: 1 }); });
+  expect(await leadRun(config, fires, state, answer(reply()), box, run.fire_id)).toBe(false);
+  expect(existsSync(join(out(), `${run.fire_id}.bundle`)) || existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
+});
+
+it('a run that finishes after the check called it stopped still settles and frees the track', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const box = sandbox((path) => { writeFileSync(path, BUNDLE); fires.move(run.fire_id, ['running'], 'silent', {}); });
+  expect(await leadRun(config, fires, state, answer(reply()), box, run.fire_id)).toBe(true);
+  expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['ended', []]);
+});
+
+it('a lead run folder or result folder inside the teammate\'s sandbox folder is refused', () => {
+  const path = join(folder, 'config.json');
+  const base = { ...config, context_sha256: '0'.repeat(64) };
+  const bash = { workdir: join(folder, 'work'), github_app: { app_id_env: 'EXAMPLE_APP_ID', private_key_env: 'EXAMPLE_APP_KEY',
+    owner: 'example-org', permissions: { issues: 'read' } } };
+  for (const run of [{ workdir: join(folder, 'work', 'leads') }, { out_path: join(folder, 'work', 'out') }]) {
+    writeFileSync(path, JSON.stringify({ ...base, bash, leads: { ...config.leads, run: { ...config.leads!.run, ...run } } }));
+    expect(() => loadConfig(path)).toThrow();
+  }
+  writeFileSync(path, JSON.stringify({ ...base, bash, leads: config.leads }));
+  expect(loadConfig(path).leads!.run!.workdir).toBe(join(folder, 'leads'));
 });

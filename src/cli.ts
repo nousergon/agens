@@ -152,5 +152,5 @@ function forLeadRun(loaded: Config, fireId: string): Config {
   const { wiki: _wiki, ...rest } = loaded;
   void _wiki;
   return { ...rest, router: { ...loaded.router, models: [run.model] },
-    bash: { ...loaded.bash, workdir: join(loaded.bash.workdir, 'leads', fireId), max_steps: run.max_steps } };
+    bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
 }

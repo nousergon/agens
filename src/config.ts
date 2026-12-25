@@ -35,6 +35,9 @@ function real(path: string): string {
     return resolve(path);
   }
 }
+// Neither path lies inside the other.
+const apart = (a: string, b: string) => outside(a, b) && outside(b, a);
+
 // Consolidation cleans the clone of untracked files, which would delete an inbox inside it.
 export function outside(path: string, root: string): boolean {
   const rel = relative(real(root), real(path));
@@ -141,7 +144,7 @@ const schema = z.object({
     // `model` is the one model every run uses, whatever the teammate's own pick; `max_steps` is the run's tool-call
     // limit in place of `bash.max_steps`.
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
-      out_path: absolute, model: nonempty, max_steps: z.int().min(1).max(50).default(50) }).optional(),
+      out_path: absolute, workdir: absolute, model: nonempty, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
@@ -176,6 +179,10 @@ const schema = z.object({
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
 // where cleaning it would delete the notes.
   .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)))
+// A lead run's sandbox folder and the folder the host reads its results from lie outside the teammate's sandbox
+// folder and each other, so no request of the teammate's can change a lead's clone or what the host pushes.
+  .refine(({ leads, bash }) => !leads?.run || !bash || (apart(leads.run.workdir, bash.workdir)
+    && apart(leads.run.out_path, bash.workdir) && apart(leads.run.out_path, leads.run.workdir)))
 // The sandbox writes only its workdir, so keeping the two apart means no command can change any teammate's note.
   .refine(({ wiki, bash }) => !wiki || !bash
     || (outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path)));
