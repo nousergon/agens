@@ -3,16 +3,20 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { check, fire, Fires, routine, settle } from '../src/lead.js';
-import type { Comment, Reach, Routine } from '../src/lead.js';
+import { check, fire, Fires, routine, settle, start } from '../src/lead.js';
+import type { Comment, Reach, Routine, Track } from '../src/lead.js';
+import { Proposals } from '../src/proposal.js';
 
 let folder: string;
 let fires: Fires;
 let leads: NonNullable<Config['leads']>;
+// Track N of the example repository: every test track shares the one fire URL and token file.
+let t: (n: number) => Track;
 const MIN = 60_000;
 const ok: Routine = async () => ({ session_url: 'https://claude.ai/code/session_x' });
 const up: Reach = async () => {};
@@ -20,9 +24,9 @@ const up: Reach = async () => {};
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-lead-'));
   fires = new Fires(join(folder, 'state.db'));
-  leads = { repo: 'example/strategy', fire_url: 'https://api.example/fire', token_file: join(folder, 'routine'),
-    authors: ['lead-bot'],
-    silent_minutes: 60, max_live: 1 };
+  t = (n) => ({ repo: 'example/strategy', number: n, fire_url: 'https://api.example/fire',
+    token_file: join(folder, 'routine') });
+  leads = { tracks: [t(7), t(8), t(9)], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
 });
 
 afterEach(() => {
@@ -33,70 +37,70 @@ afterEach(() => {
 it('a route that cannot reach the routine host fires nothing and leaves the lease free', async () => {
   let called = false;
   const down: Reach = async () => { throw new TypeError('fetch failed'); };
-  await expect(fire(leads, fires, async () => { called = true; return { session_url: 'https://x' }; }, 7, 0, down))
+  await expect(fire(leads, fires, async () => { called = true; return { session_url: 'https://x' }; }, t(7), 0, down))
     .rejects.toThrow('routine_unreachable');
   expect([called, fires.live()]).toEqual([false, []]);
-  expect((await fire(leads, fires, ok, 7, 1, up)).status).toBe('running');
+  expect((await fire(leads, fires, ok, t(7), 1, up)).status).toBe('running');
 });
 
 it('a track is never fired twice while a run holds its lease, even from a second process', async () => {
-  const first = await fire(leads, fires, ok, 7, 0, up);
+  const first = await fire(leads, fires, ok, t(7), 0, up);
   expect(first.status).toBe('running');
   const other = new Fires(join(folder, 'state.db'));
-  await expect(fire(leads, other, ok, 7, 1, up)).rejects.toThrow('lead_running');
+  await expect(fire(leads, other, ok, t(7), 1, up)).rejects.toThrow('lead_running');
   other.close();
-  expect((await fire({ ...leads, max_live: 2 }, fires, ok, 8, 2, up)).status).toBe('running');
+  expect((await fire({ ...leads, max_live: 2 }, fires, ok, t(8), 2, up)).status).toBe('running');
 });
 
 it('a fire past the live-lead limit is refused and counted, and a track fires once a run has ended', async () => {
-  const first = await fire(leads, fires, ok, 7, 0, up);
-  await expect(fire(leads, fires, ok, 8, 1, up)).rejects.toThrow('lead_limit');
-  expect(fires.live().map((run) => run.track)).toEqual([7]);
+  const first = await fire(leads, fires, ok, t(7), 0, up);
+  await expect(fire(leads, fires, ok, t(8), 1, up)).rejects.toThrow('lead_limit');
+  expect(fires.live().map((run) => run.track)).toEqual(['example/strategy#7']);
   settle(fires, first.fire_id, 2);
-  expect((await fire(leads, fires, ok, 8, 3, up)).status).toBe('running');
-  await expect(fire({ ...leads, max_live: 2 }, fires, ok, 8, 4, up)).rejects.toThrow('lead_running');
-  expect((await fire({ ...leads, max_live: 2 }, fires, ok, 9, 5, up)).status).toBe('running');
+  expect((await fire(leads, fires, ok, t(8), 3, up)).status).toBe('running');
+  await expect(fire({ ...leads, max_live: 2 }, fires, ok, t(8), 4, up)).rejects.toThrow('lead_running');
+  expect((await fire({ ...leads, max_live: 2 }, fires, ok, t(9), 5, up)).status).toBe('running');
 });
 
 it('a fire whose answer is lost holds the lease and is never repeated; only a person frees it', async () => {
   const lost: Routine = async () => { throw new FixedError('routine_unconfirmed'); };
-  const run = await fire(leads, fires, lost, 7, 0, up);
+  const run = await fire(leads, fires, lost, t(7), 0, up);
   expect(run.status).toBe('delivery_unknown');
-  await expect(fire(leads, fires, ok, 7, 1, up)).rejects.toThrow('lead_running');
+  await expect(fire(leads, fires, ok, t(7), 1, up)).rejects.toThrow('lead_running');
   expect(await check(leads, fires, async () => [], 10 * 60 * MIN)).toBe(false);
   settle(fires, run.fire_id, 2);
-  expect((await fire(leads, fires, ok, 7, 3, up)).status).toBe('running');
+  expect((await fire(leads, fires, ok, t(7), 3, up)).status).toBe('running');
 });
 
 it('a refused or rate-limited fire created no session, so the lease is free again', async () => {
   for (const code of ['routine_refused', 'routine_limited'] as const) {
-    const run = await fire(leads, fires, async () => { throw new FixedError(code); }, 7, 0, up);
+    const run = await fire(leads, fires, async () => { throw new FixedError(code); }, t(7), 0, up);
     expect(run.status).toBe(code === 'routine_refused' ? 'failed' : 'refused');
   }
-  expect((await fire(leads, fires, ok, 7, 1, up)).status).toBe('running');
+  expect((await fire(leads, fires, ok, t(7), 1, up)).status).toBe('running');
 });
 
 it('only the run\'s own "stopped at" line, by a configured author, ends it and frees the lease', async () => {
-  const run = await fire(leads, fires, ok, 7, 0, up);
+  const run = await fire(leads, fires, ok, t(7), 0, up);
   const said = (body: string, author = 'lead-bot', at = MIN): Comment => ({ body, author, at });
   const forged = [said(`stopped at · fire ${run.fire_id} · #3 · done`, 'someone'),
     said('stopped at · fire 0000000000000000 · #3 · done'),
     said(`a stop was requested for fire ${run.fire_id}`)];
   expect(await check(leads, fires, async () => forged, 2 * MIN)).toBe(true);
   expect(fires.get(run.fire_id)!.status).toBe('running');
-  await expect(fire(leads, fires, ok, 7, 3, up)).rejects.toThrow('lead_running');
+  await expect(fire(leads, fires, ok, t(7), 3, up)).rejects.toThrow('lead_running');
   expect(await check(leads, fires, async () => [...forged, said(`stopped at · fire ${run.fire_id} · #3 · done`)], 4 * MIN))
     .toBe(true);
   expect(fires.get(run.fire_id)!.status).toBe('ended');
 });
 
 it('a run with no line of its own for silent_minutes alerts once and starts no replacement', async () => {
-  const run = await fire(leads, fires, ok, 7, 0, up);
+  const run = await fire(leads, fires, ok, t(7), 0, up);
   const progress: Comment[] = [{ body: `progress · fire ${run.fire_id} · #3 · done`, author: 'lead-bot', at: 50 * MIN }];
   expect(await check(leads, fires, async () => progress, 100 * MIN)).toBe(true);
   expect(await check(leads, fires, async () => progress, 111 * MIN)).toBe(false);
   expect(fires.get(run.fire_id)!.status).toBe('silent');
-  await expect(fire(leads, fires, ok, 7, 112 * MIN, up)).rejects.toThrow('lead_running');
+  await expect(fire(leads, fires, ok, t(7), 112 * MIN, up)).rejects.toThrow('lead_running');
 });
 
 it('the fire request carries the run\'s text and the routine headers, and reads the session link', async () => {
@@ -111,10 +115,10 @@ it('the fire request carries the run\'s text and the routine headers, and reads 
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  writeFileSync(leads.token_file, 'secret-token\n');
+  writeFileSync(t(7).token_file, 'secret-token\n');
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/fire`;
   try {
-    expect(await routine({ ...leads, fire_url: url })('{"track":"example/strategy#7"}', AbortSignal.timeout(5000)))
+    expect(await routine({ ...t(7), fire_url: url })('{"track":"example/strategy#7"}', AbortSignal.timeout(5000)))
       .toEqual({ session_url: 'https://claude.ai/code/session_x' });
   } finally {
     server.close();
@@ -136,19 +140,52 @@ it('a process that calls the model refuses to start while it can read a lead tok
   write('contents');
   expect(() => loadConfig(file)).toThrow('invalid_config');
   write('issues');
-  writeFileSync(leads.token_file, 'secret-token\n');
+  writeFileSync(t(7).token_file, 'secret-token\n');
   expect(() => refuseReadableWriteToken(loadConfig(file))).toThrow('write_token_readable');
 });
 
 it('a check that read a running fire never overwrites a settle that landed while it waited', async () => {
-  const run = await fire(leads, fires, ok, 7, 0, up);
+  const run = await fire(leads, fires, ok, t(7), 0, up);
   const slow = async () => { settle(fires, run.fire_id, 1); return []; };
   expect(await check(leads, fires, slow, 10 * 60 * MIN)).toBe(true);
   expect(fires.get(run.fire_id)!.status).toBe('ended');
-  expect((await fire(leads, fires, ok, 7, 2, up)).status).toBe('running');
+  expect((await fire(leads, fires, ok, t(7), 2, up)).status).toBe('running');
 });
 
 it('a missing routine token is refused before any lease is taken', async () => {
-  expect(() => routine(leads)).toThrow('missing_credential');
+  expect(() => routine(t(7))).toThrow('missing_credential');
   expect(fires.live()).toEqual([]);
+});
+
+it('an approved start past the live-lead limit, or for a track since unlisted, starts nothing and says why', async () => {
+  const proposals = new Proposals(join(folder, 'state.db'));
+  const approve = (number: number) => {
+    const row = proposals.add(`Ev-${number}`, JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number }),
+      { channel: 'C', thread: '1' }, 0, Number.MAX_SAFE_INTEGER)!;
+    proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
+    return row.id;
+  };
+  await fire(leads, fires, ok, t(7), 0, up);
+  const [limited, unlisted] = [approve(8), approve(99)];
+  expect(await start(leads, fires, proposals, () => ({ routine: ok, reach: up }))).toBe(false);
+  expect([proposals.get(limited), proposals.get(unlisted)]).toMatchObject([
+    { status: 'failed', error: 'lead_limit' }, { status: 'failed', error: 'track_not_listed' }]);
+  proposals.close();
+});
+
+it('a lead table from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
+  fires.close();
+  const path = join(folder, 'old.db');
+  const make = (rows: boolean) => {
+    const db = new DatabaseSync(path);
+    db.exec(`DROP TABLE IF EXISTS lead_fires; CREATE TABLE lead_fires (fire_id TEXT PRIMARY KEY, track INTEGER NOT NULL,
+      status TEXT NOT NULL, session_url TEXT, fired_at REAL NOT NULL, ended_at REAL, error TEXT) STRICT;`);
+    if (rows) db.exec("INSERT INTO lead_fires VALUES ('f', 7, 'running', NULL, 0, NULL, NULL)");
+    db.close();
+  };
+  make(true);
+  expect(() => new Fires(path)).toThrow('lead_state_outdated');
+  make(false);
+  fires = new Fires(path);
+  expect(fires.begin('g', 'example/strategy#7', 0, 1)).toBe('ok');
 });

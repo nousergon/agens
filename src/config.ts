@@ -124,19 +124,19 @@ const schema = z.object({
   // notes_bytes caps the teammates' notes added to each request, newest first.
   wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
     author: jobName, secret_scan_config: nonempty, notes_bytes: z.int().min(0).max(65_536).default(8192) }).optional(),
-  // Track leads fired as Claude Code routines. Only `agens lead` reads token_file; a process that calls the model
-  // refuses to start while it can read it. Track comments are read with `bash.github_app`'s read-only token. A
-  // track's lease is held from the fire until its run's own "stopped at" line, by one of `authors`, or a person's
-  // settle.
+  // Track leads, one run at a time per listed track. Only `agens lead` reads a track's token_file; a process that
+  // calls the model refuses to start while it can read one. Track comments are read with `bash.github_app`'s
+  // read-only token. A track's lease is held from the start until its run's own "stopped at" line, by one of
+  // `authors`, or a person's settle. A teammate asks for a start with a `lead_start` proposal for a listed track.
   leads: z.strictObject({
-    repo: repoName,
-    fire_url: endpoint,
-    token_file: nonempty,
+    tracks: z.array(z.strictObject({ repo: repoName, number: z.int().min(1), fire_url: endpoint, token_file: nonempty }))
+      .min(1).max(50),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
     max_live: z.int().min(1).max(10).default(1),
-  }).optional(),
+  }).refine(({ tracks }) => new Set(tracks.map(({ repo, number }) => `${repo}#${number}`)).size === tracks.length)
+    .optional(),
   slack: z.unknown().optional(),
   // How long one Slack request may run before it stops with a plain notice. The backstop on a stuck request; the
   // step limit and the router's budget bound its cost.
@@ -144,7 +144,9 @@ const schema = z.object({
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
 // A lead reads its track's comments with the App's token, so the App must grant issues read.
-).refine(({ leads, bash }) => !leads || bash?.github_app?.permissions.issues === 'read').refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
+).refine(({ leads, bash }) => !leads || bash?.github_app?.permissions.issues === 'read')
+// A start is proposed like any other write, so each track's repository must be one the approvals allow.
+  .refine(({ leads, approvals }) => !leads || !approvals || leads.tracks.every(({ repo }) => approvals.repos.includes(repo))).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
 // The router key, the Slack tokens and the GitHub App's credentials never enter the sandbox, whatever name they are given there.
@@ -177,7 +179,7 @@ export function readJson(path: string): unknown {
 // The write token belongs to `agens act` alone. A process that calls the model, and any sandbox it
 // starts as the same user, must not be able to read it, so the file must be unreadable to this uid.
 export function refuseReadableWriteToken(config: Config): void {
-  for (const path of [config.approvals?.github_token_file, config.leads?.token_file]) {
+  for (const path of [config.approvals?.github_token_file, ...(config.leads?.tracks ?? []).map((t) => t.token_file)]) {
     if (!path) continue;
     try {
       accessSync(path, constants.R_OK);

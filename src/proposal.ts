@@ -15,16 +15,22 @@ const schema = z.discriminatedUnion('kind', [
   comment('github_pr_comment'),
   z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, title: text(256),
     body: z.string().max(60_000), labels: z.array(text(50)).max(10).optional() }),
+  // Start one run of a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
+  z.strictObject({ kind: z.literal('lead_start'), repo: repoName, number: z.int().min(1) }),
 ]);
 export type Action = z.infer<typeof schema>;
+export type GitHubAction = Exclude<Action, { kind: 'lead_start' }>;
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
 // The stored bytes, in a fixed key order: the card, the approval and the executor all read these.
 function canonical(action: Action): string {
-  return JSON.stringify(action.kind === 'github_issue_create'
-    ? { kind: action.kind, repo: action.repo, title: action.title, body: action.body, labels: action.labels ?? [] }
-    : { kind: action.kind, repo: action.repo, number: action.number, body: action.body });
+  if (action.kind === 'github_issue_create') {
+    return JSON.stringify({ kind: action.kind, repo: action.repo, title: action.title, body: action.body,
+      labels: action.labels ?? [] });
+  }
+  if (action.kind === 'lead_start') return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number });
+  return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number, body: action.body });
 }
 
 export const parse = (content: string): Action => schema.parse(JSON.parse(content));
@@ -34,22 +40,28 @@ export function proposalDir(config: Config, eventId: string): string {
   return join(config.approvals!.outbox_path, sha256(eventId).slice(0, 32));
 }
 
-export type Intake = { content: string; action: Action } | { refused: 'proposal_unreadable' | 'proposal_invalid' | 'repo_not_allowed' };
+export type Intake = { content: string; action: Action }
+  | { refused: 'proposal_unreadable' | 'proposal_invalid' | 'repo_not_allowed' | 'track_not_listed' };
+
+// A track's key, as `leads.tracks` lists it and the lead table records it.
+export const trackKey = (track: { repo: string; number: number }) => `${track.repo}#${track.number}`;
 
 // Reads every *.json file in the directory; the caller removes each one only once it is stored or
 // refused. Only a regular file is read: a link or a device could point the card at text the model
 // was never given.
-export function readProposals(dir: string, repos: readonly string[]): { path: string; intake: Intake }[] {
+// A lead start is admitted only for a track in `tracks`.
+export function readProposals(dir: string, repos: readonly string[], tracks: readonly string[] = []):
+  { path: string; intake: Intake }[] {
   let names: string[];
   try {
     names = readdirSync(dir).filter((name) => name.endsWith('.json')).sort();
   } catch {
     return [];
   }
-  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), repos) }));
+  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), repos, tracks) }));
 }
 
-function readOne(path: string, repos: readonly string[]): Intake {
+function readOne(path: string, repos: readonly string[], tracks: readonly string[]): Intake {
   let raw: string;
   let fd: number | undefined;
   try {
@@ -70,6 +82,7 @@ function readOne(path: string, repos: readonly string[]): Intake {
   }
   if (!parsed.success) return { refused: 'proposal_invalid' };
   if (!repos.includes(parsed.data.repo)) return { refused: 'repo_not_allowed' };
+  if (parsed.data.kind === 'lead_start' && !tracks.includes(trackKey(parsed.data))) return { refused: 'track_not_listed' };
   return { content: canonical(parsed.data), action: parsed.data };
 }
 
@@ -77,9 +90,11 @@ type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknow
 export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
-  url: string | null; error: string | null;
+  url: string | null; error: string | null; shown: string | null;
 };
 export const UNATTENDED = 'unattended';
+// Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
+const IN_FLIGHT_MS = 15 * 60_000;
 
 // Proposals share the state database. Content is frozen by a trigger once stored, so what a card
 // showed is what an approval binds to and what the executor sends.
@@ -97,6 +112,16 @@ export class Proposals {
         decided_by TEXT, decided_at INTEGER, url TEXT, error TEXT
       ) STRICT;
     `);
+    // The status a lead start's card last showed: the lead unit finishes it, and `agens act` updates its card.
+    const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
+    if (!columns.some((column) => column.name === 'shown')) {
+      try {
+        this.db.exec('ALTER TABLE proposals ADD COLUMN shown TEXT');
+      } catch (error) {
+        // Another process opening the same database added it first.
+        if (!String(error).includes('duplicate column')) throw error;
+      }
+    }
     this.db.exec(`CREATE TRIGGER IF NOT EXISTS proposals_frozen BEFORE UPDATE OF id, kind, repo, content, sha256
       ON proposals BEGIN SELECT RAISE(ABORT, 'proposal_frozen'); END;`);
   }
@@ -144,8 +169,24 @@ export class Proposals {
       RETURNING *`).all(now) as Row[];
   }
 
-  approved(): Row[] {
-    return this.db.prepare(`SELECT * FROM proposals WHERE status = 'approved' ORDER BY decided_at, rowid`).all() as Row[];
+  // Approved proposals of one performer: `agens act` performs the GitHub writes, the lead unit the lead starts.
+  approved(kind: 'github' | 'lead_start'): Row[] {
+    return this.db.prepare(`SELECT * FROM proposals WHERE status = 'approved' AND (kind = 'lead_start') = ?
+      ORDER BY decided_at, rowid`).all(kind === 'lead_start' ? 1 : 0) as Row[];
+  }
+
+  // Lead starts whose card does not show their outcome yet. A start claimed and still in flight (`send_pending`) is
+  // left alone until the lead unit's run could no longer be going, then shown as unknown. `shown` records the status
+  // and error a card showed, so a later outcome still reaches it.
+  unshown(now: number): Row[] {
+    return this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND card_ts IS NOT NULL
+      AND (status IN ('done', 'failed')
+        OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?)))
+      AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS) as Row[];
+  }
+
+  setShown(row: Row): void {
+    this.db.prepare('UPDATE proposals SET shown = ? WHERE id = ?').run(`${row.status}:${row.error ?? ''}`, row.id);
   }
 
   // Claim before send: the row says delivery_unknown until the outcome is written, so a crash
