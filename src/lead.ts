@@ -92,16 +92,17 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, track: 
   try {
     const { session_url } = await routine(JSON.stringify({ track: `${leads.repo}#${track}`, fire: id }),
       AbortSignal.timeout(60_000));
-    fires.move(id, ['delivery_unknown'], 'running', { session_url });
-    log.info({ event: 'lead_fired', fire: id, track });
+    // A settle that landed during the request wins; the log says only what was stored.
+    if (fires.move(id, ['delivery_unknown'], 'running', { session_url })) log.info({ event: 'lead_fired', fire: id, track });
   } catch (error) {
     const cause = failure(error);
     // A refusal or a limit created no session, so the lease is released; any other failure may have created one.
     const status = cause.error === 'routine_refused' ? 'failed'
       : cause.error === 'routine_limited' ? 'refused' : 'delivery_unknown';
-    fires.move(id, ['delivery_unknown'], status,
-      { error: cause.error, ...status !== 'delivery_unknown' ? { ended_at: now } : {} });
-    log.warn({ event: 'lead_fire_failed', fire: id, track, status, ...cause });
+    if (fires.move(id, ['delivery_unknown'], status,
+      { error: cause.error, ...status !== 'delivery_unknown' ? { ended_at: now } : {} })) {
+      log.warn({ event: 'lead_fire_failed', fire: id, track, status, ...cause });
+    }
   }
   return fires.get(id)!;
 }

@@ -13,6 +13,7 @@ import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { installationToken } from './github.js';
 import { log } from './runtime.js';
+import { noteTool } from './wiki.js';
 
 type Settings = NonNullable<Config['bash']>;
 
@@ -26,11 +27,12 @@ export type Toolbox = { tools(event_id?: string): ToolSet; max_steps: number; cl
 
 // The one tool. Its output is untrusted text that goes back to the model and nowhere else. The log line
 // carries the exit code, duration and truncation, never the command or its output.
-export function toolbox(executor: Executor, max_steps: number): Toolbox {
+export function toolbox(executor: Executor, max_steps: number, extra: ToolSet = {}): Toolbox {
   return {
     max_steps,
     close: () => executor.close(),
     tools: (event_id) => ({
+      ...extra,
       bash: tool({
         description: 'Run a bash script in this agent\'s sandbox. The working directory persists between calls; '
           + 'the rest of the filesystem is read-only. Only allow-listed hosts are reachable. stdout and stderr '
@@ -208,5 +210,6 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
 
 export async function connect(config: Config, configPath: string): Promise<Toolbox | undefined> {
   if (!config.bash) return undefined;
-  return toolbox(await sandbox(config, config.bash, configPath), config.bash.max_steps);
+  return toolbox(await sandbox(config, config.bash, configPath), config.bash.max_steps,
+    config.wiki ? noteTool(config.wiki, () => Object.values(config.bash!.env).map((from) => secret(from))) : {});
 }
