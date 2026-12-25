@@ -4,7 +4,7 @@ import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { parse, Proposals, UNATTENDED } from './proposal.js';
-import type { Action, Row } from './proposal.js';
+import type { Action, GitHubAction, Row } from './proposal.js';
 import { log } from './runtime.js';
 import { webClient } from './slack.js';
 import { State } from './state.js';
@@ -12,7 +12,7 @@ import { State } from './state.js';
 // post performs one action and returns the created item's URL. target reads whether an issue
 // number is an issue or a pull request, which share one number space and one comments endpoint.
 export type GitHub = {
-  post: (action: Action, signal: AbortSignal) => Promise<string>;
+  post: (action: GitHubAction, signal: AbortSignal) => Promise<string>;
   target: (repo: string, number: number, signal: AbortSignal) => Promise<'issue' | 'pull_request' | 'missing'>;
 };
 
@@ -55,7 +55,7 @@ export function github(apiUrl: string, token: string): GitHub {
 // A comment goes only to the type of item it was proposed for. Undefined means the check passed;
 // a failed read leaves the row approved for the next run, unsent.
 async function targetRefusal(gh: GitHub, action: Action): Promise<string | undefined> {
-  if (action.kind === 'github_issue_create') return undefined;
+  if (action.kind === 'github_issue_create' || action.kind === 'lead_start') return undefined;
   const found = await gh.target(action.repo, action.number, AbortSignal.timeout(30_000));
   const wanted = action.kind === 'github_pr_comment' ? 'pull_request' : 'issue';
   return found === 'missing' ? 'target_not_found' : found === wanted ? undefined : 'target_type_mismatch';
@@ -81,8 +81,9 @@ export async function act(config: Config, store: Proposals, gh: GitHub, client: 
     log.info({ event: 'proposal_expired', ...fields(row) });
     await show(row);
   }
-  for (const row of store.approved()) {
+  for (const row of store.approved('github')) {
     const action = parse(row.content);
+    if (action.kind === 'lead_start') continue;
     // Config may have changed since the tap: a repo or inbox removed since then is refused unsent.
     let refusal = !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
       : row.decided_by === UNATTENDED && !inbox(config, action) ? 'unattended_not_allowed' : undefined;
@@ -119,6 +120,12 @@ export async function act(config: Config, store: Proposals, gh: GitHub, client: 
     log.info({ event: 'action_finished', ...fields(row), sha256: row.sha256, decided_by: row.decided_by, outcome, error, cause });
     if (outcome !== 'done') ok = false;
     await show(store.get(row.id)!);
+  }
+  // The lead unit has no Slack token, so its outcomes reach their cards here.
+  for (const row of store.unshown()) {
+    const before: boolean = ok;
+    await show(row);
+    if (ok === before) store.setShown(row.id, row.status);
   }
   return ok;
 }
