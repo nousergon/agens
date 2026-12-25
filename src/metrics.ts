@@ -28,7 +28,20 @@ class TooLarge extends Error {}
 
 // The database process of one connection.
 type Backend = { pid: number; since: string };
+// One call runs at a time in this process, until its query is over or stopped: then the login's connection limit always has
+// room for the connection that stops a query, also when a model asks several queries at once.
+let ahead: Promise<unknown> = Promise.resolve();
+
 type Answer = { columns: string[]; rows: (string | null)[][]; truncated: boolean };
+
+function aborted(signal: AbortSignal): Promise<never> {
+  const promise = new Promise<never>((_, fail) => {
+    if (signal.aborted) fail(signal.reason as Error);
+    signal.addEventListener('abort', () => fail(signal.reason as Error), { once: true });
+  });
+  promise.catch(() => {}); // it may come after the call has ended
+  return promise;
+}
 
 // The URL's own TLS parameters are not used: every connection off this host is encrypted and its certificate checked.
 function connection(url: URL) {
@@ -104,71 +117,75 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
         + 'information_schema.columns lists what you may read. {error} says what went wrong, with the SQLSTATE as code and the query from the wrong place as near; after metrics_unreachable or '
         + 'no answer in time, the value is unknown.',
       inputSchema: z.object({ sql: z.string().min(1) }),
-      execute: async ({ sql }, { abortSignal }) => {
-        const started = performance.now();
-        const line = (outcome: string, answer?: Answer) => ({ event: 'tool_call', event_id, tool: 'metrics',
-          rows: answer?.rows.length ?? null, ms: Math.round(performance.now() - started),
-          truncated: answer?.truncated ?? false, outcome });
-        let client: Client | undefined;
-        let url: URL | undefined;
-        let backend: Backend | undefined;
-        let ended = false;
-        let too_large = false;
-        // One clock for the whole call, from connecting to the last row. The race is needed because a client that is
-        // ended while it connects never settles its connect.
-        const clock = AbortSignal.timeout(settings.timeout_s * 1000);
-        const signal = abortSignal ? AbortSignal.any([abortSignal, clock]) : clock;
-        const stopped = new Promise<never>((_, fail) => signal.addEventListener('abort',
-          () => fail(signal.reason as Error), { once: true }));
-        stopped.catch(() => {}); // the clock may fire after the call has ended
-        try {
-          signal.throwIfAborted(); // an abort that came first fires no event
-          url = new URL(secret(settings.url_env));
-          client = new Client(connection(url));
-          client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
-          backend = await Promise.race([open(client, settings.timeout_s), stopped]);
-          const { stream } = client.connection;
-          let received = 0;
-          stream.on('data', (chunk: Buffer) => {
-            received += chunk.length;
-            if (received > READ_CAP) { too_large = true; stream.destroy(); }
-          });
-          const answer = await Promise.race([query(client, sql), stopped]);
-          ended = true;
-          log.info(line('ok', answer));
-          return answer;
-        } catch (error) {
-          ended = error instanceof DatabaseError;
-          if (abortSignal?.aborted) {
-            log.warn(line('stopped'));
-            throw error;
+      execute: ({ sql }, { abortSignal }) => {
+        let stopping: Promise<void> | undefined;
+        const call = async () => {
+          const started = performance.now();
+          const line = (outcome: string, answer?: Answer) => ({ event: 'tool_call', event_id, tool: 'metrics',
+            rows: answer?.rows.length ?? null, ms: Math.round(performance.now() - started),
+            truncated: answer?.truncated ?? false, outcome });
+          let client: Client | undefined;
+          let url: URL | undefined;
+          let backend: Backend | undefined;
+          let ended = false;
+          let too_large = false;
+          // One clock for the whole call, from connecting to the last row. The race is needed because a client that is
+          // ended while it connects never settles its connect.
+          const clock = AbortSignal.timeout(settings.timeout_s * 1000);
+          const signal = abortSignal ? AbortSignal.any([abortSignal, clock]) : clock;
+          const stopped = aborted(signal);
+          try {
+            signal.throwIfAborted();
+            url = new URL(secret(settings.url_env));
+            client = new Client(connection(url));
+            client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
+            backend = await Promise.race([open(client, settings.timeout_s), stopped]);
+            const { stream } = client.connection;
+            let received = 0;
+            stream.on('data', (chunk: Buffer) => {
+              received += chunk.length;
+              if (received > READ_CAP) { too_large = true; stream.destroy(); }
+            });
+            const answer = await Promise.race([query(client, sql), stopped]);
+            ended = true;
+            log.info(line('ok', answer));
+            return answer;
+          } catch (error) {
+            ended = error instanceof DatabaseError;
+            if (abortSignal?.aborted) {
+              log.warn(line('stopped'));
+              throw error;
+            }
+            // 57014: the database's own clock ended the query first.
+            if (clock.aborted || (error instanceof DatabaseError && error.code === '57014')) {
+              log.warn(line('timed_out'));
+              return { error: `no answer within ${settings.timeout_s} s` };
+            }
+            if (too_large || error instanceof TooLarge) {
+              log.info(line('failed'));
+              return { error: 'the answer is too large: select fewer rows, or fewer or shorter columns' };
+            }
+            // Postgres refused this query, so the model can correct it. Class 08 is a lost connection, 57P a server that stops.
+            if (backend && error instanceof DatabaseError && !/^(08|57P)/.test(error.code ?? '')) {
+              log.info(line('failed'));
+              return refusal(error, sql);
+            }
+            // Of a refusal by Postgres, its fixed five-character code, such as 28P01 for a wrong password.
+            log.warn({ ...line('error'), ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
+            fail('metrics_unreachable');
+            return { error: 'metrics_unreachable' };
+          } finally {
+            void client?.end().catch(() => {});
+            // The next call waits for this, but the reply goes on.
+            if (url && backend && !ended) stopping = terminate(backend, url).catch((error: unknown) => {
+              log.warn({ event: 'metrics_left_running', event_id, ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
+              fail('metrics_left_running');
+            });
           }
-          // 57014: the database's own clock ended the query first.
-          if (clock.aborted || (error instanceof DatabaseError && error.code === '57014')) {
-            log.warn(line('timed_out'));
-            return { error: `no answer within ${settings.timeout_s} s` };
-          }
-          if (too_large || error instanceof TooLarge) {
-            log.info(line('failed'));
-            return { error: 'the answer is too large: select fewer or shorter columns' };
-          }
-          // Postgres refused this query, so the model can correct it. Class 08 is a lost connection, 57P a server that stops.
-          if (backend && error instanceof DatabaseError && !/^(08|57P)/.test(error.code ?? '')) {
-            log.info(line('failed'));
-            return refusal(error, sql);
-          }
-          // Of a refusal by Postgres, its fixed five-character code, such as 28P01 for a wrong password.
-          log.warn({ ...line('error'), ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
-          fail('metrics_unreachable');
-          return { error: 'metrics_unreachable' };
-        } finally {
-          void client?.end().catch(() => {});
-          // Not waited for: the reply goes on while the query is stopped.
-          if (url && backend && !ended) void terminate(backend, url).catch((error: unknown) => {
-            log.warn({ event: 'metrics_left_running', event_id, ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
-            fail('metrics_left_running');
-          });
-        }
+        };
+        const answer = ahead.then(call);
+        ahead = answer.catch(() => {}).then(() => stopping);
+        return abortSignal ? Promise.race([answer, aborted(abortSignal)]) : answer;
       },
     }),
   };

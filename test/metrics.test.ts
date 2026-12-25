@@ -55,6 +55,8 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 const ask = (sql: string, timeout_s = 30, abortSignal?: AbortSignal) => metricsTool({ url_env: 'METRICS_URL', timeout_s }, 'example-event')
   .metrics!.execute!({ sql }, { toolCallId: 'x', messages: [], context: {}, ...(abortSignal ? { abortSignal } : {}) });
 
+const running = () => owner(`SELECT count(*) FROM pg_stat_activity WHERE usename = 'reader'`).trim();
+
 it.skipIf(!available)('a metrics answer keeps each number and date exactly as the database prints it, names its columns even without rows, and leaves no connection open', async () => {
   await expect(ask('SELECT day, usd, note FROM shown.cost')).resolves.toEqual({ columns: ['day', 'usd', 'note'],
     rows: [['2026-01-02', '12345678901234567.89', null]], truncated: false });
@@ -118,7 +120,6 @@ it('a reply that runs out of time is not held by a database that never answers t
 it.skipIf(!available)('a reply that runs out of time stops waiting for its query at once, and the query is stopped, whatever it set or caught', async () => {
   const deadline = new AbortController();
   const asked = ask('SELECT pg_sleep(60)', 60, deadline.signal);
-  const running = () => owner(`SELECT count(*) FROM pg_stat_activity WHERE usename = 'reader'`).trim();
   await vi.waitFor(() => expect(running()).toBe('1'));
   deadline.abort();
   await expect(asked).rejects.toThrow();
@@ -134,6 +135,22 @@ it.skipIf(!available)('a reply that runs out of time stops waiting for its query
   await expect(ask('SELECT shown.stubborn()', 2)).resolves.toEqual({ error: 'no answer within 2 s' });
   expect(performance.now() - started).toBeLessThan(3000);
   await vi.waitFor(() => expect(running()).toBe('0'), 5000);
+}, 20_000);
+
+it.skipIf(!available)('queries that all run out of time at once are all stopped within a small connection limit, and none is counted as left', async () => {
+  owner('ALTER ROLE reader CONNECTION LIMIT 3');
+  const failed = vi.fn<(reason: string) => void>();
+  const { execute } = metricsTool({ url_env: 'METRICS_URL', timeout_s: 1 }, 'example-event', failed).metrics!;
+  const waits = new AbortController();
+  const calls = [1, 2, 3].map(() => execute!({ sql: 'SELECT shown.stubborn()' }, { toolCallId: 'x', messages: [], context: {} }));
+  const waiting = execute!({ sql: 'SELECT 1' }, { toolCallId: 'x', messages: [], context: {}, abortSignal: waits.signal });
+  waits.abort(new Error('reply over'));
+  await expect(waiting).rejects.toThrow('reply over');
+  await expect(Promise.all(calls)).resolves.toEqual(Array(3).fill({ error: 'no answer within 1 s' }));
+  await vi.waitFor(() => expect(running()).toBe('0'), 5000);
+  await expect(ask('SELECT 1 AS one')).resolves.toMatchObject({ rows: [['1']] });
+  expect(failed).not.toHaveBeenCalled();
+  owner('ALTER ROLE reader CONNECTION LIMIT -1');
 }, 20_000);
 
 it.skipIf(!available)('a query that could not be stopped is logged and counted', async () => {
