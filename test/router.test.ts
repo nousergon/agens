@@ -78,7 +78,7 @@ it('unknown_router_fields_do_not_fail_a_reply', async () => {
   const send = vi.fn();
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   try {
-    const runtime = new Runtime(config, state, router(config, 'Example role'), send, async () => []);
+    const runtime = new Runtime(config, state, router(config, 'Example role'), send, async () => [], undefined, true);
     const result = await runtime.receive({
       event_id: 'example-event', team_id: config.workspace, api_app_id: config.app,
       event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello',
@@ -144,7 +144,7 @@ it('a refused model call is retried once and then answered with a fixed notice; 
       let requests = 0;
       vi.stubGlobal('fetch', async () => { requests += 1; return Response.json(body, { status }); });
       const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
-      const result = await new Runtime(config, state, router(config, 'Example role'), send, async () => []).receive({
+      const result = await new Runtime(config, state, router(config, 'Example role'), send, async () => [], undefined, true).receive({
         event_id: `example-event-${index}`, team_id: config.workspace, api_app_id: config.app,
         event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
       }, new AbortController().signal);
@@ -157,7 +157,7 @@ it('a refused model call is retried once and then answered with a fixed notice; 
     vi.stubGlobal('fetch', async () => (requests += 1) === 1 ? Response.json({ error: { message: 'x' } }, { status: 500 })
       : Response.json({ model: 'served', choices: [{ message: { content: 'Hi' } }] }));
     const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
-    expect(await new Runtime(config, state, router(config, 'Example role'), send, async () => []).receive({
+    expect(await new Runtime(config, state, router(config, 'Example role'), send, async () => [], undefined, true).receive({
       event_id: 'example-event-retry', team_id: config.workspace, api_app_id: config.app,
       event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
     }, new AbortController().signal)).toMatchObject({ status: 'delivered' });

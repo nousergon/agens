@@ -76,7 +76,7 @@ async function main() {
         ? new Health(config.health_path, config, state, models) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
-      const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer);
+      const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true);
       // End each running request with a plain notice, stop the sandbox's proxy, then let the signal take its
       // default course.
       for (const signal of ['SIGTERM', 'SIGINT'] as const) {
@@ -86,7 +86,9 @@ async function main() {
         });
       }
       await transport.start(runtime);
+      // Answer what a stopped process left, then retry any notice that failed to send, every five minutes.
       await runtime.recover();
+      setInterval(() => { void runtime.recover(); }, 300_000).unref();
       return;
     } else {
       // Script events are never threaded; there is no earlier thread to read.

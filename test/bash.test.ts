@@ -86,7 +86,7 @@ async function reply(settings: Config, executor?: Executor, max_steps = 5, signa
   const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
   const tools = executor ? toolbox(executor, max_steps) : undefined;
   const result = await new Runtime(settings, store, router(settings, 'Example role', undefined, undefined, tools),
-    send, async () => []).receive(envelope, signal);
+    send, async () => [], undefined, true).receive(envelope, signal);
   return { result, send };
 }
 

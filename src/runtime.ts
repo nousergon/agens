@@ -39,9 +39,11 @@ export const NOTICES = {
   model: 'I could not get an answer from my model service just now. Please try again in a few minutes.',
   deadline: 'I ran out of time on that before I could finish, so I stopped. Could you split it into smaller asks?',
   restart: 'I was restarted while working on that, so I stopped. Please ask me again.',
+  // Sent later for a request whose own reply or notice never reached the person.
+  unfinished: 'I could not finish that or tell you why at the time. Please ask me again.',
   history: 'I could not read the earlier messages in this thread, so I did not answer. Please try again.',
 } as const;
-const ACKNOWLEDGED = 'Got it. I am working on it and will reply here.';
+export const ACKNOWLEDGED = 'Got it. I am working on it and will reply here.';
 // The abort reason a stopping process gives the requests it is still working on.
 const SHUTDOWN = 'shutdown';
 
@@ -146,20 +148,34 @@ export class Runtime {
   private readonly stopping = new AbortController();
   private readonly running = new Set<Promise<unknown>>();
 
+  // `acknowledge`: a person waits in Slack, so each request is acknowledged at once and held until it is answered.
+  // Script mode writes an outbox and passes false.
   constructor(private readonly config: Config, private readonly state: State, private readonly answer: Router,
-              private readonly send: Send, private readonly history: History, private readonly offer?: Offer) {}
+              private readonly send: Send, private readonly history: History, private readonly offer?: Offer,
+              private readonly acknowledge = false) {}
 
-  // Answers each request a stopped process had acknowledged but never finished, once, with the restart notice.
-  async recover(): Promise<void> {
+  // Answers each acknowledged request that has no final message yet and no handler running: one a stopped process
+  // left, or one whose notice failed to send. Run at start and on an interval. A row is released only once its
+  // message is sent; a reply already delivered needs none; after a day the row is dropped, with a log line.
+  async recover(now = Date.now()): Promise<void> {
     for (const orphan of this.state.orphans()) {
+      if (orphan.status === 'delivered') {
+        this.state.release(orphan.event_id);
+        continue;
+      }
+      if (now - orphan.held_at > 86_400_000) {
+        log.warn({ event: 'orphan_expired', event_id: orphan.event_id });
+        this.state.release(orphan.event_id);
+        continue;
+      }
       try {
         await this.send({ event_id: orphan.event_id, kind: 'mention', text: '', channel: orphan.channel,
-          thread: orphan.thread, ts: orphan.thread, threaded: true }, NOTICES.restart);
+          thread: orphan.thread, ts: orphan.thread, threaded: true }, NOTICES.unfinished);
         log.info({ event: 'orphan_answered', event_id: orphan.event_id });
+        this.state.release(orphan.event_id);
       } catch (error) {
-        log.warn({ event: 'notice_unsent', event_id: orphan.event_id, notice: 'restart', ...failure(error) });
+        log.warn({ event: 'notice_unsent', event_id: orphan.event_id, notice: 'unfinished', ...failure(error) });
       }
-      this.state.release(orphan.event_id);
     }
   }
 
@@ -171,7 +187,17 @@ export class Runtime {
 
   async receive(envelope: unknown, signal: AbortSignal): Promise<Outcome | undefined> {
     const event = admit(this.config, envelope);
-    if (!event || signal.aborted || this.stopping.signal.aborted) return;
+    if (!event || signal.aborted) return;
+    // A request that arrives while the process stops is told so, not dropped.
+    if (this.stopping.signal.aborted) {
+      if (!this.acknowledge) return;
+      try {
+        await this.send(event, NOTICES.restart);
+      } catch (error) {
+        log.warn({ event: 'notice_unsent', event_id: event.event_id, notice: 'restart', ...failure(error) });
+      }
+      return;
+    }
     const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal]));
     this.running.add(task);
     try {
@@ -182,7 +208,7 @@ export class Runtime {
   }
 
   private async handle(event: Event, signal: AbortSignal): Promise<Outcome> {
-    let held = false;
+    let answered = false;
     const result = await run(this.state, this.answer, {
       record: { event_id: event.event_id, kind: event.kind },
       fields: { event_id: event.event_id, kind: event.kind },
@@ -194,16 +220,19 @@ export class Runtime {
         { role: 'user', content: event.text },
       ],
       refusal: 'thread_history_failed',
-      deliver: (reply) => this.send(event, reply),
-      notify: true,
-      acknowledge: async () => {
-        this.state.hold(event.event_id, event.channel, event.thread);
-        held = true;
-        await this.send(event, ACKNOWLEDGED);
+      deliver: async (reply) => {
+        await this.send(event, reply);
+        answered = true;
       },
+      notify: true,
+      ...this.acknowledge ? { acknowledge: async () => {
+        this.state.hold(event.event_id, event.channel, event.thread);
+        await this.send(event, ACKNOWLEDGED);
+      } } : {},
     }, signal);
-    // Its reply or a notice was sent (or tried once, when delivery is unknown): nothing more is owed.
-    if (held) this.state.release(event.event_id);
+    // Released only once the reply or a notice reached the person; otherwise `recover` sends the notice later.
+    if (answered) this.state.release(event.event_id);
+    if (this.stopping.signal.aborted) return result;
     await this.offer?.(event).catch((error: unknown) => {
       log.error({ event: 'proposal_intake_failed', event_id: event.event_id, ...failure(error) });
     });

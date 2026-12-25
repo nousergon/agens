@@ -9,7 +9,7 @@ import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 import { models } from './router.js';
 import type { Catalog } from './router.js';
-import { log } from './runtime.js';
+import { ACKNOWLEDGED, log } from './runtime.js';
 import type { History, Offer, Runtime, Send } from './runtime.js';
 import { Proposals } from './proposal.js';
 import type { JobSlack } from './job.js';
@@ -120,6 +120,8 @@ export function threadHistory(config: Config, client: RepliesClient): History {
         const role = message.user === config.bot_user ? 'assistant'
           : message.user !== undefined && config.users.includes(message.user) ? 'user' : undefined;
         if (!role || message.subtype !== undefined || typeof message.text !== 'string') continue;
+        // The program's own acknowledgement is not part of the conversation.
+        if (role === 'assistant' && message.text === ACKNOWLEDGED) continue;
         const raw = message.text.startsWith(mention) ? message.text.slice(mention.length) : message.text;
         const content = decode(raw.trim());
         if (content) turns.push({ role, content });
