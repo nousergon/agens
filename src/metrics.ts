@@ -15,6 +15,8 @@ type Settings = NonNullable<Config['metrics']>;
 const MAX_ROWS = 1000;
 const BATCH = 50;
 const OUTPUT_CAP = 16 * 1024;
+// Read from the database before a call ends, since one value alone can be hundreds of megabytes.
+const READ_CAP = 4 * 1024 * 1024;
 const CONNECT_MS = 15_000;
 // Each value as Postgres prints it: no rounded numbers, no dates moved to this process's time zone.
 const AS_TEXT = { getTypeParser: () => (value: unknown) => value } as unknown as CustomTypesConfig;
@@ -30,12 +32,13 @@ function connection(url: URL) {
 }
 
 async function query(client: Client, sql: string, timeout_s: number): Promise<Answer> {
-  await client.connect();
-  // Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters. It counts anew
-  // for each batch, so it only stops work the database would go on with after the call's own clock has ended the call.
-  await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000}`);
-  // A cursor uses the extended protocol, which takes one statement, and holds one batch of rows at a time.
-  const cursor = client.query(new Cursor<(string | null)[]>(sql, [], { rowMode: 'array', types: AS_TEXT }));
+  // Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters. The second one
+  // makes the database notice within a second that this side has gone, and drop the query.
+  await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000}; SET LOCAL client_connection_check_interval = 1000`);
+  // As a subquery the statement can only be a query: a COPY, which the cursor cannot take, or a command is a syntax error.
+  // The extended protocol takes one statement, and the cursor holds one batch of rows at a time.
+  const wrapped = `SELECT * FROM (${sql.replace(/[;\s]+$/, '')}\n) AS answer`;
+  const cursor = client.query(new Cursor<(string | null)[]>(wrapped, [], { rowMode: 'array', types: AS_TEXT }));
   const read = () => new Promise<{ found: (string | null)[][]; names: string[] }>((done, fail) => {
     cursor.read(BATCH, (error, found, result) => {
       if (error) fail(error);
@@ -63,7 +66,7 @@ async function query(client: Client, sql: string, timeout_s: number): Promise<An
 export function metricsTool(settings: Settings, event_id?: string): ToolSet {
   return {
     metrics: tool({
-      description: 'Run one read-only SQL query on the metrics database (PostgreSQL) and get {columns, rows, truncated}, '
+      description: 'Run one read-only SQL query (SELECT, WITH or VALUES) on the metrics database (PostgreSQL) and get {columns, rows, truncated}, '
         + `each value as text. At most ${MAX_ROWS} rows and ${OUTPUT_CAP} bytes come back, so aggregate and filter in SQL. `
         + 'information_schema.columns lists what you may read. {error} says what went wrong; after metrics_unreachable or '
         + 'no answer in time, the value is unknown.',
@@ -74,6 +77,8 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
           rows: answer?.rows.length ?? null, ms: Math.round(performance.now() - started),
           truncated: answer?.truncated ?? false, outcome });
         let client: Client | undefined;
+        let connected = false;
+        let too_large = false;
         // One clock for the whole call, from connecting to the last batch. The race is needed because a client that is
         // ended while it connects never settles its connect.
         const clock = AbortSignal.timeout(settings.timeout_s * 1000);
@@ -84,6 +89,14 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
         try {
           client = new Client(connection(new URL(secret(settings.url_env))));
           client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
+          await Promise.race([client.connect(), stopped]);
+          connected = true;
+          const { stream } = client.connection;
+          let received = 0;
+          stream.on('data', (chunk: Buffer) => {
+            received += chunk.length;
+            if (received > READ_CAP) { too_large = true; stream.destroy(); }
+          });
           const answer = await Promise.race([query(client, sql, settings.timeout_s), stopped]);
           log.info(line('ok', answer));
           return answer;
@@ -93,8 +106,12 @@ export function metricsTool(settings: Settings, event_id?: string): ToolSet {
             log.warn(line('timed_out'));
             return { error: `no answer within ${settings.timeout_s} s` };
           }
-          // Postgres refused this query, not the connection (FATAL): its message is the model's to act on.
-          if (error instanceof DatabaseError && error.severity === 'ERROR') {
+          if (too_large) {
+            log.info(line('failed'));
+            return { error: `more than ${READ_CAP} bytes read: select fewer or shorter columns` };
+          }
+          // Postgres refused this query, not the login or the connection (FATAL): its message is the model's to act on.
+          if (connected && error instanceof DatabaseError && error.severity === 'ERROR') {
             log.info(line('failed'));
             return { error: error.message, code: error.code };
           }

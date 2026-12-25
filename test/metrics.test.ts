@@ -65,12 +65,21 @@ it.skipIf(!available)('a metrics answer keeps each number and date exactly as th
 });
 
 it.skipIf(!available)('a query that writes, leaves the granted schema, or chains statements is refused with the database\'s reason, which the log never carries', async () => {
-  owner('GRANT INSERT ON shown.cost TO reader');
-  const refusals: [string, string][] = [['INSERT INTO shown.cost VALUES (now())', '25006'], ['SELECT key FROM private', '42501'],
+  owner(`GRANT INSERT ON shown.cost TO reader; CREATE FUNCTION shown.put() RETURNS int LANGUAGE sql
+    AS 'INSERT INTO shown.cost VALUES (now()) RETURNING 1'`);
+  const refusals: [string, string][] = [['SELECT shown.put()', '25006'], ['INSERT INTO shown.cost VALUES (now())', '42601'], ['SELECT key FROM private', '42501'],
     ['SELECT 1; DROP TABLE shown.cost', '42601']];
   for (const [sql, code] of refusals) await expect(ask(sql)).resolves.toMatchObject({ code, error: expect.any(String) });
-  expect(info.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(Array(3).fill('failed'));
+  expect(info.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(Array(4).fill('failed'));
   expect(JSON.stringify(info.mock.calls)).not.toMatch(/private|read-only/);
+});
+
+it.skipIf(!available)('a statement the cursor cannot take, or one value too large for memory, is refused and never ends the agent', async () => {
+  await expect(ask('COPY (SELECT 1) TO STDOUT')).resolves.toMatchObject({ code: '42601' });
+  await expect(ask('SELECT 1) AS answer; COPY (SELECT 1) TO STDOUT; SELECT * FROM (SELECT 1')).resolves.toMatchObject({ code: '42601' });
+  await expect(ask(`SELECT repeat('x', 200000000)`)).resolves.toEqual({ error: expect.stringContaining('bytes read') });
+  await expect(ask('WITH a AS (SELECT 1 AS n) SELECT n, n FROM a -- the same twice')).resolves.toMatchObject({ rows: [['1', '1']] });
+  await expect(ask('SELECT 1; \n')).resolves.toMatchObject({ rows: [['1']] });
 });
 
 it.skipIf(!available)('a large answer is cut and marked, so it can neither fill memory nor the model\'s context', async () => {
@@ -101,13 +110,14 @@ it('a reply that runs out of time is not held by a database that never answers t
   silent.close();
 });
 
-it.skipIf(!available)('a reply that runs out of time stops waiting for its query at once', async () => {
+it.skipIf(!available)('a reply that runs out of time stops waiting for its query at once, and the database drops the query', async () => {
   const deadline = new AbortController();
   const asked = ask('SELECT pg_sleep(60)', 60, deadline.signal);
   const running = () => owner(`SELECT count(*) FROM pg_stat_activity WHERE usename = 'reader'`).trim();
   await vi.waitFor(() => expect(running()).toBe('1'));
   deadline.abort();
   await expect(asked).rejects.toThrow();
+  await vi.waitFor(() => expect(running()).toBe('0'), 5000);
 });
 
 it.skipIf(!available)('a login is never sent over a connection that is not encrypted, even when the URL turns encryption off', async () => {

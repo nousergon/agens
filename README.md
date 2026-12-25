@@ -132,7 +132,7 @@ With `bash` set, the model has the tool `bash`, for event replies and scheduled 
 
 ## Metrics tool
 
-With `metrics` set, the model also has a `metrics` tool: it takes `{sql}`, one PostgreSQL statement, and returns `{columns, rows, truncated}` with each value as PostgreSQL prints it. At most 1,000 rows come back, in an answer of at most 16 KiB.
+With `metrics` set, the model also has a `metrics` tool: it takes `{sql}`, one PostgreSQL query (`SELECT`, `WITH` or `VALUES`), and returns `{columns, rows, truncated}` with each value as PostgreSQL prints it. At most 1,000 rows come back, in an answer of at most 16 KiB.
 
 - **What it may read** is decided by the login's grants and nothing else. A session can lift its own time limit and read-only default, so the grants are the guard. Put them in one role, and give each agent a login of its own in it, so that one can be switched off and each query has a name:
 
@@ -146,7 +146,7 @@ With `metrics` set, the model also has a `metrics` tool: it takes `{sql}`, one P
   ```
 
 - **Credentials.** The query runs in the agent process, so the sandbox holds neither the login nor a way to the database, and a config that passes `url_env` to the sandbox is refused. Every connection to another host is encrypted and its certificate checked, whatever the URL says. The rows go to the model, which can use them in a later `bash` call and so send them to `allow_hosts`.
-- **Bounds.** Each call opens one connection, runs one statement in a read-only transaction under `timeout_s`, and closes the connection, so a database that sleeps when idle can.
+- **Bounds.** Each call opens one connection, runs one query as a subquery in a read-only transaction under `timeout_s`, and closes the connection, so a database that sleeps when idle can. A call ends once 4 MiB have been read, and a query whose caller has gone is dropped by the database within a second or two (PostgreSQL 14 or later).
 - **Failures.** A query that PostgreSQL refuses returns its message as `{error, code}`, so the model can correct it. A database that cannot be reached, or that refuses the login, returns `{error: "metrics_unreachable"}`, and a call that passes `timeout_s`, counted from connecting to the last row, returns `{error: "no answer within 30 s"}`: tell the agent in its role to call the value unknown. Each call logs one `tool_call` line with the event, `rows`, `ms`, `truncated` and `outcome` (`ok`, `failed`, `timed_out` or `error`), never the query, a row or the message; `timed_out` and `error` are warnings, the second with its fixed cause.
 
 **When no reply can be produced.** A failed model call for a person's message is tried once more, then the person gets a fixed notice (`NOTICES` in `src/runtime.ts`) instead of silence. A router error of type `budget_exceeded` is not retried, and its notice says the budget is used up. The notice carries nothing from the failure. The result stays `failed` with its code, so health counts it as before. The retry starts the reply again, so any `bash` calls it makes run again in the same workdir. Both attempts share the event's deadline: a reply that runs out of time ends `unfinished` with no notice. The `script` command writes the notice to its outbox for a failed event, beside the `failed` result. Scheduled jobs post nothing on failure, because their timer retries them.
