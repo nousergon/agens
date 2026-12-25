@@ -13,7 +13,8 @@ import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
-import { lead } from './lead.js';
+import { Fires, lead } from './lead.js';
+import { leadRun } from './lead-run.js';
 import { sharedNotes, wiki } from './wiki.js';
 
 function required(flag: string | boolean | undefined): string {
@@ -31,18 +32,21 @@ async function main() {
     if (!await wiki(process.argv.slice(3))) process.exitCode = 1;
     return;
   }
-  if (process.argv[2] === 'lead') {
+  // `agens lead run --config X --fire ID` runs a model, so it shares the setup below; the other lead commands don't.
+  const leadRunCall = process.argv[2] === 'lead' && process.argv[3] === 'run';
+  if (process.argv[2] === 'lead' && !leadRunCall) {
     if (!await lead(process.argv.slice(3))) process.exitCode = 1;
     return;
   }
-  const [command, ...args] = process.argv.slice(2);
-  if (!['serve', 'script', 'job', 'eval', 'act'].includes(command!)) throw new FixedError('invalid_command');
+  const [command, ...args] = leadRunCall ? ['lead-run', ...process.argv.slice(4)] : process.argv.slice(2);
+  if (!['serve', 'script', 'job', 'eval', 'act', 'lead-run'].includes(command!)) throw new FixedError('invalid_command');
   const { values } = parseArgs({ args, options: { config: { type: 'string' },
     ...(command === 'script' ? {
       events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
       'deadline-seconds': { type: 'string' },
     } as const : {}),
     ...(command === 'job' ? { job: { type: 'string' }, 'run-id': { type: 'string' } } as const : {}),
+    ...(command === 'lead-run' ? { fire: { type: 'string' } } as const : {}),
     ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
   } });
   const configPath = required(values.config);
@@ -73,7 +77,15 @@ async function main() {
     const shared = config.wiki;
     const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox,
       shared ? () => sharedNotes(shared) : undefined);
-    if (spec) {
+    if (command === 'lead-run') {
+      if (!toolbox) throw new FixedError('leads_not_configured');
+      const fires = new Fires(config.state_path);
+      try {
+        if (!await leadRun(config, fires, state, answer, toolbox, required(values.fire))) process.exitCode = 1;
+      } finally {
+        fires.close();
+      }
+    } else if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
       const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
       if (result.status !== 'delivered') process.exitCode = 1;

@@ -220,8 +220,9 @@ it('act refuses a comment whose number is the other type or missing, unsent, and
 });
 
 it('a lead start for a listed track is tapped, started by the lead unit alone, and its card shows the outcome once', async () => {
-  const track = { repo: 'example/queue', number: 12, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
-  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
+  const track = { runner: 'routine' as const, repo: 'example/queue', number: 12, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
+  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1 };
+  config.leads = leads;
   const dir = proposalDir(config, 'Ev-2');
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12 }));
@@ -251,9 +252,9 @@ it('a lead start for a listed track is tapped, started by the lead unit alone, a
   const sent: string[] = [];
   const runner = () => ({ reach: async () => {},
     routine: async (text: string) => { sent.push(text); return { session_url: 'https://claude.ai/code/session_x' }; } });
-  expect(await start(config.leads, fires, store, runner)).toBe(true);
+  expect(await start(leads, fires, store, runner)).toBe(true);
   // Performed once: a second pass finds nothing approved.
-  expect(await start(config.leads, fires, store, runner)).toBe(true);
+  expect(await start(leads, fires, store, runner)).toBe(true);
   expect(sent.map((text) => (JSON.parse(text) as { track: string }).track)).toEqual(['example/queue#12']);
   expect(store.get(row!.id)).toMatchObject({ status: 'done', url: 'https://claude.ai/code/session_x' });
   fires.close();

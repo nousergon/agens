@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import { loadConfig } from './config.js';
@@ -11,6 +12,7 @@ import { log } from './runtime.js';
 
 type Leads = NonNullable<Config['leads']>;
 export type Track = Leads['tracks'][number];
+type RoutineTrack = Extract<Track, { runner: 'routine' }>;
 // `delivery_unknown`: recorded before the fire request and kept when its answer is lost. The fire call takes no
 // idempotency key, so such a fire is never repeated; a person settles it. `silent`: no "stopped at" line within
 // `silent_minutes` of the run's last line. Both hold the lease, so no second run starts.
@@ -25,6 +27,8 @@ export type Comments = (track: Track, since: number, signal: AbortSignal) => Pro
 export type Reach = (signal: AbortSignal) => Promise<void>;
 
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
+// How long past its deadline an api run may still be settling before the check calls it stopped.
+const RUN_MARGIN_S = 600;
 
 // One fire per row; the partial unique index is the lease: at most one live fire per track, whatever
 // process or restart asks.
@@ -148,6 +152,34 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
   return fires.get(id)!;
 }
 
+// Starting an api run is the host's job: the lead unit's container cannot start one. So a start takes the lease and
+// writes `start-<fire>.json` for the host, which starts `agens lead run --fire <id>` in its own container. A start
+// file that cannot be written frees the lease again.
+export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>, now: number): Fire {
+  const id = randomBytes(8).toString('hex');
+  const track = trackKey(target);
+  const begun = fires.begin(id, track, now, leads.max_live);
+  if (begun === 'running') {
+    log.warn({ event: 'lead_running', track });
+    throw new FixedError('lead_running');
+  }
+  if (begun === 'limit') {
+    log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
+    throw new FixedError('lead_limit');
+  }
+  try {
+    mkdirSync(leads.run!.out_path, { recursive: true, mode: 0o700 });
+    writeFileSync(join(leads.run!.out_path, `start-${id}.json`), JSON.stringify({ fire: id, track }) + '\n',
+      { flag: 'wx', mode: 0o600 });
+    fires.move(id, ['delivery_unknown'], 'running');
+    log.info({ event: 'lead_fired', fire: id, track, runner: 'api' });
+  } catch (error) {
+    fires.move(id, ['delivery_unknown'], 'failed', { ended_at: now, error: 'start_unwritten' });
+    log.warn({ event: 'lead_fire_failed', fire: id, track, status: 'failed', ...failure(error) });
+  }
+  return fires.get(id)!;
+}
+
 // A run's line names its fire: "stopped at · fire <id> · ...". Only lines by a configured author count.
 const line = (kind: string, id: string) => new RegExp(`^${kind} · fire ${id}(?: ·|$)`, 'm');
 
@@ -167,6 +199,15 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, now 
     if (!target) {
       ok = false;
       log.warn({ event: 'lead_track_unlisted', ...fields(run) });
+      continue;
+    }
+    // An api run settles itself when it exits; one still running past its deadline and a margin has stopped.
+    if (target.runner === 'api') {
+      if (now - run.fired_at > (leads.run!.timeout_s + RUN_MARGIN_S) * 1000
+        && fires.move(run.fire_id, ['running'], 'silent', { error: 'run_overdue' })) {
+        ok = false;
+        log.warn({ event: 'lead_silent', ...fields(run) });
+      }
       continue;
     }
     let seen: Comment[];
@@ -220,7 +261,7 @@ function secret(path: string): string {
 
 // The Claude Code routine fire endpoint: one new session per successful call, no idempotency key.
 // The token is read here, before any lease is taken, so a missing credential leaves no unsettled fire behind.
-export function routine(track: Track): Routine {
+export function routine(track: RoutineTrack): Routine {
   const token = secret(track.token_file);
   return async (text, signal) => {
     let response: Response;
@@ -243,7 +284,7 @@ export function routine(track: Track): Routine {
 }
 
 // Any HTTP answer from the fire URL's origin proves the route (egress, proxy, DNS, TLS); no credential is sent.
-function reach(track: Track): Reach {
+function reach(track: RoutineTrack): Reach {
   return async (signal) => {
     await fetch(new URL(track.fire_url).origin, { method: 'HEAD', signal });
   };
@@ -277,7 +318,7 @@ function comments(token: () => Promise<string>): Comments {
 // fired under the lease and the live-lead limit. The outcome goes on the proposal; `agens act` shows it on the card.
 // Returns false when any start did not end with a running lead.
 export async function start(leads: Leads, fires: Fires, proposals: Proposals,
-                            runner: (track: Track) => { routine: Routine; reach: Reach }, now = Date.now()):
+                            runner: (track: RoutineTrack) => { routine: Routine; reach: Reach }, now = Date.now()):
   Promise<boolean> {
   let ok = true;
   for (const row of proposals.approved('lead_start')) {
@@ -291,8 +332,13 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
     let error: string | null = 'track_not_listed';
     if (target) {
       try {
-        const { routine: send, reach: route } = runner(target);
-        const run = await fire(leads, fires, send, target, now, route);
+        let run: Fire;
+        if (target.runner === 'api') {
+          run = queue(leads, fires, target, now);
+        } else {
+          const { routine: send, reach: route } = runner(target);
+          run = await fire(leads, fires, send, target, now, route);
+        }
         outcome = run.status === 'running' ? 'done' : run.status === 'delivery_unknown' ? 'delivery_unknown' : 'failed';
         url = run.session_url;
         error = outcome === 'done' ? null : run.error ?? run.status;
@@ -307,7 +353,7 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
   return ok;
 }
 
-const perTrack = (track: Track) => ({ routine: routine(track), reach: reach(track) });
+const perTrack = (track: RoutineTrack) => ({ routine: routine(track), reach: reach(track) });
 
 // `agens lead fire --track OWNER/REPO#N`, `agens lead check` (performs approved starts, then settles running fires),
 // `agens lead settle --fire ID`. Exits 1 on any unsettled outcome.
@@ -325,6 +371,7 @@ export async function lead(args: string[]): Promise<boolean> {
     if (command === 'fire') {
       const target = leads.tracks.find((listed) => trackKey(listed) === values.track);
       if (!target) throw new FixedError('track_not_listed');
+      if (target.runner === 'api') return queue(leads, fires, target, Date.now()).status === 'running';
       return (await fire(leads, fires, routine(target), target, Date.now(), reach(target))).status === 'running';
     }
     if (command === 'settle') {

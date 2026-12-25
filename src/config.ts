@@ -129,13 +129,23 @@ const schema = z.object({
   // read-only token. A track's lease is held from the start until its run's own "stopped at" line, by one of
   // `authors`, or a person's settle. A teammate asks for a start with a `lead_start` proposal for a listed track.
   leads: z.strictObject({
-    tracks: z.array(z.strictObject({ repo: repoName, number: z.int().min(1), fire_url: endpoint, token_file: nonempty }))
-      .min(1).max(50),
+    // `routine`: a Claude Code routine fired with its own token. `api`: a run of this image's model on this server
+    // (`agens lead run`), which holds no credential of its own.
+    tracks: z.array(z.discriminatedUnion('runner', [
+      z.strictObject({ runner: z.literal('routine'), repo: repoName, number: z.int().min(1), fire_url: endpoint,
+        token_file: nonempty }),
+      z.strictObject({ runner: z.literal('api'), repo: repoName, number: z.int().min(1) }),
+    ])).min(1).max(50),
+    // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
+    // to for the host, which starts each run and pushes its branch through the operator's bot.
+    run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
+      out_path: absolute }).optional(),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
     max_live: z.int().min(1).max(10).default(1),
   }).refine(({ tracks }) => new Set(tracks.map(({ repo, number }) => `${repo}#${number}`)).size === tracks.length)
+    .refine(({ tracks, run }) => !!run || tracks.every((track) => track.runner === 'routine'))
     .optional(),
   slack: z.unknown().optional(),
   // How long one Slack request may run before it stops with a plain notice. The backstop on a stuck request; the
@@ -179,7 +189,7 @@ export function readJson(path: string): unknown {
 // The write token belongs to `agens act` alone. A process that calls the model, and any sandbox it
 // starts as the same user, must not be able to read it, so the file must be unreadable to this uid.
 export function refuseReadableWriteToken(config: Config): void {
-  for (const path of [config.approvals?.github_token_file, ...(config.leads?.tracks ?? []).map((t) => t.token_file)]) {
+  for (const path of [config.approvals?.github_token_file, ...(config.leads?.tracks ?? []).flatMap((t) => t.runner === 'routine' ? [t.token_file] : [])]) {
     if (!path) continue;
     try {
       accessSync(path, constants.R_OK);
