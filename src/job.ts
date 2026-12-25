@@ -10,7 +10,7 @@ export type JobSlack = {
   members: (channel: string, signal: AbortSignal) => Promise<string[]>;
   post: (channel: string, reply: string) => Promise<void>;
 };
-export type JobSpec = { name: string; runId: string; channel: string; prompt: string };
+export type JobSpec = { name: string; runId: string; channel: string; prompt: string; timeout_s: number };
 
 export const runId = /^[A-Za-z0-9:._-]{1,128}$/;
 
@@ -20,7 +20,7 @@ export function loadJob(config: Config, name: string, id: string): JobSpec {
   const job = Object.hasOwn(jobs, name) ? jobs[name] : undefined;
   if (!job) throw new FixedError('unknown_job');
   if (!runId.test(id)) throw new FixedError('invalid_run_id');
-  return { name, runId: id, channel: job.channel,
+  return { name, runId: id, channel: job.channel, timeout_s: job.timeout_s,
     prompt: pinnedFile(job.prompt_path, job.prompt_sha256, 'prompt_pin_mismatch') };
 }
 

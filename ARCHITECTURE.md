@@ -4,7 +4,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 
 | Module | Responsibility |
 | --- | --- |
-| `cli.ts` | Parse arguments and connect the selected transport (or the model check) to the runtime. Hand `wiki` commands to `wiki.ts`. Refuse to start any model-calling command that can read the write token. Exit 1 from the job or wiki command unless it succeeded. Log a failed command or an escaped error through `failure()` and exit 1, so a supervisor restarts the process. |
+| `cli.ts` | Parse arguments and connect the selected transport (or the model check) to the runtime. Hand `wiki publish-expert` to `expert.ts` and other `wiki` commands to `wiki.ts`. Refuse to start any model-calling command that can read the write token. Exit 1 from the job or wiki command unless it succeeded. Log a failed command or an escaped error through `failure()` and exit 1, so a supervisor restarts the process. |
 | `config.ts` | Validate configuration, resolve credentials by name and verify role files before use. |
 | `events.ts` | Admit authorized Slack envelopes, recording the message's own timestamp and whether it was posted in a thread, and build plain-text thread replies. |
 | `state.ts` | Store one durable record per Slack event ID or job run, and the current model pick. |
@@ -22,6 +22,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `errors.ts` | Own the fixed error codes, the recognised diagnostic values and the only error fields a log line may carry. |
 | `wiki.ts` | Add a note to this teammate's inbox. Consolidate the shared wiki: lock, start from the remote branch, one model call per inbox through the shared lifecycle, write fact lines from the notes themselves, check, one commit and push per run, then delete the merged notes. |
 | `tools/merged-prs` | Count the pull requests merged across an organization in one fixed local-time window, reading every page of one search, and print the window, count, completeness, per-repository counts and query. Installed on the image's PATH for the bash sandbox. |
+| `expert.ts` | Publish one teammate's expert page without a model: check its outline, scan it, commit only `experts/<agent>/index.md`, push, and write the reader's copy, diff and index. |
 | `wiki-check.ts` | Parse and render pages and check the wiki's rules without a model, naming each failure by a fixed code. |
 | `script.ts` | Read script events, write the local outbox and produce the result contract. |
 

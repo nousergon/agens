@@ -2,9 +2,10 @@ import process from 'node:process';
 import { parseArgs } from 'node:util';
 import { actCommand } from './act.js';
 import { connect } from './bash.js';
-import { loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
+import { forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
+import { publishCommand } from './expert.js';
 import { Health } from './health.js';
 import { job, loadJob } from './job.js';
 import { catalog, router } from './router.js';
@@ -22,6 +23,10 @@ function required(flag: string | boolean | undefined): string {
 
 async function main() {
   process.umask(0o077);
+  if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-expert') {
+    if (!publishCommand(process.argv.slice(4))) process.exitCode = 1;
+    return;
+  }
   if (process.argv[2] === 'wiki') {
     if (!await wiki(process.argv.slice(3))) process.exitCode = 1;
     return;
@@ -41,7 +46,8 @@ async function main() {
     ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
   } });
   const configPath = required(values.config);
-  const config = loadConfig(configPath);
+  const loaded = loadConfig(configPath);
+  const config = command === 'job' ? forJob(loaded, required(values.job)) : loaded;
   if (command === 'act') {
     if (!await actCommand(config)) process.exitCode = 1;
     return;
@@ -69,7 +75,7 @@ async function main() {
       shared ? () => sharedNotes(shared) : undefined);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
-      const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(120_000));
+      const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
       if (result.status !== 'delivered') process.exitCode = 1;
     } else if (command === 'serve') {
       const health = config.health_path

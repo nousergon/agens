@@ -163,7 +163,7 @@ it('a model that keeps calling bash stops at max_steps with tool_step_limit and 
   const settings = config(fakeRouterServer.url);
   const post = vi.fn(async () => {});
   const ran = await job(settings, state!, router(settings, 'Example role', undefined, undefined, toolbox(fake().executor, 2)),
-    { members: async () => ['UBOT', 'UREADER'], post }, { name: 'weekly', runId: 'r1', channel: 'CREPORT', prompt: 'Report' },
+    { members: async () => ['UBOT', 'UREADER'], post }, { name: 'weekly', runId: 'r1', channel: 'CREPORT', prompt: 'Report', timeout_s: 120 },
     new AbortController().signal);
   expect(ran).toMatchObject({ status: 'failed', error: 'tool_step_limit' });
   expect(post).not.toHaveBeenCalled();
@@ -331,7 +331,7 @@ it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, 
   onTestFinished(() => { dns.lookup = lookup; syncBuiltinESMExports(); });
   const executor = await sandbox({ ...config('https://router.example/v1'), context_path: files.role,
     state_path: join(dir, 'state.db'), health_path: join(dir, 'health.json'),
-    jobs: { weekly: { channel: 'CEXAMPLE', prompt_path: files.prompt, prompt_sha256: '0'.repeat(64) } },
+    jobs: { weekly: { channel: 'CEXAMPLE', prompt_path: files.prompt, prompt_sha256: '0'.repeat(64), timeout_s: 120 } },
     wiki: { repo_path: join(dir, 'wiki'), inbox_path: join(dir, 'inbox'), prompt_path: files.wiki,
       prompt_sha256: '0'.repeat(64), author: 'gen', secret_scan_config: join(dir, 'gitleaks.toml'), notes_bytes: 8192 } },
     // Even under a read path, the runtime's own files and the directories of its config and prompts stay hidden.
