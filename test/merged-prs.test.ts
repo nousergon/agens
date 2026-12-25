@@ -38,3 +38,10 @@ it('says the count may be short when the search is incomplete', () => {
     '--org', 'example', '--end', '2026-12-25');
   expect(stdout).toContain('complete: no, the count may be short');
 });
+
+it('refuses a zone that is a folder, an hour past 23 and a missing org, before any request', () => {
+  for (const args of [['--org', 'example', '--tz', 'America'], ['--org', 'example', '--to', '24:00'], []]) {
+    const result = spawnSync(TOOL, args, { encoding: 'utf8' });
+    expect(result.status).toBe(2);
+  }
+});
