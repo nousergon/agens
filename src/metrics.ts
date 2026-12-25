@@ -21,6 +21,8 @@ const NEAR = 80;
 const READ_CAP = 4 * 1024 * 1024;
 const CONNECT_MS = 15_000;
 const STOP_MS = 10_000;
+// For a stopped process to go.
+const GONE_MS = 200;
 // Each value as Postgres prints it: no rounded numbers, no dates moved to this process's time zone.
 const AS_TEXT = { getTypeParser: () => (value: unknown) => value } as unknown as CustomTypesConfig;
 const WRAP = ['SELECT * FROM (', '\n) AS answer'] as const;
@@ -69,32 +71,40 @@ async function begin(client: Client, timeout_s: number) {
 }
 
 // The connection that ends a query on time. Its login may signal the reading login's processes and not the other way
-// round, so nothing in a query can prevent, catch or outlast it; both are checked before a query runs. The database's own
-// time limit is only for a process that died during a query and so never stopped it, and a query can switch that limit off:
-// so each call first stops what the reading login still runs from a call that must be over.
-async function watch(stopper: Client, reader: string, timeout_s: number, event_id?: string) {
+// round, so a query cannot end it; both are checked before a query runs. The database's own time limit is only for a
+// process that died during a query and so never stopped it, and a query can switch that limit off: so each call first
+// stops what the reading login still runs from a call that must be over. What cannot be stopped is reported on each call.
+// Both statements read the processes from the function under pg_stat_activity: the view needs locks on catalogs, for which a
+// query can leave no room.
+async function watch(stopper: Client, reader: string, timeout_s: number, left: (count: number) => void, event_id?: string) {
   await stopper.connect();
-  const { rows } = await stopper.query<{ one_way: boolean }>(
-    `SELECT pg_has_role(oid, 'USAGE') AND NOT pg_has_role(oid, session_user, 'MEMBER')
+  const { rows: [role] } = await stopper.query<{ oid: number; one_way: boolean }>(
+    `SELECT oid, pg_has_role(oid, 'USAGE') AND NOT pg_has_role(oid, session_user, 'MEMBER')
       AND NOT pg_has_role(oid, 'pg_signal_backend', 'MEMBER') AS one_way FROM pg_roles WHERE rolname = $1`, [reader]);
-  if (!rows[0]?.one_way) throw new FixedError('metrics_stop_login');
-  const left = await stopper.query<{ stopped: boolean }>(`SELECT pg_terminate_backend(pid, ${STOP_MS}) AS stopped FROM pg_stat_activity
-    WHERE usename = $1 AND xact_start < now() - make_interval(secs => $2)`, [reader, timeout_s]);
-  const count = left.rows.filter(({ stopped }) => stopped).length;
-  if (count) log.warn({ event: 'metrics_left_over_stopped', event_id, count });
+  if (!role?.one_way) throw new FixedError('metrics_stop_login');
+  const over = async () => (await stopper.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_get_activity(NULL)
+    WHERE usesysid = $1 AND xact_start < now() - make_interval(secs => $2)`, [role.oid, timeout_s])).rowCount ?? 0;
+  const count = await over();
+  if (!count) return;
+  await new Promise((done) => setTimeout(done, GONE_MS));
+  const still = await over();
+  if (count > still) log.warn({ event: 'metrics_left_over_stopped', event_id, count: count - still });
+  if (still) left(still);
 }
 
 // The start time keeps a reused process id safe. The database answers once the process is gone, or false after STOP_MS.
 async function stop(stopper: Client, { pid, since }: Backend) {
-  const { rows } = await stopper.query<{ gone: boolean }>(`SELECT pg_terminate_backend(pid, ${STOP_MS}) AS gone FROM pg_stat_activity
-    WHERE pid = $1 AND extract(epoch FROM backend_start)::text = $2`, [pid, since]);
+  const { rows } = await stopper.query<{ gone: boolean }>(`SELECT pg_terminate_backend(pid, ${STOP_MS}) AS gone FROM pg_stat_get_activity($1)
+    WHERE extract(epoch FROM backend_start)::text = $2`, [pid, since]);
   if (rows.some(({ gone }) => !gone)) throw new FixedError('metrics_left_running');
 }
 
 function query(client: Client, sql: string): Promise<Answer> {
   // As a subquery the statement can only be a query: a COPY, which the cursor cannot take, or a command is a syntax error.
   // The extended protocol takes one statement, and the cursor stops the database after the rows it asked for.
-  const wrapped = WRAP.join(sql.replace(/[;\s]+$/, ''));
+  let end = sql.length;
+  while (/[;\s]/.test(sql.charAt(end - 1))) end--;
+  const wrapped = WRAP.join(sql.slice(0, end));
   const cursor = client.query(new Cursor<(string | null)[]>(wrapped, [], { rowMode: 'array', types: AS_TEXT }));
   // One read, because the database stops its clock between reads, and a query may change its own settings: a later read
   // would then run without a time limit. One row more than an answer holds shows that there are more.
@@ -140,6 +150,10 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
         let stopping: Promise<void> | undefined;
         const call = async () => {
           const started = performance.now();
+          const left_running = (more: object) => {
+            log.warn({ event: 'metrics_left_running', event_id, ...more });
+            fail('metrics_left_running');
+          };
           const line = (outcome: string, answer?: Answer) => ({ event: 'tool_call', event_id, tool: 'metrics',
             rows: answer?.rows.length ?? null, ms: Math.round(performance.now() - started),
             truncated: answer?.truncated ?? false, outcome });
@@ -158,7 +172,7 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             client = connected(settings.url_env);
             stopper = connected(settings.stop_url_env, { query_timeout: CONNECT_MS });
             // First, because a query left behind could end the reading login's new connection.
-            await Promise.race([watch(stopper, client.user!, settings.timeout_s, event_id), stopped]);
+            await Promise.race([watch(stopper, client.user!, settings.timeout_s, (count) => left_running({ count }), event_id), stopped]);
             backend = await Promise.race([begin(client, settings.timeout_s), stopped]);
             const { stream } = client.connection;
             let received = 0;
@@ -185,8 +199,9 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
               log.info(line('failed'));
               return { error: 'the answer is too large: select fewer rows, or fewer or shorter columns' };
             }
-            // Postgres refused this query, so the model can correct it. Class 08 is a lost connection, 57P a server that stops.
-            if (backend && error instanceof DatabaseError && !/^(08|57P)/.test(error.code ?? '')) {
+            // Postgres refused this query, so the model can correct it. Class 08 is a lost connection, except 08P01, a
+            // query with a parameter; 57P a server that stops.
+            if (backend && error instanceof DatabaseError && !/^(08(?!P01)|57P)/.test(error.code ?? '')) {
               log.info(line('failed'));
               return refusal(error, sql);
             }
@@ -199,8 +214,7 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             const close = () => { void stopper?.end().catch(() => {}); };
             // The next call waits for this, but the reply goes on.
             if (stopper && backend && !ended) stopping = stop(stopper, backend).catch((error: unknown) => {
-              log.warn({ event: 'metrics_left_running', event_id, ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
-              fail('metrics_left_running');
+              left_running({ ...failure(error), ...(error instanceof DatabaseError ? { code: error.code } : {}) });
             }).finally(close);
             else close();
           }

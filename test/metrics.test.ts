@@ -74,7 +74,7 @@ it.skipIf(!available)('a query that writes, leaves the granted schema, or chains
     AS 'INSERT INTO shown.cost VALUES (now()) RETURNING 1'`);
   const refusals: [string, string, string?][] = [['SELECT shown.put()', '25006'], ['INSERT INTO shown.cost VALUES (now())', '42601', 'INTO shown.cost VALUES (now())'],
     ['SELECT key FROM private', '42501'], ['SELECT 1; DROP TABLE shown.cost', '42601', '; DROP TABLE shown.cost'], ['SELECT day, eur FROM shown.cost', '42703', 'eur FROM shown.cost'],
-    ['SELECT note::int FROM (SELECT day::text AS note FROM shown.cost) AS t', '22P02']];
+    ['SELECT $1::int', '08P01'], ['SELECT note::int FROM (SELECT day::text AS note FROM shown.cost) AS t', '22P02']];
   for (const [sql, code, near] of refusals) await expect(ask(sql)).resolves.toEqual({ error: 'the database refused the query', code, ...(near && { near }) });
   expect(info.mock.calls.map(([line]) => (line as { outcome: string }).outcome)).toEqual(Array(refusals.length).fill('failed'));
   expect(JSON.stringify(info.mock.calls)).not.toMatch(/private|read-only/);
@@ -238,3 +238,14 @@ it('a database that refuses the login or cannot be reached is reported as unreac
   expect(warn.mock.calls.map(([line]) => line)).toMatchObject([{ outcome: 'error', code: 'ECONNREFUSED' }, { error: 'missing_credential' }, { error: 'missing_credential' }]);
   expect(JSON.stringify(warn.mock.calls)).not.toMatch(/reader|p@ss|localhost/);
 });
+
+// The last test here: its query runs for a minute or more, until the server is stopped.
+it.skipIf(!available)('a query the server cannot interrupt is reported by its own call and by each later one, which still answers', async () => {
+  const failed = vi.fn<(reason: string) => void>();
+  const metrics = (sql: string) => metricsTool({ ...LOGINS, timeout_s: 1 }, 'example-event', failed).metrics!
+    .execute!({ sql }, { toolCallId: 'x', messages: [], context: {} });
+  await expect(metrics(`SELECT xpath('count(//*[count(//*[count(//*)>1])>1])', ('<a>'||repeat('<b/>',2500)||'</a>')::xml)`)).resolves.toEqual({ error: 'no answer within 1 s' });
+  await expect(metrics('SELECT 1')).resolves.toMatchObject({ rows: [['1']] });
+  expect(failed.mock.calls).toEqual([['metrics_left_running'], ['metrics_left_running']]);
+  expect(warn.mock.calls.at(-1)![0]).toEqual({ event: 'metrics_left_running', event_id: 'example-event', count: 1 });
+}, 30_000);
