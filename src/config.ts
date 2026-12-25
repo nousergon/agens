@@ -137,6 +137,8 @@ const schema = z.object({
     token_file: nonempty,
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
+    // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
+    max_live: z.int().min(1).max(10).default(1),
   }).optional(),
   slack: z.unknown().optional(),
 }).refine((config) =>

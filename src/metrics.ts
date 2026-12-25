@@ -24,6 +24,9 @@ const CONNECT_MS = 15_000;
 const AS_TEXT = { getTypeParser: () => (value: unknown) => value } as unknown as CustomTypesConfig;
 const WRAP = ['SELECT * FROM (', '\n) AS answer'] as const;
 
+// A login set to act as another role could neither see nor stop its own processes.
+const AS_LOGIN = 'SET ROLE NONE';
+
 class TooLarge extends Error {}
 
 // The database process of one connection.
@@ -49,18 +52,18 @@ function connection(url: URL) {
   if (!url.username || !url.password || url.pathname.length < 2) throw new FixedError('missing_credential');
   return { host: url.hostname.replace(/^\[|\]$/g, ''), port: Number(url.port || 5432), database: decodeURIComponent(url.pathname.slice(1)),
     user: decodeURIComponent(url.username), password: decodeURIComponent(url.password),
-    ssl: !LOOPBACK.includes(url.hostname), application_name: 'agens', connectionTimeoutMillis: CONNECT_MS };
+    ssl: LOOPBACK.includes(url.hostname) ? false : { rejectUnauthorized: true }, application_name: 'agens', connectionTimeoutMillis: CONNECT_MS };
 }
 
-async function open(client: Client, timeout_s: number) {
+async function open(client: Client, timeout_s: number, event_id?: string) {
   await client.connect();
   // Both limits are for a process that died during a query and so never stopped it. The database's own clock ends most such
   // queries, but a query can switch it off or catch it. So each call first stops what this login still runs from a call that
   // must be over. Set in the transaction, not at connect, because a connection pooler refuses unknown startup parameters.
-  const results = await client.query(`BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeout_s * 1000};
-    SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = current_user AND xact_start < now() - interval '${timeout_s} s';
+  const results = await client.query(`BEGIN READ ONLY; ${AS_LOGIN}; SET LOCAL statement_timeout = ${timeout_s * 1000};
+    SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = session_user AND xact_start < now() - interval '${timeout_s} s';
     SELECT pid, extract(epoch FROM backend_start)::text AS since FROM pg_stat_activity WHERE pid = pg_backend_pid()`) as unknown as QueryResult<Backend>[];
-  if (results[2]!.rowCount) log.warn({ event: 'metrics_left_over_stopped', count: results[2]!.rowCount });
+  if (results[3]!.rowCount) log.warn({ event: 'metrics_left_over_stopped', event_id, count: results[3]!.rowCount });
   return results.at(-1)!.rows[0]!;
 }
 
@@ -71,6 +74,7 @@ async function terminate({ pid, since }: Backend, url: URL) {
   client.on('error', () => {});
   try {
     await client.connect();
+    await client.query(AS_LOGIN);
     await client.query('SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE pid = $1 AND extract(epoch FROM backend_start)::text = $2', [pid, since]);
   } finally {
     void client.end().catch(() => {});
@@ -97,6 +101,8 @@ function query(client: Client, sql: string): Promise<Answer> {
         if (size > OUTPUT_CAP || rows.length === MAX_ROWS) break;
         rows.push(row);
       }
+      // Without its first row an answer would read as no data.
+      if (found.length && !rows.length) { fail(new TooLarge()); return; }
       done({ columns, rows, truncated: rows.length < found.length });
     });
   });
@@ -142,7 +148,7 @@ export function metricsTool(settings: Settings, event_id?: string, fail: Fail = 
             url = new URL(secret(settings.url_env));
             client = new Client(connection(url));
             client.on('error', () => {}); // a lost connection also fails the call that is waiting on it
-            backend = await Promise.race([open(client, settings.timeout_s), stopped]);
+            backend = await Promise.race([open(client, settings.timeout_s, event_id), stopped]);
             const { stream } = client.connection;
             let received = 0;
             stream.on('data', (chunk: Buffer) => {

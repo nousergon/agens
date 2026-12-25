@@ -22,7 +22,7 @@ beforeEach(() => {
   fires = new Fires(join(folder, 'state.db'));
   leads = { repo: 'example/strategy', fire_url: 'https://api.example/fire', token_file: join(folder, 'routine'),
     authors: ['lead-bot'],
-    silent_minutes: 60 };
+    silent_minutes: 60, max_live: 1 };
 });
 
 afterEach(() => {
@@ -45,7 +45,17 @@ it('a track is never fired twice while a run holds its lease, even from a second
   const other = new Fires(join(folder, 'state.db'));
   await expect(fire(leads, other, ok, 7, 1, up)).rejects.toThrow('lead_running');
   other.close();
-  expect((await fire(leads, fires, ok, 8, 2, up)).status).toBe('running');
+  expect((await fire({ ...leads, max_live: 2 }, fires, ok, 8, 2, up)).status).toBe('running');
+});
+
+it('a fire past the live-lead limit is refused and counted, and a track fires once a run has ended', async () => {
+  const first = await fire(leads, fires, ok, 7, 0, up);
+  await expect(fire(leads, fires, ok, 8, 1, up)).rejects.toThrow('lead_limit');
+  expect(fires.live().map((run) => run.track)).toEqual([7]);
+  settle(fires, first.fire_id, 2);
+  expect((await fire(leads, fires, ok, 8, 3, up)).status).toBe('running');
+  await expect(fire({ ...leads, max_live: 2 }, fires, ok, 8, 4, up)).rejects.toThrow('lead_running');
+  expect((await fire({ ...leads, max_live: 2 }, fires, ok, 9, 5, up)).status).toBe('running');
 });
 
 it('a fire whose answer is lost holds the lease and is never repeated; only a person frees it', async () => {

@@ -94,6 +94,7 @@ it.skipIf(!available)('a large answer is cut and marked, so it can neither fill 
     expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(16 * 1024);
   }
   await expect(ask('SELECT 1 FROM generate_series(1, 1000)')).resolves.toMatchObject({ rows: { length: 1000 }, truncated: false });
+  await expect(ask(`SELECT repeat('x', 20000)`)).resolves.toEqual({ error: expect.stringContaining('too large') }); // never an answer without rows
   const names = Array.from({ length: 400 }, (_, n) => `1 AS ${'x'.repeat(50)}${n}`);
   await expect(ask(`SELECT ${names.join()} WHERE false`)).resolves.toEqual({ error: expect.stringContaining('too large') });
   await expect(ask(`SELECT '${'x'.repeat(50_000)}'::int`)).resolves.toEqual({ code: '22P02', error: 'the database refused the query', near: `'${'x'.repeat(79)}` });
@@ -154,6 +155,7 @@ it.skipIf(!available)('queries that all run out of time at once are all stopped 
 }, 20_000);
 
 it.skipIf(!available)('a query that a dead process left behind, with its time limit off, is stopped by the next call', async () => {
+  owner('CREATE ROLE reads; GRANT USAGE ON SCHEMA shown TO reads; GRANT reads TO reader; ALTER ROLE reader SET role = reads'); // the login still owns its processes
   spawn(join(bin!, 'psql'), ['-h', '127.0.0.1', '-p', String(port), '-U', 'reader', '-d', 'postgres', '-c', 'SELECT shown.stubborn()'], { stdio: 'ignore' });
   await vi.waitFor(() => expect(running()).toBe('1'), 5000);
   await expect(ask('SELECT 1')).resolves.toMatchObject({ rows: [['1']] }); // still within its time, so it may be another process's call
@@ -161,7 +163,8 @@ it.skipIf(!available)('a query that a dead process left behind, with its time li
   await expect(ask('SELECT pg_sleep(1.5)', 2)).resolves.toMatchObject({ truncated: false });
   await expect(ask('SELECT 1', 1)).resolves.toMatchObject({ rows: [['1']] });
   await vi.waitFor(() => expect(running()).toBe('0'), 5000);
-  expect(warn.mock.calls).toEqual([[{ event: 'metrics_left_over_stopped', count: 1 }]]);
+  expect(warn.mock.calls).toEqual([[{ event: 'metrics_left_over_stopped', event_id: 'example-event', count: 1 }]]);
+  owner('ALTER ROLE reader RESET role');
 }, 20_000);
 
 it.skipIf(!available)('a query that could not be stopped is logged and counted', async () => {
