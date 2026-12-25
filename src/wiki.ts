@@ -195,16 +195,22 @@ function git(wiki: Wiki, code: Code, args: string[], env: Record<string, string>
 // is never logged; gitleaks redacts it and its output is dropped.
 // gitleaks exits 1 for its own failures too (a config it cannot load), so a finding is given its own exit status.
 const FOUND = 3;
-const scanArgs = (wiki: Wiki) => ['--redact', '--no-banner', '--log-level', 'error', '--exit-code', String(FOUND),
-  '--config', wiki.secret_scan_config];
+const rules = (config: string) => ['--redact', '--no-banner', '--log-level', 'error', '--exit-code', String(FOUND),
+  '--config', config];
+const scanArgs = (wiki: Wiki) => rules(wiki.secret_scan_config);
 const found = (error: unknown) => (error as { status?: number | null }).status === FOUND;
 
-function scanText(wiki: Wiki, text: string): void {
+// One text through gitleaks with the operator's rules: a hit is wiki_secret_found, a scan that cannot run wiki_scan_failed.
+export function secretScan(config: string, text: string): void {
   try {
-    execFileSync('gitleaks', ['stdin', ...scanArgs(wiki)], { input: text, stdio: ['pipe', 'ignore', 'ignore'], timeout: 60_000 });
+    execFileSync('gitleaks', ['stdin', ...rules(config)], { input: text, stdio: ['pipe', 'ignore', 'ignore'], timeout: 60_000 });
   } catch (error) {
     throw new FixedError(found(error) ? 'wiki_secret_found' : 'wiki_scan_failed', error);
   }
+}
+
+function scanText(wiki: Wiki, text: string): void {
+  secretScan(wiki.secret_scan_config, text);
 }
 
 function scan(wiki: Wiki, runId: string): void {

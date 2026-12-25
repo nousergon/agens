@@ -202,6 +202,18 @@ The `[conflict] ` marker and the `; id: …` part are optional; consolidation al
 | `broken_link` | A relative link (an opening bracket not escaped by an odd run of backslashes) does not name an existing page (`<name>.md`, optionally with `#anchor`). Links with a scheme are not checked. |
 | `not_in_index` | The index does not list the page. |
 
+### Expert pages
+
+Each teammate may keep one page on its field, `experts/<agent>/index.md`, apart from the shared pages above (the check above reads only the clone's top level). A scheduled job writes the whole page to a file in its workdir, editing last week's copy in place; a separate command commits it:
+
+```sh
+node dist/cli.js wiki publish-expert --repo <clone> --agent neo --file <workdir>/index.md --scan-config gitleaks.toml --out <dir> --run-id 2026-12-29T09:00:00Z
+```
+
+It calls no model and needs no agent config, so it can run in its own container with the clone's push credential, which the agent never holds. It checks the page's outline (below), scans it with gitleaks, fetches and resets the clone, refuses with `expert_path_refused` (logging `expert_stray_commits`) if any earlier commit by a `<name>-expert` author touched a path outside `experts/<name>/`, writes only `experts/<agent>/index.md` and refuses with `expert_path_refused` if anything else is staged, then commits as `<agent>-expert` and pushes. A page identical to the last one commits nothing and still succeeds, and a page whose only change is its `Last checked` date is a good run. It writes the reader's copy to `--out`: `<agent>.md`, `<agent>.diff` (this commit's diff) and `index.json` (`generated_utc`, and per agent `agent`, `title`, `updated_utc`, `commit`, `key`, plus `changed_share` for this agent: the share of last week's lines changed, a measure, never a limit). A refused page leaves last week's page in place. Logs: `expert_publish_started`, `expert_publish_finished` (`committed`, `changed_share`), `expert_outline_failed` (`failures`).
+
+The outline: a `# ` title, `Last checked: YYYY-MM-DD` within the next three lines, then these second-level headings in this order and no others: `Ready to try` (optional), `My view`, `What changed recently`, `Analysis`, `Future opportunities`, `Making money` (optional), `What we need before we can sell` (optional), `Must reads`, `Sources`. Only markdown a reader renders safely: no tables, no HTML, only `https` links. Every item under `What changed recently` has an `https` link and a date, `Must reads` holds at most 10 items, and the page is at most 64 KiB. The failure codes are `too_large`, `no_title`, `no_last_checked`, `unknown_section`, `section_order`, `missing_section`, `table`, `html`, `link_not_https`, `change_without_source` and `too_many_reads`.
+
 ### Consolidation
 
 ```sh
