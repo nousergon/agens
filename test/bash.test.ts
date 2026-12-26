@@ -269,6 +269,13 @@ it('eval runs each router model through the bash loop without fallbacks, never s
   expect(table.results.map(({ model, id, pass, steps, error }: Record<string, unknown>) => [model, id, pass, steps, error])).toEqual([
     ['example-a', 'count', true, 2, null], ['example-a', 'word', false, 2, null],
     ['example-b', 'count', false, 2, null], ['example-b', 'word', true, 2, null]]);
+  // example-a passes one question and fails the other; each model's rows add up to its summary.
+  expect(table.summary).toEqual([{ model: 'example-a', asked: 2, passed: 1, errors: 0, seconds: expect.any(Number) },
+    { model: 'example-b', asked: 2, passed: 1, errors: 0, seconds: expect.any(Number) }]);
+  expect(table.summary.map(({ seconds }: { seconds: number }) => seconds)).toEqual([0, 2].map((from) => Math.round(
+      table.results.slice(from, from + 2).reduce((sum: number, { seconds }: { seconds: number }) => sum + seconds, 0) * 1000) / 1000));
+  expect(info.mock.calls.map(([line]) => line).filter((line) => (line as { event?: string }).event === 'eval_model_finished'))
+    .toEqual(table.summary.map((entry: object) => ({ event: 'eval_model_finished', ...entry })));
   expect(new Set(fakeRouterServer.bodies.map(({ fallbacks }) => JSON.stringify(fallbacks)))).toEqual(new Set(['[]']));
   expect(new Set(outbound.mock.calls.map(([url]) => new URL(String(url)).origin))).toEqual(new Set([new URL(fakeRouterServer.url).origin]));
   for (const invalid of [[{ id: 'same', question: 'a', check: { exact: '1' } }, { id: 'same', question: 'b', check: { exact: '2' } }],
@@ -285,8 +292,10 @@ it('an eval question whose model call fails records the fixed code and goes on',
   const results = join(dir, 'results.json');
   writeFileSync(questions, JSON.stringify([{ id: 'q', question: 'Loop', check: { exact: 'x' } }]));
   await evaluate(config(fakeRouterServer.url), 'r', toolbox(fake().executor, 2), questions, results, ['example-z']);
-  expect(JSON.parse(readFileSync(results, 'utf8')).results).toEqual([{ model: 'example-z', id: 'q', pass: false,
+  const table = JSON.parse(readFileSync(results, 'utf8'));
+  expect(table.results).toEqual([{ model: 'example-z', id: 'q', pass: false,
     steps: null, seconds: expect.any(Number), error: 'tool_step_limit' }]);
+  expect(table.summary).toEqual([{ model: 'example-z', asked: 1, passed: 0, errors: 1, seconds: expect.any(Number) }]);
 });
 
 it('a sandbox that cannot start says which step failed and a fixed cause, never a path; an agent behind its own proxy is refused', async () => {
