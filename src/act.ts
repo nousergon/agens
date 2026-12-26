@@ -65,11 +65,10 @@ async function targetRefusal(gh: GitHub, action: Action): Promise<string | undef
 
 const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo });
 
-// One pass: perform each approved GitHub write at most once and show its outcome on its card, then `show` the rest.
-// Returns false when any action or card update did not succeed.
-// `gh` is undefined with no write token: an approved GitHub row is then refused unsent.
-export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient,
-                          now = Date.now(), fires?: Fires): Promise<boolean> {
+// One pass: perform each approved GitHub write at most once and show its outcome on its card. Everything else a card
+// or thread shows is `showAll`'s, which only `serve` runs. Returns false when any action or card update did not
+// succeed. `gh` is undefined with no write token: an approved GitHub row is then refused unsent.
+export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient): Promise<boolean> {
   let ok = true;
   const show = async (row: Row) => { if (!await showCard(client, row)) ok = false; };
   for (const row of store.approved('github')) {
@@ -112,7 +111,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
     if (outcome !== 'done') ok = false;
     await show(store.get(row.id)!);
   }
-  return await showAll(config, store, client, now, fires) && ok;
+  return ok;
 }
 
 // True when the card now shows the row; a failed update is logged and retried by a later pass.
@@ -141,46 +140,42 @@ async function post(client: CardClient, row: Row, text: string, extra: Record<st
 // How long an approved start may wait for a lead check, or a queued run for the host, before its thread is told.
 const LATE_MS = 10 * 60_000;
 
-// Everything a card and its thread must show that needs no write token: expired proposals, lead start outcomes,
-// a start or run still not begun after LATE_MS, and each step of each run of an approved start, each posted once
-// in order, so the person learns of every start, pull request, failure and stop without asking. `serve` runs it
-// every minute and `agens act` after its writes; a step is claimed before it is posted, so the two post it once.
-// A failed post is given back and retried on the next pass. Returns false when any update or post failed.
+// Everything a card and its thread must show that needs no write token: expired cards, lead start outcomes, a start
+// or run still not begun after LATE_MS, and each step of each run of an approved start, in order, so the person
+// learns of every start, pull request, failure and stop without asking. Only `serve` runs it, in one loop, so one
+// process posts every line in order. A line is recorded after Slack accepted it, so a failed post, or a process
+// stopped before Slack answered, is posted on a later pass. Returns false when any update or post failed.
 export async function showAll(config: Config, store: Proposals, client: CardClient, now = Date.now(),
                               fires?: Fires): Promise<boolean> {
   let ok = true;
-  for (const row of store.expire(now)) {
-    log.info({ event: 'proposal_expired', ...fields(row) });
-    if (!await showCard(client, row)) ok = false;
-  }
-  // The lead unit has no Slack token, so its outcomes reach their cards here.
+  for (const row of store.expire(now)) log.info({ event: 'proposal_expired', ...fields(row) });
+  // Expired cards, and lead starts whose outcome the lead unit wrote without a Slack token.
   for (const row of store.unshown(now)) {
     if (await showCard(client, row)) store.setShown(row);
     else ok = false;
   }
   for (const row of store.lateStarts(now - LATE_MS)) {
-    if (!store.claimLate(row.id)) continue;
     log.warn({ event: 'lead_start_late', ...fields(row), reason: 'start_not_taken' });
-    if (!await post(client, row, LATE_START, {})) {
-      store.releaseLate(row.id);
-      ok = false;
-    }
+    if (await post(client, row, LATE_START, {})) store.markLate(row.id);
+    else ok = false;
   }
-  for (const run of fires?.recentGranted(now) ?? []) {
-    const row = store.get(run.proposal!);
+  for (const listed of fires?.recentGranted(now) ?? []) {
+    const row = store.get(listed.proposal!);
     if (!row?.card_ts) continue;
+    // Read again: the host may have taken the run while an earlier line was being posted.
+    const run = fires!.get(listed.fire_id)!;
+    const posted = JSON.parse(run.posted ?? '[]') as string[];
     const due = steps(run);
     // Queued, unclaimed by any run and not yet failed for it: the host has not taken its start file.
     if (run.status === 'running' && run.run_claimed_at == null && now - run.fired_at > LATE_MS) due.unshift('late');
-    for (const step of due) {
-      if (!fires!.claimPost(run.fire_id, step)) continue;
+    for (const step of due.filter((each) => !posted.includes(each))) {
       if (step === 'late') log.warn({ event: 'lead_run_late', ...fields(row), fire: run.fire_id, reason: 'run_not_taken' });
       const text = runLine(row, run, step, fires!, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run));
       if (!await post(client, row, text, { fire: run.fire_id, step })) {
-        fires!.dropPost(run.fire_id, step);
         ok = false;
         break;
       }
+      fires!.addPosted(run.fire_id, step);
     }
   }
   return ok;
@@ -223,23 +218,26 @@ function token(path: string): string {
   return value;
 }
 
-// `serve` shows cards and threads on its own, every `every` ms, so a deployment needs no scheduled `agens act` for
-// them: one without a write token runs none. Returns a function that stops the loop.
-export function keepShowing(config: Config, client: CardClient, every = 60_000): () => void {
+// `serve` shows cards and threads on its own, every `every` ms after the last pass ended, so passes never overlap and
+// a deployment needs no scheduled `agens act` for them. Returns a function that stops the loop.
+export function keepShowing(config: Config, client: CardClient, every = 60_000): () => Promise<void> {
   const store = new Proposals(config.state_path);
   const fires = config.leads ? new Fires(config.state_path) : undefined;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const tick = async () => {
-    await showAll(config, store, client, Date.now(), fires).catch((error: unknown) => {
+  let pass: Promise<void> = Promise.resolve();
+  const tick = () => {
+    pass = showAll(config, store, client, Date.now(), fires).then(() => undefined, (error: unknown) => {
       log.warn({ event: 'show_failed', ...failure(error) });
+    }).then(() => {
+      if (!stopped) timer = setTimeout(tick, every).unref();
     });
-    if (!stopped) timer = setTimeout(() => void tick(), every).unref();
   };
-  void tick();
-  return () => {
+  tick();
+  return async () => {
     stopped = true;
     clearTimeout(timer);
+    await pass;
     fires?.close();
     store.close();
   };
@@ -254,12 +252,7 @@ export async function actCommand(config: Config): Promise<boolean> {
   try {
     // With no write token, only lead starts are proposed: act shows their outcomes and refuses any GitHub row unsent.
     const client = writesEnabled(config) ? github(approvals.github_api_url, token(approvals.github_token_file!)) : undefined;
-    const fires = config.leads ? new Fires(config.state_path) : undefined;
-    try {
-      return await act(config, store, client, webClient(config), Date.now(), fires);
-    } finally {
-      fires?.close();
-    }
+    return await act(config, store, client, webClient(config));
   } finally {
     store.close();
   }

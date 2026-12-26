@@ -119,6 +119,8 @@ export const UNATTENDED = 'unattended';
 const IN_FLIGHT_MS = 15 * 60_000;
 // What `shown` holds once an approved start's thread was told that no lead check has taken it.
 const LATE = 'approved:late';
+// How far back an expired card is still updated: cards that expired before `shown` recorded them are shown once.
+const RECENT_MS = 7 * 24 * 60 * 60_000;
 
 // Proposals share the state database. Content is frozen by a trigger once stored, so what a card
 // showed is what an approval binds to and what the executor sends.
@@ -199,14 +201,15 @@ export class Proposals {
       ORDER BY decided_at, rowid`).all(kind === 'lead_start' ? 1 : 0) as Row[];
   }
 
-  // Lead starts whose card does not show their outcome yet. A start claimed and still in flight (`send_pending`) is
+  // Expired cards from the last week, and lead starts, whose card does not show their outcome yet. A start claimed and still in flight (`send_pending`) is
   // left alone until the lead unit's run could no longer be going, then shown as unknown. `shown` records the status
   // and error a card showed, so a later outcome still reaches it.
   unshown(now: number): Row[] {
-    return this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND card_ts IS NOT NULL
-      AND (status IN ('done', 'failed')
-        OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?)))
-      AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS) as Row[];
+    return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NOT NULL
+      AND ((kind = 'lead_start' AND (status IN ('done', 'failed')
+          OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?))))
+        OR (status = 'expired' AND expires_at > ?))
+      AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS, now - RECENT_MS) as Row[];
   }
 
   // The latest lead start for a track that the lead unit carried out: the one a standing start continues from.
@@ -224,15 +227,10 @@ export class Proposals {
       AND card_ts IS NOT NULL AND decided_at < ? AND shown IS NULL ORDER BY rowid`).all(cutoff) as Row[];
   }
 
-  // Claims the late notice of an approved start before it is posted, so it is posted once; `release` gives the claim
-  // back after a failed post. A later outcome still reaches the card: `shown` then differs from its status.
-  claimLate(id: string): boolean {
-    return this.db.prepare(`UPDATE proposals SET shown = ? WHERE id = ? AND status = 'approved'
-      AND shown IS NULL`).run(LATE, id).changes === 1;
-  }
-
-  releaseLate(id: string): void {
-    this.db.prepare(`UPDATE proposals SET shown = NULL WHERE id = ? AND shown = ?`).run(id, LATE);
+  // Records that an approved start's thread was told no lead check has taken it. A later outcome still reaches the
+  // card: `shown` then differs from its status.
+  markLate(id: string): void {
+    this.db.prepare(`UPDATE proposals SET shown = ? WHERE id = ? AND shown IS NULL`).run(LATE, id);
   }
 
   setShown(row: Row): void {

@@ -178,18 +178,10 @@ export class Fires {
       ORDER BY fired_at, rowid`).all(now - 7 * 24 * 60 * MINUTE) as Fire[];
   }
 
-  // Claims one step as posted before it is sent, so two processes showing the same run post it once; `posted` is the
-  // JSON list of the steps the thread shows. False when the step was already claimed.
-  claimPost(fire: string, step: string): boolean {
-    return this.db.prepare(`UPDATE lead_fires SET posted = json_insert(COALESCE(posted, '[]'), '$[#]', ?)
-      WHERE fire_id = ? AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(posted, '[]')) WHERE value = ?)`)
-      .run(step, fire, step).changes === 1;
-  }
-
-  // Gives back a claim whose post failed, so the next pass posts it again.
-  dropPost(fire: string, step: string): void {
-    this.db.prepare(`UPDATE lead_fires SET posted = (SELECT json_group_array(value) FROM json_each(posted) WHERE value != ?)
-      WHERE fire_id = ?`).run(step, fire);
+  // Records one more step as posted; `posted` is the JSON list of the steps the thread shows.
+  addPosted(fire: string, step: string): void {
+    this.db.prepare(`UPDATE lead_fires SET posted = json_insert(COALESCE(posted, '[]'), '$[#]', ?) WHERE fire_id = ?`)
+      .run(step, fire);
   }
 
   close(): void {
