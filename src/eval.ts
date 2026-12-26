@@ -50,8 +50,7 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
   const parsed = questions.safeParse(readJson(questionsPath));
   if (!parsed.success) throw new FixedError('invalid_questions');
   const models = only ?? await catalog(config).refresh(AbortSignal.timeout(30_000));
-  const results = [];
-  const summary = [];
+  const results: { model: string; id: string; pass: boolean; steps: number | null; seconds: number; error: string | null }[] = [];
   for (const model of models) {
     const answer = router({ ...config, model_picker: undefined, router: { ...config.router, models: [model] } }, role,
       undefined, undefined, toolbox);
@@ -69,13 +68,14 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
       row.seconds = Math.round(performance.now() - started) / 1000;
       results.push(row);
     }
+  }
+  const summary = [...new Set(models)].map((model) => {
     const rows = results.filter((row) => row.model === model);
-    const totals = { model, asked: rows.length, passed: rows.filter(({ pass }) => pass).length,
+    return { model, asked: rows.length, passed: rows.filter(({ pass }) => pass).length,
       errors: rows.filter(({ error }) => error !== null).length,
       seconds: Math.round(rows.reduce((sum, { seconds }) => sum + seconds, 0) * 1000) / 1000 };
-    summary.push(totals);
-    log.info({ event: 'eval_model_finished', ...totals });
-  }
+  });
   writeFileSync(resultsPath, JSON.stringify({ models, questions: parsed.data.map(({ id }) => id), results, summary }) + '\n',
     { mode: 0o600 });
+  for (const totals of summary) log.info({ event: 'eval_model_finished', ...totals });
 }
