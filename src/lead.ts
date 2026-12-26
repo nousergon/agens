@@ -193,11 +193,13 @@ const fields = (fire: Fire | { fire_id: string; track: string }) => ({ fire: fir
 
 // The steps a run's thread must show, in order: its start (unless the start file was never written), a stop it was
 // called on, and its end once known (an ended run waits for the host's outcome). Each is posted once, so a run that
-// ends before its start is posted still gets both lines.
-export function steps(run: Fire): string[] {
+// ends before its start is posted still gets both lines. An api run has started only once a run claimed its fire, so
+// until then its thread shows nothing, and a start no run took shows only why it failed.
+export function steps(run: Fire, api: boolean): string[] {
   if (run.status === 'delivery_unknown' || run.status === 'refused') return [];
   // A start file that was never written, or one no run took: the run never began, so the thread gets only why.
   if (run.error === 'start_unwritten' || run.error === 'run_never_started') return [`failed:${run.error}`];
+  if (api && run.run_claimed_at == null && run.status !== 'ended') return run.status === 'failed' ? [`failed:${run.error ?? ''}`] : [];
   const out = ['started'];
   if (run.silenced_at !== null) out.push('silent');
   if (run.status === 'failed') out.push(`failed:${run.error ?? ''}`);

@@ -296,8 +296,9 @@ it('a standing lead start runs item after item while each opens a pull request, 
   const items: OpenItems = async () => 3;
   const T = 1_000_000;
   expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, T)).toBe(true);
-  expect(await act(config, store, undefined, slack, T, fires)).toBe(true);
   const [first] = fires.ofProposal(row!.id);
+  expect(fires.claimRun(first!.fire_id, T)).toBe(true);
+  expect(await act(config, store, undefined, slack, T, fires)).toBe(true);
   // The run ended in Agens; until the host reports its pull request no next run starts.
   fires.move(first!.fire_id, ['running'], 'ended', { ended_at: T + 1 });
   expect(await check(leads, fires, async () => [], items, T + 2, store)).toBe(true);
@@ -307,6 +308,7 @@ it('a standing lead start runs item after item while each opens a pull request, 
   expect(await check(leads, fires, async () => [], items, T + 3, store)).toBe(true);
   const [, second] = fires.ofProposal(row!.id);
   expect(second).toMatchObject({ status: 'running', proposal: row!.id });
+  expect(fires.claimRun(second!.fire_id, T + 3)).toBe(true);
   fires.move(second!.fire_id, ['running'], 'ended', { ended_at: T + 4 });
   writeFileSync(join(runs, `outcome-${second!.fire_id}.json`),
     JSON.stringify({ fire: second!.fire_id, outcome: 'failed', reason: 'bot_push_failed' }));
@@ -442,6 +444,10 @@ it('an api start that no run takes within the wait fails, frees its lease and it
   const [run] = fires.ofProposal(row!.id);
   expect(existsSync(join(runs, `start-${run!.fire_id}.json`))).toBe(true);
   expect(await check(leads, fires, async () => [], async () => 0, 29 * 60_000, store)).toBe(true);
+  // While no run has taken the start, its thread shows nothing: a start that never runs is never posted as started.
+  const waiting = vi.fn(async () => ({ ts: '1' }));
+  expect(await act(config, store, undefined, { chat: { postMessage: waiting, update } }, 29 * 60_000, fires)).toBe(true);
+  expect(waiting).not.toHaveBeenCalled();
   expect(await check(leads, fires, async () => [], async () => 0, 31 * 60_000, store)).toBe(false);
   expect([fires.get(run!.fire_id)?.status, fires.get(run!.fire_id)?.error, fires.live()]).toEqual(['failed', 'run_never_started', []]);
   expect(existsSync(join(runs, `start-${run!.fire_id}.json`))).toBe(false);

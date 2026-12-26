@@ -3,7 +3,7 @@ import { card, header, inbox } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
-import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
+import { parse, Proposals, trackKey, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
 import { Fires, inTime, steps } from './lead.js';
 import type { Fire } from './lead.js';
@@ -137,7 +137,10 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
     const row = store.get(run.proposal!);
     if (!row?.card_ts) continue;
     const posted = JSON.parse(run.posted ?? '[]') as string[];
-    for (const step of steps(run).filter((each) => !posted.includes(each))) {
+    // A track no longer listed is an api run whenever api runs are configured, so it never shows a start no run took.
+    const listed = config.leads?.tracks.find((each) => trackKey(each) === run.track);
+    const api = listed ? listed.runner === 'api' : !!config.leads?.run;
+    for (const step of steps(run, api).filter((each) => !posted.includes(each))) {
       try {
         await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts, text: runLine(row, run, step, fires!,
           !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run)) });
