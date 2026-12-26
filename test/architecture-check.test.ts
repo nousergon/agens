@@ -10,6 +10,8 @@ function run(rows: string[], files: string[]) {
   const dir = mkdtempSync(join(tmpdir(), 'architecture-check-'));
   try {
     mkdirSync(join(dir, 'src'));
+    // A file outside src must not satisfy a module row.
+    writeFileSync(join(dir, 'gone.ts'), '');
     for (const file of files) writeFileSync(join(dir, 'src', file), '');
     writeFileSync(join(dir, 'ARCHITECTURE.md'), [
       '# Architecture', '',

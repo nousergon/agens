@@ -28,7 +28,9 @@ const files = readdirSync(join(root, 'src'), { withFileTypes: true })
 
 const problems = [
   ...files.filter((file) => !rows.has(file) && !rows.has(`src/${file}`)),
-  ...[...rows].filter((row) => !existsSync(join(root, row)) && !existsSync(join(root, 'src', row))),
+  ...[...rows].filter((row) => row.startsWith('tools/')
+    ? !existsSync(join(root, row))
+    : !files.includes(row.replace(/^src\//, ''))),
 ].sort();
 
 if (problems.length) {
