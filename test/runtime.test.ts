@@ -268,3 +268,25 @@ it('a failing health beat logs once until a beat works again, and the beat keeps
   error.mockRestore();
   beat.mockRestore();
 });
+
+it('an overlong reply goes back to the model once and the second is sent; a failed second sends the first, never a cut', async () => {
+  config.reply_max_words = 50;
+  const long = 'word '.repeat(60).trim();
+  const answer = vi.fn()
+    .mockResolvedValueOnce({ reply: long, served: 'example-served' })
+    .mockResolvedValueOnce({ reply: 'Short answer.', served: 'example-served' });
+  const send = vi.fn();
+  const info = vi.spyOn(log, 'info');
+  await new Runtime(config, state, answer, send, none).receive(envelope, signal);
+  expect(answer).toHaveBeenCalledTimes(2);
+  expect(answer.mock.calls[1]![0].at(-1).content).toContain('Your reply has 60 words; replies here are at most 50.');
+  expect(texts(send)).toEqual(['Short answer.']);
+  expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_over_limit', words: 60, max_words: 50 }));
+
+  const failing = vi.fn()
+    .mockResolvedValueOnce({ reply: long, served: 'example-served' })
+    .mockRejectedValueOnce(new Error('router down'));
+  const sent = vi.fn();
+  await new Runtime(config, state, failing, sent, none).receive({ ...envelope, event_id: 'second-event' }, signal);
+  expect(texts(sent)).toEqual([long]);
+});

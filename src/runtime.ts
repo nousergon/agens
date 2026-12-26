@@ -9,6 +9,7 @@ import type { Router, Turn } from './router.js';
 import type { Result, State } from './state.js';
 
 export const log = pino({ base: null });
+export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
 export type Send = (event: Event, reply: string) => Promise<void>;
 // Runs after each admitted event, to offer the conversation's proposal files as Approve cards.
@@ -32,7 +33,17 @@ export type Work = {
   notify?: boolean;
   // Tells the person at once, before any model call, that the request arrived and is being worked on.
   acknowledge?: () => Promise<void>;
+  // A reply over max_words goes back to the model once with `shortenNote`. The second reply is sent
+  // whatever its length, and the first is sent if the second fails: a reply is never cut or lost.
+  shorten?: { max_words: number; reports: boolean };
 };
+
+// What the model is told when its reply runs over the limit. Fixed text; only the two numbers vary.
+function shortenNote(words: number, max: number, reports: boolean): string {
+  return `[Program note, not the person's words. Your reply has ${words} words; replies here are at most ${max}. `
+    + `Write it again in at most ${max} words: lead with the answer`
+    + (reports ? ', and if the full answer is needed, save it with the report tool and give its link.]' : '.]');
+}
 
 // What the person sees when no reply can be produced. Fixed text: nothing from the failure reaches it.
 export const NOTICES = {
@@ -133,6 +144,24 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     await tell('model');
     return finish('failed', 'incomplete_router_response');
   }
+  const count = wordCount(result.reply);
+  if (work.shorten && count > work.shorten.max_words) {
+    log.info({ event: 'reply_over_limit', ...work.fields, words: count, max_words: work.shorten.max_words });
+    try {
+      const second = await answer([...turns, { role: 'assistant', content: result.reply },
+        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }], signal, work.record.event_id);
+      if (second.reply && second.served) {
+        result.reply = second.reply;
+        result.served = second.served;
+        headers = second.headers;
+        result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
+        log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
+      }
+    } catch (error) {
+      log.warn({ event: 'reply_shorten_failed', ...work.fields, ...failure(error) });
+    }
+    if (signal.aborted) return await ended();
+  }
 
   // A crash after this write leaves delivery unknown; a repeat cannot send again, even across
   // processes or restarts. After a restart the row counts as failed.
@@ -228,6 +257,8 @@ export class Runtime {
         answered = true;
       },
       notify: true,
+      ...this.config.reply_max_words
+        ? { shorten: { max_words: this.config.reply_max_words, reports: this.config.reports !== undefined } } : {},
       ...this.acknowledge ? { acknowledge: async () => {
         this.state.hold(event.event_id, event.channel, event.thread);
         await this.send(event, ACKNOWLEDGED);
