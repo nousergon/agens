@@ -318,6 +318,7 @@ it('a standing lead start runs item after item while each opens a pull request, 
   expect(threadLines()).toEqual([
     'Run 1 of 3 on example/queue#12 started.',
     'Run 1 of 3 on example/queue#12 opened <https://github.example/pull/41>. The next starts within five minutes while the track has open items.',
+    'Run 2 of 3 on example/queue#12 started.',
     'Run 2 of 3 on example/queue#12 failed (bot_push_failed). No further run starts until a new approval.',
   ]);
   fires.close();
@@ -338,5 +339,38 @@ it('an ended run whose host never reports fails after the wait, so a standing st
   expect(await check(leads, fires, async () => [], async () => 0, 91 * 60_000)).toBe(false);
   expect([fires.get('f1')?.status, fires.get('f1')?.error]).toEqual(['failed', 'lead_outcome_missing']);
   expect(warn.mock.calls.map(([line]) => (line as { event: string }).event)).toContain('lead_outcome_missing');
+  fires.close();
+});
+
+it('a run that outlived its deadline never continues a standing start, even when it later opens a pull request', async () => {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const dir = proposalDir(config, 'Ev-4');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12, runs: 2 }));
+  config.leads = leads;
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  await collect(config, store, slack, { event_id: 'Ev-4', channel: 'CWORK', thread: '100.000001' });
+  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
+    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
+  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
+    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
+    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never);
+  const fires = new Fires(config.state_path);
+  expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, 0)).toBe(true);
+  const [first] = fires.ofProposal(row!.id);
+  // Called silent past the deadline, then the run ends and the host opens its pull request anyway.
+  expect(await check(leads, fires, async () => [], async () => 3, 56 * 60_000, store)).toBe(false);
+  fires.move(first!.fire_id, ['silent'], 'ended', { ended_at: 57 * 60_000 });
+  writeFileSync(join(runs, `outcome-${first!.fire_id}.json`),
+    JSON.stringify({ fire: first!.fire_id, outcome: 'opened', url: 'https://github.example/pull/42' }));
+  await check(leads, fires, async () => [], async () => 3, 58 * 60_000, store);
+  expect(fires.ofProposal(row!.id)).toHaveLength(1);
+  // A second run under the same approval past its cap is refused inside the lease's transaction.
+  expect(fires.begin('f2', 'example/queue#12', 0, 1, row!.id, 1)).toBe('capped');
   fires.close();
 });

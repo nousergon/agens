@@ -5,7 +5,7 @@ import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
-import { Fires } from './lead.js';
+import { Fires, inTime, steps } from './lead.js';
 import type { Fire } from './lead.js';
 import { log } from './runtime.js';
 import { webClient } from './slack.js';
@@ -131,17 +131,22 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
   for (const row of store.unshown(now)) {
     if (await show(row)) store.setShown(row);
   }
-  // Each run of an approved start, posted once per state in its card's thread, so the person learns of every start,
-  // pull request, failure and stop without asking.
-  for (const run of fires?.unposted() ?? []) {
+  // Each step of each run of an approved start, posted once in its card's thread, in order, so the person learns of
+  // every start, pull request, failure and stop without asking. A failed post is retried on the next pass.
+  for (const run of fires?.recentGranted(now) ?? []) {
     const row = store.get(run.proposal!);
     if (!row?.card_ts) continue;
-    try {
-      await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts, text: runLine(row, run, fires!) });
-      fires!.setPosted(run);
-    } catch (error) {
-      ok = false;
-      log.warn({ event: 'lead_post_failed', ...fields(row), fire: run.fire_id, ...failure(error) });
+    const posted = JSON.parse(run.posted ?? '[]') as string[];
+    for (const step of steps(run).filter((each) => !posted.includes(each))) {
+      try {
+        await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts, text: runLine(row, run, step, fires!,
+          !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run)) });
+        fires!.addPosted(run.fire_id, step);
+      } catch (error) {
+        ok = false;
+        log.warn({ event: 'lead_post_failed', ...fields(row), fire: run.fire_id, step, ...failure(error) });
+        break;
+      }
     }
   }
   return ok;
@@ -149,20 +154,22 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
 
 // One line on a run, in Slack's escaped text: the fixed codes and the bot's pull request address need no escaping
 // beyond the angle brackets of a link.
-function runLine(row: Row, run: Fire, fires: Fires): string {
+function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean): string {
   const action = parse(row.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
   const n = fires.ofProposal(row.id).findIndex((each) => each.fire_id === run.fire_id) + 1;
   const which = `Run ${n} of ${runs} on ${run.track}`;
-  switch (run.status) {
-    case 'running': return `${which} started.`;
-    case 'ended': {
+  const [kind] = step.split(':', 1);
+  switch (kind) {
+    case 'started': return `${which} started.`;
+    case 'opened': {
       const opened = run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
       return `${which} ${opened}. ${n >= runs ? 'That was the last approved run.'
-        : 'The next starts within five minutes while the track has open items.'}`;
+        : !late ? 'The next starts within five minutes while the track has open items.'
+          : 'It ran past its deadline, so no further run starts until a new approval.'}`;
     }
     case 'failed': return `${which} failed (${run.error ?? 'unknown'}). No further run starts until a new approval.`;
-    default: return `${which} stopped reporting (${run.error ?? 'unknown'}). No further run starts; a person settles it.`;
+    default: return `${which} stopped reporting (deadline passed). No further run starts until a new approval.`;
   }
 }
 
