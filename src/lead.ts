@@ -38,7 +38,7 @@ const MINUTE = 60_000;
 // How long past its deadline an api run may still be settling before the check calls it stopped.
 const RUN_MARGIN_S = 600;
 // How long an api start may wait for its run to take it: six host dispatches, each five minutes apart.
-const START_WAIT_MS = 30 * 60_000;
+export const START_WAIT_MS = 30 * 60_000;
 
 // One fire per row; the partial unique index is the lease: at most one live fire per track, whatever
 // process or restart asks.
@@ -172,16 +172,24 @@ export class Fires {
     this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended'`).run(outcome, fire);
   }
 
-  // Fires of an approved start from the last week, oldest first: `agens act` posts the steps each has not posted yet.
+  // Fires of an approved start from the last week, oldest first: `showAll` posts the steps each has not posted yet.
   recentGranted(now: number): Fire[] {
     return this.db.prepare(`SELECT * FROM lead_fires WHERE proposal IS NOT NULL AND fired_at > ?
       ORDER BY fired_at, rowid`).all(now - 7 * 24 * 60 * MINUTE) as Fire[];
   }
 
-  // Records one more step as posted; `posted` is the JSON list of the steps the thread shows.
-  addPosted(fire: string, step: string): void {
-    this.db.prepare(`UPDATE lead_fires SET posted = json_insert(COALESCE(posted, '[]'), '$[#]', ?) WHERE fire_id = ?`)
-      .run(step, fire);
+  // Claims one step as posted before it is sent, so two processes showing the same run post it once; `posted` is the
+  // JSON list of the steps the thread shows. False when the step was already claimed.
+  claimPost(fire: string, step: string): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET posted = json_insert(COALESCE(posted, '[]'), '$[#]', ?)
+      WHERE fire_id = ? AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(posted, '[]')) WHERE value = ?)`)
+      .run(step, fire, step).changes === 1;
+  }
+
+  // Gives back a claim whose post failed, so the next pass posts it again.
+  dropPost(fire: string, step: string): void {
+    this.db.prepare(`UPDATE lead_fires SET posted = (SELECT json_group_array(value) FROM json_each(posted) WHERE value != ?)
+      WHERE fire_id = ?`).run(step, fire);
   }
 
   close(): void {

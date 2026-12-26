@@ -117,6 +117,8 @@ export type Row = {
 export const UNATTENDED = 'unattended';
 // Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
 const IN_FLIGHT_MS = 15 * 60_000;
+// What `shown` holds once an approved start's thread was told that no lead check has taken it.
+const LATE = 'approved:late';
 
 // Proposals share the state database. Content is frozen by a trigger once stored, so what a card
 // showed is what an approval binds to and what the executor sends.
@@ -214,6 +216,23 @@ export class Proposals {
       const action = parse(row.content);
       return action.kind === 'lead_start' && trackKey(action) === track;
     });
+  }
+
+  // Approved lead starts that no lead check has claimed since before `cutoff`, whose thread has not been told yet.
+  lateStarts(cutoff: number): Row[] {
+    return this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND status = 'approved'
+      AND card_ts IS NOT NULL AND decided_at < ? AND shown IS NULL ORDER BY rowid`).all(cutoff) as Row[];
+  }
+
+  // Claims the late notice of an approved start before it is posted, so it is posted once; `release` gives the claim
+  // back after a failed post. A later outcome still reaches the card: `shown` then differs from its status.
+  claimLate(id: string): boolean {
+    return this.db.prepare(`UPDATE proposals SET shown = ? WHERE id = ? AND status = 'approved'
+      AND shown IS NULL`).run(LATE, id).changes === 1;
+  }
+
+  releaseLate(id: string): void {
+    this.db.prepare(`UPDATE proposals SET shown = NULL WHERE id = ? AND shown = ?`).run(id, LATE);
   }
 
   setShown(row: Row): void {

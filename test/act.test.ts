@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { act, github } from '../src/act.js';
+import { act, github, keepShowing, showAll } from '../src/act.js';
 import type { GitHub } from '../src/act.js';
 import { card, collect, decide } from '../src/approve.js';
 import type { Config } from '../src/config.js';
@@ -444,10 +444,14 @@ it('an api start that no run takes within the wait fails, frees its lease and it
   const [run] = fires.ofProposal(row!.id);
   expect(existsSync(join(runs, `start-${run!.fire_id}.json`))).toBe(true);
   expect(await check(leads, fires, async () => [], async () => 0, 29 * 60_000, store)).toBe(true);
-  // While no run has taken the start, its thread shows nothing: a start that never runs is never posted as started.
-  const waiting = vi.fn(async () => ({ ts: '1' }));
-  expect(await act(config, store, undefined, { chat: { postMessage: waiting, update } }, 29 * 60_000, fires)).toBe(true);
+  // While no run has taken the start it is never posted as started; after ten minutes the thread says it waits.
+  const waiting = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
+  expect(await act(config, store, undefined, { chat: { postMessage: waiting, update } }, 9 * 60_000, fires)).toBe(true);
   expect(waiting).not.toHaveBeenCalled();
+  expect(await act(config, store, undefined, { chat: { postMessage: waiting, update } }, 29 * 60_000, fires)).toBe(true);
+  expect(waiting.mock.calls.map(([args]) => args.text)).toEqual(['Run 1 of 1 on example/queue#12 has not begun '
+    + '10 minutes after it was queued: the host has not taken it. It fails by itself 30 minutes after queueing if no run takes it.']);
+  waiting.mockClear();
   expect(await check(leads, fires, async () => [], async () => 0, 31 * 60_000, store)).toBe(false);
   expect([fires.get(run!.fire_id)?.status, fires.get(run!.fire_id)?.error, fires.live()]).toEqual(['failed', 'run_never_started', []]);
   expect(existsSync(join(runs, `start-${run!.fire_id}.json`))).toBe(false);
@@ -465,4 +469,44 @@ it('an api start that no run takes within the wait fails, frees its lease and it
   expect(posted.mock.calls.map(([args]) => args.text)).toEqual([
     'Run 1 of 1 on example/queue#12 failed (run_never_started). No further run starts until a new approval.']);
   fires.close();
+});
+
+it('an approved start that no lead check takes is told in its thread after ten minutes, once, and serve shows it without act', async () => {
+  config.leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1 };
+  const dir = proposalDir(config, 'Ev-7');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12 }));
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  await collect(config, store, slack, { event_id: 'Ev-7', channel: 'CWORK', thread: '100.000001' });
+  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
+    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
+  const tapped = Date.now() - 11 * 60_000;
+  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
+    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
+    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never, tapped);
+  const lines = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
+  const client = { chat: { postMessage: lines, update } };
+  // Nine minutes after the tap nothing is said yet.
+  expect(await showAll(config, store, client, tapped + 9 * 60_000)).toBe(true);
+  expect(lines).not.toHaveBeenCalled();
+  // A failed post is given back and posted on the next pass, then never again.
+  lines.mockRejectedValueOnce(new Error('slack down'));
+  expect(await showAll(config, store, client, tapped + 11 * 60_000)).toBe(false);
+  // serve's own loop shows it, with no `agens act` run.
+  const stop = keepShowing(config, client, 3_600_000);
+  await vi.waitFor(() => expect(lines).toHaveBeenCalledTimes(2));
+  stop();
+  expect(await showAll(config, store, client, tapped + 12 * 60_000)).toBe(true);
+  expect(lines.mock.calls.map(([args]) => [args.thread_ts, args.text])).toEqual(Array(2).fill([row!.card_ts,
+    'Approved more than 10 minutes ago, but no lead check has taken this start yet, so no run has begun. '
+    + "The host's lead check may not be running."]));
+  expect(warn.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_start_late')).toHaveLength(2);
+  // Once the lead check takes it, its outcome still reaches the card.
+  expect(store.claim(row!.id)).toBe(true);
+  store.finish(row!.id, 'failed', null, 'track_not_listed');
+  update.mockClear();
+  expect(await showAll(config, store, client, tapped + 13 * 60_000)).toBe(true);
+  expect(update).toHaveBeenCalledTimes(1);
 });
