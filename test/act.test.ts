@@ -12,7 +12,7 @@ import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
-import { check, Fires, start } from '../src/lead.js';
+import { check, Fires, settle, start } from '../src/lead.js';
 import type { OpenItems } from '../src/lead.js';
 import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
@@ -456,6 +456,10 @@ it('an api start that no run takes within the wait fails, frees its lease and it
   fires.move('f9', ['delivery_unknown'], 'running');
   expect(fires.claimRun('f9', 1)).toBe(true);
   expect(fires.abandon('f9', 40 * 60_000)).toBe(false);
+  // A start a person settles before any run took it never began either: its thread shows nothing.
+  expect(fires.begin('f8', 'example/queue#13', 0, 2, row!.id)).toBe('ok');
+  fires.move('f8', ['delivery_unknown'], 'running');
+  settle(fires, 'f8', 2);
   const posted = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
   expect(await act(config, store, undefined, { chat: { postMessage: posted, update } }, 32 * 60_000, fires)).toBe(true);
   expect(posted.mock.calls.map(([args]) => args.text)).toEqual([
