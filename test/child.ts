@@ -25,11 +25,13 @@ export async function cli(dir: string, port: number, args: string[], env: Record
       ...(stryker?.activeMutant === undefined ? {} : { __STRYKER_ACTIVE_MUTANT__: stryker.activeMutant }) },
   });
   let output = '';
-  child.stdout.on('data', (chunk) => { output += chunk; });
-  child.stderr.on('data', (chunk) => { output += chunk; });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { output += chunk; stdout += chunk; });
+  child.stderr.on('data', (chunk) => { output += chunk; stderr += chunk; });
   try {
     const code = await new Promise<number | null>((resolve) => child.on('close', resolve));
-    return { code, output };
+    return { code, output, stdout, stderr };
   } finally {
     child.kill('SIGKILL');
   }

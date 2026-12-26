@@ -1,0 +1,46 @@
+// Every command and its flags. Each `parseArgs` call takes its options from here, so the help text can't drift from them.
+const text = { type: 'string' } as const;
+
+export const commands = {
+  serve: { flags: { config: text },
+    does: 'Answer Slack messages until stopped.' },
+  script: { flags: { config: text, events: text, outbox: text, results: text, 'deadline-seconds': text },
+    does: 'Run events from a file and write replies to a local outbox.' },
+  job: { flags: { config: text, job: text, 'run-id': text },
+    does: 'Run one configured job and post its reply.' },
+  eval: { flags: { config: text, questions: text, results: text, models: text },
+    optional: ['models'], does: 'Ask each question once per model and write a result table.' },
+  act: { flags: { config: text },
+    does: 'Perform approved actions.' },
+  'wiki check': { flags: { dir: text },
+    does: "Check the wiki's rules without a model." },
+  'wiki note': { flags: { config: text, fact: text, source: text, date: text },
+    optional: ['date'], does: "Add a note to this teammate's inbox." },
+  'wiki consolidate': { flags: { config: text, 'run-id': text },
+    does: 'Merge the inbox notes into the shared wiki.' },
+  'wiki publish-expert': { flags: { repo: text, agent: text, file: text, 'scan-config': text, out: text, 'run-id': text },
+    does: "Publish one teammate's expert page." },
+  'lead fire': { flags: { config: text, track: text },
+    does: "Start a listed track's lead." },
+  'lead check': { flags: { config: text },
+    does: 'Perform approved lead starts and settle running fires.' },
+  'lead settle': { flags: { config: text, fire: text },
+    does: 'End a fire by hand and free its lease.' },
+  'lead run': { flags: { config: text, fire: text },
+    does: 'Run one queued api lead fire.' },
+} as const;
+
+// Whether the arguments begin with a command's words.
+export function known(args: readonly string[]): boolean {
+  return Object.keys(commands).some((name) => name.split(' ').every((word, i) => args[i] === word));
+}
+
+// One line per command; an optional flag is in brackets.
+export function helpText(): string {
+  return Object.entries(commands).map(([name, command]) => {
+    const optional: readonly string[] = 'optional' in command ? command.optional : [];
+    const flags = Object.keys(command.flags)
+      .map((flag) => optional.includes(flag) ? `[--${flag} <${flag}>]` : `--${flag} <${flag}>`);
+    return `${[name, ...flags].join(' ')}  ${command.does}\n`;
+  }).join('');
+}

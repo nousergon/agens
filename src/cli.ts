@@ -9,6 +9,7 @@ import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
 import { publishCommand } from './expert.js';
 import { Health } from './health.js';
+import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
 import { catalog, router } from './router.js';
 import { log, Runtime } from './runtime.js';
@@ -25,6 +26,12 @@ function required(flag: string | boolean | undefined): string {
 }
 
 async function main() {
+  if (['--help', '-h', 'help'].includes(process.argv[2] ?? '')) {
+    process.stdout.write(helpText());
+    return;
+  }
+  // Refused before any flag is parsed, so an unknown command reports itself whatever follows it.
+  if (!known(process.argv.slice(2))) throw new FixedError('invalid_command');
   process.umask(0o077);
   if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-expert') {
     if (!publishCommand(process.argv.slice(4))) process.exitCode = 1;
@@ -41,15 +48,11 @@ async function main() {
     return;
   }
   const [command, ...args] = leadRunCall ? ['lead-run', ...process.argv.slice(4)] : process.argv.slice(2);
-  if (!['serve', 'script', 'job', 'eval', 'act', 'lead-run'].includes(command!)) throw new FixedError('invalid_command');
-  const { values } = parseArgs({ args, options: { config: { type: 'string' },
-    ...(command === 'script' ? {
-      events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
-      'deadline-seconds': { type: 'string' },
-    } as const : {}),
-    ...(command === 'job' ? { job: { type: 'string' }, 'run-id': { type: 'string' } } as const : {}),
-    ...(command === 'lead-run' ? { fire: { type: 'string' } } as const : {}),
-    ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
+  const { values } = parseArgs({ args, options: { ...commands.serve.flags,
+    ...(command === 'script' ? commands.script.flags : {}),
+    ...(command === 'job' ? commands.job.flags : {}),
+    ...(command === 'lead-run' ? commands['lead run'].flags : {}),
+    ...(command === 'eval' ? commands.eval.flags : {}),
   } });
   const configPath = required(values.config);
   const loaded = loadConfig(configPath);
@@ -135,7 +138,9 @@ function fatal(error: unknown, origin: string): never {
 process.on('uncaughtException', fatal);
 process.on('unhandledRejection', (error) => fatal(error, 'unhandledRejection'));
 await main().catch((error: unknown) => {
-  log.error({ event: 'command_failed', ...failure(error) });
+  const fields = failure(error);
+  log.error({ event: 'command_failed', ...fields });
+  if (fields.error === 'invalid_command') process.stderr.write(helpText());
   process.exitCode = 1;
 });
 

@@ -7,6 +7,7 @@ import { loadConfig } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { API, installationToken } from './github.js';
+import { commands } from './help.js';
 import { parse, Proposals, trackKey } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -417,8 +418,8 @@ const perTrack = (track: RoutineTrack) => ({ routine: routine(track), reach: rea
 // `agens lead settle --fire ID`. Exits 1 on any unsettled outcome.
 export async function lead(args: string[]): Promise<boolean> {
   const [command, ...rest] = args;
-  const { values } = parseArgs({ args: rest, options: { config: { type: 'string' }, track: { type: 'string' },
-    fire: { type: 'string' } } });
+  const { values } = parseArgs({ args: rest, options: { ...commands['lead fire'].flags,
+    ...commands['lead check'].flags, ...commands['lead settle'].flags } });
   if (!['fire', 'check', 'settle'].includes(command ?? '')) throw new FixedError('invalid_command');
   if (typeof values.config !== 'string') throw new FixedError('missing_argument');
   const config = loadConfig(values.config);

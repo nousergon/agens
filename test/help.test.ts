@@ -1,0 +1,30 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { helpText } from '../src/help.js';
+import { cli } from './child.js';
+
+let folder: string;
+beforeEach(() => { folder = mkdtempSync(join(tmpdir(), 'agens-help-')); });
+afterEach(() => { rmSync(folder, { recursive: true, force: true }); });
+
+it('help_lists_every_command_on_stdout', async () => {
+  const names = ['serve', 'script', 'job', 'eval', 'act', 'wiki check', 'wiki note', 'wiki consolidate',
+    'wiki publish-expert', 'lead fire', 'lead check', 'lead settle', 'lead run'];
+  expect(helpText().trimEnd().split('\n').map((line) => line.split(' --')[0])).toEqual(names);
+  expect(helpText()).toContain('wiki check --dir <dir>  ');
+  for (const first of ['--help', '-h', 'help']) {
+    // The named config does not exist, so reading it would fail.
+    const run = await cli(folder, 0, [first, '--config', join(folder, 'missing.json')], {});
+    expect(run).toMatchObject({ code: 0, stdout: helpText(), stderr: '' });
+  }
+}, 60_000);
+
+it('no_command_or_an_unknown_one_prints_help_on_stderr', async () => {
+  for (const args of [[], ['other'], ['other', '--bogus'], ['wiki'], ['wiki', 'other'], ['lead'], ['lead', 'other', '--bogus']]) {
+    const run = await cli(folder, 0, args, {});
+    expect(run).toMatchObject({ code: 1, stderr: helpText() });
+    expect(run.stdout).toContain('"error":"invalid_command"');
+  }
+}, 60_000);
