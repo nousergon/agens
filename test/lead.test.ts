@@ -45,22 +45,15 @@ it('a route that cannot reach the routine host fires nothing and leaves the leas
   expect((await fire(leads, fires, ok, t(7), 1, up)).status).toBe('running');
 });
 
-it('a track is never fired twice while a run holds its lease, even from a second process', async () => {
-  const first = await fire(leads, fires, ok, t(7), 0, up);
-  expect(first.status).toBe('running');
-  const other = new Fires(join(folder, 'state.db'));
-  await expect(fire(leads, other, ok, t(7), 1, up)).rejects.toThrow('lead_running');
-  other.close();
-  expect((await fire({ ...leads, max_live: 2 }, fires, ok, t(8), 2, up)).status).toBe('running');
-});
-
-it('a fire past the live-lead limit is refused and counted, and a track fires once a run has ended', async () => {
+it('a fire past the live-lead limit is refused and counted; a track holding a lease is never fired twice, even from a second process', async () => {
   const first = await fire(leads, fires, ok, t(7), 0, up);
   await expect(fire(leads, fires, ok, t(8), 1, up)).rejects.toThrow('lead_limit');
   expect(fires.live().map((run) => run.track)).toEqual(['example/strategy#7']);
   settle(fires, first.fire_id, 2);
   expect((await fire(leads, fires, ok, t(8), 3, up)).status).toBe('running');
-  await expect(fire({ ...leads, max_live: 2 }, fires, ok, t(8), 4, up)).rejects.toThrow('lead_running');
+  const other = new Fires(join(folder, 'state.db'));
+  await expect(fire({ ...leads, max_live: 2 }, other, ok, t(8), 4, up)).rejects.toThrow('lead_running');
+  other.close();
   expect((await fire({ ...leads, max_live: 2 }, fires, ok, t(9), 5, up)).status).toBe('running');
 });
 
