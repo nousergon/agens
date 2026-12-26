@@ -87,8 +87,9 @@ const maxFields = 10;
 function safeFields(fields: readonly PropertyKey[][]): string[] {
   const result: string[] = [];
   for (const field of fields) {
-    const value = field.length && field.every((key) => typeof key === 'string' && fieldPattern.test(key))
-      ? field.join('.') : 'other';
+    const value = field.length
+      ? field.map((key) => typeof key === 'string' && fieldPattern.test(key) ? key : 'other').join('.')
+      : 'other';
     if (result.includes(value)) continue;
     result.push(value);
     if (result.length === maxFields) break;

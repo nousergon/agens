@@ -53,14 +53,16 @@ it('names an unknown key by its place, and an unsafe key as other', () => {
 
   const unsafe = { ...base(), bash: { workdir: '/w', 'bad key!': 'sk-secret-value' } };
   const line = failed(unsafe);
-  expect(line).toStrictEqual({ error: 'invalid_config', fields: ['other'] });
+  expect(line).toStrictEqual({ error: 'invalid_config', fields: ['bash.other'] });
   expect(JSON.stringify(line)).not.toContain('sk-secret-value');
 });
 
 it('checks each key separately and collapses repeated unsafe paths', () => {
   const key = 'a'.repeat(64);
-  const bash = { workdir: '/w', [key]: 1, [key + 'b']: 2, '': 3 };
-  expect(failed({ ...base(), bash })).toStrictEqual({ error: 'invalid_config', fields: [`bash.${key}`, 'other'] });
+  const bash = { workdir: '/w', [key]: 1, [key + 'b']: 2, '': 3, env: { 'bad key!': 'X' } };
+  expect(failed({ ...base(), bash })).toStrictEqual({
+    error: 'invalid_config', fields: ['bash.env.other', `bash.${key}`, 'bash.other'],
+  });
 });
 
 it('names the fields of a rule across fields', () => {
