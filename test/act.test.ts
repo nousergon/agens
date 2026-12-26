@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -12,7 +12,7 @@ import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
-import { check, Fires, start } from '../src/lead.js';
+import { check, Fires, settle, start } from '../src/lead.js';
 import type { OpenItems } from '../src/lead.js';
 import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
@@ -296,8 +296,9 @@ it('a standing lead start runs item after item while each opens a pull request, 
   const items: OpenItems = async () => 3;
   const T = 1_000_000;
   expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, T)).toBe(true);
-  expect(await act(config, store, undefined, slack, T, fires)).toBe(true);
   const [first] = fires.ofProposal(row!.id);
+  expect(fires.claimRun(first!.fire_id, T)).toBe(true);
+  expect(await act(config, store, undefined, slack, T, fires)).toBe(true);
   // The run ended in Agens; until the host reports its pull request no next run starts.
   fires.move(first!.fire_id, ['running'], 'ended', { ended_at: T + 1 });
   expect(await check(leads, fires, async () => [], items, T + 2, store)).toBe(true);
@@ -307,6 +308,7 @@ it('a standing lead start runs item after item while each opens a pull request, 
   expect(await check(leads, fires, async () => [], items, T + 3, store)).toBe(true);
   const [, second] = fires.ofProposal(row!.id);
   expect(second).toMatchObject({ status: 'running', proposal: row!.id });
+  expect(fires.claimRun(second!.fire_id, T + 3)).toBe(true);
   fires.move(second!.fire_id, ['running'], 'ended', { ended_at: T + 4 });
   writeFileSync(join(runs, `outcome-${second!.fire_id}.json`),
     JSON.stringify({ fire: second!.fire_id, outcome: 'failed', reason: 'bot_push_failed' }));
@@ -363,6 +365,7 @@ it('a run that outlived its deadline never continues a standing start, even when
   const fires = new Fires(config.state_path);
   expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, 0)).toBe(true);
   const [first] = fires.ofProposal(row!.id);
+  expect(fires.claimRun(first!.fire_id, 1)).toBe(true);
   // Called silent past the deadline, then the run ends and the host opens its pull request anyway.
   expect(await check(leads, fires, async () => [], async () => 3, 56 * 60_000, store)).toBe(false);
   fires.move(first!.fire_id, ['silent'], 'ended', { ended_at: 57 * 60_000 });
@@ -416,5 +419,50 @@ it('a continuation whose start file cannot be written fails the check and says w
   expect(await act(config, store, undefined, { chat: { postMessage: posted, update } }, 4, fires)).toBe(true);
   expect(posted.mock.calls.map(([args]) => args.text).at(-1))
     .toBe('Run 2 of 2 on example/queue#12 failed (start_unwritten). No further run starts until a new approval.');
+  fires.close();
+});
+
+it('an api start that no run takes within the wait fails, frees its lease and its start file, and says so in the thread', async () => {
+  const runs = join(folder, 'runs');
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const dir = proposalDir(config, 'Ev-6');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12 }));
+  config.leads = leads;
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  await collect(config, store, slack, { event_id: 'Ev-6', channel: 'CWORK', thread: '100.000001' });
+  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
+    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
+  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
+    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
+    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never);
+  const fires = new Fires(config.state_path);
+  expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, 0)).toBe(true);
+  const [run] = fires.ofProposal(row!.id);
+  expect(existsSync(join(runs, `start-${run!.fire_id}.json`))).toBe(true);
+  expect(await check(leads, fires, async () => [], async () => 0, 29 * 60_000, store)).toBe(true);
+  // While no run has taken the start, its thread shows nothing: a start that never runs is never posted as started.
+  const waiting = vi.fn(async () => ({ ts: '1' }));
+  expect(await act(config, store, undefined, { chat: { postMessage: waiting, update } }, 29 * 60_000, fires)).toBe(true);
+  expect(waiting).not.toHaveBeenCalled();
+  expect(await check(leads, fires, async () => [], async () => 0, 31 * 60_000, store)).toBe(false);
+  expect([fires.get(run!.fire_id)?.status, fires.get(run!.fire_id)?.error, fires.live()]).toEqual(['failed', 'run_never_started', []]);
+  expect(existsSync(join(runs, `start-${run!.fire_id}.json`))).toBe(false);
+  // A run that took its fire in time is never abandoned.
+  expect(fires.begin('f9', 'example/queue#12', 0, 1)).toBe('ok');
+  fires.move('f9', ['delivery_unknown'], 'running');
+  expect(fires.claimRun('f9', 1)).toBe(true);
+  expect(fires.abandon('f9', 40 * 60_000)).toBe(false);
+  // A start a person settles before any run took it never began either: its thread shows nothing.
+  expect(fires.begin('f8', 'example/queue#13', 0, 2, row!.id)).toBe('ok');
+  fires.move('f8', ['delivery_unknown'], 'running');
+  settle(fires, 'f8', 2);
+  const posted = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
+  expect(await act(config, store, undefined, { chat: { postMessage: posted, update } }, 32 * 60_000, fires)).toBe(true);
+  expect(posted.mock.calls.map(([args]) => args.text)).toEqual([
+    'Run 1 of 1 on example/queue#12 failed (run_never_started). No further run starts until a new approval.']);
   fires.close();
 });
