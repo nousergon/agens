@@ -154,7 +154,10 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     if (await showCard(client, row)) store.setShown(row);
     else ok = false;
   }
-  for (const row of store.lateStarts(now - LATE_MS)) {
+  for (const listed of store.lateStarts(now - LATE_MS)) {
+    // Read again: a lead check may have taken the start while an earlier line was being posted.
+    const row = store.get(listed.id)!;
+    if (row.status !== 'approved' || row.shown !== null) continue;
     log.warn({ event: 'lead_start_late', ...fields(row), reason: 'start_not_taken' });
     if (await post(client, row, LATE_START, {})) store.markLate(row.id);
     else ok = false;

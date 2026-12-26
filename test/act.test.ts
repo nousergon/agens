@@ -526,3 +526,31 @@ it('an expired card whose update failed is updated on a later pass, so it never 
   expect(update.mock.calls).toEqual([[expect.objectContaining({ ts: row!.card_ts })]]);
   expect(store.get(row!.id)!.status).toBe('expired');
 });
+
+it('an approved start a lead check takes while an earlier late notice is posted gets no late notice', async () => {
+  config.leads = { tracks: [12, 13].map((number) => ({ runner: 'api' as const, repo: 'example/queue', number })),
+    authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 2 };
+  const dir = proposalDir(config, 'Ev-8');
+  mkdirSync(dir, { recursive: true });
+  for (const number of [12, 13]) {
+    writeFileSync(join(dir, `${number}.json`), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number }));
+  }
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  await collect(config, store, slack, { event_id: 'Ev-8', channel: 'CWORK', thread: '100.000001' });
+  const rows = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
+    .prepare("SELECT * FROM proposals WHERE status = 'pending' ORDER BY rowid").all();
+  const tapped = Date.now() - 11 * 60_000;
+  for (const row of rows) {
+    decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
+      channel: { id: 'CWORK' }, message: { ts: row.card_ts },
+      actions: [{ type: 'button', action_id: 'proposal_approve', value: row.id }] } as never, tapped);
+  }
+  // The lead check claims the second start while Slack takes the first notice.
+  const lines = vi.fn(async (args: { thread_ts?: string; text: string }) => {
+    store.claim(rows[1]!.id);
+    return { ts: args.text ? '1' : '0' };
+  });
+  expect(await showAll(config, store, { chat: { postMessage: lines, update } }, tapped + 11 * 60_000)).toBe(true);
+  expect(lines).toHaveBeenCalledTimes(1);
+});
