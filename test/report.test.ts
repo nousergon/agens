@@ -44,7 +44,7 @@ afterEach(() => {
 });
 
 it('the rules reach the model only when it starts a report, and a changed rules file is refused', async () => {
-  const config = { reports: reports(), wiki: { author: 'neo', secret_scan_config: scan() } } as unknown as Config;
+  const config = { reports: reports(), wiki: { author: 'neo', secret_scan_config: scan(), repo_path: repo } } as unknown as Config;
   const { report } = reportTool(config, () => [], () => new Date('2026-12-26T12:00:00Z'));
   const call = (input: { title?: string; body?: string }) => report!.execute!(input, { toolCallId: 'x', messages: [], context: {} });
   expect(await call({})).toEqual({ rules: 'Rules.\n', max_words: 100 });
@@ -56,7 +56,7 @@ it('the rules reach the model only when it starts a report, and a changed rules 
 
 it('a report past the word limit needs a stated reason, and a held secret or a scan finding is never saved', () => {
   const long = 'word '.repeat(101);
-  const save = (body: string, held: string[] = []) => saveReport(reports(), scan(), 'neo', held, { title: 'T', body }, '2026-12-26');
+  const save = (body: string, held: string[] = []) => saveReport(reports(), scan(), 'neo', held, { title: 'T', body }, '2026-12-26', repo);
   expect(() => save(long)).toThrow('report_too_long');
   expect(save(`Longer because: ten pages were asked for.\n\n${long}`)).toBe('2026-12-26-t');
   expect(() => save('token held-value here', ['held-value'])).toThrow('wiki_secret_found');
@@ -65,7 +65,7 @@ it('a report past the word limit needs a stated reason, and a held secret or a s
 });
 
 it('publishing commits only reports/<author>/ as <author>-reports, then empties the outbox; a stray commit stops it', () => {
-  saveReport(reports(), scan(), 'neo', [], { title: 'Console review', body: 'Short.' }, '2026-12-26');
+  saveReport(reports(), scan(), 'neo', [], { title: 'Console review', body: 'Short.' }, '2026-12-26', repo);
   const run = () => publishReports({ repo, author: 'neo', outbox, scan: scan(), runId: 'run-1' });
   expect(run()).toBe(1);
   expect(readdirSync(outbox)).toEqual([]);
@@ -74,11 +74,16 @@ it('publishing commits only reports/<author>/ as <author>-reports, then empties 
   expect(readFileSync(join(check, 'reports/neo/2026-12-26-console-review.md'), 'utf8')).toContain('# Console review');
   expect(git(check, 'log', '-1', '--format=%an', '--name-only')).toBe('neo-reports\n\nreports/neo/2026-12-26-console-review.md');
   expect(run()).toBe(0);
+  // The same title the same day after a publish gets a new name, so the first link keeps serving the first report.
+  expect(saveReport(reports(), scan(), 'neo', [], { title: 'Console review', body: 'Again.' }, '2026-12-26', repo))
+    .toBe('2026-12-26-console-review-2');
+  expect(run()).toBe(1);
 
+  git(check, 'pull', '-q');
   writeFileSync(join(check, 'index.md'), 'changed\n');
   git(check, 'commit', '-q', '-am', 'Stray', '--author', 'neo-reports <x@example.invalid>');
   git(check, 'push', '-q', 'origin', 'HEAD:main');
-  saveReport(reports(), scan(), 'neo', [], { title: 'Next', body: 'Short.' }, '2026-12-27');
+  saveReport(reports(), scan(), 'neo', [], { title: 'Next', body: 'Short.' }, '2026-12-27', repo);
   expect(run).toThrow('report_path_refused');
   expect(existsSync(join(outbox, '2026-12-27-next.md'))).toBe(true);
 });

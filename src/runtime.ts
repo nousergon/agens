@@ -158,9 +158,9 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
         log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
       }
     } catch (error) {
+      // Includes a deadline or stop during the second call: the first reply is already good, so it is sent.
       log.warn({ event: 'reply_shorten_failed', ...work.fields, ...failure(error) });
     }
-    if (signal.aborted) return await ended();
   }
 
   // A crash after this write leaves delivery unknown; a repeat cannot send again, even across

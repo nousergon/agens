@@ -1,10 +1,10 @@
-import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
-import { pinnedFile, type Config } from './config.js';
-import { failure, FixedError, type Code } from './errors.js';
+import { namePattern, pinnedFile, type Config } from './config.js';
+import { git, strayCommits } from './expert.js';
+import { failure, FixedError } from './errors.js';
 import { runId as runIdPattern } from './job.js';
 import { log, wordCount as words } from './runtime.js';
 import { lock, secretScan } from './wiki.js';
@@ -14,7 +14,6 @@ import { lock, secretScan } from './wiki.js';
 // one line because tools go with every request; the operator's rules go to the model only when it starts a report.
 
 type Reports = NonNullable<Config['reports']>;
-const author = /^[a-z][a-z0-9-]{0,31}$/;
 const reportFile = /^(\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)\.md$/;
 // A first line that says why the report runs past the word limit lets it through; nothing else does.
 const longer = /^Longer because: \S/;
@@ -28,7 +27,7 @@ function slug(title: string): string {
 // Checks a report and writes it to the outbox as Maildir delivers mail (a dot file renamed into place), so the
 // publisher never reads half a report. Returns its file name.
 export function saveReport(reports: Reports, scanConfig: string, by: string, held: string[],
-                           report: { title: string; body: string }, date: string): string {
+                           report: { title: string; body: string }, date: string, published: string): string {
   const title = report.title.trim();
   const body = report.body.trim();
   if (!title || title.length > 120 || title.includes('\n') || !body) throw new FixedError('report_invalid');
@@ -37,8 +36,12 @@ export function saveReport(reports: Reports, scanConfig: string, by: string, hel
   if (held.some((value) => value !== '' && text.includes(value))) throw new FixedError('wiki_secret_found');
   secretScan(scanConfig, text);
   mkdirSync(reports.outbox_path, { recursive: true });
+  // A name is never reused: publishing writes the clone before it empties the outbox, so a published report is
+  // always in one of the two.
+  const taken = (name: string) => existsSync(join(reports.outbox_path, `${name}.md`))
+    || existsSync(join(published, 'reports', by, `${name}.md`));
   let name = `${date}-${slug(title)}`;
-  for (let n = 2; existsSync(join(reports.outbox_path, `${name}.md`)); n += 1) name = `${date}-${slug(title)}-${n}`;
+  for (let n = 2; taken(name); n += 1) name = `${date}-${slug(title)}-${n}`;
   const temp = join(reports.outbox_path, `.${name}.md`);
   writeFileSync(temp, text, { flag: 'wx' });
   renameSync(temp, join(reports.outbox_path, `${name}.md`));
@@ -60,7 +63,7 @@ export function reportTool(config: Config, held: () => string[], clock = () => n
             return { rules, max_words: reports.max_words };
           }
           const name = saveReport(reports, wiki.secret_scan_config, wiki.author, held(),
-            { title: title ?? '', body: body ?? '' }, clock().toISOString().slice(0, 10));
+            { title: title ?? '', body: body ?? '' }, clock().toISOString().slice(0, 10), wiki.repo_path);
           log.info({ event: 'report_saved', author: wiki.author, words: words(body ?? '') });
           return { link: `${reports.link_base.replace(/\/+$/, '')}/${wiki.author}/${name}.md`,
             note: 'It is published within the hour. Reply with a short summary and this link.' };
@@ -74,34 +77,12 @@ export function reportTool(config: Config, held: () => string[], clock = () => n
   };
 }
 
-function git(repo: string, code: Code, args: string[], env: Record<string, string> = {}): string {
-  try {
-    return execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 120_000, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...env } });
-  } catch (error) {
-    throw new FixedError(code, error);
-  }
-}
-
-// Every earlier commit by a report writer touched only its own folder.
-function strayCommits(repo: string): string[] {
-  const history = git(repo, 'wiki_sync_failed', ['log', '--format=%x00%H %an', '--name-only', '@{upstream}']);
-  const stray: string[] = [];
-  for (const entry of history.split('\0').filter(Boolean)) {
-    const [head, ...files] = entry.trim().split('\n').filter(Boolean);
-    const [hash, name] = (head ?? '').split(' ');
-    const writer = /^([a-z][a-z0-9-]{0,31})-reports$/.exec(name ?? '');
-    if (writer && files.some((file) => !file.startsWith(`reports/${writer[1]}/`))) stray.push(hash!);
-  }
-  return stray;
-}
-
 type Publish = { repo: string; author: string; outbox: string; scan: string; runId: string };
 
 // Commits every waiting report as one commit that touches only reports/<author>/, pushes it, and only then removes
 // those files from the outbox. Returns how many it published. A report that fails the scan stays and fails the run.
 export function publishReports({ repo, author: by, outbox, scan, runId }: Publish): number {
-  if (!author.test(by)) throw new FixedError('report_path_refused');
+  if (!namePattern.test(by)) throw new FixedError('report_path_refused');
   if (!runIdPattern.test(runId)) throw new FixedError('invalid_run_id');
   const files = existsSync(outbox) ? readdirSync(outbox).filter((file) => reportFile.test(file)).sort() : [];
   if (!files.length) return 0;
@@ -116,7 +97,7 @@ export function publishReports({ repo, author: by, outbox, scan, runId }: Publis
     git(repo, 'wiki_sync_failed', ['fetch', '-q']);
     git(repo, 'wiki_sync_failed', ['reset', '-q', '--hard', '@{upstream}']);
     git(repo, 'wiki_sync_failed', ['clean', '-q', '-fd']);
-    const stray = strayCommits(repo);
+    const stray = strayCommits(repo, 'reports', 'reports');
     if (stray.length) {
       log.info({ event: 'report_stray_commits', run_id: runId, author: by, commits: stray });
       throw new FixedError('report_path_refused');
@@ -130,9 +111,8 @@ export function publishReports({ repo, author: by, outbox, scan, runId }: Publis
     mkdirSync(join(repo, 'reports', by), { recursive: true });
     const paths = files.map((file, i) => {
       const path = `reports/${by}/${file}`;
-      if (lstatSync(join(repo, path), { throwIfNoEntry: false })?.isSymbolicLink()) {
-        throw new FixedError('report_path_refused');
-      }
+      // A published report is never replaced: its link must keep serving what it first served.
+      if (lstatSync(join(repo, path), { throwIfNoEntry: false })) throw new FixedError('report_path_refused');
       writeFileSync(join(repo, path), texts[i]!);
       return path;
     });

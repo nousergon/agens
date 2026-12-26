@@ -289,4 +289,13 @@ it('an overlong reply goes back to the model once and the second is sent; a fail
   const sent = vi.fn();
   await new Runtime(config, state, failing, sent, none).receive({ ...envelope, event_id: 'second-event' }, signal);
   expect(texts(sent)).toEqual([long]);
+
+  // A deadline during the second call still sends the first reply, never the deadline notice.
+  const stop = new AbortController();
+  const slow = vi.fn()
+    .mockResolvedValueOnce({ reply: long, served: 'example-served' })
+    .mockImplementationOnce(async () => { stop.abort(); throw new Error('aborted'); });
+  const third = vi.fn();
+  await new Runtime(config, state, slow, third, none).receive({ ...envelope, event_id: 'third-event' }, stop.signal);
+  expect(texts(third)).toEqual([long]);
 });
