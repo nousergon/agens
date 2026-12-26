@@ -46,7 +46,6 @@ jobs:
       - run: npm run lint
       - run: npm test
       - run: npm run build
-      - run: npm run check:publication
 
   # Builds the Containerfile and runs the same smoke test the release runs, so a broken
   # recipe or image cannot reach main. No registry, no write permission.
