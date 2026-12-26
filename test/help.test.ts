@@ -11,7 +11,7 @@ afterEach(() => { rmSync(folder, { recursive: true, force: true }); });
 
 it('help_lists_every_command_on_stdout', async () => {
   const names = ['serve', 'script', 'job', 'eval', 'act', 'wiki check', 'wiki note', 'wiki consolidate',
-    'wiki publish-expert', 'lead fire', 'lead check', 'lead settle', 'lead run'];
+    'wiki publish-expert', 'lead fire', 'lead check', 'lead settle', 'lead run', 'lead list'];
   expect(helpText().trimEnd().split('\n').map((line) => line.split(' --')[0])).toEqual(names);
   expect(helpText()).toContain('wiki check --dir <dir>  ');
   for (const first of ['--help', '-h', 'help']) {

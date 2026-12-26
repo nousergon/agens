@@ -17,6 +17,7 @@ import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
+import { leadList } from './lead-list.js';
 import { leadRunCommand } from './lead-run.js';
 import { sharedNotes, wiki } from './wiki.js';
 
@@ -39,6 +40,10 @@ async function main() {
   }
   if (process.argv[2] === 'wiki') {
     if (!await wiki(process.argv.slice(3))) process.exitCode = 1;
+    return;
+  }
+  if (process.argv[2] === 'lead' && process.argv[3] === 'list') {
+    if (!await leadList(process.argv.slice(4))) process.exitCode = 1;
     return;
   }
   // `agens lead run --config X --fire ID` runs a model, so it shares the setup below; the other lead commands don't.
