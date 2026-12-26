@@ -1,0 +1,113 @@
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { forJob, loadConfig } from '../src/config.js';
+import { failure } from '../src/errors.js';
+
+let folder: string;
+let path: string;
+
+const base = () => ({
+  workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
+  state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
+  router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+});
+
+const job = () => ({
+  channel: 'CEXAMPLE', prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64),
+});
+
+function failed(config: object) {
+  writeFileSync(path, JSON.stringify(config));
+  try {
+    loadConfig(path);
+  } catch (error) {
+    return failure(error);
+  }
+  throw new Error('expected invalid_config');
+}
+
+beforeEach(() => {
+  folder = mkdtempSync(join(tmpdir(), 'agens-config-'));
+  path = join(folder, 'config.json');
+});
+
+afterEach(() => {
+  rmSync(folder, { recursive: true, force: true });
+});
+
+it('names a wrong value and a missing field', () => {
+  const wrong = base();
+  wrong.router.models = [];
+  expect(failed(wrong)).toStrictEqual({ error: 'invalid_config', fields: ['router.models'] });
+
+  const missing: Partial<ReturnType<typeof base>> = base();
+  delete missing.context_path;
+  expect(failed(missing)).toStrictEqual({ error: 'invalid_config', fields: ['context_path'] });
+});
+
+it('names an unknown key by its place, and an unsafe key as other', () => {
+  const unknown = { ...base(), bash: { workdir: '/w', workdirs: '/x' } };
+  expect(failed(unknown)).toStrictEqual({ error: 'invalid_config', fields: ['bash.workdirs'] });
+
+  const unsafe = { ...base(), bash: { workdir: '/w', 'bad key!': 'sk-secret-value' } };
+  const line = failed(unsafe);
+  expect(line).toStrictEqual({ error: 'invalid_config', fields: ['other'] });
+  expect(JSON.stringify(line)).not.toContain('sk-secret-value');
+});
+
+it('names the fields of a rule across fields', () => {
+  const pair = { ...base(), policy_context_path: 'policy.md' };
+  expect(failed(pair)).toStrictEqual({
+    error: 'invalid_config', fields: ['policy_context_path', 'policy_context_sha256'],
+  });
+
+  const config = { ...base(), jobs: { daily: { ...job(), channel: 'COTHER' } } };
+  expect(failed(config)).toStrictEqual({ error: 'invalid_config', fields: ['jobs.daily.channel'] });
+
+  const both = { ...base(), router: { ...base().router, models: [] },
+    jobs: { daily: { ...job(), channel: 'COTHER' } } };
+  expect(failed(both)).toStrictEqual({
+    error: 'invalid_config', fields: ['router.models', 'jobs.daily.channel'],
+  });
+});
+
+it('never puts a config value or validator message in fields', () => {
+  const secret = 'sk-live-secret-value';
+  const line = failed({ ...base(), context_sha256: secret });
+  expect(line).toStrictEqual({ error: 'invalid_config', fields: ['context_sha256'] });
+  expect(JSON.stringify(line)).not.toContain(secret);
+  expect(JSON.stringify(line)).not.toMatch(/Invalid|expected/);
+});
+
+it('caps fields at ten without repeats', () => {
+  const config = {
+    ...base(),
+    bash: { workdir: '/w', workdirs: '/x', 'bad key!': '/y' },
+    jobs: Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`job-${i}`, { ...job(), channel: 'COTHER' }])),
+  };
+  const fields = (failed(config) as { fields: string[] }).fields;
+  expect(fields).toHaveLength(10);
+  expect(new Set(fields).size).toBe(10);
+});
+
+it("names a job's own wrong field by its place in the file, not the merged place", () => {
+  const prompt = 'Prompt.';
+  writeFileSync(join(folder, 'prompt.md'), prompt);
+  const config = {
+    ...base(), bash: { workdir: '/w', env: {} },
+    jobs: { daily: { ...job(), prompt_sha256: createHash('sha256').update(prompt).digest('hex'),
+      bash: { env: { PATH: 'EXAMPLE_PATH' } } } },
+  };
+  writeFileSync(path, JSON.stringify(config));
+  const loaded = loadConfig(path);
+  let line: unknown;
+  try {
+    forJob(loaded, 'daily');
+  } catch (error) {
+    line = failure(error);
+  }
+  expect(line).toStrictEqual({ error: 'invalid_config', fields: ['jobs.daily.bash.env'] });
+});
