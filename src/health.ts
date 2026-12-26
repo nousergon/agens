@@ -9,6 +9,9 @@ import type { State } from './state.js';
 
 // One JSON file, replaced atomically on a schedule, so a supervisor can tell a live,
 // connected instance that can reach its router from a stale or degraded one.
+// When this process started, so a stale file tells a restart from a process that stopped beating.
+const started = Date.now() / 1000 - process.uptime();
+
 export class Health {
   connected = false;
   private inference = false;
@@ -24,7 +27,7 @@ export class Health {
     } catch {
       this.inference = false;
     }
-    const row = { updated: Date.now() / 1000, connected: this.connected, inference_available: this.inference,
+    const row = { updated: Date.now() / 1000, started, connected: this.connected, inference_available: this.inference,
       jobs: this.state.outcomes(), model: this.model(), ...this.toolbox && { tools: this.toolbox.failures() } };
     const temp = `${this.path}.tmp`;
     writeFileSync(temp, JSON.stringify(row));

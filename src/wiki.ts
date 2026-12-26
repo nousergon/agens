@@ -195,16 +195,22 @@ function git(wiki: Wiki, code: Code, args: string[], env: Record<string, string>
 // is never logged; gitleaks redacts it and its output is dropped.
 // gitleaks exits 1 for its own failures too (a config it cannot load), so a finding is given its own exit status.
 const FOUND = 3;
-const scanArgs = (wiki: Wiki) => ['--redact', '--no-banner', '--log-level', 'error', '--exit-code', String(FOUND),
-  '--config', wiki.secret_scan_config];
+const rules = (config: string) => ['--redact', '--no-banner', '--log-level', 'error', '--exit-code', String(FOUND),
+  '--config', config];
+const scanArgs = (wiki: Wiki) => rules(wiki.secret_scan_config);
 const found = (error: unknown) => (error as { status?: number | null }).status === FOUND;
 
-function scanText(wiki: Wiki, text: string): void {
+// One text through gitleaks with the operator's rules: a hit is wiki_secret_found, a scan that cannot run wiki_scan_failed.
+export function secretScan(config: string, text: string): void {
   try {
-    execFileSync('gitleaks', ['stdin', ...scanArgs(wiki)], { input: text, stdio: ['pipe', 'ignore', 'ignore'], timeout: 60_000 });
+    execFileSync('gitleaks', ['stdin', ...rules(config)], { input: text, stdio: ['pipe', 'ignore', 'ignore'], timeout: 60_000 });
   } catch (error) {
     throw new FixedError(found(error) ? 'wiki_secret_found' : 'wiki_scan_failed', error);
   }
+}
+
+function scanText(wiki: Wiki, text: string): void {
+  secretScan(wiki.secret_scan_config, text);
 }
 
 function scan(wiki: Wiki, runId: string): void {
@@ -221,8 +227,8 @@ function scan(wiki: Wiki, runId: string): void {
 
 // A kernel advisory lock (SQLite's fcntl locking) on a file in the clone's git directory, held for
 // the whole run. The kernel releases it when the process exits, so a crash never leaves it stale.
-function lock(wiki: Wiki): DatabaseSync {
-  const db = new DatabaseSync(join(wiki.repo_path, '.git', 'agens-wiki.lock'), { timeout: 0 });
+export function lock(repoPath: string): DatabaseSync {
+  const db = new DatabaseSync(join(repoPath, '.git', 'agens-wiki.lock'), { timeout: 0 });
   try {
     db.exec('BEGIN EXCLUSIVE');
   } catch (error) {
@@ -364,7 +370,7 @@ async function merge(wiki: Wiki, state: State, answer: Router, box: Inbox, runId
 // The wiki's only writer. It edits a fresh copy of the remote branch, checks it, and pushes exactly
 // one commit per run, so one revert undoes a run. Returns whether every inbox with notes merged.
 export async function consolidate(wiki: Wiki, state: State, answer: Router, runId: string): Promise<boolean> {
-  const held = lock(wiki);
+  const held = lock(wiki.repo_path);
   try {
     const boxes = readInboxes(wiki.inbox_path).filter((box) => box.notes.length);
     log.info({ event: 'wiki_consolidate_started', run_id: runId, inboxes: boxes.length,
