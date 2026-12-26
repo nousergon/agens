@@ -12,6 +12,7 @@ import { loadConfig, outside, pinnedFile, refuseReadableWriteToken } from './con
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import type { Code } from './errors.js';
+import { commands } from './help.js';
 import { runId as runIdPattern } from './job.js';
 import { router } from './router.js';
 import type { Router } from './router.js';
@@ -420,8 +421,8 @@ function arg(value: string | boolean | undefined): string {
 // --run-id`. Returns whether the command succeeded.
 export async function wiki(args: string[]): Promise<boolean> {
   const [command, ...rest] = args;
-  const { values } = parseArgs({ args: rest, options: { config: { type: 'string' }, dir: { type: 'string' },
-    'run-id': { type: 'string' }, fact: { type: 'string' }, source: { type: 'string' }, date: { type: 'string' } } });
+  const { values } = parseArgs({ args: rest, options: { ...commands['wiki check'].flags,
+    ...commands['wiki note'].flags, ...commands['wiki consolidate'].flags } });
   if (command === 'check') {
     const failures = check(readPages(arg(values.dir)));
     log.info({ event: 'wiki_check_finished', failures });

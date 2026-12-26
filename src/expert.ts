@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileS
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { FixedError } from './errors.js';
+import { commands } from './help.js';
 import type { Code } from './errors.js';
 import { runId as runIdPattern } from './job.js';
 import { log } from './runtime.js';
@@ -196,8 +197,7 @@ function arg(value: string | boolean | undefined): string {
 
 // `wiki publish-expert --repo --agent --file --scan-config --out --run-id`. Returns whether it published.
 export function publishCommand(args: string[]): boolean {
-  const { values } = parseArgs({ args, options: { repo: { type: 'string' }, agent: { type: 'string' },
-    file: { type: 'string' }, 'scan-config': { type: 'string' }, out: { type: 'string' }, 'run-id': { type: 'string' } } });
+  const { values } = parseArgs({ args, options: commands['wiki publish-expert'].flags });
   const paths = { repo: arg(values.repo), agent: arg(values.agent), file: arg(values.file),
     scan: arg(values['scan-config']), out: arg(values.out), runId: arg(values['run-id']) };
   log.info({ event: 'expert_publish_started', run_id: paths.runId, agent: paths.agent });
