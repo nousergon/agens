@@ -1,12 +1,14 @@
 import process from 'node:process';
+import { join } from 'node:path';
+import { parseArgs } from 'node:util';
 import { actCommand } from './act.js';
 import { connect } from './bash.js';
-import { loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
+import { forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
+import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
+import { publishCommand } from './expert.js';
 import { Health } from './health.js';
-import { asked, COMMAND_NAMES, helpText, parsed } from './help.js';
-import type { Command } from './help.js';
 import { job, loadJob } from './job.js';
 import { catalog, router } from './router.js';
 import { log, Runtime } from './runtime.js';
@@ -14,36 +16,55 @@ import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
+import { leadRunCommand } from './lead-run.js';
 import { sharedNotes, wiki } from './wiki.js';
 
-type Flag = string | boolean | (string | boolean)[] | undefined;
-
-function required(flag: Flag): string {
+function required(flag: string | boolean | undefined): string {
   if (typeof flag !== 'string' || !flag) throw new FixedError('missing_argument');
   return flag;
 }
 
 async function main() {
   process.umask(0o077);
-  if (asked(process.argv.slice(2))) {
-    process.stdout.write(helpText());
+  if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-expert') {
+    if (!publishCommand(process.argv.slice(4))) process.exitCode = 1;
     return;
   }
   if (process.argv[2] === 'wiki') {
     if (!await wiki(process.argv.slice(3))) process.exitCode = 1;
     return;
   }
-  if (process.argv[2] === 'lead') {
+  // `agens lead run --config X --fire ID` runs a model, so it shares the setup below; the other lead commands don't.
+  const leadRunCall = process.argv[2] === 'lead' && process.argv[3] === 'run';
+  if (process.argv[2] === 'lead' && !leadRunCall) {
     if (!await lead(process.argv.slice(3))) process.exitCode = 1;
     return;
   }
-  const [command, ...args] = process.argv.slice(2);
-  if (!COMMAND_NAMES.includes(command as Command)) throw new FixedError('invalid_command');
-  const values = parsed(args, command as Command);
+  const [command, ...args] = leadRunCall ? ['lead-run', ...process.argv.slice(4)] : process.argv.slice(2);
+  if (!['serve', 'script', 'job', 'eval', 'act', 'lead-run'].includes(command!)) throw new FixedError('invalid_command');
+  const { values } = parseArgs({ args, options: { config: { type: 'string' },
+    ...(command === 'script' ? {
+      events: { type: 'string' }, outbox: { type: 'string' }, results: { type: 'string' },
+      'deadline-seconds': { type: 'string' },
+    } as const : {}),
+    ...(command === 'job' ? { job: { type: 'string' }, 'run-id': { type: 'string' } } as const : {}),
+    ...(command === 'lead-run' ? { fire: { type: 'string' } } as const : {}),
+    ...(command === 'eval' ? { questions: { type: 'string' }, results: { type: 'string' }, models: { type: 'string' } } as const : {}),
+  } });
   const configPath = required(values.config);
-  const config = loadConfig(configPath);
+  const loaded = loadConfig(configPath);
+  // Each lead run gets its own sandbox folder, so two live runs, or a run and the teammate's own requests, never
+  // share a clone. The fire id is checked before it names a folder.
+  const fireId = command === 'lead-run' ? required(values.fire) : undefined;
+  if (fireId !== undefined && !/^[0-9a-f]{16}$/.test(fireId)) throw new FixedError('unknown_fire');
+  const config: Config = command === 'job' ? forJob(loaded, required(values.job))
+    : fireId !== undefined ? forLeadRun(loaded, fireId) : loaded;
   if (command === 'act') {
     if (!await actCommand(config)) process.exitCode = 1;
+    return;
+  }
+  if (command === 'lead-run') {
+    if (!await leadRunCommand(config, configPath, fireId!)) process.exitCode = 1;
     return;
   }
   refuseReadableWriteToken(config);
@@ -69,18 +90,26 @@ async function main() {
       shared ? () => sharedNotes(shared) : undefined);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
-      const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(120_000));
+      const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
       if (result.status !== 'delivered') process.exitCode = 1;
     } else if (command === 'serve') {
       const health = config.health_path
         ? new Health(config.health_path, config, state, models, toolbox) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
-      // Stop the sandbox's proxy, then let the signal take its default course.
-      if (toolbox) for (const signal of ['SIGTERM', 'SIGINT'] as const) {
-        process.once(signal, () => { void toolbox.close().finally(() => process.kill(process.pid, signal)); });
+      const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true);
+      // End each running request with a plain notice, stop the sandbox's proxy, then let the signal take its
+      // default course.
+      for (const signal of ['SIGTERM', 'SIGINT'] as const) {
+        process.once(signal, () => {
+          void runtime.stop().finally(() => (toolbox?.close() ?? Promise.resolve())
+            .finally(() => process.kill(process.pid, signal)));
+        });
       }
-      await transport.start(new Runtime(config, state, answer, transport.send, transport.history, transport.offer));
+      await transport.start(runtime);
+      // Answer what a stopped process left, then retry any notice that failed to send, every five minutes.
+      await runtime.recover();
+      setInterval(() => { void runtime.recover(); }, 300_000).unref();
       return;
     } else {
       // Script events are never threaded; there is no earlier thread to read.
@@ -106,9 +135,14 @@ function fatal(error: unknown, origin: string): never {
 process.on('uncaughtException', fatal);
 process.on('unhandledRejection', (error) => fatal(error, 'unhandledRejection'));
 await main().catch((error: unknown) => {
-  const failed = failure(error);
-  log.error({ event: 'command_failed', ...failed });
-  // A command line to correct is also shown to the person who ran it, as the fixed code alone.
-  if (failed.error === 'invalid_command') process.stderr.write(`${failed.error}\n`);
+  log.error({ event: 'command_failed', ...failure(error) });
   process.exitCode = 1;
 });
+
+// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
+function forLeadRun(loaded: Config, fireId: string): Config {
+  const run = loaded.leads?.run;
+  if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
+  return { ...loaded, router: { ...loaded.router, models: [run.model] },
+    bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
+}

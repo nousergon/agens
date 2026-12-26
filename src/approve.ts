@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
 import { failure } from './errors.js';
 import { escape, slackPost } from './events.js';
-import { parse, proposalDir, readProposals, UNATTENDED } from './proposal.js';
+import { parse, proposalDir, readProposals, trackKey, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -14,7 +14,7 @@ export type CardClient = { chat: {
 } };
 
 const titles = { github_issue_comment: 'Comment on a GitHub issue', github_pr_comment: 'Comment on a GitHub pull request',
-  github_issue_create: 'Open a GitHub issue' };
+  github_issue_create: 'Open a GitHub issue', lead_start: 'Start a run of a track lead' };
 // Slack's "Escaping text" rule (docs.slack.dev/messaging/formatting-message-text) applies to every
 // text object, plain_text included: &, < and > are control characters, sent as &amp;, &lt; and &gt;,
 // and Slack decodes the entities for display. So the card displays exactly the raw text that will
@@ -50,10 +50,10 @@ export function header(config: Config, row: Row): string {
 function outcome(row: Row): string {
   const by = row.decided_by === UNATTENDED ? 'a track inbox, without a tap' : `<@${row.decided_by}>`;
   switch (row.status) {
-    case 'approved': return `Approved by ${by}. Waiting for the executor.`;
+    case 'approved': return `Approved by ${by}. Waiting for the ${row.kind === 'lead_start' ? 'lead unit' : 'executor'}.`;
     case 'rejected': return `Rejected by ${by}.`;
     case 'expired': return 'Expired without a decision.';
-    case 'done': return `Done (approved by ${by}): <${row.url}>`;
+    case 'done': return row.url ? `Done (approved by ${by}): <${row.url}>` : `Done (approved by ${by}).`;
     case 'failed': return `Failed: ${row.error}. Nothing was written.`;
     default: return `Outcome unknown: ${row.error}. Not retried; check the target before proposing again.`;
   }
@@ -70,8 +70,9 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   } else {
     lines.push(`Number: ${action.number}`);
   }
-  const body = pieces(action.body);
-  lines.push(body.length ? 'Body:' : 'Body: (empty)');
+  // A lead start carries no text: the card names the track, and the run reads its own instructions.
+  const body = action.kind === 'lead_start' ? [] : pieces(action.body);
+  if (action.kind !== 'lead_start') lines.push(body.length ? 'Body:' : 'Body: (empty)');
   const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain),
     { type: 'context', elements: [{ type: 'plain_text', emoji: false,
       text: `Proposal ${row.id} · sha256 ${row.sha256} · expires ${new Date(row.expires_at).toISOString()}` }] }];
@@ -122,7 +123,8 @@ export async function collect(config: Config, store: Proposals, client: CardClie
                               event: { event_id: string; channel: string; thread: string }, now = Date.now()) {
   const approvals = config.approvals!;
   const expires = now + approvals.expire_minutes * 60_000;
-  for (const { path, intake } of readProposals(proposalDir(config, event.event_id), approvals.repos)) {
+  for (const { path, intake } of readProposals(proposalDir(config, event.event_id), approvals.repos,
+    (config.leads?.tracks ?? []).map(trackKey), writesEnabled(config))) {
     const refused = 'refused' in intake ? intake.refused
       : fits(card(draft(intake.content, expires))) ? undefined : 'proposal_too_large_for_card';
     if (refused) {
@@ -193,7 +195,7 @@ export function keepCards(store: Proposals, client: CardClient, every = 60_000, 
 // A stand-in row, to check that a proposal's card fits before the proposal is stored.
 const draft = (content: string, expires: number): Row => ({ id: '0'.repeat(32), kind: parse(content).kind, repo: '',
   content, sha256: '0'.repeat(64), channel: '', thread: '', card_ts: null, created_at: 0, expires_at: expires, status: 'pending',
-  decided_by: null, decided_at: null, url: null, error: null });
+  decided_by: null, decided_at: null, url: null, error: null, shown: null });
 
 // One click on a card. Only an approver in this workspace and app, on the card the runtime posted,
 // can decide a pending proposal, once, before it expires. Returns the row when the card must change.

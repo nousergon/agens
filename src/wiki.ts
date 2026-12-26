@@ -12,7 +12,6 @@ import { loadConfig, outside, pinnedFile, refuseReadableWriteToken } from './con
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import type { Code } from './errors.js';
-import { parsed } from './help.js';
 import { runId as runIdPattern } from './job.js';
 import { router } from './router.js';
 import type { Router } from './router.js';
@@ -196,16 +195,22 @@ function git(wiki: Wiki, code: Code, args: string[], env: Record<string, string>
 // is never logged; gitleaks redacts it and its output is dropped.
 // gitleaks exits 1 for its own failures too (a config it cannot load), so a finding is given its own exit status.
 const FOUND = 3;
-const scanArgs = (wiki: Wiki) => ['--redact', '--no-banner', '--log-level', 'error', '--exit-code', String(FOUND),
-  '--config', wiki.secret_scan_config];
+const rules = (config: string) => ['--redact', '--no-banner', '--log-level', 'error', '--exit-code', String(FOUND),
+  '--config', config];
+const scanArgs = (wiki: Wiki) => rules(wiki.secret_scan_config);
 const found = (error: unknown) => (error as { status?: number | null }).status === FOUND;
 
-function scanText(wiki: Wiki, text: string): void {
+// One text through gitleaks with the operator's rules: a hit is wiki_secret_found, a scan that cannot run wiki_scan_failed.
+export function secretScan(config: string, text: string): void {
   try {
-    execFileSync('gitleaks', ['stdin', ...scanArgs(wiki)], { input: text, stdio: ['pipe', 'ignore', 'ignore'], timeout: 60_000 });
+    execFileSync('gitleaks', ['stdin', ...rules(config)], { input: text, stdio: ['pipe', 'ignore', 'ignore'], timeout: 60_000 });
   } catch (error) {
     throw new FixedError(found(error) ? 'wiki_secret_found' : 'wiki_scan_failed', error);
   }
+}
+
+function scanText(wiki: Wiki, text: string): void {
+  secretScan(wiki.secret_scan_config, text);
 }
 
 function scan(wiki: Wiki, runId: string): void {
@@ -222,8 +227,8 @@ function scan(wiki: Wiki, runId: string): void {
 
 // A kernel advisory lock (SQLite's fcntl locking) on a file in the clone's git directory, held for
 // the whole run. The kernel releases it when the process exits, so a crash never leaves it stale.
-function lock(wiki: Wiki): DatabaseSync {
-  const db = new DatabaseSync(join(wiki.repo_path, '.git', 'agens-wiki.lock'), { timeout: 0 });
+export function lock(repoPath: string): DatabaseSync {
+  const db = new DatabaseSync(join(repoPath, '.git', 'agens-wiki.lock'), { timeout: 0 });
   try {
     db.exec('BEGIN EXCLUSIVE');
   } catch (error) {
@@ -365,7 +370,7 @@ async function merge(wiki: Wiki, state: State, answer: Router, box: Inbox, runId
 // The wiki's only writer. It edits a fresh copy of the remote branch, checks it, and pushes exactly
 // one commit per run, so one revert undoes a run. Returns whether every inbox with notes merged.
 export async function consolidate(wiki: Wiki, state: State, answer: Router, runId: string): Promise<boolean> {
-  const held = lock(wiki);
+  const held = lock(wiki.repo_path);
   try {
     const boxes = readInboxes(wiki.inbox_path).filter((box) => box.notes.length);
     log.info({ event: 'wiki_consolidate_started', run_id: runId, inboxes: boxes.length,
@@ -406,7 +411,7 @@ export async function consolidate(wiki: Wiki, state: State, answer: Router, runI
   }
 }
 
-function arg(value: string | boolean | (string | boolean)[] | undefined): string {
+function arg(value: string | boolean | undefined): string {
   if (typeof value !== 'string' || !value) throw new FixedError('missing_argument');
   return value;
 }
@@ -415,25 +420,24 @@ function arg(value: string | boolean | (string | boolean)[] | undefined): string
 // --run-id`. Returns whether the command succeeded.
 export async function wiki(args: string[]): Promise<boolean> {
   const [command, ...rest] = args;
+  const { values } = parseArgs({ args: rest, options: { config: { type: 'string' }, dir: { type: 'string' },
+    'run-id': { type: 'string' }, fact: { type: 'string' }, source: { type: 'string' }, date: { type: 'string' } } });
   if (command === 'check') {
-    const { values } = parseArgs({ args: rest, options: { dir: { type: 'string' } } });
     const failures = check(readPages(arg(values.dir)));
     log.info({ event: 'wiki_check_finished', failures });
     return !failures.length;
   }
   if (command !== 'note' && command !== 'consolidate') throw new FixedError('invalid_command');
-  const values = parsed(rest, command === 'note' ? 'wiki note' : 'wiki consolidate');
   const config = loadConfig(arg(values.config));
   // Consolidation calls the model, so it refuses to start while it can read the write token.
   if (command === 'consolidate') refuseReadableWriteToken(config);
   if (!config.wiki) throw new FixedError('wiki_not_configured');
   if (command === 'note') {
-    addNote(config.wiki, { fact: values.fact as string | undefined, source: values.source as string | undefined,
-      date: (values.date as string | undefined) ?? today() });
+    addNote(config.wiki, { fact: values.fact, source: values.source, date: values.date ?? today() });
     log.info({ event: 'wiki_note_added', author: config.wiki.author });
     return true;
   }
-  const runId = arg(values['run-id'] as string | undefined);
+  const runId = arg(values['run-id']);
   if (!runIdPattern.test(runId)) throw new FixedError('invalid_run_id');
   const prompt = pinnedFile(config.wiki.prompt_path, config.wiki.prompt_sha256, 'prompt_pin_mismatch');
   const state = new State(config);

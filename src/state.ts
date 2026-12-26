@@ -34,6 +34,9 @@ export class State {
           event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
           reply TEXT, seconds REAL, served TEXT, error TEXT
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS pending (
+          event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS model_pick (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
           model TEXT NOT NULL, picked_by TEXT NOT NULL, picked_at TEXT NOT NULL
@@ -89,6 +92,25 @@ export class State {
 
   setPick(model: string, by: string, at: string): void {
     this.db.prepare('INSERT OR REPLACE INTO model_pick VALUES (1, ?, ?, ?)').run(model, by, at);
+  }
+
+  // A request a person was told is being worked on, until its result or a plain failure notice reaches them. A row
+  // left by a process that stopped without sending either is answered by the next process at its start.
+  hold(eventId: string, channel: string, thread: string, now = Date.now()): void {
+    this.db.prepare('INSERT OR IGNORE INTO pending VALUES (?, ?, ?, ?)').run(eventId, channel, thread, now);
+  }
+
+  release(eventId: string): void {
+    this.db.prepare('DELETE FROM pending WHERE event_id = ?').run(eventId);
+  }
+
+  // Held requests no running handler of this process owns, with the recorded outcome of each.
+  orphans(): { event_id: string; channel: string; thread: string; held_at: number; status: string | null }[] {
+    return this.db.prepare(`SELECT p.event_id, p.channel, p.thread, p.held_at, e.status FROM pending p
+      LEFT JOIN events e ON e.event_id = p.event_id
+      WHERE p.event_id NOT IN (SELECT value FROM json_each(?)) ORDER BY p.held_at`)
+      .all(JSON.stringify([...this.active])) as
+      { event_id: string; channel: string; thread: string; held_at: number; status: string | null }[];
   }
 
   done(eventId: string): void {
