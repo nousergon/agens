@@ -128,3 +128,24 @@ it("keeps the agent's token target at its original path when a job overrides it"
     error: 'invalid_config', fields: ['bash.github_app.target', 'jobs.daily.bash.env'],
   });
 });
+
+it('names the issues permission required by leads', () => {
+  const github_app = { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example', permissions: { contents: 'read' } };
+  const track = { runner: 'routine', repo: 'example/repo', number: 1, fire_url: 'https://example.org', token_file: 'token' };
+  const leads = { tracks: [track], authors: ['example'] };
+  expect(failed({ ...base(), bash: { workdir: '/w', github_app }, leads })).toStrictEqual({
+    error: 'invalid_config', fields: ['leads', 'bash.github_app.permissions.issues'],
+  });
+});
+
+it('names the App private key field when the agent or a job reads it', () => {
+  const github_app = { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example', permissions: { issues: 'read' } };
+  const bash = { workdir: '/w', github_app };
+  const env = { KEY: 'APP_KEY' };
+  expect(failed({ ...base(), bash: { ...bash, env } })).toStrictEqual({
+    error: 'invalid_config', fields: ['bash.env', 'bash.github_app.private_key_env'],
+  });
+  expect(failedJob(bash, env)).toStrictEqual({
+    error: 'invalid_config', fields: ['jobs.daily.bash.env', 'bash.github_app.private_key_env'],
+  });
+});

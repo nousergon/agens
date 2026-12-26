@@ -202,7 +202,7 @@ const schema = z.object({
   const app = bash && isRecord(bash.github_app) ? bash.github_app : undefined;
   const permissions = app && isRecord(app.permissions) ? app.permissions : undefined;
   if (permissions?.issues !== 'read') {
-    fail(ctx, [['leads'], ['bash.github_app.permissions.issues']]);
+    fail(ctx, [['leads'], ['bash', 'github_app', 'permissions', 'issues']]);
   }
 }, whenInvalid)
 // A start is proposed like any other write, so each track's repository must be one the approvals allow.
@@ -218,7 +218,7 @@ const schema = z.object({
     repoNames.push(track.repo);
   }
   if (!repoNames.every((repo) => repos.includes(repo))) {
-    fail(ctx, [['leads.tracks'], ['approvals.repos']]);
+    fail(ctx, [['leads', 'tracks'], ['approvals', 'repos']]);
   }
 }, whenInvalid)
 .superRefine((config, ctx) => {
@@ -232,7 +232,7 @@ const schema = z.object({
     choosers.push(user);
   }
   if (!choosers.every((user) => users.includes(user))) {
-    fail(ctx, [['model_picker.choosers'], ['users']]);
+    fail(ctx, [['model_picker', 'choosers'], ['users']]);
   }
 }, whenInvalid)
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
@@ -252,7 +252,7 @@ const schema = z.object({
   const sources = Object.values(env);
   const router = isRecord(config.router) ? config.router : undefined;
   if (router && typeof router.key_env === 'string' && sources.includes(router.key_env)) {
-    fail(ctx, [['bash', 'env'], ['router.key_env']]);
+    fail(ctx, [['bash', 'env'], ['router', 'key_env']]);
   }
   const slackNames = slack.partial().safeParse(config.slack);
   if (slackNames.success && Object.values(slackNames.data).some((name) => name !== undefined && sources.includes(name))) {
@@ -260,10 +260,10 @@ const schema = z.object({
   }
   const app = isRecord(bash.github_app) ? bash.github_app : undefined;
   if (app && typeof app.app_id_env === 'string' && sources.includes(app.app_id_env)) {
-    fail(ctx, [['bash', 'env'], ['bash.github_app.app_id_env']]);
+    fail(ctx, [['bash', 'env'], ['bash', 'github_app', 'app_id_env']]);
   }
   if (app && typeof app.private_key_env === 'string' && sources.includes(app.private_key_env)) {
-    fail(ctx, [['bash', 'env'], ['bash.github_app.private_key_env']]);
+    fail(ctx, [['bash', 'env'], ['bash', 'github_app', 'private_key_env']]);
   }
 }, whenInvalid)
 // The minted token is the only value its name carries into the sandbox, and no entry replaces the variables the
@@ -274,7 +274,7 @@ const schema = z.object({
   const env = bash && isRecord(bash.env) ? bash.env : undefined;
   const app = bash && isRecord(bash.github_app) ? bash.github_app : undefined;
   if (env && app && typeof app.target === 'string' && app.target in env) {
-    fail(ctx, [['bash.github_app.target'], ['bash', 'env']]);
+    fail(ctx, [['bash', 'github_app', 'target'], ['bash', 'env']]);
   }
 }, whenInvalid)
 .superRefine((config, ctx) => {
@@ -285,7 +285,7 @@ const schema = z.object({
   const app = isRecord(bash.github_app) ? bash.github_app : undefined;
   const reserved = ['PATH', 'HOME', 'LANG'];
   if (env && Object.keys(env).some((name) => reserved.includes(name))) fail(ctx, [['bash', 'env']]);
-  if (app && typeof app.target === 'string' && reserved.includes(app.target)) fail(ctx, [['bash.github_app.target']]);
+  if (app && typeof app.target === 'string' && reserved.includes(app.target)) fail(ctx, [['bash', 'github_app', 'target']]);
 }, whenInvalid)
 .superRefine((config, ctx) => {
   if (!isRecord(config)) return;
@@ -317,7 +317,7 @@ const schema = z.object({
     names.push(user);
   }
   if (!names.every((user) => users.includes(user))) {
-    fail(ctx, [['approvals.approvers'], ['users']]);
+    fail(ctx, [['approvals', 'approvers'], ['users']]);
   }
 }, whenInvalid)
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
@@ -328,7 +328,7 @@ const schema = z.object({
   if (!wiki || typeof wiki.inbox_path !== 'string' || typeof wiki.repo_path !== 'string'
     || !wiki.inbox_path.trim() || !wiki.repo_path.trim()) return;
   if (!(outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path))) {
-    fail(ctx, [['wiki.inbox_path'], ['wiki.repo_path']]);
+    fail(ctx, [['wiki', 'inbox_path'], ['wiki', 'repo_path']]);
   }
 }, whenInvalid)
 // A lead run's sandbox folder and the folder the host reads its results from lie outside the teammate's sandbox
@@ -343,7 +343,7 @@ const schema = z.object({
     || !bash.workdir.startsWith('/')) return;
   if (!(apart(run.workdir, bash.workdir) && apart(run.out_path, bash.workdir)
     && apart(run.out_path, run.workdir))) {
-    fail(ctx, [['leads.run.workdir'], ['leads.run.out_path'], ['bash.workdir']]);
+    fail(ctx, [['leads', 'run', 'workdir'], ['leads', 'run', 'out_path'], ['bash', 'workdir']]);
   }
 }, whenInvalid)
 // The sandbox writes only its workdir, so keeping the two apart means no command can change any teammate's note.
@@ -354,7 +354,7 @@ const schema = z.object({
   if (!wiki || !bash || typeof wiki.inbox_path !== 'string' || !wiki.inbox_path.trim()
     || typeof bash.workdir !== 'string' || !bash.workdir.startsWith('/')) return;
   if (!(outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path))) {
-    fail(ctx, [['wiki.inbox_path'], ['bash.workdir']]);
+    fail(ctx, [['wiki', 'inbox_path'], ['bash', 'workdir']]);
   }
 }, whenInvalid)
 // Reports go to the wiki under its author and pass its secret scan, and only the tool writes the outbox: a tool that
@@ -369,9 +369,9 @@ const schema = z.object({
   const bash = isRecord(config.bash) ? config.bash : undefined;
   if ((wikiPresent && !wiki) || (bashPresent && !bash)) return;
   if (!wiki || !bash) {
-    const paths: string[][] = [['reports.outbox_path']];
-    if (wiki) paths.push(['wiki.repo_path'], ['wiki.inbox_path']); else paths.push(['wiki']);
-    if (bash) paths.push(['bash.workdir']); else paths.push(['bash']);
+    const paths: string[][] = [['reports', 'outbox_path']];
+    if (wiki) paths.push(['wiki', 'repo_path'], ['wiki', 'inbox_path']); else paths.push(['wiki']);
+    if (bash) paths.push(['bash', 'workdir']); else paths.push(['bash']);
     fail(ctx, paths);
     return;
   }
@@ -380,7 +380,7 @@ const schema = z.object({
     || typeof bash.workdir !== 'string' || !bash.workdir.startsWith('/')) return;
   if (!(apart(reports.outbox_path, bash.workdir) && apart(reports.outbox_path, wiki.repo_path)
     && apart(reports.outbox_path, wiki.inbox_path))) {
-    fail(ctx, [['reports.outbox_path'], ['bash.workdir'], ['wiki.repo_path'], ['wiki.inbox_path']]);
+    fail(ctx, [['reports', 'outbox_path'], ['bash', 'workdir'], ['wiki', 'repo_path'], ['wiki', 'inbox_path']]);
   }
 }, whenInvalid);
 

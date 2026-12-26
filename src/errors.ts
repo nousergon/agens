@@ -80,7 +80,7 @@ function diagnose(error: unknown): Diagnosis {
   return diagnosis;
 }
 
-// A field path is a config key path, never a value or a validator message. A long key may be a secret.
+// Check each key before joining the path. A long key may be a secret, even when it contains dots.
 const fieldPattern = /^[A-Za-z0-9_.-]{1,30}$/;
 const maxFields = 10;
 
