@@ -157,6 +157,15 @@ const schema = z.object({
   // How long one Slack request may run before it stops with a plain notice. The backstop on a stuck request; the
   // step limit and the router's budget bound its cost.
   reply_deadline_s: z.int().min(60).max(1800).optional(),
+  // A Slack reply longer than this many words goes back to the model once, asking for a short reply that links a
+  // report. The second reply is sent whatever its length: a reply is never cut.
+  reply_max_words: z.int().min(50).max(2000).optional(),
+  // Long answers saved as reports. The model gets the operator's pinned rules only when it starts one (the `report`
+  // tool's description is one line, sent with every request); saved reports wait in outbox_path until
+  // `wiki publish-reports` commits them to reports/<author>/ in the wiki. link_base + /<author>/<name>.md is the
+  // address a reply links.
+  reports: z.strictObject({ rules_path: nonempty, rules_sha256: digest, outbox_path: absolute, link_base: endpoint,
+    max_words: z.int().min(100).max(5000).default(900) }).optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
 // A lead reads its track's comments with the App's token, so the App must grant issues read.
@@ -186,7 +195,12 @@ const schema = z.object({
     && apart(leads.run.out_path, bash.workdir) && apart(leads.run.out_path, leads.run.workdir)))
 // The sandbox writes only its workdir, so keeping the two apart means no command can change any teammate's note.
   .refine(({ wiki, bash }) => !wiki || !bash
-    || (outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path)));
+    || (outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path)))
+// Reports go to the wiki under its author and pass its secret scan, and only the tool writes the outbox: a tool that
+// the model calls needs bash's toolbox, and no sandbox command can place a file in the outbox or the clone.
+  .refine(({ reports, wiki, bash }) => !reports || (wiki !== undefined && bash !== undefined
+    && apart(reports.outbox_path, bash.workdir) && apart(reports.outbox_path, wiki.repo_path)
+    && apart(reports.outbox_path, wiki.inbox_path)));
 
 export type Config = z.infer<typeof schema>;
 // A Slack request's deadline when `reply_deadline_s` is not set.

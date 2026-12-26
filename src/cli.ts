@@ -8,6 +8,7 @@ import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
 import { publishCommand } from './expert.js';
+import { publishReportsCommand } from './report.js';
 import { Health } from './health.js';
 import { job, loadJob } from './job.js';
 import { catalog, router } from './router.js';
@@ -28,6 +29,10 @@ async function main() {
   process.umask(0o077);
   if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-expert') {
     if (!publishCommand(process.argv.slice(4))) process.exitCode = 1;
+    return;
+  }
+  if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-reports') {
+    if (!publishReportsCommand(process.argv.slice(4))) process.exitCode = 1;
     return;
   }
   if (process.argv[2] === 'wiki') {
