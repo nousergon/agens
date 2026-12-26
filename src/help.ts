@@ -28,6 +28,8 @@ export const commands = {
     does: 'End a fire by hand and free its lease.' },
   'lead run': { flags: { config: text, fire: text },
     does: 'Run one queued api lead fire.' },
+  'lead list': { flags: { config: text },
+    does: 'List recent lead fires and their state.' },
 } as const;
 
 // Whether the arguments begin with a command's words.
