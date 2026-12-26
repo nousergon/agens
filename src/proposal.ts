@@ -16,7 +16,10 @@ const schema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, title: text(256),
     body: z.string().max(60_000), labels: z.array(text(50)).max(10).optional() }),
   // Start one run of a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
-  z.strictObject({ kind: z.literal('lead_start'), repo: repoName, number: z.int().min(1) }),
+  // `runs`: a standing start. After each run that opens a pull request, `agens lead check` starts the next while the
+  // track has open items, up to this many runs; a failed or silent run stops it.
+  z.strictObject({ kind: z.literal('lead_start'), repo: repoName, number: z.int().min(1),
+    runs: z.int().min(1).max(20).optional() }),
 ]);
 export type Action = z.infer<typeof schema>;
 export type GitHubAction = Exclude<Action, { kind: 'lead_start' }>;
@@ -29,7 +32,10 @@ function canonical(action: Action): string {
     return JSON.stringify({ kind: action.kind, repo: action.repo, title: action.title, body: action.body,
       labels: action.labels ?? [] });
   }
-  if (action.kind === 'lead_start') return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number });
+  if (action.kind === 'lead_start') {
+    return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number,
+      ...action.runs && action.runs > 1 ? { runs: action.runs } : {} });
+  }
   return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number, body: action.body });
 }
 
@@ -199,6 +205,15 @@ export class Proposals {
       AND (status IN ('done', 'failed')
         OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?)))
       AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS) as Row[];
+  }
+
+  // The latest lead start for a track that the lead unit carried out: the one a standing start continues from.
+  latestStart(track: string): Row | undefined {
+    return (this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND status = 'done'
+      ORDER BY decided_at DESC, rowid DESC`).all() as Row[]).find((row) => {
+      const action = parse(row.content);
+      return action.kind === 'lead_start' && trackKey(action) === track;
+    });
   }
 
   setShown(row: Row): void {
