@@ -24,7 +24,9 @@ const OUTPUT_CAP = 16 * 1024;
 export type Run = { exit: number | null; stdout: string; stderr: string; truncated: boolean; timed_out: boolean };
 export type Executor = { run(command: string, signal: AbortSignal, event_id?: string): Promise<Run>; close(): Promise<void> };
 export type Toolbox = { tools(event_id?: string): ToolSet; max_steps: number; close(): Promise<void>;
-  failures(now?: number): ToolFailures };
+  failures(now?: number): ToolFailures;
+  // A command the program itself runs in the same sandbox, never one the model wrote.
+  exec(command: string, signal: AbortSignal): Promise<Run> };
 // Calls the tool itself could not run (the sandbox failed, or no GitHub token), in the last FAILURE_WINDOW_S.
 // A command that exits non-zero or times out is a result for the model, not a tool failure.
 type ToolFailures = { failed: number; window_s: number; last?: string };
@@ -41,6 +43,7 @@ export function toolbox(executor: Executor, max_steps: number, extra: ToolSet = 
   return {
     max_steps,
     close: () => executor.close(),
+    exec: (command, signal) => executor.run(command, signal),
     failures: (now = clock()) => {
       const kept = recent(now);
       return { failed: kept.length, window_s: FAILURE_WINDOW_S, ...kept.length > 0 && { last: kept.at(-1)!.reason } };

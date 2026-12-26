@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { loadConfig } from '../src/config.js';
+import { forJob, loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { job, loadJob } from '../src/job.js';
 import type { JobSpec } from '../src/job.js';
@@ -44,7 +44,7 @@ beforeEach(() => {
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     jobs: { weekly: { channel: 'CREPORT', prompt_path: join(folder, 'report.md'),
-      prompt_sha256: createHash('sha256').update(prompt).digest('hex') } },
+      prompt_sha256: createHash('sha256').update(prompt).digest('hex'), timeout_s: 120 } },
   };
   state = new State(config);
 });
@@ -199,3 +199,23 @@ it('the job command exits 1 and posts nothing when the router fails, then a same
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 60_000);
+
+it('a job\'s extra host and credential reach only that job, never the live agent, and meet the agent\'s own rules', () => {
+  const path = join(folder, 'config.json');
+  const valid = { ...config, context_sha256: '0'.repeat(64) };
+  const bash = { workdir: join(folder, 'work'), allow_hosts: ['api.github.com'], env: {} };
+  const extra = { allow_hosts: ['search.example'], env: { SEARCH_API_KEY: 'EXAMPLE_SEARCH_KEY' }, max_steps: 40 };
+  writeFileSync(path, JSON.stringify({ ...valid, bash, jobs: { weekly: { ...config.jobs!.weekly, bash: extra } } }));
+  const live = loadConfig(path);
+  expect(live.bash).toMatchObject({ allow_hosts: ['api.github.com'], env: {}, max_steps: 20 });
+  expect(forJob(live, 'weekly').bash).toMatchObject({ allow_hosts: ['api.github.com', 'search.example'],
+    env: { SEARCH_API_KEY: 'EXAMPLE_SEARCH_KEY' }, max_steps: 40 });
+  expect(forJob(live, 'other')).toBe(live);
+  // The router key never enters the sandbox, whether the agent or one of its jobs names it.
+  writeFileSync(path, JSON.stringify({ ...valid, bash,
+    jobs: { weekly: { ...config.jobs!.weekly, bash: { env: { KEY: 'EXAMPLE_KEY' } } } } }));
+  expect(() => forJob(loadConfig(path), 'weekly')).toThrow('invalid_config');
+  // A job cannot give itself a sandbox the agent does not have.
+  writeFileSync(path, JSON.stringify({ ...valid, jobs: { weekly: { ...config.jobs!.weekly, bash: extra } } }));
+  expect(() => loadConfig(path)).toThrow('invalid_config');
+});

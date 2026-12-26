@@ -1,3 +1,4 @@
+import { createServer } from 'node:net';
 import { inspect } from 'node:util';
 import { ErrorCode as BoltErrorCode } from '@slack/bolt';
 import { ErrorCode as SocketModeErrorCode } from '@slack/socket-mode';
@@ -30,6 +31,19 @@ it('only recognised names, codes, platform errors and status classes become log 
     ...[WebApiErrorCode.HTTPError, SocketModeErrorCode.WebsocketError, BoltErrorCode.AuthorizationError, 'ENOENT',
       'ENOSPC', 'ERR_SQLITE_ERROR'].map((code): [unknown, object] => [error({ code }), { name: 'Error', code }]),
     [new TypeError('secret text'), { name: 'TypeError' }],
+    [error({ code: 'EPIPE' }), { name: 'Error', code: 'EPIPE' }],
+    [error({ cause: error({ code: 'UND_ERR_CONNECT_TIMEOUT' }) }), { name: 'Error', code: 'UND_ERR_CONNECT_TIMEOUT' }],
+    [error({ cause: error({ cause: error({ code: 'CERT_HAS_EXPIRED' }) }) }),
+      { name: 'Error', code: 'CERT_HAS_EXPIRED' }],
+    // A code of its own, as AggregateError carries, wins over its causes'.
+    [error({ code: 'ECONNREFUSED', cause: error({ code: 'ENETUNREACH' }) }),
+      { name: 'Error', code: 'ECONNREFUSED' }],
+    // Causes deeper than three levels are not read.
+    [error({ cause: error({ cause: error({ cause: error({ cause: error({ code: 'EHOSTUNREACH' }) }) }) }) }),
+      { name: 'Error' }],
+    [error({ cause: error({ code: 'secret text' }) }), { name: 'Error', code: 'other' }],
+    [error({ cause: error({ message: 'secret text' }) }), { name: 'Error' }],
+    [error({ cause: 'secret text' }), { name: 'Error' }],
     [error({ name: 'secret text' }), { name: 'other' }],
     [error({ code: 'secret text' }), { name: 'Error', code: 'other' }],
     [error({ code: null }), { name: 'Error' }],
@@ -43,4 +57,25 @@ it('only recognised names, codes, platform errors and status classes become log 
   for (const [input, expected] of cases) {
     expect(failure(input)).toStrictEqual({ error: 'unexpected_error', ...expected });
   }
+});
+
+it('a circle of causes ends', () => {
+  const first = new Error('secret text');
+  const second = new Error('secret text');
+  (first as { cause?: unknown }).cause = second;
+  (second as { cause?: unknown }).cause = first;
+  expect(failure(first)).toStrictEqual({ error: 'unexpected_error', name: 'Error' });
+  const self = new Error('secret text');
+  (self as { cause?: unknown }).cause = self;
+  expect(failure(self)).toStrictEqual({ error: 'unexpected_error', name: 'Error' });
+});
+
+it('a refused connection names its code', async () => {
+  const server = createServer();
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  const error = await fetch(`http://127.0.0.1:${port}/`).then(() => undefined, (thrown: unknown) => thrown);
+  expect(error).toBeInstanceOf(TypeError);
+  expect(failure(error)).toStrictEqual({ error: 'unexpected_error', name: 'TypeError', code: 'ECONNREFUSED' });
 });

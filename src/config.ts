@@ -35,6 +35,9 @@ function real(path: string): string {
     return resolve(path);
   }
 }
+// Neither path lies inside the other.
+const apart = (a: string, b: string) => outside(a, b) && outside(b, a);
+
 // Consolidation cleans the clone of untracked files, which would delete an inbox inside it.
 export function outside(path: string, root: string): boolean {
   const rel = relative(real(root), real(path));
@@ -94,7 +97,12 @@ const schema = z.object({
       '/etc/nsswitch.conf', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives']),
   }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
-  jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest })).optional(),
+  // A job may add hosts and credentials to the sandbox and raise its own step and time limits; the live agent never
+  // gets them, because only `forJob` merges them in.
+  jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest,
+    timeout_s: z.int().min(10).max(3600).default(120),
+    bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
+      max_steps: z.int().min(1).max(50).optional() }).optional() })).optional(),
   // Writes outside Slack. Only `agens act` reads github_token_file; a process that calls the model
   // refuses to start while it can read that file.
   approvals: z.strictObject({
@@ -102,7 +110,8 @@ const schema = z.object({
     repos: z.tuple([repoName], repoName),
     outbox_path: nonempty,
     expire_minutes: z.int().min(1).max(10_080),
-    github_token_file: nonempty,
+    // Without it, only lead starts can be proposed: no GitHub write is ever approved.
+    github_token_file: nonempty.optional(),
     github_api_url: endpoint.default('https://api.github.com'),
     // Off unless enabled: PR comments to these track inboxes run without a tap, up to max_per_hour.
     unattended: z.strictObject({
@@ -119,22 +128,41 @@ const schema = z.object({
   // notes_bytes caps the teammates' notes added to each request, newest first.
   wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
     author: jobName, secret_scan_config: nonempty, notes_bytes: z.int().min(0).max(65_536).default(8192) }).optional(),
-  // Track leads fired as Claude Code routines. Only `agens lead` reads token_file; a process that calls the model
-  // refuses to start while it can read it. Track comments are read with `bash.github_app`'s read-only token. A
-  // track's lease is held from the fire until its run's own "stopped at" line, by one of `authors`, or a person's
-  // settle.
+  // Track leads, one run at a time per listed track. Only `agens lead` reads a track's token_file; a process that
+  // calls the model refuses to start while it can read one. Track comments are read with `bash.github_app`'s
+  // read-only token. A track's lease is held from the start until its run's own "stopped at" line, by one of
+  // `authors`, or a person's settle. A teammate asks for a start with a `lead_start` proposal for a listed track.
   leads: z.strictObject({
-    repo: repoName,
-    fire_url: endpoint,
-    token_file: nonempty,
+    // `routine`: a Claude Code routine fired with its own token. `api`: a run of this image's model on this server
+    // (`agens lead run`), which holds no credential of its own.
+    tracks: z.array(z.discriminatedUnion('runner', [
+      z.strictObject({ runner: z.literal('routine'), repo: repoName, number: z.int().min(1), fire_url: endpoint,
+        token_file: nonempty }),
+      z.strictObject({ runner: z.literal('api'), repo: repoName, number: z.int().min(1) }),
+    ])).min(1).max(50),
+    // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
+    // to for the host, which starts each run and pushes its branch through the operator's bot.
+    // `model` is the one model every run uses, whatever the teammate's own pick; `max_steps` is the run's tool-call
+    // limit in place of `bash.max_steps`.
+    run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
+      out_path: absolute, workdir: absolute, model: nonempty, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
-  }).optional(),
+    // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
+    max_live: z.int().min(1).max(10).default(1),
+  }).refine(({ tracks }) => new Set(tracks.map(({ repo, number }) => `${repo}#${number}`)).size === tracks.length)
+    .refine(({ tracks, run }) => !!run || tracks.every((track) => track.runner === 'routine'))
+    .optional(),
   slack: z.unknown().optional(),
+  // How long one Slack request may run before it stops with a plain notice. The backstop on a stuck request; the
+  // step limit and the router's budget bound its cost.
+  reply_deadline_s: z.int().min(60).max(1800).optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
 // A lead reads its track's comments with the App's token, so the App must grant issues read.
-).refine(({ leads, bash }) => !leads || bash?.github_app?.permissions.issues === 'read').refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
+).refine(({ leads, bash }) => !leads || bash?.github_app?.permissions.issues === 'read')
+// A start is proposed like any other write, so each track's repository must be one the approvals allow.
+  .refine(({ leads, approvals }) => !leads || !approvals || leads.tracks.every(({ repo }) => approvals.repos.includes(repo))).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
   .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
 // The router key, the Slack tokens and the GitHub App's credentials never enter the sandbox, whatever name they are given there.
@@ -147,15 +175,22 @@ const schema = z.object({
   .refine(({ bash }) => !bash || ![...Object.keys(bash.env), bash.github_app?.target].some((name) =>
     ['PATH', 'HOME', 'LANG'].includes(name ?? '')))
   .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
+  .refine(({ jobs, bash }) => bash !== undefined || Object.values(jobs ?? {}).every((job) => !job.bash))
   .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)))
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
 // where cleaning it would delete the notes.
   .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)))
+// A lead run's sandbox folder and the folder the host reads its results from lie outside the teammate's sandbox
+// folder and each other, so no request of the teammate's can change a lead's clone or what the host pushes.
+  .refine(({ leads, bash }) => !leads?.run || !bash || (apart(leads.run.workdir, bash.workdir)
+    && apart(leads.run.out_path, bash.workdir) && apart(leads.run.out_path, leads.run.workdir)))
 // The sandbox writes only its workdir, so keeping the two apart means no command can change any teammate's note.
   .refine(({ wiki, bash }) => !wiki || !bash
     || (outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path)));
 
 export type Config = z.infer<typeof schema>;
+// A Slack request's deadline when `reply_deadline_s` is not set.
+export const REPLY_DEADLINE_S = 120;
 
 export function readJson(path: string): unknown {
   return JSON.parse(readFileSync(path, 'utf8'));
@@ -164,7 +199,7 @@ export function readJson(path: string): unknown {
 // The write token belongs to `agens act` alone. A process that calls the model, and any sandbox it
 // starts as the same user, must not be able to read it, so the file must be unreadable to this uid.
 export function refuseReadableWriteToken(config: Config): void {
-  for (const path of [config.approvals?.github_token_file, config.leads?.token_file]) {
+  for (const path of [config.approvals?.github_token_file, ...(config.leads?.tracks ?? []).flatMap((t) => t.runner === 'routine' ? [t.token_file] : [])]) {
     if (!path) continue;
     try {
       accessSync(path, constants.R_OK);
@@ -179,6 +214,19 @@ export function loadConfig(path: string): Config {
   const parsed = schema.safeParse(readJson(path));
   if (!parsed.success) throw new FixedError('invalid_config');
   return parsed.data;
+}
+
+// The config a job runs with: its own sandbox additions merged into the agent's, then every rule checked again, so a
+// job's credential is held to the same bounds as the agent's own.
+export function forJob(config: Config, name: string): Config {
+  const extra = config.jobs?.[name]?.bash;
+  if (!extra || !config.bash) return config;
+  const merged = schema.safeParse({ ...config, bash: { ...config.bash,
+    allow_hosts: [...new Set([...config.bash.allow_hosts, ...extra.allow_hosts])],
+    env: { ...config.bash.env, ...extra.env },
+    max_steps: extra.max_steps ?? config.bash.max_steps } });
+  if (!merged.success) throw new FixedError('invalid_config');
+  return merged.data;
 }
 
 export function pinnedFile(path: string, sha256: string, code: Code = 'role_pin_mismatch'): string {

@@ -10,7 +10,8 @@ import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
-import { log, Runtime } from '../src/runtime.js';
+import { log, proposalNote, Runtime } from '../src/runtime.js';
+import type { Router } from '../src/router.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -115,7 +116,7 @@ it('a malformed, unlisted-repo, oversized or linked proposal file is refused wit
     .toEqual(['proposal_invalid', 'proposal_invalid', 'repo_not_allowed', 'proposal_invalid', 'proposal_unreadable']);
   expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ channel: 'CWORK', thread_ts: '100.000001',
     text: 'Proposal refused: proposal_unreadable' }));
-  expect(store.approved()).toEqual([]);
+  expect(store.approved('github')).toEqual([]);
   expect(store.expire(Number.MAX_SAFE_INTEGER)).toEqual([]);
   expect(['a', 'b', 'c', 'd', 'f'].some((name) => existsSync(join(dir, `${name}.json`)))).toBe(false);
   expect(existsSync(join(dir, 'e.txt'))).toBe(true);
@@ -312,4 +313,44 @@ describe('unattended track inboxes', () => {
     await offered({ 'f.json': { ...inbox, body: 'Four.' } }, now + 3_600_001);
     expect(pending()).toMatchObject({ status: 'approved', decided_by: 'unattended' });
   });
+});
+
+it('a GitHub write proposed without a write token is refused at intake, so no tap can approve one', async () => {
+  const { github_token_file: _file, ...rest } = config.approvals!;
+  void _file;
+  config.approvals = rest;
+  config.leads = { tracks: [{ runner: 'routine', repo: 'example/queue', number: 3, fire_url: 'https://fire.example/x',
+    token_file: join(folder, 'routine') }], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
+  const slack = await offered({ 'a.json': comment, 'b.json': { kind: 'lead_start', repo: 'example/queue', number: 3 } });
+  expect(slack.postMessage.mock.calls.map(([args]) => args.text)).toContain('Proposal refused: kind_not_enabled');
+  expect(store.expire(Number.MAX_SAFE_INTEGER).map((row) => row.kind)).toEqual(['lead_start']);
+});
+
+it('a GitHub write approved before its token was removed is refused unsent, never left stuck or reported unknown', async () => {
+  const slack = await offered({ 'a.json': comment });
+  const row = pending();
+  decide(config, store, click(row));
+  expect(await act(config, store, undefined, slack.client)).toBe(false);
+  expect(store.get(row.id)).toMatchObject({ status: 'failed', error: 'github_token_missing' });
+  expect(await act(config, store, undefined, slack.client)).toBe(true);
+});
+
+it('only a serving model is told its proposal folder, ahead of the person\'s words, and only kinds intake admits', async () => {
+  config.bash = { workdir: folder, max_steps: 1 } as Config['bash'];
+  const seen: string[] = [];
+  const model: Router = async (turns) => { seen.push(turns.at(-1)!.content); return { reply: 'ok', served: 'm' }; };
+  const envelope = (id: string) => ({ team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: id,
+    event: { type: 'app_mention', user: 'UREADER', channel: 'CWORK', text: '<@UBOT> hi', ts: '100.000001', thread_ts: '100.000001' } });
+  const state = new State(config);
+  await new Runtime(config, state, model, async () => {}, async () => [], async () => {}).receive(envelope('Ev-1'), new AbortController().signal);
+  await new Runtime(config, state, model, async () => {}, async () => []).receive(envelope('Ev-2'), new AbortController().signal);
+  state.close();
+  expect(seen[0]).toMatch(new RegExp(`^\\[Program note.*${proposalDir(config, 'Ev-1')}.*\\]\\n\\n.*hi$`, 's'));
+  expect(seen[0]).toContain('github_issue_create {repo, title, body, labels?}');
+  expect(seen[0]).not.toContain('lead_start');
+  expect(seen[1]).not.toContain('Program note');
+  const { github_token_file: _file, ...rest } = config.approvals!;
+  void _file;
+  expect(proposalNote({ ...config, approvals: rest }, 'Ev-1')).toBe('');
+  expect(proposalNote({ ...config, bash: { workdir: join(folder, 'elsewhere') } as Config['bash'] }, 'Ev-1')).toBe('');
 });
