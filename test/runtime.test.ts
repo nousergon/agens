@@ -56,6 +56,16 @@ describe('Slack admission', () => {
   });
 });
 
+it('a state file created for one app is refused when opened with another, and still opens with its own', () => {
+  expect(() => new State({ ...config, app: 'AOTHER' })).toThrow('state_identity_mismatch');
+  const reopened = new State(config);
+  try {
+    expect(reopened.orphans()).toEqual([]);
+  } finally {
+    reopened.close();
+  }
+});
+
 describe('thread history', () => {
   const caps = { max_messages: 20, max_chars: 10_000 };
   const earlier = [{ role: 'user', content: 'Earlier' }, { role: 'assistant', content: 'Earlier reply' }] as const;
