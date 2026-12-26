@@ -70,6 +70,30 @@ it('bad_config_refuses_once_with_reason', async () => {
   }
 });
 
+it('a router URL over plain http is accepted only on this machine, and credentials, a query or a fragment are refused', () => {
+  const write = (base_url: string) => {
+    const path = join(dir, 'config.json');
+    writeFileSync(path, JSON.stringify({
+      workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
+      state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
+      router: { base_url, key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+    }));
+    return path;
+  };
+  for (const base_url of [
+    'http://router.example/v1',
+    'https://user@router.example/v1',
+    'https://user:pass@router.example/v1',
+    'https://router.example/v1?x=1',
+    'https://router.example/v1#frag',
+  ]) {
+    expect(() => loadConfig(write(base_url))).toThrow('invalid_config');
+  }
+  for (const base_url of ['http://127.0.0.1:4000/v1', 'https://router.example/v1']) {
+    expect(() => loadConfig(write(base_url))).not.toThrow();
+  }
+});
+
 it('unknown_router_fields_do_not_fail_a_reply', async () => {
   const headers = { 'x-litellm-attempted-fallbacks': '1', 'x-litellm-model-id': 'Example-ID' };
   mockRouter({ future_field: { metadata: ['new'] } }, headers);
