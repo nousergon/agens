@@ -17,6 +17,8 @@ beforeEach(() => {
   writeFileSync(configPath, JSON.stringify({
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: state, context_path: join(folder, 'role.md'), context_sha256: '0'.repeat(64),
+    approvals: { approvers: ['UREADER'], repos: ['example/two'], outbox_path: join(folder, 'outbox'),
+      expire_minutes: 30, github_api_url: 'https://github.example/api/v3' },
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
   }));
 });
@@ -68,6 +70,25 @@ it('prints a mix of statuses newest first with ISO times and no session link', a
     { event: 'lead_list', fires: 6 },
   ]);
   expect(result.stdout).not.toContain('secret.example');
+}, 60_000);
+
+it('prints only the pull request link from host outcomes', async () => {
+  new Fires(state).close();
+  const db = new DatabaseSync(state);
+  const insert = db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, outcome)
+    VALUES (?, 'example/two#3', 'ended', ?, ?)`);
+  insert.run('1111111111111111', 1, 'https://user:secret@github.com/example/two/pull/7?access_token=secret#secret');
+  insert.run('2222222222222222', 2, 'https://github.com/secret/pull/7');
+  insert.run('3333333333333333', 3, 'https://secret.example/pull/7');
+  insert.run('4444444444444444', 4, 'opened');
+  db.close();
+  const result = await run();
+  expect(result.code).toBe(0);
+  expect(result.lines).toMatchObject([
+    { outcome: 'opened' }, { outcome: 'opened' }, { outcome: 'opened' },
+    { outcome: 'https://github.com/example/two/pull/7' }, { event: 'lead_list', fires: 4 },
+  ]);
+  expect(result.output).not.toContain('secret');
 }, 60_000);
 
 it('leaves the database bytes unchanged', async () => {

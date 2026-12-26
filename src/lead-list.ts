@@ -11,12 +11,24 @@ type Row = { fire_id: string; track: string; status: string; fired_at: number; e
 
 const iso = (at: number | null) => at === null ? null : new Date(at).toISOString();
 
+// The host can supply any URL. Keep only the pull request link, without credentials, query or fragment.
+function listedOutcome(row: Row, githubOrigin: string): string | null {
+  if (row.outcome === null) return null;
+  const url = URL.parse(row.outcome);
+  if (!url || (url.origin !== 'https://github.com' && url.origin !== githubOrigin)) return 'opened';
+  const repo = row.track.split('#')[0];
+  const pull = /^(.*)\/pull\/\d+$/.exec(url.pathname);
+  if (!pull || (pull[1] !== '' && pull[1] !== `/${repo}`)) return 'opened';
+  return url.origin + url.pathname;
+}
+
 // `agens lead list --config PATH`: the newest fires from the state database, read-only and without a lease.
 // Prints only the listing fields and a final count line, never a token, proposal content or Slack id.
 export async function leadList(args: string[]): Promise<boolean> {
   const { values } = parseArgs({ args, options: commands['lead list'].flags });
   if (typeof values.config !== 'string') throw new FixedError('missing_argument');
   const config = loadConfig(values.config);
+  const githubOrigin = new URL(config.approvals?.github_api_url ?? 'https://github.com').origin;
   let rows: Row[] = [];
   if (existsSync(config.state_path)) {
     const db = new DatabaseSync(config.state_path, { readOnly: true });
@@ -36,7 +48,7 @@ export async function leadList(args: string[]): Promise<boolean> {
   }
   for (const row of rows) {
     process.stdout.write(JSON.stringify({ fire_id: row.fire_id, track: row.track, status: row.status,
-      fired_at: iso(row.fired_at), ended_at: iso(row.ended_at), error: row.error, outcome: row.outcome,
+      fired_at: iso(row.fired_at), ended_at: iso(row.ended_at), error: row.error, outcome: listedOutcome(row, githubOrigin),
       proposal: row.proposal }) + '\n');
   }
   process.stdout.write(JSON.stringify({ event: 'lead_list', fires: rows.length }) + '\n');
