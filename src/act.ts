@@ -5,7 +5,7 @@ import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
-import { Fires, inTime, steps } from './lead.js';
+import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
 import { log } from './runtime.js';
 import { webClient } from './slack.js';
@@ -65,28 +65,12 @@ async function targetRefusal(gh: GitHub, action: Action): Promise<string | undef
 
 const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo });
 
-// One pass: expire undecided proposals, then perform each approved one at most once and show its
-// outcome on its card. Returns false when any action or card update did not succeed.
-// `gh` is undefined with no write token: an approved GitHub row is then refused unsent.
-export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient,
-                          now = Date.now(), fires?: Fires): Promise<boolean> {
+// One pass: perform each approved GitHub write at most once and show its outcome on its card. Everything else a card
+// or thread shows is `showAll`'s, which only `serve` runs. Returns false when any action or card update did not
+// succeed. `gh` is undefined with no write token: an approved GitHub row is then refused unsent.
+export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient): Promise<boolean> {
   let ok = true;
-  // True when the card now shows the row.
-  const show = async (row: Row): Promise<boolean> => {
-    if (!row.card_ts) return false;
-    try {
-      await client.chat.update({ channel: row.channel, ts: row.card_ts, ...card(row) });
-      return true;
-    } catch (error) {
-      ok = false;
-      log.warn({ event: 'card_update_failed', ...fields(row), ...failure(error) });
-      return false;
-    }
-  };
-  for (const row of store.expire(now)) {
-    log.info({ event: 'proposal_expired', ...fields(row) });
-    await show(row);
-  }
+  const show = async (row: Row) => { if (!await showCard(client, row)) ok = false; };
   for (const row of store.approved('github')) {
     const action = parse(row.content);
     if (action.kind === 'lead_start') continue;
@@ -127,30 +111,81 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
     if (outcome !== 'done') ok = false;
     await show(store.get(row.id)!);
   }
-  // The lead unit has no Slack token, so its outcomes reach their cards here.
-  for (const row of store.unshown(now)) {
-    if (await show(row)) store.setShown(row);
+  return ok;
+}
+
+// True when the card now shows the row; a failed update is logged and retried by a later pass.
+async function showCard(client: CardClient, row: Row): Promise<boolean> {
+  if (!row.card_ts) return false;
+  try {
+    await client.chat.update({ channel: row.channel, ts: row.card_ts, ...card(row) });
+    return true;
+  } catch (error) {
+    log.warn({ event: 'card_update_failed', ...fields(row), ...failure(error) });
+    return false;
   }
-  // Each step of each run of an approved start, posted once in its card's thread, in order, so the person learns of
-  // every start, pull request, failure and stop without asking. A failed post is retried on the next pass.
-  for (const run of fires?.recentGranted(now) ?? []) {
-    const row = store.get(run.proposal!);
+}
+
+// Posts one line in a card's thread. False, logged, when Slack refused it.
+async function post(client: CardClient, row: Row, text: string, extra: Record<string, unknown>): Promise<boolean> {
+  try {
+    await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts!, text });
+    return true;
+  } catch (error) {
+    log.warn({ event: 'lead_post_failed', ...fields(row), ...extra, ...failure(error) });
+    return false;
+  }
+}
+
+// How long an approved start may wait for a lead check, or a queued run for the host, before its thread is told.
+const LATE_MS = 10 * 60_000;
+
+// Everything a card and its thread must show that needs no write token: expired cards, lead start outcomes, a start
+// or run still not begun after LATE_MS, and each step of each run of an approved start, in order, so the person
+// learns of every start, pull request, failure and stop without asking. Only `serve` runs it, in one loop, so one
+// process posts every line in order. A line is recorded after Slack accepted it, so a failed post, or a process
+// stopped before Slack answered, is posted on a later pass. Returns false when any update or post failed.
+export async function showAll(config: Config, store: Proposals, client: CardClient, now = Date.now(),
+                              fires?: Fires): Promise<boolean> {
+  let ok = true;
+  for (const row of store.expire(now)) log.info({ event: 'proposal_expired', ...fields(row) });
+  // Expired cards, and lead starts whose outcome the lead unit wrote without a Slack token.
+  for (const row of store.unshown(now)) {
+    if (await showCard(client, row)) store.setShown(row);
+    else ok = false;
+  }
+  for (const listed of store.lateStarts(now - LATE_MS)) {
+    // Read again: a lead check may have taken the start while an earlier line was being posted.
+    const row = store.get(listed.id)!;
+    if (row.status !== 'approved' || row.shown !== null) continue;
+    log.warn({ event: 'lead_start_late', ...fields(row), reason: 'start_not_taken' });
+    if (await post(client, row, LATE_START, {})) store.markLate(row.id);
+    else ok = false;
+  }
+  for (const listed of fires?.recentGranted(now) ?? []) {
+    const row = store.get(listed.proposal!);
     if (!row?.card_ts) continue;
+    // Read again: the host may have taken the run while an earlier line was being posted.
+    const run = fires!.get(listed.fire_id)!;
     const posted = JSON.parse(run.posted ?? '[]') as string[];
-    for (const step of steps(run).filter((each) => !posted.includes(each))) {
-      try {
-        await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts, text: runLine(row, run, step, fires!,
-          !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run)) });
-        fires!.addPosted(run.fire_id, step);
-      } catch (error) {
+    const due = steps(run);
+    // Queued, unclaimed by any run and not yet failed for it: the host has not taken its start file.
+    if (run.status === 'running' && run.run_claimed_at == null && now - run.fired_at > LATE_MS) due.unshift('late');
+    for (const step of due.filter((each) => !posted.includes(each))) {
+      if (step === 'late') log.warn({ event: 'lead_run_late', ...fields(row), fire: run.fire_id, reason: 'run_not_taken' });
+      const text = runLine(row, run, step, fires!, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run));
+      if (!await post(client, row, text, { fire: run.fire_id, step })) {
         ok = false;
-        log.warn({ event: 'lead_post_failed', ...fields(row), fire: run.fire_id, step, ...failure(error) });
         break;
       }
+      fires!.addPosted(run.fire_id, step);
     }
   }
   return ok;
 }
+
+const LATE_START = 'Approved more than 10 minutes ago, but no lead check has taken this start yet, so no run has begun. '
+  + 'The host\'s lead check may not be running.';
 
 // One line on a run, in Slack's escaped text: the fixed codes and the bot's pull request address need no escaping
 // beyond the angle brackets of a link.
@@ -168,6 +203,8 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
         : !late ? 'The next starts within five minutes while the track has open items.'
           : 'It ran past its deadline, so no further run starts until a new approval.'}`;
     }
+    case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
+      + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
     case 'failed': return `${which} failed (${run.error ?? 'unknown'}). No further run starts until a new approval.`;
     default: return `${which} stopped reporting (deadline passed). No further run starts until a new approval.`;
   }
@@ -184,6 +221,31 @@ function token(path: string): string {
   return value;
 }
 
+// `serve` shows cards and threads on its own, every `every` ms after the last pass ended, so passes never overlap and
+// a deployment needs no scheduled `agens act` for them. Returns a function that stops the loop.
+export function keepShowing(config: Config, client: CardClient, every = 60_000): () => Promise<void> {
+  const store = new Proposals(config.state_path);
+  const fires = config.leads ? new Fires(config.state_path) : undefined;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pass: Promise<void> = Promise.resolve();
+  const tick = () => {
+    pass = showAll(config, store, client, Date.now(), fires).then(() => undefined, (error: unknown) => {
+      log.warn({ event: 'show_failed', ...failure(error) });
+    }).then(() => {
+      if (!stopped) timer = setTimeout(tick, every).unref();
+    });
+  };
+  tick();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await pass;
+    fires?.close();
+    store.close();
+  };
+}
+
 // `agens act`: the only command that reads the write token. Exits 1 unless every action and card update succeeded.
 export async function actCommand(config: Config): Promise<boolean> {
   const approvals = config.approvals;
@@ -193,12 +255,7 @@ export async function actCommand(config: Config): Promise<boolean> {
   try {
     // With no write token, only lead starts are proposed: act shows their outcomes and refuses any GitHub row unsent.
     const client = writesEnabled(config) ? github(approvals.github_api_url, token(approvals.github_token_file!)) : undefined;
-    const fires = config.leads ? new Fires(config.state_path) : undefined;
-    try {
-      return await act(config, store, client, webClient(config), Date.now(), fires);
-    } finally {
-      fires?.close();
-    }
+    return await act(config, store, client, webClient(config));
   } finally {
     store.close();
   }

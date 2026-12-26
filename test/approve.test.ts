@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BlockAction } from '@slack/bolt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act } from '../src/act.js';
+import { act, showAll } from '../src/act.js';
 import type { GitHub } from '../src/act.js';
 import { card, collect, decide, keepCards } from '../src/approve.js';
 import { loadConfig } from '../src/config.js';
@@ -182,11 +182,11 @@ it('an expired proposal cannot be approved, and its card says it expired', async
   expect(decide(config, store, click(a), a.expires_at)).toMatchObject({ status: 'expired' });
   expect(shown(card({ ...a, status: 'expired' }).blocks)).toContain('Expired without a decision.');
   expect(shown(card({ ...a, status: 'expired' }).blocks)).not.toContain('proposal_approve');
-  // The executor sweeps the rest and updates their cards.
+  // The serving loop sweeps the rest and updates their cards.
   propose({ 'c.json': { ...comment, number: 9 } });
   await collect(config, store, slack.client, event, now);
   const c = pending();
-  await act(config, store, gh(async () => 'https://github.example/x'), slack.client, c.expires_at);
+  await showAll(config, store, slack.client, c.expires_at);
   expect(slack.update).toHaveBeenCalledWith(expect.objectContaining({ ts: c.card_ts }));
   expect(store.get(c.id)!.status).toBe('expired');
 });
@@ -300,7 +300,7 @@ describe('unattended track inboxes', () => {
     const slack = await offered({ 'a.json': inbox, 'b.json': { ...inbox, number: 8 }, 'c.json': { ...comment, number: 7 },
       'd.json': { ...inbox, body: 'Two.' }, 'e.json': { ...inbox, body: 'Three.' } }, now);
     const send = vi.fn<GitHub['post']>(async () => 'https://github.example/x');
-    await act(config, store, gh(send, 'pull_request'), slack.client, now);
+    await act(config, store, gh(send, 'pull_request'), slack.client);
     const [first] = rows() as [Row];
     expect(send.mock.calls.map(([action]) => action)).toEqual([
       { ...inbox, body: `agent-instruction ${first.id} · hash ${first.sha256} · not an approval\n\nNext step.` },
