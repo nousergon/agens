@@ -1,4 +1,5 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import dns from 'node:dns';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -9,6 +10,7 @@ import { PassThrough } from 'node:stream';
 import { finished } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { capture, FAILURE_WINDOW_S, sandbox, toolbox } from '../src/bash.js';
@@ -269,6 +271,20 @@ it('eval runs each router model through the bash loop without fallbacks, never s
   expect(table.results.map(({ model, id, pass, steps, error }: Record<string, unknown>) => [model, id, pass, steps, error])).toEqual([
     ['example-a', 'count', true, 2, null], ['example-a', 'word', false, 2, null],
     ['example-b', 'count', false, 2, null], ['example-b', 'word', true, 2, null]]);
+  // The summary counts each model's rows, and its seconds are the sum of theirs, to a thousandth.
+  const secondsOf = (model: string) => Math.round(table.results
+    .filter((row: { model: string }) => row.model === model)
+    .reduce((total: number, row: { seconds: number }) => total + row.seconds, 0) * 1000) / 1000;
+  expect(table.summary).toEqual([
+    { model: 'example-a', asked: 2, passed: 1, errors: 0, seconds: secondsOf('example-a') },
+    { model: 'example-b', asked: 2, passed: 1, errors: 0, seconds: secondsOf('example-b') }]);
+  // One info line per model once the table is written, with the counts and nothing of the question or reply.
+  const finished = info.mock.calls.map(([line]) => line as Record<string, unknown>)
+    .filter((line) => line.event === 'eval_model_finished');
+  expect(finished).toEqual([
+    { event: 'eval_model_finished', model: 'example-a', asked: 2, passed: 1, errors: 0, seconds: secondsOf('example-a') },
+    { event: 'eval_model_finished', model: 'example-b', asked: 2, passed: 1, errors: 0, seconds: secondsOf('example-b') }]);
+  expect(JSON.stringify(finished)).not.toMatch(/How many\?|Spell it/);
   expect(new Set(fakeRouterServer.bodies.map(({ fallbacks }) => JSON.stringify(fallbacks)))).toEqual(new Set(['[]']));
   expect(new Set(outbound.mock.calls.map(([url]) => new URL(String(url)).origin))).toEqual(new Set([new URL(fakeRouterServer.url).origin]));
   for (const invalid of [[{ id: 'same', question: 'a', check: { exact: '1' } }, { id: 'same', question: 'b', check: { exact: '2' } }],
@@ -285,9 +301,62 @@ it('an eval question whose model call fails records the fixed code and goes on',
   const results = join(dir, 'results.json');
   writeFileSync(questions, JSON.stringify([{ id: 'q', question: 'Loop', check: { exact: 'x' } }]));
   await evaluate(config(fakeRouterServer.url), 'r', toolbox(fake().executor, 2), questions, results, ['example-z']);
-  expect(JSON.parse(readFileSync(results, 'utf8')).results).toEqual([{ model: 'example-z', id: 'q', pass: false,
+  const table = JSON.parse(readFileSync(results, 'utf8'));
+  expect(table.results).toEqual([{ model: 'example-z', id: 'q', pass: false,
     steps: null, seconds: expect.any(Number), error: 'tool_step_limit' }]);
+  // A model that ended with an error is counted in `errors`, and its log line carries the same counts.
+  expect(table.summary).toEqual([{ model: 'example-z', asked: 1, passed: 0, errors: 1, seconds: table.results[0]!.seconds }]);
+  expect(info.mock.calls.map(([line]) => line as Record<string, unknown>)
+    .filter((line) => line.event === 'eval_model_finished')).toEqual([{ event: 'eval_model_finished', model: 'example-z',
+    asked: 1, passed: 0, errors: 1, seconds: table.results[0]!.seconds }]);
 });
+
+// The eval command as the operator runs it, awaited without blocking the event loop, so the fake router in this
+// process can answer the child's requests.
+const cli = join(fileURLToPath(new URL('..', import.meta.url)), 'dist', 'cli.js');
+function runEval(args: string[], cwd: string) {
+  const child = spawn(process.execPath, [cli, 'eval', ...args], { cwd });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk: Buffer) => { stdout += chunk; });
+  child.stderr.on('data', (chunk: Buffer) => { stderr += chunk; });
+  return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve) => {
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+    child.on('error', () => resolve({ status: null, stdout, stderr }));
+  });
+}
+
+it('an eval run with --results /dev/stdout writes one JSON document there and its model log line on stderr', async () => {
+  const fakeRouterServer = await fakeRouter(() => ({ text: '3' }));
+  const role = join(dir, 'role.md');
+  writeFileSync(role, 'Example role');
+  const configPath = join(dir, 'config.json');
+  writeFileSync(configPath, JSON.stringify({ ...config(fakeRouterServer.url), context_path: role,
+    context_sha256: createHash('sha256').update('Example role').digest('hex') }));
+  const questions = join(dir, 'questions.json');
+  writeFileSync(questions, JSON.stringify([{ id: 'count', question: 'How many?', check: { exact: '3' } }]));
+  const run = await runEval(['--config', configPath, '--questions', questions, '--results', '/dev/stdout',
+    '--models', 'example-a'], dir);
+  expect(run.status, run.stderr).toBe(0);
+  // The whole standard output is the results document, and nothing else.
+  const table = JSON.parse(run.stdout);
+  expect(table).toMatchObject({ models: ['example-a'], questions: ['count'] });
+  expect(table.results).toHaveLength(1);
+  expect(table.results[0]).toMatchObject({ model: 'example-a', id: 'count', pass: true, error: null });
+  expect(table.results[0].seconds).toEqual(expect.any(Number));
+  expect(table.summary).toEqual([{ model: 'example-a', asked: 1, passed: 1, errors: 0, seconds: expect.any(Number) }]);
+  // The log line goes to standard error, with the counts only.
+  const lines = run.stderr.split('\n').filter(Boolean).flatMap((line) => {
+    try {
+      return [JSON.parse(line) as Record<string, unknown>];
+    } catch {
+      return [];
+    }
+  });
+  expect(lines.filter(({ event }) => event === 'eval_model_finished')).toEqual([expect.objectContaining({
+    event: 'eval_model_finished', model: 'example-a', asked: 1, passed: 1, errors: 0, seconds: expect.any(Number) })]);
+  expect(run.stderr).not.toContain('How many?');
+}, 30_000);
 
 it('a sandbox that cannot start says which step failed and a fixed cause, never a path; an agent behind its own proxy is refused', async () => {
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
