@@ -8,6 +8,7 @@ import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { API, installationToken } from './github.js';
 import { z } from 'zod';
+import { commands } from './help.js';
 import { parse, Proposals, trackKey } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -19,7 +20,7 @@ type RoutineTrack = Extract<Track, { runner: 'routine' }>;
 // `silent_minutes` of the run's last line. Both hold the lease, so no second run starts.
 type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 'failed';
 // `proposal`: the approved start a fire runs under. `outcome`: for an api run that ended, the pull request the host
-// opened (or `opened` without its address). `posted`: the status and outcome its card's thread last showed.
+// opened (or `opened` without its address). `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; proposal: string | null; outcome: string | null; posted: string | null;
   silenced_at: number | null };
@@ -593,8 +594,8 @@ const perTrack = (track: RoutineTrack) => ({ routine: routine(track), reach: rea
 // `agens lead settle --fire ID`. Exits 1 on any unsettled outcome.
 export async function lead(args: string[]): Promise<boolean> {
   const [command, ...rest] = args;
-  const { values } = parseArgs({ args: rest, options: { config: { type: 'string' }, track: { type: 'string' },
-    fire: { type: 'string' } } });
+  const { values } = parseArgs({ args: rest, options: { ...commands['lead fire'].flags,
+    ...commands['lead check'].flags, ...commands['lead settle'].flags } });
   if (!['fire', 'check', 'settle'].includes(command ?? '')) throw new FixedError('invalid_command');
   if (typeof values.config !== 'string') throw new FixedError('missing_argument');
   const config = loadConfig(values.config);
