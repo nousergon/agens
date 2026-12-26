@@ -20,7 +20,8 @@ function compiles(pattern: string): boolean {
 const text = (max: number) => z.string().max(max).regex(/\S/);
 // A local or HTTPS endpoint, with no credentials, query or fragment in the URL.
 const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
-  const url = new URL(value);
+  const url = URL.parse(value);
+  if (!url) return false;
   const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
   return safeTransport && !url.username && !url.password && !url.search && !url.hash;
 });
@@ -49,6 +50,15 @@ const jobName = z.string().regex(namePattern);
 // owner/name, never '.' or '..' as the name, so a repo can never step outside its API path.
 const login = z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/);
 export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);
+function fail(ctx: z.RefinementCtx, paths: readonly (readonly PropertyKey[])[]): void {
+  for (const path of paths) ctx.addIssue({ code: 'custom', path: [...path], message: 'invalid_config' });
+}
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+// Whole-config rules still name their fields when a base field already failed.
+const whenInvalid = { when: () => true };
+
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
 const schema = z.object({
   workspace: id,
@@ -152,9 +162,13 @@ const schema = z.object({
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
     max_live: z.int().min(1).max(10).default(1),
-  }).refine(({ tracks }) => new Set(tracks.map(({ repo, number }) => `${repo}#${number}`)).size === tracks.length)
-    .refine(({ tracks, run }) => !!run || tracks.every((track) => track.runner === 'routine'))
-    .optional(),
+  }).superRefine(({ tracks }, ctx) => {
+    if (new Set(tracks.map(({ repo, number }) => `${repo}#${number}`)).size !== tracks.length) {
+      fail(ctx, [['tracks']]);
+    }
+  }).superRefine(({ tracks, run }, ctx) => {
+    if (!run && tracks.some((track) => track.runner !== 'routine')) fail(ctx, [['run'], ['tracks']]);
+  }).optional(),
   slack: z.unknown().optional(),
   // How long one Slack request may run before it stops with a plain notice. The backstop on a stuck request; the
   // step limit and the router's budget bound its cost.
@@ -168,41 +182,207 @@ const schema = z.object({
   // address a reply links.
   reports: z.strictObject({ rules_path: nonempty, rules_sha256: digest, outbox_path: absolute, link_base: endpoint,
     max_words: z.int().min(100).max(5000).default(900) }).optional(),
-}).refine((config) =>
-  (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
+}).superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const path = config.policy_context_path;
+  const hash = config.policy_context_sha256;
+  if ((path === undefined) !== (hash === undefined)) {
+    const presentValid = path !== undefined
+      ? nonempty.safeParse(path).success
+      : hash !== undefined && digest.safeParse(hash).success;
+    if (presentValid) fail(ctx, [['policy_context_path'], ['policy_context_sha256']]);
+  }
+}, whenInvalid)
 // A lead reads its track's comments with the App's token, so the App must grant issues read.
-).refine(({ leads, bash }) => !leads || bash?.github_app?.permissions.issues === 'read')
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const leads = isRecord(config.leads) ? config.leads : undefined;
+  if (!leads || !Array.isArray(leads.tracks) || !Array.isArray(leads.authors)) return;
+  const bash = isRecord(config.bash) ? config.bash : undefined;
+  const app = bash && isRecord(bash.github_app) ? bash.github_app : undefined;
+  const permissions = app && isRecord(app.permissions) ? app.permissions : undefined;
+  if (permissions?.issues !== 'read') {
+    fail(ctx, [['leads'], ['bash', 'github_app', 'permissions', 'issues']]);
+  }
+}, whenInvalid)
 // A start is proposed like any other write, so each track's repository must be one the approvals allow.
-  .refine(({ leads, approvals }) => !leads || !approvals || leads.tracks.every(({ repo }) => approvals.repos.includes(repo))).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const leads = isRecord(config.leads) ? config.leads : undefined;
+  const approvals = isRecord(config.approvals) ? config.approvals : undefined;
+  if (!leads || !Array.isArray(leads.tracks) || !approvals || !Array.isArray(approvals.repos)) return;
+  const repos = approvals.repos;
+  const repoNames: string[] = [];
+  for (const track of leads.tracks) {
+    if (!isRecord(track) || typeof track.repo !== 'string') return;
+    repoNames.push(track.repo);
+  }
+  if (!repoNames.every((repo) => repos.includes(repo))) {
+    fail(ctx, [['leads', 'tracks'], ['approvals', 'repos']]);
+  }
+}, whenInvalid)
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const picker = isRecord(config.model_picker) ? config.model_picker : undefined;
+  const users = Array.isArray(config.users) ? config.users : undefined;
+  if (!picker || !Array.isArray(picker.choosers) || !users) return;
+  const choosers: string[] = [];
+  for (const user of picker.choosers) {
+    if (typeof user !== 'string') return;
+    choosers.push(user);
+  }
+  if (!choosers.every((user) => users.includes(user))) {
+    fail(ctx, [['model_picker', 'choosers'], ['users']]);
+  }
+}, whenInvalid)
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
-  .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const picker = isRecord(config.model_picker) ? config.model_picker : undefined;
+  if (!picker || !Array.isArray(picker.choosers) || picker.choosers.length === 0
+    || !picker.choosers.every((user) => typeof user === 'string')) return;
+  if (config.health_path === undefined) fail(ctx, [['model_picker'], ['health_path']]);
+}, whenInvalid)
 // The router key, the Slack tokens and the GitHub App's credentials never enter the sandbox, whatever name they are given there.
-  .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
-    [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {}), bash.github_app?.app_id_env,
-      bash.github_app?.private_key_env].includes(from)))
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const bash = isRecord(config.bash) ? config.bash : undefined;
+  const env = bash && isRecord(bash.env) ? bash.env : undefined;
+  if (!bash || !env) return;
+  const sources = Object.values(env);
+  const router = isRecord(config.router) ? config.router : undefined;
+  if (router && typeof router.key_env === 'string' && sources.includes(router.key_env)) {
+    fail(ctx, [['bash', 'env'], ['router', 'key_env']]);
+  }
+  const slackNames = slack.partial().safeParse(config.slack);
+  if (slackNames.success && Object.values(slackNames.data).some((name) => name !== undefined && sources.includes(name))) {
+    fail(ctx, [['bash', 'env'], ['slack']]);
+  }
+  const app = isRecord(bash.github_app) ? bash.github_app : undefined;
+  if (app && typeof app.app_id_env === 'string' && sources.includes(app.app_id_env)) {
+    fail(ctx, [['bash', 'env'], ['bash', 'github_app', 'app_id_env']]);
+  }
+  if (app && typeof app.private_key_env === 'string' && sources.includes(app.private_key_env)) {
+    fail(ctx, [['bash', 'env'], ['bash', 'github_app', 'private_key_env']]);
+  }
+}, whenInvalid)
 // The minted token is the only value its name carries into the sandbox, and no entry replaces the variables the
 // sandbox sets itself.
-  .refine(({ bash }) => !bash?.github_app || !(bash.github_app.target in bash.env))
-  .refine(({ bash }) => !bash || ![...Object.keys(bash.env), bash.github_app?.target].some((name) =>
-    ['PATH', 'HOME', 'LANG'].includes(name ?? '')))
-  .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
-  .refine(({ jobs, bash }) => bash !== undefined || Object.values(jobs ?? {}).every((job) => !job.bash))
-  .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)))
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const bash = isRecord(config.bash) ? config.bash : undefined;
+  const env = bash && isRecord(bash.env) ? bash.env : undefined;
+  const app = bash && isRecord(bash.github_app) ? bash.github_app : undefined;
+  if (env && app && typeof app.target === 'string' && app.target in env) {
+    fail(ctx, [['bash', 'github_app', 'target'], ['bash', 'env']]);
+  }
+}, whenInvalid)
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const bash = isRecord(config.bash) ? config.bash : undefined;
+  if (!bash) return;
+  const env = isRecord(bash.env) ? bash.env : undefined;
+  const app = isRecord(bash.github_app) ? bash.github_app : undefined;
+  const reserved = ['PATH', 'HOME', 'LANG'];
+  if (env && Object.keys(env).some((name) => reserved.includes(name))) fail(ctx, [['bash', 'env']]);
+  if (app && typeof app.target === 'string' && reserved.includes(app.target)) fail(ctx, [['bash', 'github_app', 'target']]);
+}, whenInvalid)
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const channels = Array.isArray(config.channels) ? config.channels : undefined;
+  const jobs = isRecord(config.jobs) ? config.jobs : undefined;
+  if (!channels || !jobs) return;
+  for (const [name, job] of Object.entries(jobs)) {
+    if (!isRecord(job) || typeof job.channel !== 'string') continue;
+    if (!channels.includes(job.channel)) fail(ctx, [['jobs', name, 'channel']]);
+  }
+}, whenInvalid)
+.superRefine((config, ctx) => {
+  if (!isRecord(config) || config.bash !== undefined) return;
+  const jobs = isRecord(config.jobs) ? config.jobs : undefined;
+  if (!jobs) return;
+  for (const [name, job] of Object.entries(jobs)) {
+    if (isRecord(job) && job.bash !== undefined) fail(ctx, [['bash'], ['jobs', name, 'bash']]);
+  }
+}, whenInvalid)
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const approvals = isRecord(config.approvals) ? config.approvals : undefined;
+  const approvers = approvals && Array.isArray(approvals.approvers) ? approvals.approvers : undefined;
+  const users = Array.isArray(config.users) ? config.users : undefined;
+  if (!approvers || !users) return;
+  const names: string[] = [];
+  for (const user of approvers) {
+    if (typeof user !== 'string') return;
+    names.push(user);
+  }
+  if (!names.every((user) => users.includes(user))) {
+    fail(ctx, [['approvals', 'approvers'], ['users']]);
+  }
+}, whenInvalid)
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
 // where cleaning it would delete the notes.
-  .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)))
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const wiki = isRecord(config.wiki) ? config.wiki : undefined;
+  if (!wiki || typeof wiki.inbox_path !== 'string' || typeof wiki.repo_path !== 'string'
+    || !wiki.inbox_path.trim() || !wiki.repo_path.trim()) return;
+  if (!(outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path))) {
+    fail(ctx, [['wiki', 'inbox_path'], ['wiki', 'repo_path']]);
+  }
+}, whenInvalid)
 // A lead run's sandbox folder and the folder the host reads its results from lie outside the teammate's sandbox
 // folder and each other, so no request of the teammate's can change a lead's clone or what the host pushes.
-  .refine(({ leads, bash }) => !leads?.run || !bash || (apart(leads.run.workdir, bash.workdir)
-    && apart(leads.run.out_path, bash.workdir) && apart(leads.run.out_path, leads.run.workdir)))
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const leads = isRecord(config.leads) ? config.leads : undefined;
+  const run = leads && isRecord(leads.run) ? leads.run : undefined;
+  const bash = isRecord(config.bash) ? config.bash : undefined;
+  if (!run || !bash || typeof run.workdir !== 'string' || typeof run.out_path !== 'string'
+    || typeof bash.workdir !== 'string' || !run.workdir.startsWith('/') || !run.out_path.startsWith('/')
+    || !bash.workdir.startsWith('/')) return;
+  if (!(apart(run.workdir, bash.workdir) && apart(run.out_path, bash.workdir)
+    && apart(run.out_path, run.workdir))) {
+    fail(ctx, [['leads', 'run', 'workdir'], ['leads', 'run', 'out_path'], ['bash', 'workdir']]);
+  }
+}, whenInvalid)
 // The sandbox writes only its workdir, so keeping the two apart means no command can change any teammate's note.
-  .refine(({ wiki, bash }) => !wiki || !bash
-    || (outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path)))
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const wiki = isRecord(config.wiki) ? config.wiki : undefined;
+  const bash = isRecord(config.bash) ? config.bash : undefined;
+  if (!wiki || !bash || typeof wiki.inbox_path !== 'string' || !wiki.inbox_path.trim()
+    || typeof bash.workdir !== 'string' || !bash.workdir.startsWith('/')) return;
+  if (!(outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path))) {
+    fail(ctx, [['wiki', 'inbox_path'], ['bash', 'workdir']]);
+  }
+}, whenInvalid)
 // Reports go to the wiki under its author and pass its secret scan, and only the tool writes the outbox: a tool that
 // the model calls needs bash's toolbox, and no sandbox command can place a file in the outbox or the clone.
-  .refine(({ reports, wiki, bash }) => !reports || (wiki !== undefined && bash !== undefined
-    && apart(reports.outbox_path, bash.workdir) && apart(reports.outbox_path, wiki.repo_path)
-    && apart(reports.outbox_path, wiki.inbox_path)));
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const reports = isRecord(config.reports) ? config.reports : undefined;
+  if (!reports || typeof reports.outbox_path !== 'string' || !reports.outbox_path.startsWith('/')) return;
+  const wikiPresent = config.wiki !== undefined;
+  const bashPresent = config.bash !== undefined;
+  const wiki = isRecord(config.wiki) ? config.wiki : undefined;
+  const bash = isRecord(config.bash) ? config.bash : undefined;
+  if ((wikiPresent && !wiki) || (bashPresent && !bash)) return;
+  if (!wiki || !bash) {
+    const paths: string[][] = [['reports', 'outbox_path']];
+    if (wiki) paths.push(['wiki', 'repo_path'], ['wiki', 'inbox_path']); else paths.push(['wiki']);
+    if (bash) paths.push(['bash', 'workdir']); else paths.push(['bash']);
+    fail(ctx, paths);
+    return;
+  }
+  if (typeof wiki.repo_path !== 'string' || typeof wiki.inbox_path !== 'string'
+    || !wiki.repo_path.trim() || !wiki.inbox_path.trim()
+    || typeof bash.workdir !== 'string' || !bash.workdir.startsWith('/')) return;
+  if (!(apart(reports.outbox_path, bash.workdir) && apart(reports.outbox_path, wiki.repo_path)
+    && apart(reports.outbox_path, wiki.inbox_path))) {
+    fail(ctx, [['reports', 'outbox_path'], ['bash', 'workdir'], ['wiki', 'repo_path'], ['wiki', 'inbox_path']]);
+  }
+}, whenInvalid);
 
 export type Config = z.infer<typeof schema>;
 // A Slack request's deadline when `reply_deadline_s` is not set.
@@ -226,9 +406,20 @@ export function refuseReadableWriteToken(config: Config): void {
   }
 }
 
+function configFields(issues: readonly z.core.$ZodIssue[], job?: string): PropertyKey[][] {
+  return issues.flatMap((issue) => {
+    const path = issue.path.filter((key) => typeof key !== 'number');
+    // Only these settings come from the job. The GitHub App and its target still belong to the agent.
+    if (job !== undefined && path[0] === 'bash' && (path[1] === 'env' || path[1] === 'allow_hosts' || path[1] === 'max_steps')) {
+      path.unshift('jobs', job);
+    }
+    return issue.code === 'unrecognized_keys' ? issue.keys.map((key) => [...path, key]) : [path];
+  });
+}
+
 export function loadConfig(path: string): Config {
   const parsed = schema.safeParse(readJson(path));
-  if (!parsed.success) throw new FixedError('invalid_config');
+  if (!parsed.success) throw new FixedError('invalid_config', undefined, configFields(parsed.error.issues));
   return parsed.data;
 }
 
@@ -241,7 +432,7 @@ export function forJob(config: Config, name: string): Config {
     allow_hosts: [...new Set([...config.bash.allow_hosts, ...extra.allow_hosts])],
     env: { ...config.bash.env, ...extra.env },
     max_steps: extra.max_steps ?? config.bash.max_steps } });
-  if (!merged.success) throw new FixedError('invalid_config');
+  if (!merged.success) throw new FixedError('invalid_config', undefined, configFields(merged.error.issues, name));
   return merged.data;
 }
 

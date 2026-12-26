@@ -80,21 +80,40 @@ function diagnose(error: unknown): Diagnosis {
   return diagnosis;
 }
 
+// Check each key before joining the path. A long key may be a secret, even when it contains dots.
+const fieldPattern = /^[A-Za-z0-9_.-]{1,30}$/;
+const maxFields = 10;
+
+function safeFields(fields: readonly PropertyKey[][]): string[] {
+  const result: string[] = [];
+  for (const field of fields) {
+    const value = field.length
+      ? field.map((key) => typeof key === 'string' && fieldPattern.test(key) ? key : 'other').join('.')
+      : 'other';
+    if (result.includes(value)) continue;
+    result.push(value);
+    if (result.length === maxFields) break;
+  }
+  return result;
+}
+
 // An error whose message is a fixed code. It keeps only the diagnosis of its cause, never the cause.
 export class FixedError extends Error {
   override readonly name = 'FixedError';
   readonly diagnosis: Diagnosis | undefined;
+  readonly fields: string[] | undefined;
 
-  constructor(message: Code, cause?: unknown) {
+  constructor(message: Code, cause?: unknown, fields?: readonly PropertyKey[][]) {
     super(message);
     if (cause !== undefined) this.diagnosis = diagnose(cause);
+    if (message === 'invalid_config' && fields !== undefined) this.fields = safeFields(fields);
   }
 }
 
 // The only fields any error contributes to a log line.
 export function failure(error: unknown) {
   if (error instanceof FixedError && codes.includes(error.message as Code)) {
-    return { error: error.message, ...error.diagnosis };
+    return { error: error.message, ...error.diagnosis, ...(error.fields?.length ? { fields: error.fields } : {}) };
   }
   return { error: 'unexpected_error', ...diagnose(error) };
 }
