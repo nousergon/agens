@@ -1,4 +1,5 @@
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
@@ -37,15 +38,24 @@ export function saveReport(reports: Reports, scanConfig: string, by: string, hel
   secretScan(scanConfig, text);
   mkdirSync(reports.outbox_path, { recursive: true });
   // A name is never reused: publishing writes the clone before it empties the outbox, so a published report is
-  // always in one of the two.
-  const taken = (name: string) => existsSync(join(reports.outbox_path, `${name}.md`))
-    || existsSync(join(published, 'reports', by, `${name}.md`));
-  let name = `${date}-${slug(title)}`;
-  for (let n = 2; taken(name); n += 1) name = `${date}-${slug(title)}-${n}`;
-  const temp = join(reports.outbox_path, `.${name}.md`);
+  // always in one of the two, and a hard link claims a name only if no other writer holds it (POSIX link() never
+  // replaces), so two writers racing for one name get two names.
+  const temp = join(reports.outbox_path, `.${randomUUID()}.tmp`);
   writeFileSync(temp, text, { flag: 'wx' });
-  renameSync(temp, join(reports.outbox_path, `${name}.md`));
-  return name;
+  try {
+    for (let n = 1; ; n += 1) {
+      const name = n === 1 ? `${date}-${slug(title)}` : `${date}-${slug(title)}-${n}`;
+      if (existsSync(join(published, 'reports', by, `${name}.md`))) continue;
+      try {
+        linkSync(temp, join(reports.outbox_path, `${name}.md`));
+        return name;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+    }
+  } finally {
+    unlinkSync(temp);
+  }
 }
 
 export function reportTool(config: Config, held: () => string[], clock = () => new Date()): ToolSet {
@@ -111,9 +121,13 @@ export function publishReports({ repo, author: by, outbox, scan, runId }: Publis
     mkdirSync(join(repo, 'reports', by), { recursive: true });
     const paths = files.map((file, i) => {
       const path = `reports/${by}/${file}`;
-      // A published report is never replaced: its link must keep serving what it first served.
-      if (lstatSync(join(repo, path), { throwIfNoEntry: false })) throw new FixedError('report_path_refused');
-      writeFileSync(join(repo, path), texts[i]!);
+      // A published report is never replaced: its link must keep serving what it first served. The same bytes
+      // already there mean a run that stopped after its push; the copy is then only removed from the outbox.
+      const there = lstatSync(join(repo, path), { throwIfNoEntry: false });
+      if (there && (!there.isFile() || readFileSync(join(repo, path), 'utf8') !== texts[i])) {
+        throw new FixedError('report_path_refused');
+      }
+      if (!there) writeFileSync(join(repo, path), texts[i]!);
       return path;
     });
     git(repo, 'wiki_commit_failed', ['add', '--', ...paths]);

@@ -68,6 +68,10 @@ it('publishing commits only reports/<author>/ as <author>-reports, then empties 
   saveReport(reports(), scan(), 'neo', [], { title: 'Console review', body: 'Short.' }, '2026-12-26', repo);
   const run = () => publishReports({ repo, author: 'neo', outbox, scan: scan(), runId: 'run-1' });
   expect(run()).toBe(1);
+  // A run that stopped after its push left the copy in the outbox: the next run only removes it.
+  writeFileSync(join(outbox, '2026-12-26-console-review.md'), readFileSync(join(repo, 'reports/neo/2026-12-26-console-review.md')));
+  expect(run()).toBe(1);
+  expect(readdirSync(outbox)).toEqual([]);
   expect(readdirSync(outbox)).toEqual([]);
   const check = join(folder, 'check');
   git(folder, 'clone', '-q', join(folder, 'wiki.git'), check);
