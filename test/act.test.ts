@@ -384,3 +384,37 @@ it('a run that outlived its deadline never continues a standing start, even when
   expect(fires.begin('f3', 'example/queue#12', 0, 1, row!.id, { runs: 5, within_ms: 1e9 })).toBe('capped');
   fires.close();
 });
+
+it('a continuation whose start file cannot be written fails the check and says why in the thread', async () => {
+  const runs = join(folder, 'runs');
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const dir = proposalDir(config, 'Ev-5');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12, runs: 2 }));
+  config.leads = leads;
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  await collect(config, store, slack, { event_id: 'Ev-5', channel: 'CWORK', thread: '100.000001' });
+  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
+    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
+  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
+    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
+    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never);
+  const fires = new Fires(config.state_path);
+  expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, 0)).toBe(true);
+  const [first] = fires.ofProposal(row!.id);
+  fires.move(first!.fire_id, ['running'], 'ended', { ended_at: 1 });
+  writeFileSync(join(runs, `outcome-${first!.fire_id}.json`), JSON.stringify({ fire: first!.fire_id, outcome: 'opened', url: null }));
+  expect(await check(leads, fires, async () => [], async () => 0, 2, store)).toBe(true);
+  // The run folder is gone and a file stands in its place: the next start cannot be written.
+  rmSync(runs, { recursive: true });
+  writeFileSync(runs, '');
+  expect(await check(leads, fires, async () => [], async () => 3, 3, store)).toBe(false);
+  const posted = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
+  expect(await act(config, store, undefined, { chat: { postMessage: posted, update } }, 4, fires)).toBe(true);
+  expect(posted.mock.calls.map(([args]) => args.text).at(-1))
+    .toBe('Run 2 of 2 on example/queue#12 failed (start_unwritten). No further run starts until a new approval.');
+  fires.close();
+});

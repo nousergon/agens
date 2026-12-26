@@ -186,7 +186,9 @@ const fields = (fire: Fire | { fire_id: string; track: string }) => ({ fire: fir
 // called on, and its end once known (an ended run waits for the host's outcome). Each is posted once, so a run that
 // ends before its start is posted still gets both lines.
 export function steps(run: Fire): string[] {
-  if (run.status === 'delivery_unknown' || run.status === 'refused' || run.error === 'start_unwritten') return [];
+  if (run.status === 'delivery_unknown' || run.status === 'refused') return [];
+  // A start file that was never written: the run never began, so the thread gets only why.
+  if (run.error === 'start_unwritten') return ['failed:start_unwritten'];
   const out = ['started'];
   if (run.silenced_at !== null) out.push('silent');
   if (run.status === 'failed') out.push(`failed:${run.error ?? ''}`);
@@ -349,7 +351,9 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   if (proposals) {
     for (const row of tracks) {
       if (row.live || !row.open_items) continue;
-      if (proceed(leads, fires, proposals, row.track, now)) row.live = true;
+      const continued = proceed(leads, fires, proposals, row.track, now);
+      if (continued === 'started') row.live = true;
+      if (continued === 'failed') ok = false;
     }
   }
   log.info({ event: 'lead_tracks', tracks, idle: tracks.filter((row) => !row.live && !!row.open_items).length });
@@ -423,26 +427,30 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
 // Starts the next run of a standing start: the track's latest approved start allows more runs, and every run it
 // started so far opened a pull request. A failed, refused or silent run stops it until a person approves again.
 // Respects `max_live` before taking the lease, so a waiting track records no refusal every five minutes.
-function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string, now: number): boolean {
+function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string, now: number):
+  'started' | 'none' | 'failed' {
   const target = leads.tracks.find((listed) => trackKey(listed) === track);
-  if (target?.runner !== 'api') return false;
+  if (target?.runner !== 'api') return 'none';
   const grant = proposals.latestStart(track);
-  if (!grant) return false;
+  if (!grant) return 'none';
   const action = parse(grant.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
   const done = fires.ofProposal(grant.id);
-  if (done.length === 0 || done.length >= runs) return false;
+  if (done.length === 0 || done.length >= runs) return 'none';
   if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.silenced_at === null
-    && inTime(leads, run))) return false;
-  if (fires.live().length >= leads.max_live) return false;
+    && inTime(leads, run))) return 'none';
+  if (fires.live().length >= leads.max_live) return 'none';
   try {
     const run = queue(leads, fires, target, now, grant.id,
       { runs, within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 });
     log.info({ event: 'lead_continued', proposal: grant.id, ...fields(run), run: done.length + 1, runs });
-    return run.status === 'running';
+    if (run.status !== 'running') log.warn({ event: 'lead_continue_failed', proposal: grant.id, ...fields(run), error: run.error });
+    return run.status === 'running' ? 'started' : 'failed';
   } catch (error) {
+    // Another check took the lease or the last run meanwhile: nothing to start, nothing wrong.
+    if (error instanceof FixedError && ['lead_capped', 'lead_running', 'lead_limit'].includes(error.message)) return 'none';
     log.warn({ event: 'lead_continue_failed', proposal: grant.id, track, ...failure(error) });
-    return false;
+    return 'failed';
   }
 }
 
