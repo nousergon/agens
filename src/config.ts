@@ -48,6 +48,8 @@ const jobName = z.string().regex(/^[a-z][a-z0-9-]*$/);
 const login = z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/);
 export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
+// What a rule across fields is about. A refine's `path` is one place only, so the places are listed here.
+const about = (...fields: string[]) => ({ params: { fields } });
 const schema = z.object({
   workspace: id,
   app: id,
@@ -159,34 +161,52 @@ const schema = z.object({
   reply_deadline_s: z.int().min(60).max(1800).optional(),
 }).refine((config) =>
   (config.policy_context_path === undefined) === (config.policy_context_sha256 === undefined),
+about('policy_context_path', 'policy_context_sha256')
 // A lead reads its track's comments with the App's token, so the App must grant issues read.
-).refine(({ leads, bash }) => !leads || bash?.github_app?.permissions.issues === 'read')
+).refine(({ leads, bash }) => !leads || bash?.github_app?.permissions.issues === 'read',
+  about('leads', 'bash.github_app.permissions.issues'))
 // A start is proposed like any other write, so each track's repository must be one the approvals allow.
-  .refine(({ leads, approvals }) => !leads || !approvals || leads.tracks.every(({ repo }) => approvals.repos.includes(repo))).refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)))
+  .refine(({ leads, approvals }) => !leads || !approvals || leads.tracks.every(({ repo }) => approvals.repos.includes(repo)),
+  about('leads.tracks', 'approvals.repos'))
+  .refine(({ model_picker: picker, users }) => !picker || picker.choosers.every((user) => users.includes(user)),
+    about('model_picker.choosers', 'users'))
 // The health beat is what keeps the picker's router list fresh, so a picker needs it.
-  .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined)
+  .refine(({ model_picker: picker, health_path: health }) => !picker || health !== undefined,
+    about('model_picker', 'health_path'))
 // The router key, the Slack tokens and the GitHub App's credentials never enter the sandbox, whatever name they are given there.
   .refine(({ bash, router, slack: tokens }) => !bash || !Object.values(bash.env).some((from) =>
     [router.key_env, ...Object.values(slack.partial().safeParse(tokens).data ?? {}), bash.github_app?.app_id_env,
-      bash.github_app?.private_key_env].includes(from)))
+      bash.github_app?.private_key_env].includes(from)), about('bash.env', 'router.key_env', 'slack',
+    'bash.github_app.app_id_env', 'bash.github_app.private_key_env'))
 // The minted token is the only value its name carries into the sandbox, and no entry replaces the variables the
 // sandbox sets itself.
-  .refine(({ bash }) => !bash?.github_app || !(bash.github_app.target in bash.env))
+  .refine(({ bash }) => !bash?.github_app || !(bash.github_app.target in bash.env),
+    about('bash.github_app.target', 'bash.env'))
   .refine(({ bash }) => !bash || ![...Object.keys(bash.env), bash.github_app?.target].some((name) =>
-    ['PATH', 'HOME', 'LANG'].includes(name ?? '')))
-  .refine(({ jobs, channels }) => Object.values(jobs ?? {}).every((job) => channels.includes(job.channel)))
-  .refine(({ jobs, bash }) => bash !== undefined || Object.values(jobs ?? {}).every((job) => !job.bash))
-  .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)))
+    ['PATH', 'HOME', 'LANG'].includes(name ?? '')), about('bash.env', 'bash.github_app.target'))
+  .superRefine(({ jobs, channels, bash }, context) => {
+    for (const [name, job] of Object.entries(jobs ?? {})) {
+      if (!channels.includes(job.channel)) {
+        context.addIssue({ code: 'custom', ...about(`jobs.${name}.channel`, 'channels') });
+      }
+      if (job.bash && !bash) context.addIssue({ code: 'custom', ...about(`jobs.${name}.bash`, 'bash') });
+    }
+  })
+  .refine(({ approvals, users }) => !approvals || approvals.approvers.every((user) => users.includes(user)),
+    about('approvals.approvers', 'users'))
 // Disjoint both ways: every author inbox is under the inbox root, so none can resolve into the clone,
 // where cleaning it would delete the notes.
-  .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)))
+  .refine(({ wiki }) => !wiki || (outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path)),
+    about('wiki.inbox_path', 'wiki.repo_path'))
 // A lead run's sandbox folder and the folder the host reads its results from lie outside the teammate's sandbox
 // folder and each other, so no request of the teammate's can change a lead's clone or what the host pushes.
   .refine(({ leads, bash }) => !leads?.run || !bash || (apart(leads.run.workdir, bash.workdir)
-    && apart(leads.run.out_path, bash.workdir) && apart(leads.run.out_path, leads.run.workdir)))
+    && apart(leads.run.out_path, bash.workdir) && apart(leads.run.out_path, leads.run.workdir)),
+  about('leads.run.workdir', 'leads.run.out_path', 'bash.workdir'))
 // The sandbox writes only its workdir, so keeping the two apart means no command can change any teammate's note.
   .refine(({ wiki, bash }) => !wiki || !bash
-    || (outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path)));
+    || (outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path)),
+  about('wiki.inbox_path', 'bash.workdir'));
 
 export type Config = z.infer<typeof schema>;
 // A Slack request's deadline when `reply_deadline_s` is not set.
@@ -210,9 +230,25 @@ export function refuseReadableWriteToken(config: Config): void {
   }
 }
 
+// A key is named only if it looks like one, so a value pasted into a key's place never reaches a log line.
+const named = (key: PropertyKey) => /^[A-Za-z0-9_.-]{1,64}$/.test(String(key)) ? String(key) : 'other';
+
+// The places one issue is about: each unknown key, each field of a rule across fields, or else its own path.
+function places(issue: z.core.$ZodIssue): PropertyKey[][] {
+  if (issue.code === 'unrecognized_keys') return issue.keys.map((key) => [...issue.path, key]);
+  const fields = issue.code === 'custom' ? issue.params?.fields as string[] | undefined : undefined;
+  return fields?.map((field) => field.split('.')) ?? [issue.path];
+}
+
+// `invalid_config` with the place of each problem, at most ten, without repeats.
+function invalidConfig(error: z.ZodError): FixedError {
+  const fields = error.issues.flatMap(places).map((parts) => parts.map(named).join('.')).filter(Boolean);
+  return new FixedError('invalid_config', undefined, [...new Set(fields)].slice(0, 10));
+}
+
 export function loadConfig(path: string): Config {
   const parsed = schema.safeParse(readJson(path));
-  if (!parsed.success) throw new FixedError('invalid_config');
+  if (!parsed.success) throw invalidConfig(parsed.error);
   return parsed.data;
 }
 
@@ -225,7 +261,7 @@ export function forJob(config: Config, name: string): Config {
     allow_hosts: [...new Set([...config.bash.allow_hosts, ...extra.allow_hosts])],
     env: { ...config.bash.env, ...extra.env },
     max_steps: extra.max_steps ?? config.bash.max_steps } });
-  if (!merged.success) throw new FixedError('invalid_config');
+  if (!merged.success) throw invalidConfig(merged.error);
   return merged.data;
 }
 
