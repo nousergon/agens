@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import { tool } from 'ai';
 import type { ToolSet } from 'ai';
 import { z } from 'zod';
+import { publishReportsFrom } from './report.js';
 import { loadConfig, outside, pinnedFile, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
@@ -416,8 +417,8 @@ function arg(value: string | boolean | undefined): string {
   return value;
 }
 
-// `wiki check --dir`, `wiki note --config --fact --source [--date]` and `wiki consolidate --config
-// --run-id`. Returns whether the command succeeded.
+// `wiki check --dir`, `wiki note --config --fact --source [--date]`, `wiki consolidate --config --run-id` and
+// `wiki publish-reports --config --run-id`. Returns whether the command succeeded.
 export async function wiki(args: string[]): Promise<boolean> {
   const [command, ...rest] = args;
   const { values } = parseArgs({ args: rest, options: { config: { type: 'string' }, dir: { type: 'string' },
@@ -427,8 +428,11 @@ export async function wiki(args: string[]): Promise<boolean> {
     log.info({ event: 'wiki_check_finished', failures });
     return !failures.length;
   }
-  if (command !== 'note' && command !== 'consolidate') throw new FixedError('invalid_command');
+  if (command !== 'note' && command !== 'consolidate' && command !== 'publish-reports') {
+    throw new FixedError('invalid_command');
+  }
   const config = loadConfig(arg(values.config));
+  if (command === 'publish-reports') return publishReportsFrom(config, arg(values['run-id']));
   // Consolidation calls the model, so it refuses to start while it can read the write token.
   if (command === 'consolidate') refuseReadableWriteToken(config);
   if (!config.wiki) throw new FixedError('wiki_not_configured');
