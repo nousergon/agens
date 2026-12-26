@@ -370,7 +370,17 @@ it('a run that outlived its deadline never continues a standing start, even when
     JSON.stringify({ fire: first!.fire_id, outcome: 'opened', url: 'https://github.example/pull/42' }));
   await check(leads, fires, async () => [], async () => 3, 58 * 60_000, store);
   expect(fires.ofProposal(row!.id)).toHaveLength(1);
+  // The thread still learns the run went silent, though it ended before act first ran.
+  const posted = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
+  expect(await act(config, store, undefined, { chat: { postMessage: posted, update } }, 59 * 60_000, fires)).toBe(true);
+  expect(posted.mock.calls.map(([args]) => args.text)).toEqual([
+    'Run 1 of 2 on example/queue#12 started.',
+    'Run 1 of 2 on example/queue#12 stopped reporting (deadline passed). No further run starts until a new approval.',
+    'Run 1 of 2 on example/queue#12 opened <https://github.example/pull/42>. It ran past its deadline, so no further run starts until a new approval.',
+  ]);
   // A second run under the same approval past its cap is refused inside the lease's transaction.
-  expect(fires.begin('f2', 'example/queue#12', 0, 1, row!.id, 1)).toBe('capped');
+  expect(fires.begin('f2', 'example/queue#12', 0, 1, row!.id, { runs: 1, within_ms: 1e9 })).toBe('capped');
+  // So is one after a run that did not end well, whatever budget remains: the check that read an old state can't pass.
+  expect(fires.begin('f3', 'example/queue#12', 0, 1, row!.id, { runs: 5, within_ms: 1e9 })).toBe('capped');
   fires.close();
 });

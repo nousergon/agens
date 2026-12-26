@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
@@ -21,7 +21,8 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 // `proposal`: the approved start a fire runs under. `outcome`: for an api run that ended, the pull request the host
 // opened (or `opened` without its address). `posted`: the status and outcome its card's thread last showed.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
-  ended_at: number | null; error: string | null; proposal: string | null; outcome: string | null; posted: string | null };
+  ended_at: number | null; error: string | null; proposal: string | null; outcome: string | null; posted: string | null;
+  silenced_at: number | null };
 export type Comment = { body: string; author: string; at: number };
 
 // The outside calls, injected so tests need no network.
@@ -68,7 +69,8 @@ export class Fires {
     }
     // `run_claimed_at`: when an api run took its fire, so a fire is run at most once, whatever starts it twice.
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
-    for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT']]) {
+    for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
+      ['silenced_at', 'REAL']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -88,16 +90,24 @@ export class Fires {
   // Takes the track's lease and records the fire before any request, in one statement, so two processes can never
   // pass the limit together. 'running': a fire already holds this track. 'limit': `max` runs are live already; the
   // refusal is recorded as its own row, so every hit is counted.
-  // 'capped': the approved start `proposal` has run `cap` times already, counted in the same transaction.
-  begin(fire: string, track: string, now: number, max: number, proposal: string | null = null, cap?: number):
+  // 'capped': a continuation of the approved start `proposal` that may not run: it ran `cap` times already, or one of
+  // its runs did not end in time with a pull request (`cap.within_ms`), checked in the same transaction.
+  begin(fire: string, track: string, now: number, max: number, proposal: string | null = null,
+        cap?: { runs: number; within_ms: number }):
     'ok' | 'running' | 'limit' | 'capped' {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const live = this.db.prepare(`SELECT track FROM lead_fires WHERE status IN ${LIVE}`).all() as { track: string }[];
       let result: 'ok' | 'running' | 'limit' | 'capped' = 'ok';
+      const capped = () => {
+        if (cap === undefined) return false;
+        const seen = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(status != 'ended' OR outcome IS NULL
+          OR silenced_at IS NOT NULL OR ended_at - fired_at > ?), 0) AS bad FROM lead_fires
+          WHERE proposal = ? AND status != 'refused'`).get(cap.within_ms, proposal) as { n: number; bad: number };
+        return seen.n >= cap.runs || seen.bad > 0;
+      };
       if (live.some((row) => row.track === track)) result = 'running';
-      else if (cap !== undefined && (this.db.prepare(`SELECT COUNT(*) AS n FROM lead_fires WHERE proposal = ?
-        AND status != 'refused'`).get(proposal) as { n: number }).n >= cap) result = 'capped';
+      else if (capped()) result = 'capped';
       else if (live.length >= max) {
         result = 'limit';
         this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error, proposal)
@@ -122,6 +132,12 @@ export class Fires {
       error = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
       fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fire, JSON.stringify(from))
       .changes === 1;
+  }
+
+  // Calls a running fire silent and keeps that it was, whatever state it ends in later.
+  silence(fire: string, error: string, now: number): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET status = 'silent', error = ?, silenced_at = ?
+      WHERE fire_id = ? AND status = 'running'`).run(error, now, fire).changes === 1;
   }
 
   live(): Fire[] {
@@ -172,7 +188,7 @@ const fields = (fire: Fire | { fire_id: string; track: string }) => ({ fire: fir
 export function steps(run: Fire): string[] {
   if (run.status === 'delivery_unknown' || run.status === 'refused' || run.error === 'start_unwritten') return [];
   const out = ['started'];
-  if (run.status === 'silent' || run.error === 'run_overdue') out.push('silent');
+  if (run.silenced_at !== null) out.push('silent');
   if (run.status === 'failed') out.push(`failed:${run.error ?? ''}`);
   if (run.status === 'ended' && run.outcome !== null) out.push(`opened:${run.outcome}`);
   return out;
@@ -227,7 +243,7 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
 // writes `start-<fire>.json` for the host, which starts `agens lead run --fire <id>` in its own container. A start
 // file that cannot be written frees the lease again.
 export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>, now: number,
-                      proposal: string | null = null, cap?: number): Fire {
+                      proposal: string | null = null, cap?: { runs: number; within_ms: number }): Fire {
   const id = randomBytes(8).toString('hex');
   const track = trackKey(target);
   const start = join(leads.run!.out_path, `start-${id}.json`);
@@ -285,7 +301,7 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
     // An api run settles itself when it exits; one still running past its deadline and a margin has stopped.
     if (target.runner === 'api') {
       if (now - run.fired_at > (leads.run!.timeout_s + RUN_MARGIN_S) * 1000
-        && fires.move(run.fire_id, ['running'], 'silent', { error: 'run_overdue' })) {
+        && fires.silence(run.fire_id, 'run_overdue', now)) {
         ok = false;
         log.warn({ event: 'lead_silent', ...fields(run) });
       }
@@ -310,7 +326,7 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
     const last = Math.max(run.fired_at, ...seen.filter((comment) => comment.body.includes(` · fire ${run.fire_id}`))
       .map((comment) => comment.at));
     if (now - last > leads.silent_minutes * 60_000) {
-      if (fires.move(run.fire_id, ['running'], 'silent', { error: 'no_stopped_line' })) {
+      if (fires.silence(run.fire_id, 'no_stopped_line', now)) {
         ok = false;
         log.warn({ event: 'lead_silent', ...fields(run) });
       }
@@ -361,7 +377,10 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
       fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const seen = fstatSync(fd);
       if (!seen.isFile() || seen.size > 4096) throw new FixedError('lead_outcome_refused');
-      text = readFileSync(fd, 'utf8');
+      const buffer = Buffer.alloc(4097);
+      const size = readSync(fd, buffer, 0, buffer.length, 0);
+      if (size > 4096) throw new FixedError('lead_outcome_refused');
+      text = buffer.subarray(0, size).toString('utf8');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         ok = false;
@@ -413,10 +432,12 @@ function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
   const done = fires.ofProposal(grant.id);
   if (done.length === 0 || done.length >= runs) return false;
-  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && inTime(leads, run))) return false;
+  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.silenced_at === null
+    && inTime(leads, run))) return false;
   if (fires.live().length >= leads.max_live) return false;
   try {
-    const run = queue(leads, fires, target, now, grant.id, runs);
+    const run = queue(leads, fires, target, now, grant.id,
+      { runs, within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 });
     log.info({ event: 'lead_continued', proposal: grant.id, ...fields(run), run: done.length + 1, runs });
     return run.status === 'running';
   } catch (error) {
