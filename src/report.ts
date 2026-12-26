@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseArgs } from 'node:util';
 import { tool, type ToolSet } from 'ai';
 import { z } from 'zod';
 import { pinnedFile, type Config } from './config.js';
@@ -154,19 +153,13 @@ export function publishReports({ repo, author: by, outbox, scan, runId }: Publis
   return files.length;
 }
 
-function arg(value: string | boolean | undefined): string {
-  if (typeof value !== 'string' || !value) throw new FixedError('missing_argument');
-  return value;
-}
-
-// `wiki publish-reports --repo --author --outbox --scan-config --run-id`.
-export function publishReportsCommand(args: string[]): boolean {
-  const { values } = parseArgs({ args, options: { repo: { type: 'string' }, author: { type: 'string' },
-    outbox: { type: 'string' }, 'scan-config': { type: 'string' }, 'run-id': { type: 'string' } } });
-  const paths = { repo: arg(values.repo), author: arg(values.author), outbox: arg(values.outbox),
-    scan: arg(values['scan-config']), runId: arg(values['run-id']) };
-  log.info({ event: 'reports_publish_started', run_id: paths.runId, author: paths.author });
+// `wiki publish-reports --config --run-id`: the wiki clone, author, scan rules and outbox all come from the config.
+export function publishReportsFrom(config: Config, runId: string): boolean {
+  if (!config.wiki || !config.reports) throw new FixedError('wiki_not_configured');
+  const paths = { repo: config.wiki.repo_path, author: config.wiki.author, outbox: config.reports.outbox_path,
+    scan: config.wiki.secret_scan_config, runId };
+  log.info({ event: 'reports_publish_started', run_id: runId, author: paths.author });
   const published = publishReports(paths);
-  log.info({ event: 'reports_publish_finished', run_id: paths.runId, author: paths.author, published });
+  log.info({ event: 'reports_publish_finished', run_id: runId, author: paths.author, published });
   return true;
 }

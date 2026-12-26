@@ -4,7 +4,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 
 | Module | Responsibility |
 | --- | --- |
-| `cli.ts` | Parse arguments and connect the selected transport (or the model check) to the runtime. Hand `wiki publish-expert` to `expert.ts`, `wiki publish-reports` to `report.ts` and other `wiki` commands to `wiki.ts`. Refuse to start any model-calling command that can read the write token. Exit 1 from the job or wiki command unless it succeeded. Log a failed command or an escaped error through `failure()` and exit 1, so a supervisor restarts the process. |
+| `cli.ts` | Parse arguments and connect the selected transport (or the model check) to the runtime. Hand `wiki publish-expert` to `expert.ts` and other `wiki` commands to `wiki.ts`. Refuse to start any model-calling command that can read the write token. Exit 1 from the job or wiki command unless it succeeded. Log a failed command or an escaped error through `failure()` and exit 1, so a supervisor restarts the process. |
 | `config.ts` | Validate configuration, resolve credentials by name and verify role files before use. |
 | `events.ts` | Admit authorized Slack envelopes, recording the message's own timestamp and whether it was posted in a thread, and build plain-text thread replies. |
 | `state.ts` | Store one durable record per Slack event ID or job run, each acknowledged request until its reply or notice is sent, and the current model pick. |
