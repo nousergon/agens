@@ -15,7 +15,8 @@ for (const [file, { tests: definitions }] of Object.entries(report.testFiles ?? 
   }
 }
 if (!tests.size) throw new Error(`No test inventory in ${reportPath}`);
-// The Vitest runner keys tests by title within a file and coalesces repeated titles.
+// The Vitest runner keys tests by title within a file and coalesces repeated titles. VITEST_TEST_COUNT counts only the
+// tests related to the mutated files, as Stryker runs them (.github/workflows/mutation.yml).
 const expected = process.env.VITEST_TEST_COUNT;
 if (expected !== undefined && Number(expected) !== tests.size) {
   throw new Error(`Vitest ran ${expected} tests, but Stryker reported ${tests.size}. Check for repeated test titles.`);

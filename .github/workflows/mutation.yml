@@ -38,11 +38,13 @@ jobs:
           path: reports/stryker-incremental.json
           key: stryker-v1-${{ runner.os }}-${{ env.CACHE_SCOPE }}-${{ github.sha }}
           restore-keys: stryker-v1-${{ runner.os }}-${{ env.CACHE_SCOPE }}-
+      # Stryker runs only the tests related to the mutated files (vitest related), so the count uses the same rule: a test
+      # that imports no source module (one that runs a shipped command such as tools/merged-prs) can kill no mutant.
       - name: Count the tests
         id: tests
         run: |
           report="$RUNNER_TEMP/vitest.json"
-          npm test -- --reporter=default --reporter=json --outputFile.json="$report"
+          npx --no-install vitest related $(git ls-files 'src/*.ts') --run --reporter=default --reporter=json --outputFile.json="$report"
           echo "count=$(node -p 'require(process.argv[1]).numTotalTests' "$report")" >> "$GITHUB_OUTPUT"
       - name: Run Stryker incrementally
         id: stryker
