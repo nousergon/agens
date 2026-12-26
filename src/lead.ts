@@ -24,6 +24,8 @@ export type Comment = { body: string; author: string; at: number };
 // The outside calls, injected so tests need no network.
 export type Routine = (text: string, signal: AbortSignal) => Promise<{ session_url: string }>;
 export type Comments = (track: Track, since: number, signal: AbortSignal) => Promise<Comment[]>;
+// How many of the track issue's sub-issues are still open: the work a lead could take.
+export type OpenItems = (track: Track, signal: AbortSignal) => Promise<number>;
 export type Reach = (signal: AbortSignal) => Promise<void>;
 
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
@@ -208,7 +210,8 @@ const line = (kind: string, id: string) => new RegExp(`^${kind} · fire ${id}(?:
 // Settles each running fire from its track issue: its "stopped at" line ends it and frees the lease; no line of its
 // own for `silent_minutes` marks it silent, once, and keeps the lease. Returns false when any fire is silent or
 // unsettled, or a read failed: the exit status is the alert.
-export async function check(leads: Leads, fires: Fires, comments: Comments, now = Date.now()): Promise<boolean> {
+export async function check(leads: Leads, fires: Fires, comments: Comments, openItems: OpenItems,
+                            now = Date.now()): Promise<boolean> {
   let ok = true;
   for (const run of fires.live()) {
     if (run.status !== 'running') {
@@ -257,6 +260,21 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, now 
       }
     }
   }
+  // The last line, for the host: each listed track, whether a lead holds it, and its open sub-issues. A track with open
+  // items and no lead is idle. An unreadable count is null and fails the check, never zero.
+  const held = new Set(fires.live().map((run) => run.track));
+  const tracks: { track: string; live: boolean; open_items: number | null }[] = [];
+  for (const target of leads.tracks) {
+    let open: number | null = null;
+    try {
+      open = await openItems(target, AbortSignal.timeout(30_000));
+    } catch (error) {
+      ok = false;
+      log.warn({ event: 'lead_items_unread', track: trackKey(target), ...failure(error) });
+    }
+    tracks.push({ track: trackKey(target), live: held.has(trackKey(target)), open_items: open });
+  }
+  log.info({ event: 'lead_tracks', tracks, idle: tracks.filter((row) => !row.live && !!row.open_items).length });
   return ok;
 }
 
@@ -336,6 +354,24 @@ function comments(token: () => Promise<string>): Comments {
   };
 }
 
+// The track issue's open sub-issues, from GitHub's own summary on the issue: one call, nothing counted here.
+function openItems(token: () => Promise<string>): OpenItems {
+  return async (track, signal) => {
+    const response = await fetch(`${API}/repos/${track.repo}/issues/${track.number}`, { signal, headers: {
+      authorization: `Bearer ${await token()}`, accept: 'application/vnd.github+json',
+      'x-github-api-version': '2022-11-28', 'user-agent': 'agens' } }).catch((error: unknown) => {
+      throw new FixedError('github_unconfirmed', error);
+    });
+    const issue = (response.ok ? await response.json().catch(() => null) : null) as
+      { sub_issues_summary?: { total?: unknown; completed?: unknown } } | null;
+    const { total, completed } = issue?.sub_issues_summary ?? {};
+    if (!Number.isInteger(total) || !Number.isInteger(completed) || (completed as number) > (total as number)) {
+      throw new FixedError('github_unconfirmed', response);
+    }
+    return (total as number) - (completed as number);
+  };
+}
+
 // Performs each approved `lead_start` once: claimed before the start (its proposal id is the idempotency key), then
 // fired under the lease and the live-lead limit. The outcome goes on the proposal; `agens act` shows it on the card.
 // Returns false when any start did not end with a running lead.
@@ -408,7 +444,8 @@ export async function lead(args: string[]): Promise<boolean> {
     } finally {
       proposals.close();
     }
-    return await check(leads, fires, comments(installationToken(config.bash!.github_app!))) && started;
+    const token = installationToken(config.bash!.github_app!);
+    return await check(leads, fires, comments(token), openItems(token)) && started;
   } finally {
     fires.close();
   }

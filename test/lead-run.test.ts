@@ -121,8 +121,8 @@ it('a run for a fire that is not running, or not an api track\'s, is refused bef
 it('an api run still going past its deadline and margin is called stopped and keeps its lease', async () => {
   const run = queue(config.leads!, fires, track, 0);
   const none = async () => { throw new Error('api runs read no comments'); };
-  expect(await check(config.leads!, fires, none, (600 + 600) * 1000)).toBe(true);
-  expect(await check(config.leads!, fires, none, (600 + 601) * 1000)).toBe(false);
+  expect(await check(config.leads!, fires, none, async () => 0, (600 + 600) * 1000)).toBe(true);
+  expect(await check(config.leads!, fires, none, async () => 0, (600 + 601) * 1000)).toBe(false);
   expect([fires.get(run.fire_id)!.status, fires.live().length]).toEqual(['silent', 1]);
 });
 
