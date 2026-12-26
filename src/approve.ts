@@ -71,6 +71,9 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
     lines.push(`Number: ${action.number}`);
   }
   // A lead start carries no text: the card names the track, and the run reads its own instructions.
+  if (action.kind === 'lead_start' && (action.runs ?? 1) > 1) {
+    lines.push(`Runs: up to ${action.runs}, one item each. The next starts when the last opens its pull request; a failed run stops them.`);
+  }
   const body = action.kind === 'lead_start' ? [] : pieces(action.body);
   if (action.kind !== 'lead_start') lines.push(body.length ? 'Body:' : 'Body: (empty)');
   const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain),

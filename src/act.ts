@@ -5,6 +5,8 @@ import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
+import { Fires } from './lead.js';
+import type { Fire } from './lead.js';
 import { log } from './runtime.js';
 import { webClient } from './slack.js';
 import { State } from './state.js';
@@ -67,7 +69,7 @@ const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo
 // outcome on its card. Returns false when any action or card update did not succeed.
 // `gh` is undefined with no write token: an approved GitHub row is then refused unsent.
 export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient,
-                          now = Date.now()): Promise<boolean> {
+                          now = Date.now(), fires?: Fires): Promise<boolean> {
   let ok = true;
   // True when the card now shows the row.
   const show = async (row: Row): Promise<boolean> => {
@@ -129,7 +131,39 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
   for (const row of store.unshown(now)) {
     if (await show(row)) store.setShown(row);
   }
+  // Each run of an approved start, posted once per state in its card's thread, so the person learns of every start,
+  // pull request, failure and stop without asking.
+  for (const run of fires?.unposted() ?? []) {
+    const row = store.get(run.proposal!);
+    if (!row?.card_ts) continue;
+    try {
+      await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts, text: runLine(row, run, fires!) });
+      fires!.setPosted(run);
+    } catch (error) {
+      ok = false;
+      log.warn({ event: 'lead_post_failed', ...fields(row), fire: run.fire_id, ...failure(error) });
+    }
+  }
   return ok;
+}
+
+// One line on a run, in Slack's escaped text: the fixed codes and the bot's pull request address need no escaping
+// beyond the angle brackets of a link.
+function runLine(row: Row, run: Fire, fires: Fires): string {
+  const action = parse(row.content);
+  const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
+  const n = fires.ofProposal(row.id).findIndex((each) => each.fire_id === run.fire_id) + 1;
+  const which = `Run ${n} of ${runs} on ${run.track}`;
+  switch (run.status) {
+    case 'running': return `${which} started.`;
+    case 'ended': {
+      const opened = run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
+      return `${which} ${opened}. ${n >= runs ? 'That was the last approved run.'
+        : 'The next starts within five minutes while the track has open items.'}`;
+    }
+    case 'failed': return `${which} failed (${run.error ?? 'unknown'}). No further run starts until a new approval.`;
+    default: return `${which} stopped reporting (${run.error ?? 'unknown'}). No further run starts; a person settles it.`;
+  }
 }
 
 function token(path: string): string {
@@ -152,7 +186,12 @@ export async function actCommand(config: Config): Promise<boolean> {
   try {
     // With no write token, only lead starts are proposed: act shows their outcomes and refuses any GitHub row unsent.
     const client = writesEnabled(config) ? github(approvals.github_api_url, token(approvals.github_token_file!)) : undefined;
-    return await act(config, store, client, webClient(config));
+    const fires = config.leads ? new Fires(config.state_path) : undefined;
+    try {
+      return await act(config, store, client, webClient(config), Date.now(), fires);
+    } finally {
+      fires?.close();
+    }
   } finally {
     store.close();
   }
