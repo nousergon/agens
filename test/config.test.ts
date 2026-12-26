@@ -58,8 +58,9 @@ it('names an unknown key by its place, and an unsafe key as other', () => {
 });
 
 it('checks each key separately and collapses repeated unsafe paths', () => {
-  const key = 'a'.repeat(64);
-  const bash = { workdir: '/w', [key]: 1, [key + 'b']: 2, '': 3, env: { 'bad key!': 'X' } };
+  const key = 'a'.repeat(30);
+  const token = 'sk-'.padEnd(40, 'x');
+  const bash = { workdir: '/w', [key]: 1, [key + 'b']: 2, '': 3, env: { [token]: 'X' } };
   expect(failed({ ...base(), bash })).toStrictEqual({
     error: 'invalid_config', fields: ['bash.env.other', `bash.${key}`, 'bash.other'],
   });

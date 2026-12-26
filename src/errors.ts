@@ -80,8 +80,8 @@ function diagnose(error: unknown): Diagnosis {
   return diagnosis;
 }
 
-// A field path is a config key path, never a value or a validator message.
-const fieldPattern = /^[A-Za-z0-9_.-]{1,64}$/;
+// A field path is a config key path, never a value or a validator message. A long key may be a secret.
+const fieldPattern = /^[A-Za-z0-9_.-]{1,30}$/;
 const maxFields = 10;
 
 function safeFields(fields: readonly PropertyKey[][]): string[] {
