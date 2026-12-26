@@ -20,7 +20,8 @@ function compiles(pattern: string): boolean {
 const text = (max: number) => z.string().max(max).regex(/\S/);
 // A local or HTTPS endpoint, with no credentials, query or fragment in the URL.
 const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
-  const url = new URL(value);
+  const url = URL.parse(value);
+  if (!url) return false;
   const safeTransport = url.protocol === 'https:' || ['127.0.0.1', '[::1]', 'localhost'].includes(url.hostname);
   return safeTransport && !url.username && !url.password && !url.search && !url.hash;
 });
@@ -251,18 +252,18 @@ const schema = z.object({
   const sources = Object.values(env);
   const router = isRecord(config.router) ? config.router : undefined;
   if (router && typeof router.key_env === 'string' && sources.includes(router.key_env)) {
-    fail(ctx, [['bash.env'], ['router.key_env']]);
+    fail(ctx, [['bash', 'env'], ['router.key_env']]);
   }
   const slackNames = slack.partial().safeParse(config.slack);
   if (slackNames.success && Object.values(slackNames.data).some((name) => name !== undefined && sources.includes(name))) {
-    fail(ctx, [['bash.env'], ['slack']]);
+    fail(ctx, [['bash', 'env'], ['slack']]);
   }
   const app = isRecord(bash.github_app) ? bash.github_app : undefined;
   if (app && typeof app.app_id_env === 'string' && sources.includes(app.app_id_env)) {
-    fail(ctx, [['bash.env'], ['bash.github_app.app_id_env']]);
+    fail(ctx, [['bash', 'env'], ['bash.github_app.app_id_env']]);
   }
   if (app && typeof app.private_key_env === 'string' && sources.includes(app.private_key_env)) {
-    fail(ctx, [['bash.env'], ['bash.github_app.private_key_env']]);
+    fail(ctx, [['bash', 'env'], ['bash.github_app.private_key_env']]);
   }
 }, whenInvalid)
 // The minted token is the only value its name carries into the sandbox, and no entry replaces the variables the
@@ -273,7 +274,7 @@ const schema = z.object({
   const env = bash && isRecord(bash.env) ? bash.env : undefined;
   const app = bash && isRecord(bash.github_app) ? bash.github_app : undefined;
   if (env && app && typeof app.target === 'string' && app.target in env) {
-    fail(ctx, [['bash.github_app.target'], ['bash.env']]);
+    fail(ctx, [['bash.github_app.target'], ['bash', 'env']]);
   }
 }, whenInvalid)
 .superRefine((config, ctx) => {
@@ -283,7 +284,7 @@ const schema = z.object({
   const env = isRecord(bash.env) ? bash.env : undefined;
   const app = isRecord(bash.github_app) ? bash.github_app : undefined;
   const reserved = ['PATH', 'HOME', 'LANG'];
-  if (env && Object.keys(env).some((name) => reserved.includes(name))) fail(ctx, [['bash.env']]);
+  if (env && Object.keys(env).some((name) => reserved.includes(name))) fail(ctx, [['bash', 'env']]);
   if (app && typeof app.target === 'string' && reserved.includes(app.target)) fail(ctx, [['bash.github_app.target']]);
 }, whenInvalid)
 .superRefine((config, ctx) => {
@@ -381,7 +382,7 @@ const schema = z.object({
     && apart(reports.outbox_path, wiki.inbox_path))) {
     fail(ctx, [['reports.outbox_path'], ['bash.workdir'], ['wiki.repo_path'], ['wiki.inbox_path']]);
   }
-}, whenInvalid)
+}, whenInvalid);
 
 export type Config = z.infer<typeof schema>;
 // A Slack request's deadline when `reply_deadline_s` is not set.
@@ -405,24 +406,15 @@ export function refuseReadableWriteToken(config: Config): void {
   }
 }
 
-type Issue = { code: string; path: readonly PropertyKey[]; keys?: readonly string[] };
-
-function pathOf(path: readonly PropertyKey[]): string {
-  return path.filter((segment) => typeof segment !== 'number').map(String).join('.');
-}
-
-function configFields(issues: readonly Issue[], job?: string): string[] {
-  const fields: string[] = [];
-  for (const issue of issues) {
-    if (issue.code === 'unrecognized_keys') {
-      for (const key of issue.keys ?? []) fields.push(pathOf([...issue.path, key]));
-    } else {
-      fields.push(pathOf(issue.path));
+function configFields(issues: readonly z.core.$ZodIssue[], job?: string): PropertyKey[][] {
+  return issues.flatMap((issue) => {
+    const path = issue.path.filter((key) => typeof key !== 'number');
+    // Only these settings come from the job. The GitHub App and its target still belong to the agent.
+    if (job !== undefined && path[0] === 'bash' && (path[1] === 'env' || path[1] === 'allow_hosts' || path[1] === 'max_steps')) {
+      path.unshift('jobs', job);
     }
-  }
-  if (job === undefined) return fields;
-  return fields.map((field) => field === 'bash' || field.startsWith('bash.')
-    ? `jobs.${job}.${field}` : field);
+    return issue.code === 'unrecognized_keys' ? issue.keys.map((key) => [...path, key]) : [path];
+  });
 }
 
 export function loadConfig(path: string): Config {

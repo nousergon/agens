@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -58,6 +57,12 @@ it('names an unknown key by its place, and an unsafe key as other', () => {
   expect(JSON.stringify(line)).not.toContain('sk-secret-value');
 });
 
+it('checks each key separately and collapses repeated unsafe paths', () => {
+  const key = 'a'.repeat(64);
+  const bash = { workdir: '/w', [key]: 1, [key + 'b']: 2, '': 3 };
+  expect(failed({ ...base(), bash })).toStrictEqual({ error: 'invalid_config', fields: [`bash.${key}`, 'other'] });
+});
+
 it('names the fields of a rule across fields', () => {
   const pair = { ...base(), policy_context_path: 'policy.md' };
   expect(failed(pair)).toStrictEqual({
@@ -80,6 +85,9 @@ it('never puts a config value or validator message in fields', () => {
   expect(line).toStrictEqual({ error: 'invalid_config', fields: ['context_sha256'] });
   expect(JSON.stringify(line)).not.toContain(secret);
   expect(JSON.stringify(line)).not.toMatch(/Invalid|expected/);
+  expect(failed({ ...base(), router: { ...base().router, base_url: secret } })).toStrictEqual({
+    error: 'invalid_config', fields: ['router.base_url'],
+  });
 });
 
 it('caps fields at ten without repeats', () => {
@@ -93,21 +101,27 @@ it('caps fields at ten without repeats', () => {
   expect(new Set(fields).size).toBe(10);
 });
 
-it("names a job's own wrong field by its place in the file, not the merged place", () => {
-  const prompt = 'Prompt.';
-  writeFileSync(join(folder, 'prompt.md'), prompt);
-  const config = {
-    ...base(), bash: { workdir: '/w', env: {} },
-    jobs: { daily: { ...job(), prompt_sha256: createHash('sha256').update(prompt).digest('hex'),
-      bash: { env: { PATH: 'EXAMPLE_PATH' } } } },
-  };
+function failedJob(bash: object, env: Record<string, string>) {
+  const config = { ...base(), bash, jobs: { daily: { ...job(), bash: { env } } } };
   writeFileSync(path, JSON.stringify(config));
   const loaded = loadConfig(path);
-  let line: unknown;
   try {
     forJob(loaded, 'daily');
   } catch (error) {
-    line = failure(error);
+    return failure(error);
   }
-  expect(line).toStrictEqual({ error: 'invalid_config', fields: ['jobs.daily.bash.env'] });
+  throw new Error('expected invalid_config');
+}
+
+it("names a job's own wrong field by its place in the file", () => {
+  expect(failedJob({ workdir: '/w' }, { PATH: 'EXAMPLE_PATH' })).toStrictEqual({
+    error: 'invalid_config', fields: ['jobs.daily.bash.env'],
+  });
+});
+
+it("keeps the agent's token target at its original path when a job overrides it", () => {
+  const github_app = { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example', permissions: { issues: 'read' } };
+  expect(failedJob({ workdir: '/w', github_app }, { GH_TOKEN: 'EXAMPLE_TOKEN' })).toStrictEqual({
+    error: 'invalid_config', fields: ['bash.github_app.target', 'jobs.daily.bash.env'],
+  });
 });

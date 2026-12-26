@@ -84,10 +84,11 @@ function diagnose(error: unknown): Diagnosis {
 const fieldPattern = /^[A-Za-z0-9_.-]{1,64}$/;
 const maxFields = 10;
 
-function safeFields(fields: readonly string[]): string[] {
+function safeFields(fields: readonly PropertyKey[][]): string[] {
   const result: string[] = [];
   for (const field of fields) {
-    const value = fieldPattern.test(field) ? field : 'other';
+    const value = field.length && field.every((key) => typeof key === 'string' && fieldPattern.test(key))
+      ? field.join('.') : 'other';
     if (result.includes(value)) continue;
     result.push(value);
     if (result.length === maxFields) break;
@@ -101,17 +102,17 @@ export class FixedError extends Error {
   readonly diagnosis: Diagnosis | undefined;
   readonly fields: string[] | undefined;
 
-  constructor(message: Code, cause?: unknown, fields?: readonly string[]) {
+  constructor(message: Code, cause?: unknown, fields?: readonly PropertyKey[][]) {
     super(message);
     if (cause !== undefined) this.diagnosis = diagnose(cause);
-    if (fields !== undefined) this.fields = safeFields(fields);
+    if (message === 'invalid_config' && fields !== undefined) this.fields = safeFields(fields);
   }
 }
 
 // The only fields any error contributes to a log line.
 export function failure(error: unknown) {
   if (error instanceof FixedError && codes.includes(error.message as Code)) {
-    return { error: error.message, ...error.diagnosis, ...error.fields?.length ? { fields: error.fields } : {} };
+    return { error: error.message, ...error.diagnosis, ...(error.fields?.length ? { fields: error.fields } : {}) };
   }
   return { error: 'unexpected_error', ...diagnose(error) };
 }
