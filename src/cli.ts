@@ -1,7 +1,7 @@
 import process from 'node:process';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { actCommand } from './act.js';
+import { actCommand, keepShowing } from './act.js';
 import { connect } from './bash.js';
 import { forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
@@ -110,6 +110,8 @@ async function main() {
         });
       }
       await transport.start(runtime);
+      // Cards and lead threads are kept current by this process, with or without a scheduled `agens act`.
+      if (config.approvals) keepShowing(config, webClient(config));
       // Answer what a stopped process left, then retry any notice that failed to send, every five minutes.
       await runtime.recover();
       setInterval(() => { void runtime.recover(); }, 300_000).unref();

@@ -38,7 +38,7 @@ const MINUTE = 60_000;
 // How long past its deadline an api run may still be settling before the check calls it stopped.
 const RUN_MARGIN_S = 600;
 // How long an api start may wait for its run to take it: six host dispatches, each five minutes apart.
-const START_WAIT_MS = 30 * 60_000;
+export const START_WAIT_MS = 30 * 60_000;
 
 // One fire per row; the partial unique index is the lease: at most one live fire per track, whatever
 // process or restart asks.
@@ -172,7 +172,7 @@ export class Fires {
     this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended'`).run(outcome, fire);
   }
 
-  // Fires of an approved start from the last week, oldest first: `agens act` posts the steps each has not posted yet.
+  // Fires of an approved start from the last week, oldest first: `showAll` posts the steps each has not posted yet.
   recentGranted(now: number): Fire[] {
     return this.db.prepare(`SELECT * FROM lead_fires WHERE proposal IS NOT NULL AND fired_at > ?
       ORDER BY fired_at, rowid`).all(now - 7 * 24 * 60 * MINUTE) as Fire[];
