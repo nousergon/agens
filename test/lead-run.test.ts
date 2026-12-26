@@ -96,15 +96,19 @@ it.each([
 
 it.each([
   ['a link the model left in place of the bundle', (path: string) => symlinkSync(join(folder, 'brief.md'), path),
-    'lead_bundle_failed'],
+    'lead_bundle_failed', 0],
   ['a bundle over the size limit', (path: string) => writeFileSync(path, Buffer.alloc(MAX_BUNDLE + 1)),
-    'lead_bundle_refused'],
-  ['a file planted in place of the bundle', (path: string) => writeFileSync(path, 'not a bundle'), 'lead_bundle_refused'],
+    'lead_bundle_refused', 0],
+  ['a file planted in place of the bundle', (path: string) => writeFileSync(path, 'not a bundle'), 'lead_bundle_refused', 0],
   ['a bundle carrying another ref', (path: string) => writeFileSync(path,
-    BUNDLE.replace('\n\n', `\n${'b'.repeat(40)} refs/heads/main\n\n`)), 'lead_bundle_refused'],
-])('%s is never copied out', async (_, write, code) => {
+    BUNDLE.replace('\n\n', `\n${'b'.repeat(40)} refs/heads/main\n\n`)), 'lead_bundle_refused', 0],
+  ['a bundle whose only ref is another branch', (path: string) => writeFileSync(path,
+    BUNDLE.replace('refs/heads/deepseek/lead-7/12', 'refs/heads/main')), 'lead_bundle_refused', 0],
+  ['a bundle beside a failed git bundle command', (path: string) => writeFileSync(path, BUNDLE),
+    'lead_bundle_failed', 1],
+])('%s is never copied out', async (_, write, code, exit) => {
   const run = queue(config.leads!, fires, track, 0);
-  expect(await leadRun(config, fires, state, answer(reply()), sandbox(write), run.fire_id)).toBe(false);
+  expect(await leadRun(config, fires, state, answer(reply()), sandbox(write, exit), run.fire_id)).toBe(false);
   expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
   expect(fires.get(run.fire_id)!.error).toBe(code);
 });
