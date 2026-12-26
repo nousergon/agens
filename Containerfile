@@ -16,8 +16,10 @@ RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
 FROM node
 # The bash tool's sandbox (bubblewrap, socat, ripgrep: README.md "Bash tool") and the tools a script in it uses.
+# openssh-client: `wiki consolidate` and `wiki publish-expert` push over SSH when the wiki's remote takes only a
+# deploy key (README.md "Shared wiki"); the key is the operator's, mounted only where those commands run.
 RUN apt-get update && apt-get install -y --no-install-recommends bubblewrap socat ripgrep ca-certificates curl git jq \
-    sqlite3 && rm -rf /var/lib/apt/lists/*
+    openssh-client sqlite3 && rm -rf /var/lib/apt/lists/*
 # gitleaks scans the pages a wiki consolidation is about to push (README.md "Shared wiki"). Bump the version and
 # the release tarball's sha256 together.
 ARG GITLEAKS_VERSION=8.30.1

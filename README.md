@@ -233,7 +233,7 @@ Run it once a night from the operator's scheduler, for example a systemd timer. 
 
 A note that main already holds, left by a run that stopped after its push, is deleted without a model call. A note the model does not place stays for a later run. The command exits 0 only when every inbox with notes merged and any commit was pushed.
 
-Git uses the credentials in the environment the operator gives it, such as `GIT_SSH_COMMAND` with a deploy key that can push only to this repository; Agens never reads key material. The repository should refuse force pushes and deletion of its main branch.
+Git uses the credentials in the environment the operator gives it, such as `GIT_SSH_COMMAND` with a deploy key that can push only to this repository (the image carries `ssh` for this); Agens never reads key material. The repository should refuse force pushes and deletion of its main branch.
 
 Logs carry no note or page text: `wiki_consolidate_started` (`run_id`, `inboxes`, `notes`), `wiki_merge_started` and `wiki_merge_finished` (`inbox`, `run_id`, `status`, `error`, `cause`), `wiki_check_finished` (`inbox`, `run_id`, `pages`, `failures`) and `wiki_consolidate_finished` (`run_id`, `status`, `commits`, `pending_notes`, `oldest_pending_seconds`). A freshness alarm reads `oldest_pending_seconds`: notes left unmerged, including unreadable ones, keep it rising.
 

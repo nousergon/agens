@@ -14,6 +14,8 @@ test "$uid" = 1000
 # The fixed commands are on PATH: merged-prs refuses a call without --org.
 set +e; docker run --rm --network none --read-only --entrypoint merged-prs "$image" >/dev/null 2>&1; code=$?; set -e
 test "$code" = 2
+# A wiki remote that takes only a deploy key is pushed over SSH, so the client must be in the image.
+docker run --rm --network none --read-only --entrypoint ssh "$image" -V
 
 work="$(mktemp -d)"
 volume="agens-smoke-$$"
