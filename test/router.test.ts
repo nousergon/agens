@@ -63,7 +63,8 @@ it('bad_config_refuses_once_with_reason', async () => {
   try {
     await import('../src/cli.js');
     expect(process.exitCode).toBe(1);
-    expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'command_failed', error: 'invalid_config' });
+    expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'command_failed', error: 'invalid_config',
+      fields: ['router.models.0'] });
   } finally {
     process.argv = argv;
     process.exitCode = exitCode;
