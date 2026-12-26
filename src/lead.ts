@@ -23,7 +23,7 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 // opened (or `opened` without its address). `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; proposal: string | null; outcome: string | null; posted: string | null;
-  silenced_at: number | null };
+  silenced_at: number | null; run_claimed_at?: number | null };
 export type Comment = { body: string; author: string; at: number };
 
 // The outside calls, injected so tests need no network.
@@ -37,6 +37,8 @@ const LIVE = `('delivery_unknown', 'running', 'silent')`;
 const MINUTE = 60_000;
 // How long past its deadline an api run may still be settling before the check calls it stopped.
 const RUN_MARGIN_S = 600;
+// How long an api start may wait for its run to take it: six host dispatches, each five minutes apart.
+const START_WAIT_MS = 30 * 60_000;
 
 // One fire per row; the partial unique index is the lease: at most one live fire per track, whatever
 // process or restart asks.
@@ -135,6 +137,12 @@ export class Fires {
       .changes === 1;
   }
 
+  // Fails an api fire whose run never took it, in one statement, so a run that takes it meanwhile keeps it.
+  abandon(fire: string, now: number): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET status = 'failed', ended_at = ?, error = 'run_never_started'
+      WHERE fire_id = ? AND status IN ('running', 'silent') AND run_claimed_at IS NULL`).run(now, fire).changes === 1;
+  }
+
   // Calls a running fire silent and keeps that it was, whatever state it ends in later.
   silence(fire: string, error: string, now: number): boolean {
     return this.db.prepare(`UPDATE lead_fires SET status = 'silent', error = ?, silenced_at = ?
@@ -188,8 +196,8 @@ const fields = (fire: Fire | { fire_id: string; track: string }) => ({ fire: fir
 // ends before its start is posted still gets both lines.
 export function steps(run: Fire): string[] {
   if (run.status === 'delivery_unknown' || run.status === 'refused') return [];
-  // A start file that was never written: the run never began, so the thread gets only why.
-  if (run.error === 'start_unwritten') return ['failed:start_unwritten'];
+  // A start file that was never written, or one no run took: the run never began, so the thread gets only why.
+  if (run.error === 'start_unwritten' || run.error === 'run_never_started') return [`failed:${run.error}`];
   const out = ['started'];
   if (run.silenced_at !== null) out.push('silent');
   if (run.status === 'failed') out.push(`failed:${run.error ?? ''}`);
@@ -289,6 +297,16 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   let ok = true;
   if (leads.run && !settleOutcomes(leads.run.out_path, fires, now)) ok = false;
   for (const run of fires.live()) {
+    const listed = leads.tracks.find((each) => trackKey(each) === run.track);
+    // An api start that no run took within the wait (the host dispatches every five minutes): it never began, so it
+    // fails and frees its lease, and its start file goes so a late dispatch finds nothing.
+    if (listed?.runner === 'api' && run.run_claimed_at == null && now - run.fired_at > START_WAIT_MS
+      && fires.abandon(run.fire_id, now)) {
+      ok = false;
+      rmSync(join(leads.run!.out_path, `start-${run.fire_id}.json`), { force: true });
+      log.warn({ event: 'lead_never_started', ...fields(run) });
+      continue;
+    }
     if (run.status !== 'running') {
       ok = false;
       log.warn({ event: run.status === 'silent' ? 'lead_silent' : 'lead_fire_unsettled', ...fields(run) });
