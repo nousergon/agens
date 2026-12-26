@@ -15,7 +15,7 @@ import { lock, secretScan } from './wiki.js';
 // one line because tools go with every request; the operator's rules go to the model only when it starts a report.
 
 type Reports = NonNullable<Config['reports']>;
-const reportFile = /^(\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*)\.md$/;
+const reportFile = /^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.md$/;
 // A first line that says why the report runs past the word limit lets it through; nothing else does.
 const longer = /^Longer because: \S/;
 
@@ -28,7 +28,7 @@ function slug(title: string): string {
 // Checks a report and writes it to the outbox as Maildir delivers mail (a dot file renamed into place), so the
 // publisher never reads half a report. Returns its file name.
 export function saveReport(reports: Reports, scanConfig: string, by: string, held: string[],
-                           report: { title: string; body: string }, date: string, published: string): string {
+                           report: { title: string; body: string }, date: string): string {
   const title = report.title.trim();
   const body = report.body.trim();
   if (!title || title.length > 120 || title.includes('\n') || !body) throw new FixedError('report_invalid');
@@ -37,25 +37,17 @@ export function saveReport(reports: Reports, scanConfig: string, by: string, hel
   if (held.some((value) => value !== '' && text.includes(value))) throw new FixedError('wiki_secret_found');
   secretScan(scanConfig, text);
   mkdirSync(reports.outbox_path, { recursive: true });
-  // A name is never reused: publishing writes the clone before it empties the outbox, so a published report is
-  // always in one of the two, and a hard link claims a name only if no other writer holds it (POSIX link() never
-  // replaces), so two writers racing for one name get two names.
-  const temp = join(reports.outbox_path, `.${randomUUID()}.tmp`);
+  // Each report's name carries its own random id, so no two reports share a name and none waits on another's state.
+  // The link claims the name without ever replacing a file (POSIX link()).
+  const name = `${date}-${slug(title)}-${randomUUID().slice(0, 8)}`;
+  const temp = join(reports.outbox_path, `.${name}.tmp`);
   writeFileSync(temp, text, { flag: 'wx' });
   try {
-    for (let n = 1; ; n += 1) {
-      const name = n === 1 ? `${date}-${slug(title)}` : `${date}-${slug(title)}-${n}`;
-      if (existsSync(join(published, 'reports', by, `${name}.md`))) continue;
-      try {
-        linkSync(temp, join(reports.outbox_path, `${name}.md`));
-        return name;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      }
-    }
+    linkSync(temp, join(reports.outbox_path, `${name}.md`));
   } finally {
     unlinkSync(temp);
   }
+  return name;
 }
 
 export function reportTool(config: Config, held: () => string[], clock = () => new Date()): ToolSet {
@@ -73,7 +65,7 @@ export function reportTool(config: Config, held: () => string[], clock = () => n
             return { rules, max_words: reports.max_words };
           }
           const name = saveReport(reports, wiki.secret_scan_config, wiki.author, held(),
-            { title: title ?? '', body: body ?? '' }, clock().toISOString().slice(0, 10), wiki.repo_path);
+            { title: title ?? '', body: body ?? '' }, clock().toISOString().slice(0, 10));
           log.info({ event: 'report_saved', author: wiki.author, words: words(body ?? '') });
           return { link: `${reports.link_base.replace(/\/+$/, '')}/${wiki.author}/${name}.md`,
             note: 'It is published within the hour. Reply with a short summary and this link.' };

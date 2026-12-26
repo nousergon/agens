@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -48,46 +48,49 @@ it('the rules reach the model only when it starts a report, and a changed rules 
   const { report } = reportTool(config, () => [], () => new Date('2026-12-26T12:00:00Z'));
   const call = (input: { title?: string; body?: string }) => report!.execute!(input, { toolCallId: 'x', messages: [], context: {} });
   expect(await call({})).toEqual({ rules: 'Rules.\n', max_words: 100 });
-  expect(await call({ title: 'Console review', body: 'Short.' }))
-    .toMatchObject({ link: 'https://wiki.example/reports/neo/2026-12-26-console-review.md' });
+  expect((await call({ title: 'Console review', body: 'Short.' })).link)
+    .toMatch(/^https:\/\/wiki\.example\/reports\/neo\/2026-12-26-console-review-[0-9a-f]{8}\.md$/);
   writeFileSync(join(folder, 'rules.md'), 'Edited.\n');
   expect(await call({})).toEqual({ error: 'prompt_pin_mismatch' });
 });
 
-it('a report past the word limit needs a stated reason, and a held secret or a scan finding is never saved', () => {
+it('a report past the word limit needs a stated reason, a held secret or a scan finding is never saved, and no two share a name', () => {
   const long = 'word '.repeat(101);
-  const save = (body: string, held: string[] = []) => saveReport(reports(), scan(), 'neo', held, { title: 'T', body }, '2026-12-26', repo);
+  const save = (body: string, held: string[] = []) => saveReport(reports(), scan(), 'neo', held, { title: 'T', body }, '2026-12-26');
   expect(() => save(long)).toThrow('report_too_long');
-  expect(save(`Longer because: ten pages were asked for.\n\n${long}`)).toBe('2026-12-26-t');
+  const first = save(`Longer because: ten pages were asked for.\n\n${long}`);
+  expect(first).toMatch(/^2026-12-26-t-[0-9a-f]{8}$/);
   expect(() => save('token held-value here', ['held-value'])).toThrow('wiki_secret_found');
   expect(() => save('a LEAK here')).toThrow('wiki_secret_found');
-  expect(readdirSync(outbox)).toEqual(['2026-12-26-t.md']);
+  const second = save('Same title, same day.');
+  expect(second).not.toBe(first);
+  expect(readdirSync(outbox).sort()).toEqual([`${first}.md`, `${second}.md`].sort());
 });
 
 it('publishing commits only reports/<author>/ as <author>-reports, then empties the outbox; a stray commit stops it', () => {
-  saveReport(reports(), scan(), 'neo', [], { title: 'Console review', body: 'Short.' }, '2026-12-26', repo);
+  const name = saveReport(reports(), scan(), 'neo', [], { title: 'Console review', body: 'Short.' }, '2026-12-26');
+  const path = `reports/neo/${name}.md`;
   const run = () => publishReports({ repo, author: 'neo', outbox, scan: scan(), runId: 'run-1' });
   expect(run()).toBe(1);
-  // A run that stopped after its push left the copy in the outbox: the next run only removes it.
-  writeFileSync(join(outbox, '2026-12-26-console-review.md'), readFileSync(join(repo, 'reports/neo/2026-12-26-console-review.md')));
-  expect(run()).toBe(1);
-  expect(readdirSync(outbox)).toEqual([]);
   expect(readdirSync(outbox)).toEqual([]);
   const check = join(folder, 'check');
   git(folder, 'clone', '-q', join(folder, 'wiki.git'), check);
-  expect(readFileSync(join(check, 'reports/neo/2026-12-26-console-review.md'), 'utf8')).toContain('# Console review');
-  expect(git(check, 'log', '-1', '--format=%an', '--name-only')).toBe('neo-reports\n\nreports/neo/2026-12-26-console-review.md');
+  expect(readFileSync(join(check, path), 'utf8')).toContain('# Console review');
+  expect(git(check, 'log', '-1', '--format=%an', '--name-only')).toBe(`neo-reports\n\n${path}`);
   expect(run()).toBe(0);
-  // The same title the same day after a publish gets a new name, so the first link keeps serving the first report.
-  expect(saveReport(reports(), scan(), 'neo', [], { title: 'Console review', body: 'Again.' }, '2026-12-26', repo))
-    .toBe('2026-12-26-console-review-2');
+  // A run that stopped after its push left the copy in the outbox: the next run only removes it, and a different
+  // file under a published name is refused, so a link keeps serving what it first served.
+  writeFileSync(join(outbox, `${name}.md`), readFileSync(join(repo, path)));
   expect(run()).toBe(1);
+  expect(readdirSync(outbox)).toEqual([]);
+  writeFileSync(join(outbox, `${name}.md`), 'Something else.\n');
+  expect(run).toThrow('report_path_refused');
+  unlinkSync(join(outbox, `${name}.md`));
 
-  git(check, 'pull', '-q');
   writeFileSync(join(check, 'index.md'), 'changed\n');
   git(check, 'commit', '-q', '-am', 'Stray', '--author', 'neo-reports <x@example.invalid>');
   git(check, 'push', '-q', 'origin', 'HEAD:main');
-  saveReport(reports(), scan(), 'neo', [], { title: 'Next', body: 'Short.' }, '2026-12-27', repo);
+  const next = saveReport(reports(), scan(), 'neo', [], { title: 'Next', body: 'Short.' }, '2026-12-27');
   expect(run).toThrow('report_path_refused');
-  expect(existsSync(join(outbox, '2026-12-27-next.md'))).toBe(true);
+  expect(existsSync(join(outbox, `${next}.md`))).toBe(true);
 });
