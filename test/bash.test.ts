@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
-import { capture, FAILURE_WINDOW_S, sandbox, toolbox, unmatched } from '../src/bash.js';
+import { capture, cause, FAILURE_WINDOW_S, sandbox, toolbox, unmatched } from '../src/bash.js';
 import type { Executor, Run } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
@@ -335,6 +335,57 @@ it('a sandbox that cannot start says which step failed and a fixed cause, never 
       error: 'unexpected_error', name: 'Error' },
     { event: 'bash_sandbox_unavailable', step: 'dependencies', exit: undefined, reason: 'agent_proxy_set',
       error: 'bash_proxy_set' }]);
+});
+
+// Every row of CAUSES, with a message copied from bubblewrap or @anthropic-ai/sandbox-runtime.
+it('every sandbox cause pattern matches a real runtime or bubblewrap message', () => {
+  const cases: { message: string; cause: string }[] = [
+    // @anthropic-ai/sandbox-runtime dist/sandbox/linux-sandbox-utils.js (checkLinuxDependencies)
+    { message: 'bubblewrap (bwrap) not installed', cause: 'bubblewrap_missing' },
+    // @anthropic-ai/sandbox-runtime dist/sandbox/linux-sandbox-utils.js (checkLinuxDependencies)
+    { message: 'socat not installed', cause: 'socat_missing' },
+    // @anthropic-ai/sandbox-runtime dist/sandbox/sandbox-manager.js (checkDependenciesCommon)
+    { message: 'ripgrep (rg) not found', cause: 'ripgrep_missing' },
+    // bubblewrap bubblewrap.c ("setting up uid map", followed by strerror)
+    { message: 'setting up uid map: Permission denied', cause: 'uid_map_refused' },
+    // bubblewrap bubblewrap.c ("error writing to setgroups", followed by strerror)
+    { message: 'error writing to setgroups: Permission denied', cause: 'nested_userns_refused' },
+    // bubblewrap bubblewrap.c ("setting up gid map", followed by strerror)
+    { message: 'setting up gid map: Permission denied', cause: 'nested_userns_refused' },
+    // @anthropic-ai/sandbox-runtime vendor/seccomp-src/apply-seccomp.c
+    { message: 'apply-seccomp: write /proc/self/setgroups (nested userns is capability-restricted; caller must provide CAP_SYS_ADMIN)',
+      cause: 'nested_userns_refused' },
+    // bubblewrap bubblewrap.c ("Creating new namespace failed...")
+    { message: 'Creating new namespace failed, likely because the kernel does not support user namespaces.  bwrap must be installed setuid on such systems.',
+      cause: 'namespace_refused' },
+    // bubblewrap bubblewrap.c ("Joining specified user namespace failed")
+    { message: 'Joining specified user namespace failed', cause: 'namespace_refused' },
+    // @anthropic-ai/sandbox-runtime vendor/seccomp-src/apply-seccomp.c
+    { message: 'apply-seccomp: unshare(CLONE_NEWUSER)', cause: 'namespace_refused' },
+    // bubblewrap bind-mount.c ("Can't mount proc on %s", followed by strerror)
+    { message: "Can't mount proc on /proc: Permission denied", cause: 'proc_mount_refused' },
+    // @anthropic-ai/sandbox-runtime vendor/seccomp-src/apply-seccomp.c
+    { message: 'apply-seccomp: mount(/proc)', cause: 'proc_mount_refused' },
+    // @anthropic-ai/sandbox-runtime dist/sandbox/linux-sandbox-utils.js (bwrapArgsProfilePath, opened by /bin/sh)
+    { message: "/bin/sh: line 1: /proc/1234/fd/9: Permission denied", cause: 'args_profile_refused' },
+    // bubblewrap bind-mount.c ("Can't open /proc/self/mountinfo", followed by strerror)
+    { message: "Can't open /proc/self/mountinfo: No such file or directory", cause: 'proc_path_refused' },
+    // bubblewrap network.c ("loopback: Failed RTM_NEWADDR")
+    { message: 'loopback: Failed RTM_NEWADDR: Operation not permitted', cause: 'loopback_refused' },
+    // bubblewrap bubblewrap.c ("Can't read seccomp data", followed by strerror)
+    { message: "Can't read seccomp data: Permission denied", cause: 'seccomp_failed' },
+    // bubblewrap bind-mount.c ("Can't bind mount %s on %s", followed by strerror)
+    { message: "Can't bind mount /src on /dest: Permission denied", cause: 'permission_denied' },
+    // bubblewrap bind-mount.c ("Can't find source path %s", followed by strerror)
+    { message: "Can't find source path /nonexistent: No such file or directory", cause: 'file_missing' },
+    // @anthropic-ai/sandbox-runtime dist/sandbox/linux-sandbox-utils.js (wrapWithSandboxArgv)
+    { message: "Shell 'bash' not found in PATH", cause: 'file_missing' },
+  ];
+  for (const { message, cause: expected } of cases) expect(cause(message), message).toBe(expected);
+  // Every CAUSES row's fixed cause is reached at least once.
+  expect(new Set(cases.map(({ cause }) => cause))).toEqual(new Set(['bubblewrap_missing', 'socat_missing', 'ripgrep_missing',
+    'uid_map_refused', 'nested_userns_refused', 'namespace_refused', 'proc_mount_refused', 'args_profile_refused',
+    'proc_path_refused', 'loopback_refused', 'seccomp_failed', 'permission_denied', 'file_missing']));
 });
 
 // The krepis#623 lead run's sandbox stopped at the probe with cause `other`, and nothing said what bubblewrap printed.
