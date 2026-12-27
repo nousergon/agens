@@ -385,6 +385,10 @@ const schema = z.object({
 }, whenInvalid);
 
 export type Config = z.infer<typeof schema>;
+export const configJsonSchema = {
+  ...z.toJSONSchema(schema, { io: 'input' }),
+  additionalProperties: false,
+};
 // A Slack request's deadline when `reply_deadline_s` is not set.
 export const REPLY_DEADLINE_S = 120;
 

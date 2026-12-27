@@ -2,8 +2,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { forJob, loadConfig } from '../src/config.js';
+import { Ajv2020 } from 'ajv/dist/2020.js';
+import { configJsonSchema, forJob, loadConfig } from '../src/config.js';
 import { failure } from '../src/errors.js';
+import { cli } from './child.js';
 
 let folder: string;
 let path: string;
@@ -149,3 +151,17 @@ it('names the App private key field when the agent or a job reads it', () => {
     error: 'invalid_config', fields: ['jobs.daily.bash.env', 'bash.github_app.private_key_env'],
   });
 });
+
+it('prints a JSON Schema that accepts configs with defaults omitted and rejects unknown keys', () => {
+  const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(configJsonSchema);
+  expect(validate(base())).toBe(true);
+  expect(validate({ ...base(), bash: { workdir: '/w' } })).toBe(true);
+  expect(validate({ ...base(), bash: { workdir: '/w', workdirs: '/x' } })).toBe(false);
+  expect(validate({ ...base(), unknown: true })).toBe(false);
+});
+
+it('prints the schema without a config file', async () => {
+  const run = await cli(folder, 0, ['config', 'schema'], {});
+  expect(run).toMatchObject({ code: 0, stderr: '' });
+  expect(JSON.parse(run.stdout)).toStrictEqual(configJsonSchema);
+}, 60_000);

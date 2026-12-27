@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { actCommand, keepShowing } from './act.js';
 import { connect } from './bash.js';
-import { forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
+import { configJsonSchema, forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
@@ -33,6 +33,10 @@ async function main() {
   }
   // Refused before any flag is parsed, so an unknown command reports itself whatever follows it.
   if (!known(process.argv.slice(2))) throw new FixedError('invalid_command');
+  if (process.argv[2] === 'config' && process.argv[3] === 'schema') {
+    process.stdout.write(`${JSON.stringify(configJsonSchema)}\n`);
+    return;
+  }
   process.umask(0o077);
   if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-expert') {
     if (!publishCommand(process.argv.slice(4))) process.exitCode = 1;
