@@ -329,6 +329,7 @@ it('a sandbox that cannot start says which step failed and a fixed cause, never 
   const failed = await start().catch((caught: unknown) => caught);
   expect(failed).toMatchObject({ message: 'bash_sandbox_unavailable', step: 'dependencies',
     reason: 'bubblewrap_missing' });
+  expect(failed).not.toHaveProperty('unmatched');
   expect(JSON.stringify(failed)).not.toContain(dir);
   // Through the agent's own proxy, the runtime would check no resolved address, so that start is refused.
   vi.stubEnv('https_proxy', 'http://proxy.example:3128');

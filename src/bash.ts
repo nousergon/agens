@@ -111,11 +111,12 @@ function runtimeFiles(config: Config, configPath: string) {
 // (loopback, link-local and so instance metadata, the host's own addresses): the box's other services live there.
 const PRIVATE = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7'];
 
-export type SandboxStep = 'dependencies' | 'initialize' | 'probe' | 'proxy';
-export type SandboxReason = 'agent_proxy_set' | 'proxy_unreachable' | 'other' | 'bubblewrap_missing' | 'socat_missing'
+type SandboxStep = 'dependencies' | 'initialize' | 'probe' | 'proxy';
+type SandboxReason = 'agent_proxy_set' | 'proxy_unreachable' | 'other' | 'bubblewrap_missing' | 'socat_missing'
   | 'ripgrep_missing' | 'uid_map_refused' | 'nested_userns_refused' | 'namespace_refused' | 'proc_mount_refused'
   | 'args_profile_refused' | 'proc_path_refused' | 'loopback_refused' | 'seccomp_failed' | 'permission_denied'
   | 'file_missing';
+export type SandboxDetail = `${SandboxStep}, ${SandboxReason}`;
 
 // A sandbox start that failed before any command ran, with the step and the fixed cause, never unmatched text or a path.
 export class SandboxUnavailable extends FixedError {

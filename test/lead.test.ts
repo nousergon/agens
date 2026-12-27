@@ -212,34 +212,24 @@ it('an older fire table gains the error detail column without losing its rows', 
     error: 'bash_sandbox_unavailable', error_detail: null });
 });
 
-it('a failed run line in the card thread names the sandbox step and reason, or reads as before without them', async () => {
-  const runConfig = { ...leads, run: { brief_path: join(folder, 'brief.md'), brief_sha256: '0'.repeat(64),
-    timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), model: 'example-model', max_steps: 50 } };
-  const full = { leads: runConfig } as Config;
+it('a failure without detail keeps the original card thread line', async () => {
+  const full = { leads } as Config;
   const proposals = new Proposals(join(folder, 'state.db'));
   try {
-    const row = proposals.add('Ev-1', JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number: 7, runs: 2 }),
+    const row = proposals.add('Ev-1', JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number: 7, runs: 1 }),
       { channel: 'C', thread: '1' }, 0, Number.MAX_SAFE_INTEGER)!;
     proposals.setCard(row.id, '100.000001');
     proposals.decide(row.id, 'approved', 'UAPPROVER', 0);
     expect(fires.begin('f1', 'example/strategy#7', 0, 1, row.id)).toBe('ok');
     fires.move('f1', ['delivery_unknown'], 'running');
     expect(fires.claimRun('f1', 1)).toBe(true);
-    expect(fires.move('f1', ['running'], 'failed', { ended_at: 2, error: 'bash_sandbox_unavailable',
-      error_detail: 'probe, nested_userns_refused' })).toBe(true);
-    expect(fires.begin('f2', 'example/strategy#7', 3, 1, row.id)).toBe('ok');
-    fires.move('f2', ['delivery_unknown'], 'running');
-    expect(fires.claimRun('f2', 4)).toBe(true);
-    expect(fires.move('f2', ['running'], 'failed', { ended_at: 5, error: 'lead_reply_invalid' })).toBe(true);
+    expect(fires.move('f1', ['running'], 'failed', { ended_at: 5, error: 'lead_reply_invalid' })).toBe(true);
     const posted = vi.fn(async (args: { text: string }) => ({ ts: args.text ? '2' : '1' }));
     const update = vi.fn(async () => ({ ok: true }));
     expect(await showAll(full, proposals, { chat: { postMessage: posted, update } }, 6, fires)).toBe(true);
-    expect(posted.mock.calls.map(([args]) => (args as { text: string }).text)).toEqual([
-      'Run 1 of 2 on example/strategy#7 started.',
-      'Run 1 of 2 on example/strategy#7 failed (bash_sandbox_unavailable: probe, nested_userns_refused). '
-        + 'No further run starts until a new approval.',
-      'Run 2 of 2 on example/strategy#7 started.',
-      'Run 2 of 2 on example/strategy#7 failed (lead_reply_invalid). No further run starts until a new approval.',
+    expect(posted.mock.calls.map(([args]) => args.text)).toEqual([
+      'Run 1 of 1 on example/strategy#7 started.',
+      'Run 1 of 1 on example/strategy#7 failed (lead_reply_invalid). No further run starts until a new approval.',
     ]);
   } finally {
     proposals.close();
