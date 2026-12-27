@@ -18,6 +18,8 @@ export const commands = {
     optional: ['date'], does: "Add a note to this teammate's inbox." },
   'wiki consolidate': { flags: { config: text, 'run-id': text },
     does: 'Merge the inbox notes into the shared wiki.' },
+  'wiki publish-reports': { flags: { config: text, 'run-id': text },
+    does: "Commit this teammate's saved reports to the shared wiki." },
   'wiki publish-expert': { flags: { repo: text, agent: text, file: text, 'scan-config': text, out: text, 'run-id': text },
     does: "Publish one teammate's expert page." },
   'lead fire': { flags: { config: text, track: text },
