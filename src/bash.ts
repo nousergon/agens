@@ -115,12 +115,12 @@ const PRIVATE = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10
 const CAUSES: [RegExp, string][] = [
   [/bwrap\)? not (installed|executable)/, 'bubblewrap_missing'], [/socat not/, 'socat_missing'],
   [/ripgrep .* not found/, 'ripgrep_missing'], [/CAP_SETFCAP|uid map/i, 'uid_map_refused'],
-  [/setgroups|uid_map|gid_map|nested userns/, 'nested_userns_refused'], [/new namespace|unshare/i, 'namespace_refused'], [/mount proc/i, 'proc_mount_refused'],
+  [/setgroups|uid_map|gid[ _]map|nested userns/, 'nested_userns_refused'], [/new (?:[a-z]+ )?namespace|user namespace|unshare/i, 'namespace_refused'], [/mount(?:ing)?\W*\/?proc/i, 'proc_mount_refused'],
   [/\/proc\/\d+\/fd/, 'args_profile_refused'], [/\/proc/, 'proc_path_refused'],
   [/RTM_NEWADDR|loopback/i, 'loopback_refused'], [/seccomp/i, 'seccomp_failed'],
-  [/Permission denied|Operation not permitted/, 'permission_denied'], [/No such file/, 'file_missing'],
+  [/Permission denied|Operation not permitted/, 'permission_denied'], [/No such file|not found/i, 'file_missing'],
 ];
-const cause = (message: string) => CAUSES.find(([pattern]) => pattern.test(message))?.[1] ?? 'other';
+export const cause = (message: string) => CAUSES.find(([pattern]) => pattern.test(message))?.[1] ?? 'other';
 // A message that matches no cause is logged so the next one can be named, without any path. bubblewrap and the runtime
 // write `<what failed> <path>: <system error>`: everything from the first "/" up to the last ": " after it is dropped,
 // so a path with spaces or colons inside cannot survive in part, and any IPv4 address left is replaced.
