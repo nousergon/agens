@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { SandboxUnavailable } from '../src/bash.js';
 import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
@@ -112,6 +113,16 @@ it.each([
   expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
   expect(fires.get(run.fire_id)!.error).toBe(code);
 });
+
+it.each(['dependencies', 'initialize', 'probe', 'proxy'] as const)(
+  'a sandbox failure at %s stores its step and reason with the fire\'s error', async (step) => {
+    const run = queue(config.leads!, fires, track, 0);
+    const failed = new SandboxUnavailable(step, 'nested_userns_refused');
+    const box = { ...sandbox(() => {}), exec: vi.fn(async () => { throw failed; }) } as unknown as Toolbox;
+    expect(await leadRun(config, fires, state, answer(reply()), box, run.fire_id)).toBe(false);
+    expect(fires.get(run.fire_id)).toMatchObject({ status: 'failed', error: 'bash_sandbox_unavailable',
+      error_detail: `${step}, nested_userns_refused` });
+  });
 
 it('a run for a fire that is not running, or not an api track\'s, is refused before any model call', async () => {
   const run = queue(config.leads!, fires, track, 0);

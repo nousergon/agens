@@ -1,7 +1,7 @@
 import { constants, closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { connect } from './bash.js';
+import { connect, SandboxUnavailable } from './bash.js';
 import type { Toolbox } from './bash.js';
 import { loadRole, pinnedFile, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
@@ -12,6 +12,11 @@ import { router } from './router.js';
 import type { Router } from './router.js';
 import { log, run } from './runtime.js';
 import { State } from './state.js';
+
+// The fixed sandbox step and cause carried beside a failed run's error code, never unmatched text or a path.
+function errorDetail(error: unknown): { error_detail: string } | undefined {
+  return error instanceof SandboxUnavailable ? { error_detail: `${error.step}, ${error.reason}` } : undefined;
+}
 
 // The largest branch bundle a run hands the host; the operator's bot refuses bigger ones.
 export const MAX_BUNDLE = 4 << 20;
@@ -57,8 +62,10 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
       return await leadRun(config, fires, state, router(config, role, () => null, () => null, toolbox), toolbox, fireId);
     } catch (error) {
       const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
-      if (fires.move(fireId, ['running', 'silent'], 'failed', { ended_at: Date.now(), error: code })) {
-        log.warn({ event: 'lead_run_settled', fire: fireId, outcome: 'failed', error: code });
+      const detail = errorDetail(error);
+      if (fires.move(fireId, ['running', 'silent'], 'failed',
+        { ended_at: Date.now(), error: code, ...detail })) {
+        log.warn({ event: 'lead_run_settled', fire: fireId, outcome: 'failed', error: code, ...detail });
       }
       throw error;
     } finally {
@@ -98,6 +105,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     deliver: async (reply) => { text = reply; },
   }, signal);
   let error = outcome.status === 'delivered' ? undefined : outcome.error ?? 'lead_run_failed';
+  let detail: { error_detail: string } | undefined;
   const written: string[] = [];
   if (!error) {
     try {
@@ -115,12 +123,13 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
       }
     } catch (refused) {
       error = refused instanceof FixedError ? refused.message : 'lead_result_unwritten';
+      detail = errorDetail(refused);
       // A failed run hands the host nothing, not half a result.
       for (const name of written) rmSync(join(settings.out_path, name), { force: true });
     }
   }
   const moved = fires.move(fireId, ['running', 'silent'], error ? 'failed' : 'ended',
-    { ended_at: Date.now(), ...error ? { error } : {} });
+    { ended_at: Date.now(), ...error ? { error, ...detail } : {} });
   if (!moved) {
     // Settled elsewhere meanwhile: the host must find nothing to push for it.
     for (const name of written) rmSync(join(settings.out_path, name), { force: true });

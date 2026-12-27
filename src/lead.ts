@@ -22,8 +22,8 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 // `proposal`: the approved start a fire runs under. `outcome`: for an api run that ended, the pull request the host
 // opened (or `opened` without its address). `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
-  ended_at: number | null; error: string | null; proposal: string | null; outcome: string | null; posted: string | null;
-  silenced_at: number | null; run_claimed_at?: number | null };
+  ended_at: number | null; error: string | null; error_detail: string | null; proposal: string | null;
+  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null };
 export type Comment = { body: string; author: string; at: number };
 
 // The outside calls, injected so tests need no network.
@@ -73,7 +73,7 @@ export class Fires {
     // `run_claimed_at`: when an api run took its fire, so a fire is run at most once, whatever starts it twice.
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
-      ['silenced_at', 'REAL']]) {
+      ['silenced_at', 'REAL'], ['error_detail', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -130,11 +130,11 @@ export class Fires {
   // Moves a fire only from a state it is still in, so a check that read an old state cannot overwrite a newer one
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
-       fields: { session_url?: string; ended_at?: number; error?: string } = {}): boolean {
+       fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: string } = {}): boolean {
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
-      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fire, JSON.stringify(from))
-      .changes === 1;
+      error = ?, error_detail = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
+      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null, fire,
+      JSON.stringify(from)).changes === 1;
   }
 
   // Fails an api fire whose run never took it, in one statement, so a run that takes it meanwhile keeps it.
@@ -482,7 +482,8 @@ export function settle(fires: Fires, id: string, now = Date.now()): void {
   const run = fires.get(id);
   if (!run || !['delivery_unknown', 'silent', 'running'].includes(run.status)) throw new FixedError('unknown_fire');
   if (!fires.move(id, ['delivery_unknown', 'silent', 'running'], 'ended',
-    { ended_at: now, ...run.error ? { error: run.error } : {} })) throw new FixedError('unknown_fire');
+    { ended_at: now, ...run.error ? { error: run.error,
+      ...run.error_detail ? { error_detail: run.error_detail } : {} } : {} })) throw new FixedError('unknown_fire');
   log.info({ event: 'lead_settled', ...fields(run), was: run.status });
 }
 
