@@ -344,6 +344,7 @@ it('an_unmatched_sandbox_message_is_logged_without_its_paths_or_addresses', () =
   // A path with spaces or a colon inside leaves nothing of itself behind.
   expect(unmatched('bwrap: Can\'t bind /srv/my work:dir/x y: No space left')).toBe("bwrap: Can't bind <path>: No space left");
   expect(unmatched('refused at "/tmp/x y"')).toBe('refused at " <path>');
+  expect(unmatched('bwrap: /a b: also /c d')).toBe('bwrap: <path>');
   expect(unmatched('connect to x10.1.2.3 refused')).toBe('connect to x<address> refused');
   expect(unmatched('x'.repeat(400))).toHaveLength(160);
 });

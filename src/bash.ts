@@ -129,7 +129,7 @@ export const unmatched = (message: string) => {
   const slash = line.indexOf('/');
   const error = slash < 0 ? -1 : line.lastIndexOf(': ');
   const kept = slash < 0 ? line
-    : `${line.slice(0, slash).trimEnd()} <path>${error > slash ? line.slice(error) : ''}`;
+    : `${line.slice(0, slash).trimEnd()} <path>${error > slash && !line.slice(error).includes('/') ? line.slice(error) : ''}`;
   return kept.replace(/\d{1,3}(\.\d{1,3}){3}/g, '<address>').slice(0, 160);
 };
 
