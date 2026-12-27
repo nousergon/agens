@@ -205,10 +205,7 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
     }
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
-    case 'failed': {
-      const detail = run.error_detail ? `: ${run.error_detail}` : '';
-      return `${which} failed (${run.error ?? 'unknown'}${detail}). No further run starts until a new approval.`;
-    }
+    case 'failed': return `${which} failed (${run.error ?? 'unknown'}). No further run starts until a new approval.`;
     default: return `${which} stopped reporting (deadline passed). No further run starts until a new approval.`;
   }
 }

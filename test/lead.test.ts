@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { showAll } from '../src/act.js';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
@@ -196,44 +195,6 @@ it('an approved start past the live-lead limit, or for a track since unlisted, s
   expect([proposals.get(limited), proposals.get(unlisted)]).toMatchObject([
     { status: 'failed', error: 'lead_limit' }, { status: 'failed', error: 'track_not_listed' }]);
   proposals.close();
-});
-
-it('an older fire table gains the error detail column without losing its rows', () => {
-  fires.close();
-  const path = join(folder, 'older.db');
-  const db = new DatabaseSync(path);
-  db.exec(`CREATE TABLE lead_fires (fire_id TEXT PRIMARY KEY, track TEXT NOT NULL, status TEXT NOT NULL,
-    session_url TEXT, fired_at REAL NOT NULL, ended_at REAL, error TEXT) STRICT;
-    INSERT INTO lead_fires (fire_id, track, status, fired_at, error)
-      VALUES ('old', 'example/strategy#7', 'failed', 0, 'bash_sandbox_unavailable');`);
-  db.close();
-  fires = new Fires(path);
-  expect(fires.get('old')).toMatchObject({ fire_id: 'old', track: 'example/strategy#7', status: 'failed',
-    error: 'bash_sandbox_unavailable', error_detail: null });
-});
-
-it('a failure without detail keeps the original card thread line', async () => {
-  const full = { leads } as Config;
-  const proposals = new Proposals(join(folder, 'state.db'));
-  try {
-    const row = proposals.add('Ev-1', JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number: 7, runs: 1 }),
-      { channel: 'C', thread: '1' }, 0, Number.MAX_SAFE_INTEGER)!;
-    proposals.setCard(row.id, '100.000001');
-    proposals.decide(row.id, 'approved', 'UAPPROVER', 0);
-    expect(fires.begin('f1', 'example/strategy#7', 0, 1, row.id)).toBe('ok');
-    fires.move('f1', ['delivery_unknown'], 'running');
-    expect(fires.claimRun('f1', 1)).toBe(true);
-    expect(fires.move('f1', ['running'], 'failed', { ended_at: 5, error: 'lead_reply_invalid' })).toBe(true);
-    const posted = vi.fn(async (args: { text: string }) => ({ ts: args.text ? '2' : '1' }));
-    const update = vi.fn(async () => ({ ok: true }));
-    expect(await showAll(full, proposals, { chat: { postMessage: posted, update } }, 6, fires)).toBe(true);
-    expect(posted.mock.calls.map(([args]) => args.text)).toEqual([
-      'Run 1 of 1 on example/strategy#7 started.',
-      'Run 1 of 1 on example/strategy#7 failed (lead_reply_invalid). No further run starts until a new approval.',
-    ]);
-  } finally {
-    proposals.close();
-  }
 });
 
 it('a lead table from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
