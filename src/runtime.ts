@@ -8,7 +8,15 @@ import { proposable, proposalDir, trackKey } from './proposal.js';
 import type { Router, Turn } from './router.js';
 import type { Result, State } from './state.js';
 
-export const log = pino({ base: null });
+const stdout = pino.destination(1);
+const stderr = pino.destination(2);
+// `eval` may write its result table to /dev/stdout; its per-model summary lines go to stderr instead.
+const destination = {
+  write(line: string) {
+    (line.includes('"event":"eval_model_finished"') ? stderr : stdout).write(line);
+  },
+};
+export const log = pino({ base: null }, destination);
 export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
 export type Send = (event: Event, reply: string) => Promise<void>;

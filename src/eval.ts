@@ -6,6 +6,7 @@ import { readJson } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { catalog, router } from './router.js';
+import { log } from './runtime.js';
 
 // A runaway backstop for one question, tool calls included.
 const QUESTION_SECONDS = 900;
@@ -50,7 +51,12 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
   if (!parsed.success) throw new FixedError('invalid_questions');
   const models = only ?? await catalog(config).refresh(AbortSignal.timeout(30_000));
   const results = [];
+  const summary = [];
   for (const model of models) {
+    let asked = 0;
+    let passed = 0;
+    let errors = 0;
+    let totalSeconds = 0;
     const answer = router({ ...config, model_picker: undefined, router: { ...config.router, models: [model] } }, role,
       undefined, undefined, toolbox);
     for (const { id, question, check: expected } of parsed.data) {
@@ -66,8 +72,14 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
       }
       row.seconds = Math.round(performance.now() - started) / 1000;
       results.push(row);
+      asked += 1;
+      if (row.pass) passed += 1;
+      if (row.error !== null) errors += 1;
+      totalSeconds += row.seconds;
     }
+    summary.push({ model, asked, passed, errors, seconds: Math.round(totalSeconds * 1000) / 1000 });
   }
-  writeFileSync(resultsPath, JSON.stringify({ models, questions: parsed.data.map(({ id }) => id), results }) + '\n',
+  writeFileSync(resultsPath, JSON.stringify({ models, questions: parsed.data.map(({ id }) => id), results, summary }) + '\n',
     { mode: 0o600 });
+  for (const entry of summary) log.info({ event: 'eval_model_finished', ...entry });
 }
