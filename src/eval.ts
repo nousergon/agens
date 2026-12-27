@@ -1,4 +1,5 @@
 import { writeFileSync } from 'node:fs';
+import process from 'node:process';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { Toolbox } from './bash.js';
@@ -79,7 +80,9 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
     }
     summary.push({ model, asked, passed, errors, seconds: Math.round(totalSeconds * 1000) / 1000 });
   }
-  writeFileSync(resultsPath, JSON.stringify({ models, questions: parsed.data.map(({ id }) => id), results, summary }) + '\n',
-    { mode: 0o600 });
+  const table = JSON.stringify({ models, questions: parsed.data.map(({ id }) => id), results, summary }) + '\n';
+  // A child process's stdout may be a socket that cannot be reopened by path.
+  if (resultsPath === '/dev/stdout') process.stdout.write(table);
+  else writeFileSync(resultsPath, table, { mode: 0o600 });
   for (const entry of summary) log.info({ event: 'eval_model_finished', ...entry });
 }
