@@ -1,8 +1,8 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { helpText } from '../src/help.js';
+import { commands, helpText } from '../src/help.js';
 import { cli } from './child.js';
 
 let folder: string;
@@ -37,4 +37,22 @@ it('wiki_publish_reports_is_a_known_command_and_reaches_its_config', async () =>
   expect(run.code).toBe(1);
   expect(run.stdout).not.toContain('invalid_command');
   expect(run.stderr).toBe('');
+}, 60_000);
+
+// A command listed in the table must reach its handler through main, not stop at invalid_command before loading config.
+it('every_listed_command_reaches_its_handler', async () => {
+  const missing = join(folder, 'missing.json');
+  const empty = join(folder, 'empty');
+  mkdirSync(empty);
+  for (const name of Object.keys(commands) as (keyof typeof commands)[]) {
+    const command = commands[name];
+    const optional: readonly string[] = 'optional' in command ? command.optional : [];
+    const args = name.split(' ');
+    for (const flag of Object.keys(command.flags)) {
+      if (optional.includes(flag)) continue;
+      args.push(`--${flag}`, name === 'wiki check' && flag === 'dir' ? empty : missing);
+    }
+    const run = await cli(folder, 0, args, {});
+    expect(run.output, name).not.toContain('invalid_command');
+  }
 }, 60_000);
