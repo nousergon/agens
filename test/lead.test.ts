@@ -230,3 +230,31 @@ it('the check ends with each track: a track with open items and no lead is idle,
     { track: 'example/strategy#9', live: false, open_items: null }] });
   vi.restoreAllMocks();
 });
+
+it('a person cannot settle a fire that already ended or failed', async () => {
+  const ended = await fire(leads, fires, ok, t(7), 0, up);
+  settle(fires, ended.fire_id, 10);
+  const failed = await fire(leads, fires, async () => { throw new FixedError('routine_refused'); }, t(8), 20, up);
+  for (const before of [fires.get(ended.fire_id)!, fires.get(failed.fire_id)!]) {
+    expect(['ended', 'failed']).toContain(before.status);
+    expect(() => settle(fires, before.fire_id, 99)).toThrow('unknown_fire');
+    expect(fires.get(before.fire_id)).toMatchObject({
+      status: before.status, ended_at: before.ended_at, error: before.error });
+  }
+});
+
+it('a running fire whose track was taken out of the config keeps its lease and is reported', async () => {
+  const warnings: unknown[] = [];
+  vi.spyOn(log, 'warn').mockImplementation(((line: unknown) => { warnings.push(line); }) as never);
+  try {
+    const run = await fire(leads, fires, ok, t(7), 0, up);
+    const comments = vi.fn(async () => []);
+    const listed = { ...leads, tracks: [t(8), t(9)] };
+    expect(await check(listed, fires, comments, noItems, MIN)).toBe(false);
+    expect(comments).not.toHaveBeenCalled();
+    expect(warnings).toContainEqual({ event: 'lead_track_unlisted', fire: run.fire_id, track: 'example/strategy#7' });
+    expect(fires.get(run.fire_id)!.status).toBe('running');
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
