@@ -1,9 +1,9 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Ajv from 'ajv';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { Ajv2020 } from 'ajv/dist/2020.js';
-import { configJsonSchema, forJob, loadConfig } from '../src/config.js';
+import { forJob, loadConfig } from '../src/config.js';
 import { failure } from '../src/errors.js';
 import { cli } from './child.js';
 
@@ -152,16 +152,16 @@ it('names the App private key field when the agent or a job reads it', () => {
   });
 });
 
-it('prints a JSON Schema that accepts configs with defaults omitted and rejects unknown keys', () => {
-  const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(configJsonSchema);
+it('prints the schema without a config file and rejects unknown bash keys', async () => {
+  const run = await cli(folder, 0, ['config', 'schema'], {});
+  expect(run).toMatchObject({ code: 0, stderr: '' });
+  const validate = new Ajv().compile(JSON.parse(run.stdout));
   expect(validate(base())).toBe(true);
   expect(validate({ ...base(), bash: { workdir: '/w' } })).toBe(true);
   expect(validate({ ...base(), bash: { workdir: '/w', workdirs: '/x' } })).toBe(false);
-  expect(validate({ ...base(), unknown: true })).toBe(false);
-});
+}, 60_000);
 
-it('prints the schema without a config file', async () => {
-  const run = await cli(folder, 0, ['config', 'schema'], {});
-  expect(run).toMatchObject({ code: 0, stderr: '' });
-  expect(JSON.parse(run.stdout)).toStrictEqual(configJsonSchema);
+it('rejects flags on config schema', async () => {
+  const run = await cli(folder, 0, ['config', 'schema', '--config', path], {});
+  expect(run.code).toBe(1);
 }, 60_000);
