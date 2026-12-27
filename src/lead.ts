@@ -214,6 +214,21 @@ export function steps(run: Fire): string[] {
 export const inTime = (leads: Leads, run: Fire) =>
   run.ended_at !== null && run.ended_at - run.fired_at <= (leads.run!.timeout_s + RUN_MARGIN_S) * 1000;
 
+// Takes the track's lease or refuses the start, logging a busy track or a full limit.
+function lease(leads: Leads, fires: Fires, id: string, track: string, now: number,
+               proposal: string | null = null, cap?: { runs: number; within_ms: number }): void {
+  const begun = fires.begin(id, track, now, leads.max_live, proposal, cap);
+  if (begun === 'capped') throw new FixedError('lead_capped');
+  if (begun === 'running') {
+    log.warn({ event: 'lead_running', track });
+    throw new FixedError('lead_running');
+  }
+  if (begun === 'limit') {
+    log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
+    throw new FixedError('lead_limit');
+  }
+}
+
 // Fires one run for a track. The text names the track and the fire id; the run treats it as untrusted data.
 // A fire first proves the routine's host answers, before it takes the lease: a fire request that cannot connect
 // would otherwise leave a `delivery_unknown` fire that only a person can settle.
@@ -227,15 +242,7 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
     log.warn({ event: 'lead_unreachable', track, ...failure(error) });
     throw new FixedError('routine_unreachable');
   }
-  const begun = fires.begin(id, track, now, leads.max_live);
-  if (begun === 'running') {
-    log.warn({ event: 'lead_running', track });
-    throw new FixedError('lead_running');
-  }
-  if (begun === 'limit') {
-    log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
-    throw new FixedError('lead_limit');
-  }
+  lease(leads, fires, id, track, now);
   try {
     const { session_url } = await routine(JSON.stringify({ track, fire: id }),
       AbortSignal.timeout(60_000));
@@ -262,16 +269,7 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
   const id = randomBytes(8).toString('hex');
   const track = trackKey(target);
   const start = join(leads.run!.out_path, `start-${id}.json`);
-  const begun = fires.begin(id, track, now, leads.max_live, proposal, cap);
-  if (begun === 'capped') throw new FixedError('lead_capped');
-  if (begun === 'running') {
-    log.warn({ event: 'lead_running', track });
-    throw new FixedError('lead_running');
-  }
-  if (begun === 'limit') {
-    log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
-    throw new FixedError('lead_limit');
-  }
+  lease(leads, fires, id, track, now, proposal, cap);
   try {
     mkdirSync(leads.run!.out_path, { recursive: true, mode: 0o700 });
     try {
