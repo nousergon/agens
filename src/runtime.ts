@@ -15,7 +15,7 @@ let logToStderr = false;
 export const setLogToStderr = (value: boolean) => { logToStderr = value; };
 const destination = {
   write(line: string) {
-    (logToStderr || line.includes('"event":"eval_model_finished"') ? stderr : stdout).write(line);
+    (logToStderr ? stderr : stdout).write(line);
   },
 };
 export const log = pino({ base: null }, destination);
