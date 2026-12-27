@@ -121,6 +121,10 @@ const CAUSES: [RegExp, string][] = [
   [/Permission denied|Operation not permitted/, 'permission_denied'], [/No such file/, 'file_missing'],
 ];
 const cause = (message: string) => CAUSES.find(([pattern]) => pattern.test(message))?.[1] ?? 'other';
+// A message that matches no cause is logged so the next one can be named: its first line, with every path and
+// address replaced, so the line still carries no path. Logged only when the cause is `other`.
+export const unmatched = (message: string) => (message.split('\n').find((line) => line.trim()) ?? '').trim()
+  .replace(/\/[^\s:'"`]*/g, '<path>').replace(/\b\d{1,3}(\.\d{1,3}){3}\b/g, '<address>').slice(0, 160);
 
 // An agent behind its own proxy would dial allowed hosts through it, where the runtime checks no resolved address.
 const PROXY_VARIABLES = ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'];
@@ -179,6 +183,7 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   let step = 'dependencies';
   let exit: number | null | undefined;
   let reason = 'other';
+  let said = '';
   try {
     if (PROXY_VARIABLES.some((name) => process.env[name])) {
       reason = 'agent_proxy_set';
@@ -186,7 +191,8 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
     }
     const missing = SandboxManager.checkDependencies().errors;
     if (missing.length > 0) {
-      reason = cause(missing.join('\n'));
+      said = missing.join('\n');
+      reason = cause(said);
       throw new Error('dependencies');
     }
     const policy = (sockets: string[]) => ({
@@ -206,7 +212,8 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
     const probe = await run('true', AbortSignal.timeout(30_000));
     exit = probe.exit;
     if (exit !== 0) {
-      reason = cause(probe.stderr);
+      said = probe.stderr;
+      reason = cause(said);
       throw new Error('probe');
     }
     // With hosts allowed, the proxy must answer: a host filter that drops loopback traffic would otherwise leave each
@@ -221,9 +228,13 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
       throw new Error('proxy');
     }
   } catch (error) {
-    if (step === 'initialize' && error instanceof Error) reason = cause(error.message);
-    // The step, the probe's exit code and a fixed class of the runtime's own message: never a path or its text.
-    log.error({ event: 'bash_sandbox_unavailable', step, exit, reason, ...failure(error) });
+    if (step === 'initialize' && error instanceof Error) {
+      said = error.message;
+      reason = cause(said);
+    }
+    // The step, the probe's exit code and a fixed class of the runtime's own message: never a path.
+    log.error({ event: 'bash_sandbox_unavailable', step, exit, reason,
+      ...(reason === 'other' && said ? { unmatched: unmatched(said) } : {}), ...failure(error) });
     await SandboxManager.reset();
     throw error instanceof FixedError ? error : new FixedError('bash_sandbox_unavailable', error);
   }

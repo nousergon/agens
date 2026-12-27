@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
-import { capture, FAILURE_WINDOW_S, sandbox, toolbox } from '../src/bash.js';
+import { capture, FAILURE_WINDOW_S, sandbox, toolbox, unmatched } from '../src/bash.js';
 import type { Executor, Run } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
@@ -335,6 +335,14 @@ it('a sandbox that cannot start says which step failed and a fixed cause, never 
       error: 'unexpected_error', name: 'Error' },
     { event: 'bash_sandbox_unavailable', step: 'dependencies', exit: undefined, reason: 'agent_proxy_set',
       error: 'bash_proxy_set' }]);
+});
+
+// The krepis#623 lead run's sandbox stopped at the probe with cause `other`, and nothing said what bubblewrap printed.
+it('an_unmatched_sandbox_message_is_logged_without_its_paths_or_addresses', () => {
+  expect(unmatched('\nbwrap: Can\'t mkdir /var/lib/agent/leads/abc: Read-only file system\nmore'))
+    .toBe("bwrap: Can't mkdir <path>: Read-only file system");
+  expect(unmatched('connect to 10.1.2.3 refused at "/tmp/x y"')).toBe('connect to <address> refused at "<path> y"');
+  expect(unmatched('x'.repeat(400))).toHaveLength(160);
 });
 
 // Real isolation needs bubblewrap, socat, ripgrep and user namespaces that may mount a fresh /proc. CI installs them;
