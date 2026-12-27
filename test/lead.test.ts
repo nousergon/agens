@@ -123,6 +123,35 @@ it('the fire request carries the run\'s text and the routine headers, and reads 
   expect(JSON.parse(seen!.body)).toEqual({ text: '{"track":"example/strategy#7"}' });
 });
 
+it('a routine fire refuses a limit, a refusal, and a server error carrying a session link', async () => {
+  const answers: [number, object][] = [
+    [429, {}],
+    [403, {}],
+    [500, { type: 'routine_fire', claude_code_session_id: 'session_x',
+      claude_code_session_url: 'https://claude.ai/code/session_x' }],
+  ];
+  const server = createServer((request, response) => {
+    request.on('data', () => {});
+    request.on('end', () => {
+      const [status, body] = answers.shift()!;
+      response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  writeFileSync(t(7).token_file, 'secret-token\n');
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/fire`;
+  try {
+    const send = routine({ ...t(7), fire_url: url });
+    for (const code of ['routine_limited', 'routine_refused', 'routine_unconfirmed']) {
+      await expect(send('{"track":"example/strategy#7"}', AbortSignal.timeout(5000))).rejects.toThrow(code);
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+  expect(answers).toEqual([]);
+});
+
 it('a process that calls the model refuses to start while it can read a lead token', () => {
   const file = join(folder, 'config.json');
   const write = (issues: string) => writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE',

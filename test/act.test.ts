@@ -527,6 +527,32 @@ it('an expired card whose update failed is updated on a later pass, so it never 
   expect(store.get(row!.id)!.status).toBe('expired');
 });
 
+it('the GitHub client refuses a 500 answer that carries a link and treats a 410 target as missing', async () => {
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    request.on('data', () => {});
+    request.on('end', () => {
+      if (request.method === 'GET') {
+        const status = request.url!.endsWith('/410') ? 410 : 404;
+        response.writeHead(status, { 'content-type': 'application/json' }).end('{}');
+        return;
+      }
+      response.writeHead(500, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ html_url: 'https://github.example/c/9' }));
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const client = github(`http://127.0.0.1:${(server.address() as { port: number }).port}`, 'synthetic-write-token');
+    const signal = new AbortController().signal;
+    await expect(client.post({ kind: 'github_pr_comment', repo: 'example/queue', number: 7, body: 'B' }, signal))
+      .rejects.toThrow('github_unconfirmed');
+    expect(await client.target('example/queue', 410, signal)).toBe('missing');
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 it('an approved start a lead check takes while an earlier late notice is posted gets no late notice', async () => {
   config.leads = { tracks: [12, 13].map((number) => ({ runner: 'api' as const, repo: 'example/queue', number })),
     authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 2 };
