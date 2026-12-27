@@ -121,10 +121,17 @@ const CAUSES: [RegExp, string][] = [
   [/Permission denied|Operation not permitted/, 'permission_denied'], [/No such file/, 'file_missing'],
 ];
 const cause = (message: string) => CAUSES.find(([pattern]) => pattern.test(message))?.[1] ?? 'other';
-// A message that matches no cause is logged so the next one can be named: its first line, with every path and
-// address replaced, so the line still carries no path. Logged only when the cause is `other`.
-export const unmatched = (message: string) => (message.split('\n').find((line) => line.trim()) ?? '').trim()
-  .replace(/\/[^\s:'"`]*/g, '<path>').replace(/\b\d{1,3}(\.\d{1,3}){3}\b/g, '<address>').slice(0, 160);
+// A message that matches no cause is logged so the next one can be named, without any path. bubblewrap and the runtime
+// write `<what failed> <path>: <system error>`: everything from the first "/" up to the last ": " after it is dropped,
+// so a path with spaces or colons inside cannot survive in part, and any IPv4 address left is replaced.
+export const unmatched = (message: string) => {
+  const line = (message.split('\n').find((text) => text.trim()) ?? '').trim();
+  const slash = line.indexOf('/');
+  const error = slash < 0 ? -1 : line.lastIndexOf(': ');
+  const kept = slash < 0 ? line
+    : `${line.slice(0, slash).trimEnd()} <path>${error > slash ? line.slice(error) : ''}`;
+  return kept.replace(/\d{1,3}(\.\d{1,3}){3}/g, '<address>').slice(0, 160);
+};
 
 // An agent behind its own proxy would dial allowed hosts through it, where the runtime checks no resolved address.
 const PROXY_VARIABLES = ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy'];
@@ -234,7 +241,7 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
     }
     // The step, the probe's exit code and a fixed class of the runtime's own message: never a path.
     log.error({ event: 'bash_sandbox_unavailable', step, exit, reason,
-      ...(reason === 'other' && said ? { unmatched: unmatched(said) } : {}), ...failure(error) });
+      ...(reason === 'other' && unmatched(said) ? { unmatched: unmatched(said) } : {}), ...failure(error) });
     await SandboxManager.reset();
     throw error instanceof FixedError ? error : new FixedError('bash_sandbox_unavailable', error);
   }

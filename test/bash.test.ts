@@ -341,7 +341,10 @@ it('a sandbox that cannot start says which step failed and a fixed cause, never 
 it('an_unmatched_sandbox_message_is_logged_without_its_paths_or_addresses', () => {
   expect(unmatched('\nbwrap: Can\'t mkdir /var/lib/agent/leads/abc: Read-only file system\nmore'))
     .toBe("bwrap: Can't mkdir <path>: Read-only file system");
-  expect(unmatched('connect to 10.1.2.3 refused at "/tmp/x y"')).toBe('connect to <address> refused at "<path> y"');
+  // A path with spaces or a colon inside leaves nothing of itself behind.
+  expect(unmatched('bwrap: Can\'t bind /srv/my work:dir/x y: No space left')).toBe("bwrap: Can't bind <path>: No space left");
+  expect(unmatched('refused at "/tmp/x y"')).toBe('refused at " <path>');
+  expect(unmatched('connect to x10.1.2.3 refused')).toBe('connect to x<address> refused');
   expect(unmatched('x'.repeat(400))).toHaveLength(160);
 });
 
