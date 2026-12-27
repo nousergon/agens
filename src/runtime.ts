@@ -8,7 +8,17 @@ import { proposable, proposalDir, trackKey } from './proposal.js';
 import type { Router, Turn } from './router.js';
 import type { Result, State } from './state.js';
 
-export const log = pino({ base: null });
+const stdout = pino.destination(1);
+const stderr = pino.destination(2);
+// `eval` may write its result table to /dev/stdout; while it does, all its log lines go to stderr.
+let logToStderr = false;
+export const setLogToStderr = (value: boolean) => { logToStderr = value; };
+const destination = {
+  write(line: string) {
+    (logToStderr ? stderr : stdout).write(line);
+  },
+};
+export const log = pino({ base: null }, destination);
 export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
 export type Send = (event: Event, reply: string) => Promise<void>;

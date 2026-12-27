@@ -1,4 +1,5 @@
-import { writeFileSync } from 'node:fs';
+import { fstatSync, writeFileSync } from 'node:fs';
+import process from 'node:process';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import type { Toolbox } from './bash.js';
@@ -6,6 +7,7 @@ import { readJson } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { catalog, router } from './router.js';
+import { log, setLogToStderr } from './runtime.js';
 
 // A runaway backstop for one question, tool calls included.
 const QUESTION_SECONDS = 900;
@@ -48,26 +50,45 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
                                resultsPath: string, only?: readonly string[]) {
   const parsed = questions.safeParse(readJson(questionsPath));
   if (!parsed.success) throw new FixedError('invalid_questions');
-  const models = only ?? await catalog(config).refresh(AbortSignal.timeout(30_000));
-  const results = [];
-  for (const model of models) {
-    const answer = router({ ...config, model_picker: undefined, router: { ...config.router, models: [model] } }, role,
-      undefined, undefined, toolbox);
-    for (const { id, question, check: expected } of parsed.data) {
-      const started = performance.now();
-      const row = { model, id, pass: false, steps: null as number | null, seconds: 0, error: null as string | null };
-      try {
-        const { reply, steps } = await answer([{ role: 'user', content: question }],
-          AbortSignal.timeout(QUESTION_SECONDS * 1000), `eval:${id}`);
-        row.pass = reply !== null && passes(expected, reply);
-        row.steps = steps ?? null;
-      } catch (error) {
-        row.error = failure(error).error;
+  const toStdout = resultsPath === '/dev/stdout';
+  if (toStdout) setLogToStderr(true);
+  try {
+    const models = only ?? await catalog(config).refresh(AbortSignal.timeout(30_000));
+    const results = [];
+    const summary = [];
+    for (const model of models) {
+      let asked = 0;
+      let passed = 0;
+      let errors = 0;
+      let totalSeconds = 0;
+      const answer = router({ ...config, model_picker: undefined, router: { ...config.router, models: [model] } }, role,
+        undefined, undefined, toolbox);
+      for (const { id, question, check: expected } of parsed.data) {
+        const started = performance.now();
+        const row = { model, id, pass: false, steps: null as number | null, seconds: 0, error: null as string | null };
+        try {
+          const { reply, steps } = await answer([{ role: 'user', content: question }],
+            AbortSignal.timeout(QUESTION_SECONDS * 1000), `eval:${id}`);
+          row.pass = reply !== null && passes(expected, reply);
+          row.steps = steps ?? null;
+        } catch (error) {
+          row.error = failure(error).error;
+        }
+        row.seconds = Math.round(performance.now() - started) / 1000;
+        results.push(row);
+        asked += 1;
+        if (row.pass) passed += 1;
+        if (row.error !== null) errors += 1;
+        totalSeconds += row.seconds;
       }
-      row.seconds = Math.round(performance.now() - started) / 1000;
-      results.push(row);
+      summary.push({ model, asked, passed, errors, seconds: Math.round(totalSeconds * 1000) / 1000 });
     }
+    const table = JSON.stringify({ models, questions: parsed.data.map(({ id }) => id), results, summary }) + '\n';
+    // A child process's stdout may be a socket that cannot be reopened by path.
+    if (toStdout && !fstatSync(1).isFile()) process.stdout.write(table);
+    else writeFileSync(resultsPath, table, { mode: 0o600 });
+    for (const entry of summary) log.info({ event: 'eval_model_finished', ...entry });
+  } finally {
+    if (toStdout) setLogToStderr(false);
   }
-  writeFileSync(resultsPath, JSON.stringify({ models, questions: parsed.data.map(({ id }) => id), results }) + '\n',
-    { mode: 0o600 });
 }
