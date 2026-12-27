@@ -10,10 +10,12 @@ import type { Result, State } from './state.js';
 
 const stdout = pino.destination(1);
 const stderr = pino.destination(2);
-// `eval` may write its result table to /dev/stdout; its per-model summary lines go to stderr instead.
+// `eval` may write its result table to /dev/stdout; while it does, all its log lines go to stderr.
+let logToStderr = false;
+export const setLogToStderr = (value: boolean) => { logToStderr = value; };
 const destination = {
   write(line: string) {
-    (line.includes('"event":"eval_model_finished"') ? stderr : stdout).write(line);
+    (logToStderr || line.includes('"event":"eval_model_finished"') ? stderr : stdout).write(line);
   },
 };
 export const log = pino({ base: null }, destination);
