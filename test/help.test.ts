@@ -11,7 +11,7 @@ afterEach(() => { rmSync(folder, { recursive: true, force: true }); });
 
 it('help_lists_every_command_on_stdout', async () => {
   const names = ['serve', 'script', 'job', 'eval', 'act', 'wiki check', 'wiki note', 'wiki consolidate',
-    'wiki publish-expert', 'lead fire', 'lead check', 'lead settle', 'lead run', 'lead list'];
+    'wiki publish-reports', 'wiki publish-expert', 'lead fire', 'lead check', 'lead settle', 'lead run', 'lead list'];
   expect(helpText().trimEnd().split('\n').map((line) => line.split(' --')[0])).toEqual(names);
   expect(helpText()).toContain('wiki check --dir <dir>  ');
   for (const first of ['--help', '-h', 'help']) {
@@ -27,4 +27,14 @@ it('no_command_or_an_unknown_one_prints_help_on_stderr', async () => {
     expect(run).toMatchObject({ code: 1, stderr: helpText() });
     expect(run.stdout).toContain('"error":"invalid_command"');
   }
+}, 60_000);
+
+// `wiki publish-reports` was handled by wiki.ts but missing from the table, so every hourly publish exited
+// invalid_command before reading its config. A command the table lists reaches its handler.
+it('wiki_publish_reports_is_a_known_command_and_reaches_its_config', async () => {
+  const run = await cli(folder, 0, ['wiki', 'publish-reports', '--config', join(folder, 'missing.json'),
+    '--run-id', 'run-1'], {});
+  expect(run.code).toBe(1);
+  expect(run.stdout).not.toContain('invalid_command');
+  expect(run.stderr).toBe('');
 }, 60_000);
