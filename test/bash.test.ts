@@ -326,7 +326,8 @@ it('a sandbox that cannot start says which step failed and a fixed cause, never 
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
   const start = () => sandbox(config('https://router.example/v1'), settings(join(dir, 'work')), join(dir, 'config.json'));
   vi.stubEnv('PATH', join(dir, 'empty'));
-  await expect(start()).rejects.toThrow('bash_sandbox_unavailable');
+  await expect(start()).rejects.toMatchObject({ message: 'bash_sandbox_unavailable', step: 'dependencies',
+    reason: 'bubblewrap_missing' });
   // Through the agent's own proxy, the runtime would check no resolved address, so that start is refused.
   vi.stubEnv('https_proxy', 'http://proxy.example:3128');
   await expect(start()).rejects.toThrow('bash_proxy_set');
@@ -490,7 +491,8 @@ it.skipIf(!isolation)('a sandbox whose proxy cannot be reached refuses to start 
   vi.spyOn(SandboxManager, 'wrapWithSandboxArgv').mockImplementation((command, ...rest) =>
     wrap(command.replace('curl ', 'https_proxy=http://127.0.0.1:9 curl '), ...rest));
   await expect(sandbox(config('https://router.example/v1'), settings(join(dir, 'work'), { allow_hosts: ['example.com'] }),
-    join(dir, 'config.json'))).rejects.toThrow('bash_sandbox_unavailable');
+    join(dir, 'config.json'))).rejects.toMatchObject({ message: 'bash_sandbox_unavailable', step: 'proxy',
+      reason: 'proxy_unreachable' });
   // With no host allowed, the proxy is not needed and the start goes ahead.
   await (await sandbox(config('https://router.example/v1'), settings(join(dir, 'work')), join(dir, 'config.json'))).close();
   expect(error.mock.calls.map(([line]) => line)).toEqual([{ event: 'bash_sandbox_unavailable', step: 'proxy',

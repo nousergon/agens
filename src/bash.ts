@@ -112,15 +112,26 @@ function runtimeFiles(config: Config, configPath: string) {
 const PRIVATE = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '100.64.0.0/10', 'fc00::/7'];
 
 // What stopped the sandbox's start, as a fixed class of a message from the runtime or bubblewrap (no command ran).
-const CAUSES: [RegExp, string][] = [
+const CAUSES = [
   [/bwrap\)? not (installed|executable)/, 'bubblewrap_missing'], [/socat not/, 'socat_missing'],
   [/ripgrep .* not found/, 'ripgrep_missing'], [/CAP_SETFCAP|uid map/i, 'uid_map_refused'],
   [/setgroups|uid_map|gid[ _]map|nested userns/, 'nested_userns_refused'], [/new (?:[a-z]+ )?namespace|user namespace|unshare/i, 'namespace_refused'], [/mount(?:ing)?\W*\/?proc/i, 'proc_mount_refused'],
   [/\/proc\/\d+\/fd/, 'args_profile_refused'], [/\/proc/, 'proc_path_refused'],
   [/RTM_NEWADDR|loopback/i, 'loopback_refused'], [/seccomp/i, 'seccomp_failed'],
   [/Permission denied|Operation not permitted/, 'permission_denied'], [/No such file|not found/i, 'file_missing'],
-];
+] as const;
 export const cause = (message: string) => CAUSES.find(([pattern]) => pattern.test(message))?.[1] ?? 'other';
+
+type SandboxStep = 'dependencies' | 'initialize' | 'probe' | 'proxy';
+type SandboxReason = ReturnType<typeof cause> | 'agent_proxy_set' | 'proxy_unreachable';
+export type SandboxDetail = `${SandboxStep}, ${SandboxReason}`;
+
+export class SandboxUnavailable extends FixedError {
+  constructor(readonly step: SandboxStep, readonly reason: SandboxReason, cause: unknown) {
+    super('bash_sandbox_unavailable', cause);
+  }
+}
+
 // A message that matches no cause is logged so the next one can be named, without any path. bubblewrap and the runtime
 // write `<what failed> <path>: <system error>`: everything from the first "/" up to the last ": " after it is dropped,
 // so a path with spaces or colons inside cannot survive in part, and any IPv4 address left is replaced.
@@ -187,9 +198,9 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   const token = app && installationToken(app);
   const call = async (command: string, signal: AbortSignal, event_id?: string) =>
     run(command, signal, event_id, true, app && token ? { [app.target]: await token() } : {});
-  let step = 'dependencies';
+  let step: SandboxStep = 'dependencies';
   let exit: number | null | undefined;
-  let reason = 'other';
+  let reason: SandboxReason = 'other';
   let said = '';
   try {
     if (PROXY_VARIABLES.some((name) => process.env[name])) {
@@ -243,7 +254,7 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
     log.error({ event: 'bash_sandbox_unavailable', step, exit, reason,
       ...(reason === 'other' && unmatched(said) ? { unmatched: unmatched(said) } : {}), ...failure(error) });
     await SandboxManager.reset();
-    throw error instanceof FixedError ? error : new FixedError('bash_sandbox_unavailable', error);
+    throw error instanceof FixedError ? error : new SandboxUnavailable(step, reason, error);
   }
   return { run: call, close: () => SandboxManager.reset() };
 }
