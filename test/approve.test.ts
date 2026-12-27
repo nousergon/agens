@@ -61,8 +61,9 @@ async function offered(files: Record<string, unknown>, now = Date.now()) {
   return slack;
 }
 
-function click(row: Row, { user = 'UAPPROVER', team = 'TEXAMPLE', app = 'AEXAMPLE', ts = row.card_ts, action = 'proposal_approve' } = {}) {
-  return { type: 'block_actions', team: { id: team }, api_app_id: app, user: { id: user }, channel: { id: row.channel },
+function click(row: Row, { user = 'UAPPROVER', team = 'TEXAMPLE', app = 'AEXAMPLE', ts = row.card_ts, channel = row.channel,
+  action = 'proposal_approve' } = {}) {
+  return { type: 'block_actions', team: { id: team }, api_app_id: app, user: { id: user }, channel: { id: channel },
     message: { ts }, actions: [{ type: 'button', action_id: action, value: row.id }] } as unknown as BlockAction;
 }
 
@@ -130,10 +131,10 @@ it('a forged approver click is refused and logged, and the proposal stays pendin
   await offered({ 'a.json': comment });
   const row = pending();
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  for (const forged of [{ user: 'UREADER' }, { team: 'TOTHER' }, { app: 'AOTHER' }, { ts: '999.000001' }]) {
+  for (const forged of [{ user: 'UREADER' }, { team: 'TOTHER' }, { app: 'AOTHER' }, { ts: '999.000001' }, { channel: 'COTHER' }]) {
     expect(decide(config, store, click(row, forged))).toBeUndefined();
   }
-  expect(warn.mock.calls.map(([line]) => line)).toEqual(['not_an_approver', 'wrong_workspace', 'wrong_app', 'unknown_card']
+  expect(warn.mock.calls.map(([line]) => line)).toEqual(['not_an_approver', 'wrong_workspace', 'wrong_app', 'unknown_card', 'unknown_card']
     .map((reason, n) => expect.objectContaining({ event: 'proposal_click_refused', reason,
       user: n ? 'UAPPROVER' : 'UREADER', proposal: row.id, repo: 'example/queue' })));
   expect(pending().status).toBe('pending');
@@ -289,6 +290,15 @@ describe('unattended track inboxes', () => {
     expect(pending()).toMatchObject({ status: 'pending', decided_by: null });
     expect(log.info).toHaveBeenCalledWith({ event: 'proposal_offered', proposal: pending().id, kind: 'github_pr_comment',
       repo: 'example/queue', outcome: 'awaiting_tap' });
+    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('proposal_approve');
+  });
+
+  it('with unattended on, a listed inbox number in another allowed repository waits for a tap', async () => {
+    config.approvals!.repos = ['example/queue', 'example/other'];
+    config.approvals!.unattended = { enabled: true, inboxes: [{ repo: 'example/queue', number: 7 }], max_per_hour: 30,
+      tag: 'agent-instruction', attribution: 'not an approval' };
+    const slack = await offered({ 'a.json': { ...inbox, repo: 'example/other' } });
+    expect(pending()).toMatchObject({ status: 'pending', decided_by: null, repo: 'example/other' });
     expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('proposal_approve');
   });
 
