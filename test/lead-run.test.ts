@@ -3,11 +3,14 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
+import { showAll } from '../src/act.js';
 import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { check, Fires, queue } from '../src/lead.js';
 import { CLONE, leadRun, leadRunCommand, MAX_BUNDLE } from '../src/lead-run.js';
+import { Proposals } from '../src/proposal.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -50,6 +53,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   fires.close();
   state.close();
   rmSync(folder, { recursive: true, force: true });
@@ -111,6 +116,50 @@ it.each([
   expect(await leadRun(config, fires, state, answer(reply()), sandbox(write, exit), run.fire_id)).toBe(false);
   expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
   expect(fires.get(run.fire_id)!.error).toBe(code);
+});
+
+it.each([
+  ['dependencies', 'socat_missing'],
+  ['initialize', 'other'],
+  ['probe', 'nested_userns_refused'],
+  ['proxy', 'proxy_unreachable'],
+])('a sandbox failure at %s reaches the fire and its card thread', async (step, reason) => {
+  for (const name of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) vi.stubEnv(name, undefined);
+  config.context_path = config.leads!.run!.brief_path;
+  config.context_sha256 = config.leads!.run!.brief_sha256;
+  Object.assign(config.bash!, { allow_hosts: ['example.com'], read_paths: [], env: {}, timeout_s: 3, memory_mb: 256 });
+  vi.spyOn(SandboxManager, 'checkDependencies').mockReturnValue({
+    errors: step === 'dependencies' ? ['socat not installed'] : [], warnings: [],
+  });
+  const initialize = vi.spyOn(SandboxManager, 'initialize').mockResolvedValue();
+  if (step === 'initialize') initialize.mockRejectedValue(new Error(`unexpected failure at ${folder}`));
+  vi.spyOn(SandboxManager, 'updateConfig').mockImplementation(() => {});
+  // A failed namespace probe, or a successful probe followed by a proxy check with no 403 response.
+  vi.spyOn(SandboxManager, 'wrapWithSandboxArgv').mockResolvedValue({ env: {},
+    argv: step === 'probe' ? ['/bin/sh', '-c', 'echo nested userns >&2; exit 1'] : ['/bin/true'] });
+
+  const proposals = new Proposals(config.state_path);
+  try {
+    const row = proposals.add('Ev-1', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: track.number }),
+      { channel: 'C', thread: '1' }, 0, Number.MAX_SAFE_INTEGER)!;
+    proposals.setCard(row.id, '100.000001');
+    proposals.decide(row.id, 'approved', 'UAPPROVER', 0);
+    const run = queue(config.leads!, fires, track, 0, row.id);
+    const failed = await leadRunCommand(config, join(folder, 'config.json'), run.fire_id).catch((caught: unknown) => caught);
+    expect(failed).toMatchObject({ message: 'bash_sandbox_unavailable', step, reason });
+    expect(failed).not.toHaveProperty('unmatched');
+    expect(JSON.stringify(failed)).not.toContain(folder);
+    expect(fires.get(run.fire_id)).toMatchObject({ status: 'failed', error: 'bash_sandbox_unavailable',
+      error_detail: `${step}, ${reason}` });
+    const posted = vi.fn(async () => ({ ts: '2' }));
+    const update = vi.fn(async () => ({ ok: true }));
+    expect(await showAll(config, proposals, { chat: { postMessage: posted, update } }, 1, fires)).toBe(true);
+    expect(posted).toHaveBeenCalledWith(expect.objectContaining({ thread_ts: '100.000001',
+      text: `Run 1 of 1 on example/strategy#7 failed (bash_sandbox_unavailable: ${step}, ${reason}). `
+        + 'No further run starts until a new approval.' }));
+  } finally {
+    proposals.close();
+  }
 });
 
 it('a run for a fire that is not running, or not an api track\'s, is refused before any model call', async () => {

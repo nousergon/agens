@@ -1,8 +1,8 @@
 import { constants, closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { connect } from './bash.js';
-import type { Toolbox } from './bash.js';
+import { connect, SandboxUnavailable } from './bash.js';
+import type { SandboxDetail, Toolbox } from './bash.js';
 import { loadRole, pinnedFile, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
@@ -57,7 +57,10 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
       return await leadRun(config, fires, state, router(config, role, () => null, () => null, toolbox), toolbox, fireId);
     } catch (error) {
       const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
-      if (fires.move(fireId, ['running', 'silent'], 'failed', { ended_at: Date.now(), error: code })) {
+      const detail: { error_detail?: SandboxDetail } = error instanceof SandboxUnavailable
+        ? { error_detail: `${error.step}, ${error.reason}` } : {};
+      if (fires.move(fireId, ['running', 'silent'], 'failed',
+        { ended_at: Date.now(), error: code, ...detail })) {
         log.warn({ event: 'lead_run_settled', fire: fireId, outcome: 'failed', error: code });
       }
       throw error;
