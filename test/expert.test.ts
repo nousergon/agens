@@ -92,6 +92,33 @@ it('a page in the outline passes, and each broken rule fails with its own code, 
   expect(outline(good().replace('https://example.org/book', 'HTTPS://example.org/book'))).toEqual([]);
 });
 
+it('a page over the size limit fails, and one exactly at the limit passes', () => {
+  const limit = 65_536;
+  const base = good();
+  const exact = base + 'a'.repeat(limit - Buffer.byteLength(base));
+  expect(Buffer.byteLength(exact)).toBe(limit);
+  expect(outline(exact)).not.toContain('too_large');
+  expect(outline(`${exact}a`)).toContain('too_large');
+});
+
+it('a page whose first line is not a top-level title fails', () => {
+  expect(outline(good().replace(/^# [^\n]+/, 'Data science'))).toContain('no_title');
+  expect(outline(good().replace(/^# /, '## '))).toContain('no_title');
+});
+
+it('a page missing any required section fails', () => {
+  const required = ['My view', 'What changed recently', 'Analysis', 'Future opportunities', 'Must reads', 'Sources'];
+  for (const title of required) {
+    const lines = good().split('\n');
+    const start = lines.indexOf(`## ${title}`);
+    expect(start).toBeGreaterThan(-1);
+    let end = start + 1;
+    while (end < lines.length && !lines[end]!.startsWith('## ')) end += 1;
+    lines.splice(start, end - start);
+    expect(outline(lines.join('\n'))).toContain('missing_section');
+  }
+});
+
 it('curation commits only the agent\'s page, measures how much changed, and writes what the console reads', () => {
   const first = publishExpert(paths(write(good())));
   expect(first.commit).toMatch(/^[0-9a-f]{40}$/);
