@@ -1,0 +1,39 @@
+#!/usr/bin/env node
+// Checks that ARCHITECTURE.md's module table has one row per module in src/ and no row for a missing file.
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import process from 'node:process';
+
+const root = process.argv[2] ?? process.cwd();
+const rows = new Set();
+let inTable = false;
+for (const line of readFileSync(join(root, 'ARCHITECTURE.md'), 'utf8').split(/\r?\n/)) {
+  if (/^\|\s*Module\s*\|/.test(line)) {
+    inTable = true;
+    continue;
+  }
+  if (!inTable) continue;
+  if (!line.startsWith('|')) {
+    inTable = false;
+    continue;
+  }
+  if (/^\|\s*-/.test(line)) continue;
+  const name = line.split('|')[1]?.trim().replace(/^`|`$/g, '');
+  if (name) rows.add(name);
+}
+
+const files = readdirSync(join(root, 'src'), { withFileTypes: true })
+  .filter((entry) => entry.isFile() && entry.name.endsWith('.ts'))
+  .map((entry) => entry.name);
+
+const problems = [
+  ...files.filter((file) => !rows.has(file) && !rows.has(`src/${file}`)),
+  ...[...rows].filter((row) => row.startsWith('tools/')
+    ? !existsSync(join(root, row))
+    : !files.includes(row.replace(/^src\//, ''))),
+].sort();
+
+if (problems.length) {
+  process.stdout.write(`${problems.join('\n')}\n`);
+  process.exitCode = 1;
+}
