@@ -16,7 +16,7 @@ import { withReminders } from './remind.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { isAway, jobSlack, slack, webClient } from './slack.js';
+import { isAway, jobSlack, slack, slackManifest, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -36,6 +36,11 @@ async function main() {
   // Refused before any flag is parsed, so an unknown command reports itself whatever follows it.
   if (!known(process.argv.slice(2))) throw new FixedError('invalid_command');
   process.umask(0o077);
+  if (process.argv[2] === 'slack' && process.argv[3] === 'manifest') {
+    const { values } = parseArgs({ args: process.argv.slice(4), options: commands['slack manifest'].flags });
+    process.stdout.write(slackManifest(loadConfig(required(values.config)), required(values.name)));
+    return;
+  }
   if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-expert') {
     if (!publishCommand(process.argv.slice(4))) process.exitCode = 1;
     return;
