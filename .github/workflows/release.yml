@@ -85,6 +85,10 @@ jobs:
           # again by every run until it is fixed, and each failure raises image.yml's alarm.
           repaired=''
           for old in "${releases[@]}"; do
+            # Only a release whose own image.yml skips a published version and raises the alarm: a tag from before
+            # this workflow runs its older image.yml, and all of those are published.
+            grep -qF 'name: Skip a version already published' < <(git show "$old:.github/workflows/image.yml" 2>/dev/null) ||
+              continue
             published "$old" || { dispatch "$old"; repaired="$repaired,dispatched_$old"; }
           done
 
