@@ -7,12 +7,14 @@ import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { dirname, join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { routerBase } from './config.js';
+import { routerBase, secret } from './config.js';
 import { classify, FixedError, ModelError } from './errors.js';
 import type { Turn } from './router.js';
 
@@ -82,11 +84,12 @@ function prompt(turns: readonly Turn[]) {
 
 export async function planReply(options: {
   model: string; baseUrl: string; key: string; system: string; turns: readonly Turn[]; signal: AbortSignal;
-  tools?: ToolSet; maxSteps?: number;
+  statePath?: string; state_path?: string; tools?: ToolSet; maxSteps?: number;
   // Called once for each model request: the prompt, and the request after each run of tool calls.
   requested?: () => void;
 }) {
   const { model, baseUrl, key, system, turns, signal } = options;
+  const statePath = options.statePath ?? options.state_path;
   signal.throwIfAborted();
   // The reply is the text after the last tool call, as the API path's final text is. A run of tool calls with no
   // text between them counts as one model step, and the reply as one more.
@@ -106,19 +109,33 @@ export async function planReply(options: {
   let server: Awaited<ReturnType<typeof serveTools>> | undefined;
   let child: ChildProcess;
   let settings: Writable;
+  let signin: string;
+  let codexHome: string | undefined;
   try {
     if (/[\r\n]/.test(key)) throw new FixedError('model_setup');
+    signin = secret('CLAUDE_CODE_OAUTH_TOKEN');
+    if (/[\r\n]/.test(signin)) throw new FixedError('model_setup');
+    // Codex renews its own sign-in in this folder, one kept folder per agent. The bash sandbox never sees it.
+    if (statePath !== undefined && statePath !== ':memory:') {
+      codexHome = join(dirname(statePath), 'codex');
+      mkdirSync(codexHome, { recursive: true, mode: 0o700 });
+      chmodSync(codexHome, 0o700);
+    }
     server = options.tools && Object.keys(options.tools).length
       ? await serveTools(options.tools, signal, toolCalled) : undefined;
-    // The connector inherits the deployment's environment directly. Pass the two router settings over a
-    // private pipe, keeping the key out of the process arguments and leaving stdin to ACP.
+    // The connector inherits the deployment's environment directly. Pass the router settings and the sign-in
+    // over a private pipe, keeping them out of the process arguments and leaving stdin to ACP.
     child = spawn('/bin/sh', ['-ec', [
       'IFS= read -r KREPIS_ROUTER_URL <&3',
       'IFS= read -r KREPIS_ROUTER_KEY <&3',
+      'IFS= read -r CLAUDE_CODE_OAUTH_TOKEN <&3',
       'exec 3<&-',
-      'export KREPIS_ROUTER_URL KREPIS_ROUTER_KEY',
+      'export KREPIS_ROUTER_URL KREPIS_ROUTER_KEY CLAUDE_CODE_OAUTH_TOKEN',
       'exec krepis-agent "$1"',
-    ].join('\n'), 'krepis-agent', model], { stdio: ['pipe', 'pipe', 'ignore', 'pipe'] });
+    ].join('\n'), 'krepis-agent', model], {
+      stdio: ['pipe', 'pipe', 'ignore', 'pipe'],
+      ...(codexHome ? { env: { ...process.env, CODEX_HOME: codexHome } } : {}),
+    });
     // A start that fails (no shell, no permission) surfaces as a closed transport below, never as an unhandled 'error'.
     child.on('error', () => {});
     // Out of file descriptors (EMFILE, ENFILE), Node returns a child with no pipes and reports the error a tick later.
@@ -131,7 +148,7 @@ export async function planReply(options: {
     throw new ModelError('model_setup', error);
   }
   settings.on('error', () => settings.destroy());
-  settings.end(routerBase(baseUrl).replace(/\/v1$/, '') + '\n' + key.replace(/^sk-/, '') + '\n');
+  settings.end(routerBase(baseUrl).replace(/\/v1$/, '') + '\n' + key.replace(/^sk-/, '') + '\n' + signin + '\n');
   child.stdin.on('error', () => child.stdin!.destroy());
   const closed = once(child, 'close').then(() => undefined, () => undefined);
   let sessionId: string | undefined;

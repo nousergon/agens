@@ -244,16 +244,26 @@ It calls no model and needs no agent config, so it can run in its own container 
 
 The outline: a `# ` title, `Last checked: YYYY-MM-DD` within the next three lines, then these second-level headings in this order and no others: `Ready to try` (optional), `My view`, `What changed recently`, `Analysis`, `Future opportunities`, `Making money` (optional), `What we need before we can sell` (optional), `Must reads`, `Sources`. Only markdown a reader renders safely: no tables, no HTML, no code fences, only `https` links. Every item under `What changed recently` has an `https` link and a date, `Must reads` holds at most 10 items, and the page is at most 64 KiB. The failure codes are `too_large`, `no_title`, `no_last_checked`, `unknown_section`, `section_order`, `missing_section`, `table`, `html`, `code`, `link_not_https`, `change_without_source` and `too_many_reads`.
 
+### Sync
+
+The clone is refreshed by `wiki sync`, which the operator runs hourly, and by every consolidation:
+
+```sh
+node dist/cli.js wiki sync --config /path/to/config.json
+```
+
+It takes the same exclusive lock as consolidation (`wiki_locked` if held), fetches, resets the clone to its upstream branch and removes untracked files. It makes no model call and pushes nothing. It logs `wiki_sync_finished` with the `from` and `to` commits, or `wiki_sync_failed` with a fixed code.
+
 ### Consolidation
 
 ```sh
 node dist/cli.js wiki consolidate --config /path/to/config.json --run-id 2026-12-23T09:00:00Z
 ```
 
-Run it once a night from the operator's scheduler, for example a systemd timer. A run with no notes does nothing. The command:
+Run it once a night from the operator's scheduler, for example a systemd timer. A run with no notes makes no model call and no commit, but still refreshes the clone. The command:
 
 1. Takes an exclusive lock on `<repo_path>/.git/agens-wiki.lock`, a kernel advisory lock (SQLite's `fcntl` locking) that the kernel drops when the process exits, so a crash leaves no stale lock. If another run holds it, the command fails with `wiki_locked`.
-2. Reads every inbox. With no readable note it exits 0, with no model call and no git command.
+2. Reads every inbox. With no readable note it makes no model call and no commit.
 3. Fetches and resets the clone to its upstream branch, removing untracked files, so it edits a fresh copy of the remote.
 4. For each inbox in name order, sends one model call through the router, with the pinned prompt as the system turn and, as data in the user turn, a JSON object: `author`, `today`, `page_limit_bytes`, `pages` (`name`, `description`, `bytes`, `facts`) and `notes` (`id`, `fact`, `source`, `date`). Each inbox runs through the same lifecycle as a job, claimed as `wiki:<author>:<run-id>`.
 5. Accepts only a JSON reply of `{"pages": ["<name>"], "placements": [{"note", "page", "conflicts"}]}`. `pages` lists new page names. A new page's description is its name with hyphens as spaces; the model never writes a description, and the owner may edit it later. `conflicts` lists facts that the note disagrees with, each a position in that page's `facts` or the id of another note placed on the same page. The model never writes a fact line: each is written from its note, with the note's source, date and author. The new pages and the index are checked as the whole wiki would be after this inbox. A reply that is not such a plan, or fails the check, ends that inbox `failed` (error `router_request_failed`, cause `wiki_invalid_reply` or `wiki_check_failed`), and its edits and notes are left as they were.
@@ -263,7 +273,7 @@ A note that main already holds, left by a run that stopped after its push, is de
 
 Git uses the credentials in the environment the operator gives it, such as `GIT_SSH_COMMAND` with a deploy key that can push only to this repository (the image carries `ssh` for this); Agens never reads key material. The repository should refuse force pushes and deletion of its main branch.
 
-Logs carry no note or page text: `wiki_consolidate_started` (`run_id`, `inboxes`, `notes`), `wiki_merge_started` and `wiki_merge_finished` (`inbox`, `run_id`, `status`, `error`, `cause`), `wiki_check_finished` (`inbox`, `run_id`, `pages`, `failures`) and `wiki_consolidate_finished` (`run_id`, `status`, `commits`, `pending_notes`, `oldest_pending_seconds`). A freshness alarm reads `oldest_pending_seconds`: notes left unmerged, including unreadable ones, keep it rising.
+Logs carry no note or page text: `wiki_sync_finished` (`from`, `to`), `wiki_sync_failed` (`error`), `wiki_consolidate_started` (`run_id`, `inboxes`, `notes`), `wiki_merge_started` and `wiki_merge_finished` (`inbox`, `run_id`, `status`, `error`, `cause`), `wiki_check_finished` (`inbox`, `run_id`, `pages`, `failures`) and `wiki_consolidate_finished` (`run_id`, `status`, `commits`, `pending_notes`, `oldest_pending_seconds`). A freshness alarm reads `oldest_pending_seconds`: notes left unmerged, including unreadable ones, keep it rising.
 
 The consolidation prompt is the operator's file. It describes the reply format above and how to choose a page. The wiki is shared by every teammate and readable by everyone with access to the repository, so the prompt and any instructions for writing notes should forbid keys, tokens, account numbers, trading positions and personal details (health, family, money). The secret scan is the backstop for the first kinds, not for personal details. Pages link to other homes rather than copying them: plans and decisions in their own repository, settings in config, live state in databases. The wiki has no search; teammates read the index and open pages.
 

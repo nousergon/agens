@@ -60,16 +60,17 @@ export class Reminders {
   }
 
   // Only the conversation's own thread, so one person's conversation never shows or ends another's follow-up.
-  open(eventId: string): { id: string; at: string; note: string }[] {
+  // One whose lease has run out, after a crash, counts as open again.
+  open(eventId: string, now: number): { id: string; at: string; note: string }[] {
     const { channel, thread } = this.place(eventId);
-    return (this.db.prepare('SELECT * FROM reminders WHERE channel = ? AND thread = ? AND leased_until = 0 ORDER BY due_at')
-      .all(channel, thread) as Reminder[]).map(({ id, due_at, note }) => ({ id, at: iso(due_at), note }));
+    return (this.db.prepare('SELECT * FROM reminders WHERE channel = ? AND thread = ? AND leased_until <= ? ORDER BY due_at')
+      .all(channel, thread, now) as Reminder[]).map(({ id, due_at, note }) => ({ id, at: iso(due_at), note }));
   }
 
-  cancel(eventId: string, id: string): void {
+  cancel(eventId: string, id: string, now: number): void {
     const { channel, thread } = this.place(eventId);
-    if (this.db.prepare('DELETE FROM reminders WHERE id = ? AND channel = ? AND thread = ? AND leased_until = 0')
-      .run(id, channel, thread).changes !== 1) throw new FixedError('reminder_unknown');
+    if (this.db.prepare('DELETE FROM reminders WHERE id = ? AND channel = ? AND thread = ? AND leased_until <= ?')
+      .run(id, channel, thread, now).changes !== 1) throw new FixedError('reminder_unknown');
   }
 
   // Leases what is due to this caller. One statement, so two processes never take the same row; a lease outlives
@@ -94,11 +95,11 @@ export class Reminders {
 export function withReminders(toolbox: Toolbox, reminders: Reminders, clock = () => Date.now()): Toolbox {
   const act = (eventId: string, { at, note, cancel }: { at?: string | undefined; note?: string | undefined; cancel?: string | undefined }) => {
     if (cancel !== undefined) {
-      reminders.cancel(eventId, cancel);
+      reminders.cancel(eventId, cancel, clock());
       log.info({ event: 'reminder_cancelled', event_id: eventId, reminder: cancel });
       return { cancelled: cancel };
     }
-    if (at === undefined && note === undefined) return { open: reminders.open(eventId) };
+    if (at === undefined && note === undefined) return { open: reminders.open(eventId, clock()) };
     if (at === undefined) throw new FixedError('reminder_time_invalid');
     if (!note?.trim()) throw new FixedError('reminder_note_missing');
     const added = reminders.add(eventId, at, note, clock());

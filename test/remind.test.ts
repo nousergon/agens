@@ -182,6 +182,21 @@ it('a cancelled follow-up is never answered, and another thread can neither see 
   expect(process.send).not.toHaveBeenCalled();
 });
 
+it('a follow-up that a crash left leased can be seen and cancelled again once the lease ran out', async () => {
+  const killed = serving(() => new Promise(() => {}));
+  killed.asked('Ev1');
+  const { id } = killed.remind('Ev1', { at: at(HOUR), note: 'Report.' });
+  void killed.pass(HOUR);
+
+  const next = serving();
+  next.asked('Ev2');
+  expect(next.remind('Ev2', { cancel: id }, HOUR + 60_000)).toMatchObject({ error: 'reminder_unknown' });
+  expect(next.remind('Ev2', {}, HOUR + 240_000)).toEqual({ open: [{ id, at: at(HOUR), note: 'Report.' }] });
+  expect(next.remind('Ev2', { cancel: id }, HOUR + 240_000)).toEqual({ cancelled: id });
+  await next.pass(HOUR + 240_000);
+  expect(next.send).not.toHaveBeenCalled();
+});
+
 it('a follow-up can promise the next one in the same thread', async () => {
   const process = serving(async (_turns, _signal, event) => {
     if (process.model.mock.calls.length === 1) process.remind(event!, { at: at(2 * HOUR), note: 'Again.' }, HOUR);
