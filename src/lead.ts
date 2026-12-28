@@ -30,8 +30,8 @@ export type Comment = { body: string; author: string; at: number };
 // The outside calls, injected so tests need no network.
 export type Routine = (text: string, signal: AbortSignal) => Promise<{ session_url: string }>;
 export type Comments = (track: Track, since: number, signal: AbortSignal) => Promise<Comment[]>;
-// How many of the track issue's sub-issues are still open: the work a lead could take.
-export type OpenItems = (track: Track, signal: AbortSignal) => Promise<number>;
+type ItemSummary = { open_items: number; newest_item_at: string | null };
+export type OpenItems = (track: Track, signal: AbortSignal) => Promise<number | ItemSummary>;
 export type Reach = (signal: AbortSignal) => Promise<void>;
 
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
@@ -358,18 +358,20 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
     }
   }
   // The last line, for the host: each listed track, whether a lead holds it, and its open sub-issues. A track with open
-  // items and no lead is idle. An unreadable count is null and fails the check, never zero.
+  // items and no lead is idle. An unreadable count or time fails the check.
   const held = new Set(fires.live().map((run) => run.track));
-  const tracks: { track: string; live: boolean; open_items: number | null }[] = [];
+  const tracks: { track: string; live: boolean; open_items: number | null; newest_item_at: string | null }[] = [];
   for (const target of leads.tracks) {
-    let open: number | null = null;
+    let items: ItemSummary | null = null;
     try {
-      open = await openItems(target, AbortSignal.timeout(30_000));
+      const result = await openItems(target, AbortSignal.timeout(30_000));
+      items = typeof result === 'number' ? { open_items: result, newest_item_at: null } : result;
     } catch (error) {
       ok = false;
       log.warn({ event: 'lead_items_unread', track: trackKey(target), ...failure(error) });
     }
-    tracks.push({ track: trackKey(target), live: held.has(trackKey(target)), open_items: open });
+    tracks.push({ track: trackKey(target), live: held.has(trackKey(target)),
+      open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
   }
   if (proposals) {
     for (const row of tracks) {
@@ -556,21 +558,33 @@ function comments(token: () => Promise<string>): Comments {
   };
 }
 
-// The track issue's open sub-issues, from GitHub's own summary on the issue: one call, nothing counted here.
-function openItems(token: () => Promise<string>): OpenItems {
+const SubIssues = z.array(z.discriminatedUnion('state', [
+  z.object({ state: z.literal('open'), updated_at: z.iso.datetime({ offset: true }) }),
+  z.object({ state: z.literal('closed') }),
+]));
+
+// Count and date the same set of open sub-issues, across all pages.
+export function openItems(token: () => Promise<string>): OpenItems {
   return async (track, signal) => {
-    const response = await fetch(`${API}/repos/${track.repo}/issues/${track.number}`, { signal, headers: {
-      authorization: `Bearer ${await token()}`, accept: 'application/vnd.github+json',
-      'x-github-api-version': '2022-11-28', 'user-agent': 'agens' } }).catch((error: unknown) => {
-      throw new FixedError('github_unconfirmed', error);
-    });
-    const issue = (response.ok ? await response.json().catch(() => null) : null) as
-      { sub_issues_summary?: { total?: unknown; completed?: unknown } } | null;
-    const { total, completed } = issue?.sub_issues_summary ?? {};
-    if (!Number.isInteger(total) || !Number.isInteger(completed) || (completed as number) > (total as number)) {
-      throw new FixedError('github_unconfirmed', response);
+    let count = 0;
+    let newest: string | null = null;
+    for (let page = 1; page <= 10; page++) {
+      const response = await fetch(`${API}/repos/${track.repo}/issues/${track.number}/sub_issues`
+        + `?per_page=100&page=${page}`, { signal, headers: {
+        authorization: `Bearer ${await token()}`, accept: 'application/vnd.github+json',
+        'x-github-api-version': '2022-11-28', 'user-agent': 'agens' } }).catch((error: unknown) => {
+        throw new FixedError('github_unconfirmed', error);
+      });
+      const rows = SubIssues.safeParse(response.ok ? await response.json().catch(() => null) : null);
+      if (!rows.success) throw new FixedError('github_unconfirmed', response);
+      for (const row of rows.data) {
+        if (row.state === 'closed') continue;
+        count++;
+        if (newest === null || Date.parse(row.updated_at) > Date.parse(newest)) newest = row.updated_at;
+      }
+      if (rows.data.length < 100) return { open_items: count, newest_item_at: newest };
     }
-    return (total as number) - (completed as number);
+    throw new FixedError('github_unconfirmed');
   };
 }
 
