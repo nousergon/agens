@@ -22,9 +22,9 @@ const reply = (fields: Record<string, unknown> = {}) => JSON.stringify({ item: 1
   title: 'Fix the example', body: 'Closes #12', stopped: 'Done after one item.', ...fields });
 const answer = (text: string) => vi.fn(async () => ({ reply: text, served: 'example-served' }));
 // A sandbox whose bundle command leaves `write(path)` behind in the working directory.
-const sandbox = (write: (path: string) => void, exit = 0) => {
+const sandbox = (write: (path: string) => void, exit = 0, count = { exit: 0, stdout: '1\n' }) => {
   const exec = vi.fn(async (command: string) => {
-    void command;
+    if (command.includes(' rev-list --count ')) return { ...count, stderr: '' };
     write(join(config.bash!.workdir, `${fires.live()[0]!.fire_id}.bundle`));
     return { exit, stdout: '', stderr: '' };
   });
@@ -77,7 +77,7 @@ it('a run writes its branch bundle and result for the host, then ends its fire',
   const run = queue(config.leads!, fires, track, 0);
   const box = sandbox((path) => writeFileSync(path, BUNDLE));
   expect(await leadRun(config, fires, state, answer('```json\n' + reply() + '\n```'), box, run.fire_id)).toBe(true);
-  expect(box.exec.mock.calls[0]![0]).toBe(`git -C ${CLONE} bundle create ../${run.fire_id}.bundle `
+  expect(box.exec.mock.calls[1]![0]).toBe(`git -C ${CLONE} bundle create ../${run.fire_id}.bundle `
     + 'origin/main..deepseek/lead-7/12');
   expect(readFileSync(join(out(), `${run.fire_id}.bundle`), 'utf8')).toBe(BUNDLE);
   expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject(
@@ -115,6 +115,17 @@ it.each([
   const run = queue(config.leads!, fires, track, 0);
   expect(await leadRun(config, fires, state, answer(reply()), sandbox(write, exit), run.fire_id)).toBe(false);
   expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
+  expect(fires.get(run.fire_id)!.error).toBe(code);
+});
+
+it.each([
+  ['names a branch the model never made', { exit: 128, stdout: '' }, 'lead_branch_missing'],
+  ['names a branch with no commit since main', { exit: 0, stdout: '0\n' }, 'lead_no_commit'],
+])('a run whose reply %s fails with its own code and bundles nothing', async (_, count, code) => {
+  const run = queue(config.leads!, fires, track, 0);
+  const box = sandbox((path) => writeFileSync(path, BUNDLE), 0, count);
+  expect(await leadRun(config, fires, state, answer(reply()), box, run.fire_id)).toBe(false);
+  expect(box.exec).toHaveBeenCalledTimes(1);
   expect(fires.get(run.fire_id)!.error).toBe(code);
 });
 
