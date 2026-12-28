@@ -8,7 +8,7 @@ import { showAll } from '../src/act.js';
 import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
-import { check, Fires, queue } from '../src/lead.js';
+import { check, Fires, notices, queue } from '../src/lead.js';
 import { leadRun, leadRunCommand } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
 import { State } from '../src/state.js';
@@ -66,6 +66,19 @@ it('an api start takes the lease and leaves a start file for the host; an unwrit
   writeFileSync(out(), '');
   const lost = queue(config.leads!, fires, track, 3);
   expect([lost.status, lost.error, fires.live()]).toEqual(['failed', 'start_unwritten', []]);
+});
+
+it.each([
+  ['Needs an operator decision on private details.', 12],
+  ['needs_decision #13: private details', 13],
+] as const)('an api decision notice keeps the item and code for %s', async (stopped, item) => {
+  const run = queue(config.leads!, fires, track, 0);
+  const model = answer(plan([{ kind: 'comment', number: 12, body: 'Waiting.' }], { stopped }));
+  expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(true);
+  const post = vi.fn(async () => {});
+  await notices(config.leads!, fires, post);
+  expect(post).toHaveBeenCalledExactlyOnceWith(
+    `Track example/strategy#7 stopped on item #${item} (needs_decision). https://github.com/example/strategy/issues/7`);
 });
 
 it('a run writes its plan for the host, runs no git command, then ends its fire', async () => {
