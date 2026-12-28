@@ -179,6 +179,24 @@ it('each lead run reads the model catalog before it asks its configured model', 
   expect(requests).toEqual(['/v1/models', '/v1/chat/completions', '/v1/models', '/v1/chat/completions']);
 });
 
+// The model list was read under its own 30 s bound before the run's deadline started, so a run could overrun it.
+it('catalog_read_outside_deadline: the model list is read inside the run\'s deadline', async () => {
+  config.context_path = config.leads!.run!.brief_path;
+  config.context_sha256 = config.leads!.run!.brief_sha256;
+  config.leads!.run!.timeout_s = 1;
+  vi.stubEnv('EXAMPLE_KEY', 'invented-key');
+  vi.spyOn(bash, 'connect').mockResolvedValue(sandbox());
+  // A model list that never answers: only the run's deadline ends the read.
+  vi.stubGlobal('fetch', (_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+    init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+  }));
+  const run = queue(config.leads!, fires, track, 0);
+  const started = Date.now();
+  expect(await leadRunCommand(config, join(folder, 'config.json'), run.fire_id)).toBe(false);
+  expect(Date.now() - started).toBeLessThan(5_000);
+  expect(fires.get(run.fire_id)).toMatchObject({ status: 'failed', error: 'deadline' });
+});
+
 it('a run for a fire that is not running, or not an api track\'s, is refused before any model call', async () => {
   const run = queue(config.leads!, fires, track, 0);
   fires.move(run.fire_id, ['running'], 'ended', { ended_at: 1 });

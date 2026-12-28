@@ -62,11 +62,12 @@ Enable Socket Mode in your Slack app. Subscribe to `message.im` and `app_mention
 | `leads` | Optional. Track leads: `{tracks, authors, silent_minutes, max_live, run}`. `tracks` lists 1–50 tracks, each with a `runner`. A `routine` track is `{runner, repo, number, fire_url, token_file}`: the track issue, its Claude Code routine's fire URL and the file holding that routine's token. Only `agens lead` reads those files. An `api` track is `{runner, repo, number}`, run by this image's own model through `agens lead run`; any `api` track requires `run`: `{brief_path, brief_sha256, timeout_s, out_path, workdir, model, max_steps}`, the lead's pinned brief, its deadline (60–3600 s, default 2700), the folder its start and result files go to, the folder under which each run gets its own sandbox folder (`out_path`, `workdir` and `bash.workdir` must not lie inside one another, so no teammate request can touch a lead's run folder or what the host reads), the one router model every run uses whatever the teammate's own pick, and the run's tool-call limit in place of `bash.max_steps` (1–50, default 50). A run reads no shared notes. With `approvals` set, each track's `repo` must be in `approvals.repos`. The lead reads track comments with `bash.github_app`'s short-lived read token, so that App must grant `issues: read`. `authors` lists the GitHub logins whose lines count as the run's own. `silent_minutes` defaults to 240. `max_live` (default 1, at most 10) caps live runs across all tracks; a fire past it exits 1 with `lead_limit` and is stored as a `refused` row, so every hit is counted. See [Track leads](#track-leads). |
 
 Agens reads each model's mode from the router catalog (`GET /models` without the `anthropic-version`
-header; with `model_picker`, it is read in the same refresh as the named list when that list carries no
-mode). For a plan model, install the released
+header; with `model_picker`, it is read in the same refresh as the named list whenever a row of that list
+carries no mode). For a plan model, install the released
 `krepis-agent` executable on the Agens host. Agens starts it over ACP and exposes its configured
 tools through a session-scoped MCP connection. Plan requests from Slack require a requester listed
-in `users`. Lead runs refresh the catalog before starting their configured model.
+in `users`. If the catalog cannot be read, configured models run on the API, and a model the catalog has
+not classified is refused to a requester outside `users`. Lead runs read the catalog inside their deadline.
 
 Relative file paths resolve from the process's working directory. The `invalid_config` log line lists up to ten distinct field paths in `fields` (for example, `jobs.daily.bash.env`) and omits their values.
 

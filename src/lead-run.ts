@@ -8,7 +8,7 @@ import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import { Fires } from './lead.js';
 import { trackKey } from './proposal.js';
-import { catalog, router } from './router.js';
+import { router } from './router.js';
 import type { Router } from './router.js';
 import { log, run } from './runtime.js';
 import { State } from './state.js';
@@ -67,11 +67,8 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
       // The run's configured model alone, never the teammate's pick, and no shared notes.
       const settings = config.leads?.run;
       if (!settings) throw new FixedError('leads_not_configured');
-      const inventory = catalog(config);
-      // A bounded read of the model list, so it can't add the run's whole deadline to the run.
-      await inventory.refresh(AbortSignal.timeout(30_000));
-      return await leadRun(config, fires, state,
-        router(config, role, undefined, undefined, toolbox, undefined, inventory), toolbox, fireId);
+      // The router reads the model list on its first call, inside the run's deadline.
+      return await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId);
     } catch (error) {
       const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
       const detail: { error_detail?: SandboxDetail } = error instanceof SandboxUnavailable

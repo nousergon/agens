@@ -114,9 +114,12 @@ export class FixedError extends Error {
 export class ModelError extends FixedError {
   declare readonly message: 'model_limit' | 'model_credit' | 'model_down' | 'model_setup' | 'model_invalid'
     | 'model_requester_refused';
+  // Whether the whole turn may be tried again: only when every model it tried was down.
+  retry: boolean;
 
   constructor(code: ModelError['message'], cause?: unknown) {
     super(code, cause);
+    this.retry = code === 'model_down';
   }
 }
 

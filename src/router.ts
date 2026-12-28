@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
-import { FixedError, ModelError } from './errors.js';
+import { failure, FixedError, ModelError } from './errors.js';
 import { planReply } from './plan.js';
 import { log } from './runtime.js';
 
@@ -58,10 +58,11 @@ function httpError(status: number | undefined): ModelError['message'] | undefine
 export class Catalog {
   private ids: readonly string[] | null = null;
   private names = new Map<string, Model>();
-  private planModels = new Set<string>();
+  // Each listed model's mode, null for a listed model without one. A model missing here is unclassified.
+  private modeOf = new Map<string, string | null>();
 
   // `modes` is the router's list without the anthropic-version header, which carries each model's `mode`. It is read
-  // only when the picker's named list carries no mode, in the same refresh, so names and modes come from one moment.
+  // when any row of the picker's named list lacks a mode, in the same refresh, so names and modes come from one moment.
   constructor(private readonly list: (signal: AbortSignal) => Promise<readonly Model[]>,
               private readonly picker = true,
               private readonly modes?: (signal: AbortSignal) => Promise<readonly Model[]>) {}
@@ -69,17 +70,22 @@ export class Catalog {
   // Both reads finish before anything changes, so a failure of either keeps the last good state.
   async refresh(signal: AbortSignal): Promise<readonly string[]> {
     const rows = await this.list(signal);
-    const modeRows = this.modes && !rows.some(({ mode }) => mode != null) ? await this.modes(signal) : rows;
+    const modeRows = this.modes && rows.some(({ mode }) => mode == null) ? await this.modes(signal) : [];
     const named = this.picker ? rows.filter(({ description }) => description) : [];
     if (this.picker && !named.length) log.warn({ event: 'model_names_missing' });
     this.names = new Map(named.map((row) => [row.id, row]));
-    this.planModels = new Set(modeRows.filter(({ mode }) => mode === 'claude-plan').map(({ id }) => id));
+    // A mode the named list leaves out is filled from the headerless list, model by model.
+    const modeOf = new Map<string, string | null>(modeRows.map(({ id, mode }) => [id, mode ?? null]));
+    for (const { id, mode } of rows) if (mode != null || !modeOf.has(id)) modeOf.set(id, mode ?? null);
+    this.modeOf = modeOf;
     this.ids = [...new Set((named.length ? named : rows).map(({ id }) => id))].sort();
     return this.ids;
   }
 
-  isPlan(model: string): boolean {
-    return this.planModels.has(model);
+  // 'plan', 'api', or null when the router's list has not named the model, so its mode is unknown.
+  kind(model: string): 'plan' | 'api' | null {
+    if (!this.modeOf.has(model)) return null;
+    return this.modeOf.get(model) === 'claude-plan' ? 'plan' : 'api';
   }
 
   // Whether a refresh has succeeded, so modes are known.
@@ -148,18 +154,29 @@ export function router(config: Config, role: string, pick: (listed: readonly str
   const key = secret(config.router.key_env);
   const provider = createOpenAICompatible({ name: 'router', baseURL: config.router.base_url, apiKey: key });
   return async (turns, signal, event_id, requester) => {
-    if (!inventory.known) await inventory.refresh(signal);
+    // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
+    // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
+    if (!inventory.known) {
+      await inventory.refresh(signal).catch((error: unknown) => {
+        signal.throwIfAborted();
+        log.warn({ event: 'model_list_failed', event_id, ...failure(error) });
+      });
+    }
     const listed = pickable();
     const { chain } = models(config, pick(listed), listed);
     const shared = context();
     const tools = toolbox?.tools(event_id);
     let fallback: Fallback | null = null;
+    let everyDown = true;
     for (const [index, model] of chain.entries()) {
       signal.throwIfAborted();
       try {
-        if (inventory.isPlan(model)) {
-          // Only the listed users' own requests run on a plan; anyone else's goes on to the next model.
-          if (requester !== undefined && !config.users.includes(requester)) throw new ModelError('model_requester_refused');
+        const kind = inventory.kind(model);
+        // Only the listed users' own requests run on a plan, or on a model that may be one; anyone else's goes on.
+        if (kind !== 'api' && requester !== undefined && !config.users.includes(requester)) {
+          throw new ModelError('model_requester_refused');
+        }
+        if (kind === 'plan') {
           return { ...await planReply({ model, baseUrl: config.router.base_url, key, turns, signal,
             system: shared ? role + '\n\n' + shared : role,
             ...(tools && toolbox ? { tools, maxSteps: toolbox.max_steps } : {}) }), fallback };
@@ -185,12 +202,14 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       } catch (error) {
         signal.throwIfAborted();
         // A router before its fixed statuses says a spent budget as 422 budget_exceeded; it is the same class as 402.
-        const spent = APICallError.isInstance(error)
+        // Only an unmapped status carries it, so a 400 still stops and a 401 or 403 still raises the setup alarm.
+        const spent = APICallError.isInstance(error) && error.statusCode === 422
           && (error.data as { error?: { type?: unknown } } | undefined)?.error?.type === 'budget_exceeded';
         const code = APICallError.isInstance(error) ? (spent ? 'model_credit' : httpError(error.statusCode)) : undefined;
         const problem = code ? new ModelError(code, error) : error;
         if (!(problem instanceof ModelError)) throw problem;
         const failed = problem.message;
+        everyDown &&= failed === 'model_down';
         const next = index + 1 < chain.length && moved(failed);
         // A sign-in or setup failure needs the operator whether or not another model answers, so it logs at error.
         if (failed === 'model_setup') {
@@ -198,7 +217,11 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         } else if (next || failed === 'model_credit') {
           log.warn({ event: 'model_failed', event_id, model, error: failed, next });
         }
-        if (!next || !moved(failed)) throw problem;
+        if (!next || !moved(failed)) {
+          // A model that failed for another reason earlier would fail, and alarm, again in a retry of the turn.
+          problem.retry &&= everyDown;
+          throw problem;
+        }
         fallback ??= { from: model, error: failed };
       }
     }

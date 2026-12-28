@@ -3,6 +3,7 @@ import { ClientApp, ndJsonStream, RequestError } from '@agentclientprotocol/sdk'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import type { Tool, ToolSet } from 'ai';
+import type { ChildProcess } from 'node:child_process';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
@@ -83,19 +84,30 @@ export async function planReply(options: {
   const server = options.tools && Object.keys(options.tools).length ? await serveTools(options.tools, signal) : undefined;
   // The connector inherits the deployment's environment directly. Pass the two router settings over a
   // private pipe, keeping the key out of the process arguments and leaving stdin to ACP.
-  const child = spawn('/bin/sh', ['-ec', [
-    'IFS= read -r KREPIS_ROUTER_URL <&3',
-    'IFS= read -r KREPIS_ROUTER_KEY <&3',
-    'exec 3<&-',
-    'export KREPIS_ROUTER_URL KREPIS_ROUTER_KEY',
-    'exec krepis-agent "$1"',
-  ].join('\n'), 'krepis-agent', model], { stdio: ['pipe', 'pipe', 'ignore', 'pipe'] });
-  const settings = child.stdio[3] as Writable;
-  settings.on('error', () => settings.destroy());
-  settings.end(baseUrl.replace(/\/v1\/?$/, '') + '\n' + key.replace(/^sk-/, '') + '\n');
-  child.stdin!.on('error', () => child.stdin!.destroy());
+  let child: ChildProcess;
+  try {
+    child = spawn('/bin/sh', ['-ec', [
+      'IFS= read -r KREPIS_ROUTER_URL <&3',
+      'IFS= read -r KREPIS_ROUTER_KEY <&3',
+      'exec 3<&-',
+      'export KREPIS_ROUTER_URL KREPIS_ROUTER_KEY',
+      'exec krepis-agent "$1"',
+    ].join('\n'), 'krepis-agent', model], { stdio: ['pipe', 'pipe', 'ignore', 'pipe'] });
+  } catch (error) {
+    server?.close();
+    throw new ModelError('model_setup', error);
+  }
   // A start that fails (no shell, no permission) surfaces as a closed transport below, never as an unhandled 'error'.
   child.on('error', () => {});
+  // Out of file descriptors (EMFILE, ENFILE), Node returns a child with no pipes and reports the error a tick later.
+  const settings = child.stdio?.[3] as Writable | null | undefined;
+  if (!settings || !child.stdin || !child.stdout) {
+    server?.close();
+    throw new ModelError('model_setup');
+  }
+  settings.on('error', () => settings.destroy());
+  settings.end(baseUrl.replace(/\/v1\/?$/, '') + '\n' + key.replace(/^sk-/, '') + '\n');
+  child.stdin.on('error', () => child.stdin!.destroy());
   const closed = once(child, 'close').then(() => undefined, () => undefined);
   const chunks: string[] = [];
   let sessionId: string | undefined;

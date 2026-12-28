@@ -162,7 +162,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
       const notice = code === 'tool_step_limit' ? 'step_limit' : cause.platform === 'budget_exceeded' || code === 'model_credit' ? 'budget' : 'model';
       if (!work.notify) return finish('failed', code);
       // A failure with no fixed class, or every model down, is tried once more; a limit, setup or request error is not.
-      if (notice === 'model' && (!(error instanceof ModelError) || error.message === 'model_down') && attempt === 1) continue;
+      if (notice === 'model' && (!(error instanceof ModelError) || error.retry) && attempt === 1) continue;
       await tell(notice);
       return finish('failed', code);
     }

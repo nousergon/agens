@@ -8,6 +8,13 @@ import type { Config } from '../src/config.js';
 import { router } from '../src/router.js';
 import { planReply } from '../src/plan.js';
 
+// Every test spawns for real unless one sets `spawned` to return its own child.
+const spawned = vi.hoisted(() => ({ child: undefined as (() => unknown) | undefined }));
+vi.mock('node:child_process', async (actual) => {
+  const real = await actual<typeof import('node:child_process')>();
+  return { ...real, spawn: (...args: Parameters<typeof real.spawn>) => spawned.child?.() ?? real.spawn(...args) };
+});
+
 let folder: string;
 const base = { model: 'sample', baseUrl: 'http://127.0.0.1:7123/v1', key: 'invented', system: 'Answer plainly.',
   turns: [{ role: 'user', content: 'Hi' }] as const };
@@ -18,6 +25,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  spawned.child = undefined;
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
   rmSync(folder, { recursive: true, force: true });
@@ -91,6 +99,22 @@ it('reads a streamed plan reply from the named ACP command', async () => {
 it('a connector that is not installed is a setup failure, not a crash', async () => {
   // No krepis-agent in the test folder: the shell exits 127 and the transport closes.
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
+});
+
+// Out of file descriptors, Node returns a child with no pipes and emits 'error' a tick later: reading its pipes crashed
+// the turn and left the tool server listening.
+it('spawn_without_pipes_crashed: a start with no file descriptors is a setup failure and closes the tool server', async () => {
+  const { ChildProcess } = await import('node:child_process');
+  spawned.child = () => {
+    const child = new ChildProcess();
+    process.nextTick(() => child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })));
+    return child;
+  };
+  const servers = () => process.getActiveResourcesInfo().filter((name) => name === 'TCPServerWrap').length;
+  const before = servers();
+  const make = tool({ inputSchema: z.object({ value: z.string() }), execute: async () => 'ran' });
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: { bash: make } })).rejects.toThrow('model_setup');
+  await expect.poll(servers).toBe(before);
 });
 
 it('refuses work a different model claims to have done', async () => {

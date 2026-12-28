@@ -203,6 +203,36 @@ it('a refused model call is retried once and then answered with a fixed notice; 
   }
 });
 
+// A turn whose last model was down was rerun whole, retrying a first model's setup failure and alarming twice.
+it('retry_reran_settled_failures: a turn is tried again only when every model was down', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const state = new State(config);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  try {
+    for (const [index, [first, calls]] of ([[401, 2], [503, 4]] as const).entries()) {
+      const requests: string[] = [];
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+        if (url.endsWith('/models')) return Response.json({ data: [] });
+        const model = String(JSON.parse(String(init.body)).model);
+        requests.push(model);
+        return Response.json({ error: { message: 'x' } }, { status: model === 'example-first' ? first : 503 });
+      });
+      const result = await new Runtime(config, state, router(config, 'Example role'), vi.fn(async () => {}), async () => [],
+        undefined, true).receive({
+        event_id: `example-event-${index}`, team_id: config.workspace, api_app_id: config.app,
+        event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
+      }, new AbortController().signal);
+      expect(result).toMatchObject({ status: 'failed', error: 'model_down' });
+      expect(requests).toHaveLength(calls);
+    }
+    expect(error).toHaveBeenCalledOnce();
+  } finally {
+    state.close();
+  }
+});
+
 const pickable = ['example-primary-id', 'example-second-id', 'example-third-id'];
 
 it('the next request starts with the picked model and sends one name', async () => {
@@ -308,19 +338,73 @@ it('plan_mode_lost_with_picker: modes come from the headerless list in the same 
   const models = catalog(config);
   const signal = new AbortController().signal;
   expect(await models.refresh(signal)).toEqual(['example-api', 'example-plan']);
-  expect(models.isPlan('example-plan')).toBe(true);
-  expect(models.isPlan('example-api')).toBe(false);
+  expect(models.kind('example-plan')).toBe('plan');
+  expect(models.kind('example-api')).toBe('api');
   expect(models.name('example-plan')).toBe('Example (plan)');
   // Either read failing leaves names and modes as they were.
   modes = null;
   named = [{ id: 'example-other', display_name: 'Other', description: 'v2' }];
   await expect(models.refresh(signal)).rejects.toThrow();
   expect(models.pickable).toEqual(['example-api', 'example-plan']);
-  expect(models.isPlan('example-plan')).toBe(true);
+  expect(models.kind('example-plan')).toBe('plan');
   // A named list that carries modes itself is enough.
   named = [{ id: 'example-plan', mode: 'claude-plan', display_name: 'Example (plan)', description: 'example-5.6' }];
   expect(await models.refresh(signal)).toEqual(['example-plan']);
-  expect(models.isPlan('example-plan')).toBe(true);
+  expect(models.kind('example-plan')).toBe('plan');
+});
+
+// A named list with a mode for one model and none for a plan model once skipped the headerless read, so the plan
+// model went to the API and past its requester check.
+it('plan_mode_lost_per_model: a mode the named list leaves out is read from the headerless list', async () => {
+  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
+  const named = [{ id: 'example-plan', display_name: 'Example (plan)', description: 'example-5.6' },
+    { id: 'example-api', mode: 'chat', display_name: 'Example (API)', description: 'example-5.6' }];
+  const modes = [{ id: 'example-plan', mode: 'claude-plan' }, { id: 'example-api' }];
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) =>
+    Response.json({ data: new Headers(init.headers).has('anthropic-version') ? named : modes }));
+  const models = catalog(config);
+  await models.refresh(new AbortController().signal);
+  expect([models.kind('example-plan'), models.kind('example-api'), models.kind('example-unlisted')]).toEqual(['plan', 'api', null]);
+});
+
+// A failed model list once ended every job and script turn, although their configured models need no list.
+it('catalog_failure_blocked_scheduled_work: API models still answer, and an unclassified model is refused to outsiders', async () => {
+  const config = loadConfig(configFile(['example-first']));
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ error: { message: 'down' } }, { status: 503 });
+    requests.push(String(JSON.parse(String(init.body)).model));
+    return Response.json({ model: 'example-first', choices: [{ message: { content: 'Hi' } }] });
+  });
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-job')).resolves.toMatchObject({ served: 'example-first' });
+  expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'model_list_failed', event_id: 'example-job', error: 'model_down' }));
+  // The model may be a plan model, so a requester outside users is never sent to it.
+  await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-event', 'UOUTSIDER'))
+    .rejects.toThrow('model_requester_refused');
+  expect(requests).toEqual(['example-first']);
+});
+
+// budget_exceeded once overrode any status: a 400 moved on instead of stopping, and a 401 skipped the setup alarm.
+it('budget_type_overrode_status: only a 422 budget_exceeded is a spent budget', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  let status = 400;
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    requests.push(String(JSON.parse(String(init.body)).model));
+    return requests.length === 1 ? Response.json({ error: { message: 'x', type: 'budget_exceeded' } }, { status })
+      : Response.json({ model: 'example-second', choices: [{ message: { content: 'Hi' } }] });
+  });
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  await expect(router(config, 'Role')(hello, new AbortController().signal)).rejects.toThrow('model_invalid');
+  expect(requests).toEqual(['example-first']);
+  status = 401;
+  requests.length = 0;
+  await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-event')).resolves
+    .toMatchObject({ fallback: { from: 'example-first', error: 'model_setup' } });
+  expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'model_setup_failed', event_id: 'example-event', model: 'example-first', next: true });
 });
 
 it.each([
