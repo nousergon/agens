@@ -69,9 +69,9 @@ jobs:
             grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | head -3)
           [ "${#tags[@]}" -gt 0 ] || { echo "::error::No release tag on main"; exit 1; }
           last="${tags[0]}"
-          # What the image is built from: the Containerfile's COPY sources. A change elsewhere releases nothing.
-          if ! git diff --quiet "$last" HEAD -- Containerfile package.json package-lock.json tsconfig.json \
-              tsconfig.build.json src tools/merged-prs; then
+          # What the image is built from: the Containerfile's COPY sources and .dockerignore. A change elsewhere releases nothing.
+          if ! git diff --quiet "$last" HEAD -- Containerfile .dockerignore package.json package-lock.json \
+              tsconfig.json tsconfig.build.json src tools/merged-prs; then
             tag="${last%.*}.$((${last##*.} + 1))"
             # A second attempt finds the tag on the same commit; a tag on another commit is never moved.
             have="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
@@ -83,22 +83,29 @@ jobs:
             fi
             tags=("$tag" "${tags[@]}")
           fi
-          # Each recent tag without an image is built now: an earlier run may have tagged and then stopped.
+          # Each recent tag without an image is built now: an earlier run may have tagged and then stopped. Only a
+          # registry answer that the manifest is unknown means missing; any other error stops the run, so an outage
+          # never rebuilds a published version.
           built=0
           for t in "${tags[@]}"; do
-            if docker buildx imagetools inspect "$IMAGE:${t#v}" >/dev/null 2>&1; then continue; fi
-            tag="$t"
-            before="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --branch "$t" --limit 1 --json databaseId --jq '.[0].databaseId // 0')"
-            gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$t"
-            run=0
+            if err="$(docker buildx imagetools inspect "$IMAGE:${t#v}" 2>&1 >/dev/null)"; then continue; fi
+            grep -qiE 'not found|manifest unknown' <<<"$err" || { outcome=registry_unreadable tag="$t" sha="$(git rev-parse "$t^{commit}")"; exit 1; }
+            tag="$t" sha="$(git rev-parse "$t^{commit}")"
+            # The request id names this run's dispatch in the image run's title, so no other run is mistaken for it.
+            request="release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${t#v}"
+            gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$t" -f "request=$request"
+            run=""
             for _ in $(seq 30); do
               sleep 10
-              run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --branch "$t" --limit 1 --json databaseId --jq '.[0].databaseId // 0')"
-              [ "$run" != "$before" ] && [ "$run" != 0 ] && break
+              run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --event workflow_dispatch --limit 20 \
+                --json databaseId,displayTitle --jq "[.[] | select(.displayTitle == \"$request\")][0].databaseId // \"\"")"
+              [ -n "$run" ] && break
             done
-            [ "$run" != "$before" ] && [ "$run" != 0 ] || { outcome=image_not_started; exit 1; }
+            [ -n "$run" ] || { outcome=image_not_started; exit 1; }
             # The release run fails with the image run, so a broken build is red on main, not only on the tag.
             gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30 >/dev/null || { outcome=image_failed; exit 1; }
+            outcome=published; record
             built=$((built + 1))
           done
-          if [ "$built" -gt 0 ]; then outcome=published; else outcome=unchanged; tag="$last"; fi
+          trap - EXIT
+          if [ "$built" -eq 0 ]; then outcome=unchanged tag="$last" sha="$(git rev-parse "$last^{commit}")"; record; fi

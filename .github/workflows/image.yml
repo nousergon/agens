@@ -27,10 +27,18 @@ name: Image
 #   gh attestation verify "oci://$IMAGE@sha256:..." --bundle-from-oci --repo "$SOURCE_REPO" \
 #     --cert-identity-regex "$RELEASE_IDENTITY" --cert-oidc-issuer "$OIDC_ISSUER"
 
+# A dispatch from release.yml names its request, so that run can find this one among others on the same tag.
+run-name: ${{ inputs.request || github.ref_name }}
+
 on:
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
   workflow_dispatch:
+    inputs:
+      request:
+        description: The request id of the release run that started this build (empty when started by hand)
+        required: false
+        type: string
 
 permissions: {}
 
