@@ -12,7 +12,15 @@ createServer((request, response) => {
   }
   if (request.method === 'GET' && request.url === '/v1/models') {
     response.writeHead(200, { 'content-type': 'application/json' });
-    response.end(JSON.stringify({ object: 'list', data: [{ id: 'example-model', object: 'model' }] }));
+    response.end(JSON.stringify({ object: 'list', data: [{ id: 'example-model', object: 'model', mode: 'claude-plan' }] }));
+    return;
+  }
+  // What krepis-agent reads to find the Claude model behind a router name.
+  if (request.method === 'GET' && request.url === '/v1/model/info') {
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({
+      data: [{ model_name: 'example-model', litellm_params: { model: 'anthropic/claude-plan/claude-example' } }],
+    }));
     return;
   }
   if (request.method !== 'POST' || request.url !== '/v1/chat/completions') {

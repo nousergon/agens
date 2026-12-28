@@ -6,3 +6,5 @@
 !tsconfig.build.json
 !src/
 !tools/merged-prs
+!connector/package.json
+!connector/package-lock.json

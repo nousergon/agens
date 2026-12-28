@@ -90,7 +90,7 @@ jobs:
 
           # The next version, when main changed what the image is built from (the Containerfile's COPY sources and
           # .dockerignore). A change elsewhere releases nothing.
-          if git diff --quiet "$tag" HEAD -- Containerfile .dockerignore package.json package-lock.json \
+          if git diff --quiet "$tag" HEAD -- Containerfile .dockerignore connector package.json package-lock.json \
               tsconfig.json tsconfig.build.json src tools/merged-prs; then
             outcome="unchanged$repaired"; exit 0
           fi
