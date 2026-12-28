@@ -10,7 +10,7 @@ import type { Config } from '../src/config.js';
 import type { Turn } from '../src/router.js';
 import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
-import { addNote, consolidate, noteTool, sharedNotes, wiki } from '../src/wiki.js';
+import { addNote, consolidate, noteTool, sharedNotes, sync, wiki } from '../src/wiki.js';
 import { check } from '../src/wiki-check.js';
 
 const today = new Date().toISOString().slice(0, 10);
@@ -229,6 +229,56 @@ it('a run before any teammate has written a note finds no notes, not an error', 
   // A path that is there but cannot be listed is not an empty inbox: the run fails, never reports no notes.
   writeFileSync(join(folder, 'inbox'), '');
   await expect(consolidate(config.wiki, state, answer, 'blocked')).rejects.toThrow(/ENOTDIR/);
+});
+
+it('a hand-merged page pushed to the remote reaches the clone after wiki sync and after a consolidate with no notes', async () => {
+  const other = join(folder, 'other');
+  git(folder, 'clone', '-q', bare(), 'other');
+  const decisions = page('decisions', 'Decisions.', '# Decisions\n');
+  writeFileSync(join(other, 'decisions.md'), decisions);
+  writeFileSync(join(other, 'index.md'), page('index', 'Every page in this wiki.',
+    '- [decisions](decisions.md): Decisions.\n- [deploys](deploys.md): How deploys run.\n', today));
+  git(other, 'add', '-A');
+  git(other, 'commit', '-q', '-m', 'Hand merge decisions');
+  git(other, 'push', '-q', 'origin', 'HEAD:main');
+  const first = git(other, 'rev-parse', 'HEAD');
+  const from = git(repo, 'rev-parse', 'HEAD');
+  writeFileSync(join(repo, 'stray.md'), 'left by a stopped run');
+  const seen = lines();
+  sync(config.wiki);
+  expect(readFileSync(join(repo, 'decisions.md'), 'utf8')).toBe(decisions);
+  expect(existsSync(join(repo, 'stray.md'))).toBe(false);
+  expect(seen.at(-1)).toEqual({ event: 'wiki_sync_finished', from, to: first });
+
+  const updated = page('decisions', 'Decisions.', '# Decisions\n- Merged by hand later.\n', today);
+  writeFileSync(join(other, 'decisions.md'), updated);
+  git(other, 'commit', '-q', '-am', 'Hand merge update');
+  git(other, 'push', '-q', 'origin', 'HEAD:main');
+  const answer = model({});
+  expect(await consolidate(config.wiki, state, answer, 'idle-sync')).toBe(true);
+  expect(answer).not.toHaveBeenCalled();
+  expect(readFileSync(join(repo, 'decisions.md'), 'utf8')).toBe(updated);
+});
+
+it('sync respects the lock, giving wiki_locked and leaving the clone unchanged', () => {
+  const other = join(folder, 'other');
+  git(folder, 'clone', '-q', bare(), 'other');
+  writeFileSync(join(other, 'decisions.md'), page('decisions', 'Decisions.', '# Decisions\n'));
+  git(other, 'add', '-A');
+  git(other, 'commit', '-q', '-m', 'Hand merge decisions');
+  git(other, 'push', '-q', 'origin', 'HEAD:main');
+  const before = git(repo, 'rev-parse', 'HEAD');
+  const held = new DatabaseSync(join(repo, '.git', 'agens-wiki.lock'));
+  held.exec('BEGIN EXCLUSIVE');
+  const seen = lines();
+  try {
+    expect(() => sync(config.wiki)).toThrow('wiki_locked');
+  } finally {
+    held.close();
+  }
+  expect(git(repo, 'rev-parse', 'HEAD')).toBe(before);
+  expect(existsSync(join(repo, 'decisions.md'))).toBe(false);
+  expect(seen).toContainEqual({ event: 'wiki_sync_failed', error: 'wiki_locked' });
 });
 
 it('refuses while another consolidation holds the lock, so two writers never edit the wiki at once', async () => {
