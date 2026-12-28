@@ -293,6 +293,11 @@ const schema = z.object({
   }
 }, whenInvalid)
 .superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  // A promise has to outlive the process.
+  if (config.state_path === ':memory:' && config.reminders !== undefined) fail(ctx, [['state_path'], ['reminders']]);
+}, whenInvalid)
+.superRefine((config, ctx) => {
   if (!isRecord(config) || config.bash !== undefined) return;
   // Without `bash` the model has no tool loop.
   if (config.reminders !== undefined) fail(ctx, [['bash'], ['reminders']]);

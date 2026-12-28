@@ -147,5 +147,9 @@ it('names the App private key field when the agent or a job reads it', () => {
 });
 
 it('refuses reminders without bash, because the model would have no tool loop to use them in', () => {
-  expect(failed({ ...base(), reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });
+  expect(failed({ ...base(), state_path: '/srv/state.db', reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });
+});
+
+it('refuses reminders with an in-memory state, which would forget every promise at a stop', () => {
+  expect(failed({ ...base(), bash: { workdir: '/srv/work' }, reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['state_path', 'reminders'] });
 });

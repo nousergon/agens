@@ -270,6 +270,23 @@ it('a follow-up that a crash left leased can be seen and cancelled again once th
   expect(next.send).not.toHaveBeenCalled();
 });
 
+it('a process that stops after its lease ran out leaves the follow-up to the one that took it over', () => {
+  const [late, next] = [serving(), serving()];
+  late.asked('Ev1');
+  late.remind('Ev1', { at: at(HOUR), note: 'Report.' });
+  const old = late.reminders.take(start + HOUR, 1000)!;
+  expect(next.reminders.take(start + 2 * HOUR, 1000)).toBeDefined();
+  late.reminders.settle(old, false);
+  expect(late.reminders.take(start + 2 * HOUR, 1000)).toBeUndefined();
+});
+
+it('a deadline is recorded as such once its notice was sent', async () => {
+  const process = serving((_turns, signal) => new Promise((_done, fail) => { signal.addEventListener('abort', () => { fail(new Error('aborted')); }); }));
+  const event = { team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: 'Ev1', event: { type: 'app_mention', user: 'UREADER', channel: 'CEXAMPLE', text: 'Hi', ts: '1.0' } };
+  await process.runtime.receive(event, AbortSignal.timeout(5));
+  expect(process.state.result('Ev1')).toMatchObject({ status: 'unfinished', error: 'deadline' });
+});
+
 it('a cancel that comes after the send has started is refused', async () => {
   const killed = serving();
   killed.asked('Ev1');
