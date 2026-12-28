@@ -16,7 +16,7 @@ const schema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, title: text(256),
     body: z.string().max(60_000), labels: z.array(text(50)).max(10).optional() }),
   // Start one run of a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
-  // `runs`: a standing start. After each run that opens a pull request, `agens lead check` starts the next while the
+  // `runs`: a standing start. After each successful run, `agens lead check` starts the next while the
   // track has open items, up to this many runs; a failed or silent run stops it.
   z.strictObject({ kind: z.literal('lead_start'), repo: repoName, number: z.int().min(1),
     runs: z.int().min(1).max(20).optional() }),

@@ -20,8 +20,8 @@ type RoutineTrack = Extract<Track, { runner: 'routine' }>;
 // idempotency key, so such a fire is never repeated; a person settles it. `silent`: no "stopped at" line within
 // `silent_minutes` of the run's last line. Both hold the lease, so no second run starts.
 type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 'failed';
-// `proposal`: the approved start a fire runs under. `outcome`: for an api run that ended, the pull request the host
-// opened (or `opened` without its address). `posted`: the JSON list of steps its card's thread shows.
+// `proposal`: the approved start a fire runs under. `outcome`: `applied` for a plan the host applied, or
+// a pull request URL (or `opened` without its address) for older runs. `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
   outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null };
@@ -95,7 +95,7 @@ export class Fires {
   // pass the limit together. 'running': a fire already holds this track. 'limit': `max` runs are live already; the
   // refusal is recorded as its own row, so every hit is counted.
   // 'capped': a continuation of the approved start `proposal` that may not run: it ran `cap` times already, or one of
-  // its runs did not end in time with a pull request (`cap.within_ms`), checked in the same transaction.
+  // its runs did not end in time with a successful host outcome (`cap.within_ms`), checked in the same transaction.
   begin(fire: string, track: string, now: number, max: number, proposal: string | null = null,
         cap?: { runs: number; within_ms: number }):
     'ok' | 'running' | 'limit' | 'capped' {
@@ -205,7 +205,9 @@ export function steps(run: Fire): string[] {
   const out = ['started'];
   if (run.silenced_at !== null) out.push('silent');
   if (run.status === 'failed') out.push(`failed:${run.error ?? ''}`);
-  if (run.status === 'ended' && run.outcome !== null) out.push(`opened:${run.outcome}`);
+  if (run.status === 'ended' && run.outcome !== null) {
+    out.push(run.outcome === 'applied' ? 'applied' : `opened:${run.outcome}`);
+  }
   return out;
 }
 
@@ -383,15 +385,15 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   return ok;
 }
 
-// How long an ended api run may wait for the host's push and pull request (its two bot calls) before the check calls
-// the host step lost.
+// How long an ended api run may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
 const OutcomeFile = z.union([
+  z.object({ fire: z.string(), outcome: z.literal('applied') }),
   z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().url().nullish() }),
   z.object({ fire: z.string(), outcome: z.literal('failed'), reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) }),
 ]);
 
-// Settles each ended run of an approved start from the host's `outcome-<fire>.json`: the pull request it opened, or
+// Settles each ended run of an approved start from the host's `outcome-<fire>.json`: the plan it applied, or
 // the host step that refused, which fails the fire. False when a run's outcome is unreadable or overdue.
 function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
   let ok = true;
@@ -437,7 +439,10 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
       log.warn({ event: 'lead_outcome_unread', ...fields(run), error: 'lead_outcome_invalid' });
       continue;
     }
-    if (parsed.data.outcome === 'opened') {
+    if (parsed.data.outcome === 'applied') {
+      fires.setOutcome(run.fire_id, 'applied');
+      log.info({ event: 'lead_applied', ...fields(run) });
+    } else if (parsed.data.outcome === 'opened') {
       fires.setOutcome(run.fire_id, parsed.data.url ?? 'opened');
       log.info({ event: 'lead_opened', ...fields(run), url: parsed.data.url ?? null });
     } else if (fires.move(run.fire_id, ['ended'], 'failed', { ended_at: run.ended_at ?? now, error: parsed.data.reason })) {
@@ -448,7 +453,7 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
 }
 
 // Starts the next run of a standing start: the track's latest approved start allows more runs, and every run it
-// started so far opened a pull request. A failed, refused or silent run stops it until a person approves again.
+// started so far succeeded. A failed, refused or silent run stops it until a person approves again.
 // Respects `max_live` before taking the lease, so a waiting track records no refusal every five minutes.
 function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string, now: number):
   'started' | 'none' | 'failed' {
