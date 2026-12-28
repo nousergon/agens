@@ -12,7 +12,7 @@ import type { AddressInfo } from 'node:net';
 import { Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { FixedError, ModelError } from './errors.js';
+import { classify, FixedError, ModelError } from './errors.js';
 import type { Turn } from './router.js';
 
 async function serveTools(tools: ToolSet, signal: AbortSignal) {
@@ -61,11 +61,6 @@ async function serveTools(tools: ToolSet, signal: AbortSignal) {
     close: () => { server.close(); server.closeAllConnections(); },
   };
 }
-
-const planErrors = new Map<number, ModelError['message']>([
-  [-32003, 'model_limit'], [-32004, 'model_credit'], [-32005, 'model_down'],
-  [-32000, 'model_setup'], [-32600, 'model_invalid'], [-32602, 'model_invalid'],
-]);
 
 function prompt(turns: readonly Turn[]) {
   if (turns.length === 1) return turns[0]!.content;
@@ -147,7 +142,7 @@ export async function planReply(options: {
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof FixedError) throw error;
-    if (error instanceof RequestError) throw new ModelError(planErrors.get(error.code) ?? 'model_setup', error);
+    if (error instanceof RequestError) throw new ModelError(classify(error), error);
     throw new ModelError(sessionId ? 'model_down' : 'model_setup', error);
   } finally {
     signal.removeEventListener('abort', cancel);

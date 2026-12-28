@@ -11,7 +11,8 @@ import { publishCommand } from './expert.js';
 import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
-import { catalog, pickFor, router } from './router.js';
+import { catalog } from './catalog.js';
+import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
@@ -91,7 +92,8 @@ async function main() {
   const state = new State(config);
   const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
   try {
-    const models = catalog(config);
+    // Only `serve` reads the picker's named list; a job or a script reads the headerless list for modes alone.
+    const models = catalog(config, command === 'serve');
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
     // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.

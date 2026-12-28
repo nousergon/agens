@@ -143,8 +143,8 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     return finish('failed', work.refusal);
   }
   if (signal.aborted) return await ended();
-  // A failed model call is tried once more, except when the loop hit its step limit or the router says the budget
-  // is spent. Then the person is told plainly, in a fixed notice, rather than hearing nothing.
+  // A failed model call is tried once more only when every model was down. Otherwise the person is told plainly,
+  // in a fixed notice, rather than hearing nothing.
   for (let attempt = 1; ; attempt += 1) {
     try {
       const reply = await answer(turns, signal, work.record.event_id, work.requester);
@@ -157,12 +157,12 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     } catch (error) {
       cause = failure(error);
       if (signal.aborted) return await ended();
-      const code = error instanceof ModelError ? error.message
-        : cause.error === 'tool_step_limit' ? cause.error : 'router_request_failed';
-      const notice = code === 'tool_step_limit' ? 'step_limit' : cause.platform === 'budget_exceeded' || code === 'model_credit' ? 'budget' : 'model';
+      // The router's ModelError carries each model's class; nothing else about the failure decides the outcome.
+      const code = error instanceof ModelError ? error.message : 'router_request_failed';
+      const notice = code === 'tool_step_limit' ? 'step_limit' : code === 'model_credit' ? 'budget' : 'model';
       if (!work.notify) return finish('failed', code);
-      // A failure with no fixed class, or every model down, is tried once more; a limit, setup or request error is not.
-      if (notice === 'model' && (!(error instanceof ModelError) || error.retry) && attempt === 1) continue;
+      // Only a chain whose every model was down is tried once more; any other class would fail, and alarm, again.
+      if (error instanceof ModelError && error.retry && attempt === 1) continue;
       await tell(notice);
       return finish('failed', code);
     }

@@ -9,7 +9,7 @@ import type { Config } from '../src/config.js';
 import { Health } from '../src/health.js';
 import { FixedError } from '../src/errors.js';
 import { job } from '../src/job.js';
-import { Catalog } from '../src/router.js';
+import { Catalog } from '../src/catalog.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
