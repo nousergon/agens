@@ -104,9 +104,11 @@ const schema = z.object({
   // `teammates`: other agents' bots that may also be in the job's channel, and so may read its post.
   jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), prompt_path: nonempty,
     prompt_sha256: digest,
-    timeout_s: z.int().min(10).max(3600).default(120),
+    timeout_s: z.int().min(10).max(3600).default(120), when_away: z.enum(['post', 'hold']).optional(),
     bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
       max_steps: z.int().min(1).max(50).optional() }).optional() })).optional(),
+  // The person whose Slack presence decides when a job's post with `when_away: hold` is sent. The cap is a backstop.
+  away: z.strictObject({ user: id, max_hold_h: z.int().min(1).max(168).default(24) }).optional(),
   // Follow-ups the serving agent may promise. Both limits only stop a runaway loop.
   reminders: z.strictObject({ max_open: z.int().min(1).max(1000).default(50),
     max_days: z.int().min(1).max(365).default(30) }).optional(),
@@ -290,6 +292,17 @@ const schema = z.object({
   for (const [name, job] of Object.entries(jobs)) {
     if (!isRecord(job) || typeof job.channel !== 'string') continue;
     if (!channels.includes(job.channel)) fail(ctx, [['jobs', name, 'channel']]);
+  }
+}, whenInvalid)
+.superRefine((config, ctx) => {
+  if (!isRecord(config)) return;
+  const away = isRecord(config.away) ? config.away : undefined;
+  if (away && typeof away.user === 'string' && Array.isArray(config.users) && !config.users.includes(away.user)) {
+    fail(ctx, [['away', 'user']]);
+  }
+  // Without `away` nobody would ever send a held post.
+  for (const [name, job] of Object.entries(isRecord(config.jobs) ? config.jobs : {})) {
+    if (config.away === undefined && isRecord(job) && job.when_away === 'hold') fail(ctx, [['away'], ['jobs', name, 'when_away']]);
   }
 }, whenInvalid)
 .superRefine((config, ctx) => {

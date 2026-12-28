@@ -17,6 +17,9 @@ export type Result = {
   error: string | null;
 };
 
+// A scheduled post that waits until the operator is back.
+export type HeldPost = { id: number; job: string; channel: string; text: string; held_at: number };
+
 export type Pick = { model: string; picked_by: string; picked_at: string };
 
 export class State {
@@ -37,6 +40,10 @@ export class State {
         ) STRICT;
         CREATE TABLE IF NOT EXISTS pending (
           event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS held_posts (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, job TEXT NOT NULL, channel TEXT NOT NULL, text TEXT NOT NULL,
+          held_at REAL NOT NULL, status TEXT NOT NULL DEFAULT 'waiting'
         ) STRICT;
         CREATE TABLE IF NOT EXISTS model_pick (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -84,7 +91,8 @@ export class State {
     return this.db.prepare(`SELECT
       COUNT(*) FILTER (WHERE status = 'delivered') AS delivered,
       COUNT(*) FILTER (WHERE status = 'failed' OR (status IN ('delivery_unknown', 'unfinished')
-        AND event_id NOT IN (SELECT value FROM json_each(?)))) AS failed
+        AND event_id NOT IN (SELECT value FROM json_each(?))))
+        + (SELECT COUNT(*) FROM held_posts WHERE status = 'unknown') AS failed
       FROM events WHERE kind != 'job'`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
   }
 
@@ -118,6 +126,34 @@ export class State {
       WHERE p.event_id NOT IN (SELECT value FROM json_each(?)) ORDER BY p.held_at`)
       .all(JSON.stringify([...this.active])) as
       { event_id: string; channel: string; thread: string; held_at: number; status: string | null }[];
+  }
+
+  holdPost(job: string, channel: string, text: string, now = Date.now()): void {
+    this.db.prepare('INSERT INTO held_posts (job, channel, text, held_at) VALUES (?, ?, ?, ?)').run(job, channel, text, now);
+  }
+
+  heldPosts(): HeldPost[] {
+    return this.db.prepare(`SELECT id, job, channel, text, held_at FROM held_posts WHERE status = 'waiting' ORDER BY id`)
+      .all() as HeldPost[];
+  }
+
+  // Marked before the send, in one statement, so no post is ever sent by two passes or two processes.
+  takeHeld(channel: string, jobs: readonly string[]): HeldPost[] {
+    return (this.db.prepare(`UPDATE held_posts SET status = 'sending' WHERE status = 'waiting' AND channel = ?
+      AND job IN (SELECT value FROM json_each(?)) RETURNING id, job, channel, text, held_at`)
+      .all(channel, JSON.stringify(jobs)) as HeldPost[]).sort((a, b) => a.id - b.id);
+  }
+
+  // Sent: gone. Unknown: never sent again, counted as failed, and its text is dropped.
+  settleHeld(ids: readonly number[], outcome: 'sent' | 'waiting' | 'unknown'): void {
+    const sql = { sent: 'DELETE FROM held_posts', waiting: "UPDATE held_posts SET status = 'waiting'",
+      unknown: "UPDATE held_posts SET status = 'unknown', text = ''" }[outcome];
+    this.db.prepare(`${sql} WHERE id IN (SELECT value FROM json_each(?))`).run(JSON.stringify(ids));
+  }
+
+  // At the start of serving: a send the last process began and never finished may have arrived.
+  abandonHeld(): number {
+    return Number(this.db.prepare("UPDATE held_posts SET status = 'unknown', text = '' WHERE status = 'sending'").run().changes);
   }
 
   done(eventId: string): void {

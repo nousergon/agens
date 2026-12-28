@@ -188,6 +188,21 @@ export function jobSlack(client: JobClient): JobSlack {
   };
 }
 
+// The two read-only Web API methods that tell whether a person is there (scopes `users:read` and `dnd:read`).
+export type PresenceClient = {
+  users: { getPresence: (args: { user: string }) => Promise<{ presence?: string }> };
+  dnd: { info: (args: { user: string }) => Promise<{ dnd_enabled?: boolean; next_dnd_start_ts?: number; next_dnd_end_ts?: number }> };
+};
+
+export function isAway(client: PresenceClient, user: string, clock = () => Date.now()): () => Promise<boolean> {
+  return () => boundary('slack_presence_failed', async () => {
+    const [{ presence }, dnd] = await Promise.all([client.users.getPresence({ user }), client.dnd.info({ user })]);
+    const now = clock() / 1000;
+    return presence === 'away'
+      || (dnd.dnd_enabled === true && (dnd.next_dnd_start_ts ?? Infinity) <= now && now < (dnd.next_dnd_end_ts ?? 0));
+  });
+}
+
 // Serve posts to the first configured channel. Wait for Slack before scheduling the next pass.
 export function keepNotices(config: Config, client: Pick<JobClient, 'chat'>, every = 60_000): () => Promise<void> {
   const { leads, channels: [channel] } = config;

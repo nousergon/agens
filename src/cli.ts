@@ -2,6 +2,7 @@ import process from 'node:process';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { actCommand, keepShowing } from './act.js';
+import { sendHeld } from './away.js';
 import { connect } from './bash.js';
 import { forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
@@ -15,7 +16,7 @@ import { catalog, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { keepPromises, Reminders, withReminders } from './remind.js';
 import { outbox, script } from './script.js';
-import { jobSlack, slack, webClient } from './slack.js';
+import { isAway, jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -125,6 +126,17 @@ async function main() {
       // Answer what a stopped process left, then retry any notice that failed to send, every five minutes.
       await runtime.recover();
       setInterval(() => { void runtime.recover(); }, 300_000).unref();
+      if (config.away) {
+        const client = webClient(config);
+        const [posts, asked] = [jobSlack(client), isAway(client, config.away.user)];
+        const abandoned = state.abandonHeld();
+        if (abandoned) log.error({ event: 'held_unknown', posts: abandoned });
+        const pass = () => sendHeld(config, state, posts, asked).catch((error: unknown) => {
+          log.error({ event: 'held_failed', ...failure(error) });
+        });
+        void pass();
+        setInterval(() => { void pass(); }, 60_000).unref();
+      }
       if (reminders) {
         void keepPromises(config, reminders, runtime);
         setInterval(() => { void keepPromises(config, reminders, runtime); }, 60_000).unref();
