@@ -14,6 +14,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `router.ts` | Order the configured models after the current pick and call one model at a time through the API or ACP. Classify each failure, move on after a limit, credit, availability, setup or requester refusal, stop after a request failure, and end a failed chain with one `ModelError` that carries every model's class. |
 | `plan.ts` | Start the connector using ACP on stdin and stdout, serve the configured tools through authenticated MCP on loopback, collect the reply and cancel the session on deadline. |
 | `bash.ts` | Start the sandbox at launch and refuse the start if it cannot isolate a probe command; run each `bash` call in it with the configured environment, timeout, memory and 16 KiB output caps; log one `tool_call` line per call without the command or its output. |
+| `remind.ts` | The `remind` tool of the serving agent: store a promised follow-up for the conversation's thread. `Runtime.followUp` answers those that are due. |
 | `eval.ts` | Validate a question file, ask each question through the router and bash loop once per model with no fallbacks, check each reply, and write the result table. Never touches Slack or state. |
 | `job.ts` | Resolve a configured job and its pinned prompt, refuse a channel whose members are not all this bot and allowed users, and run one post per job name and run ID. |
 | `github.ts` | Exchange the GitHub App's key for a short-lived token with read permissions only, for the sandbox. |
