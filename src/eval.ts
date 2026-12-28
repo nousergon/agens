@@ -53,7 +53,7 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
   const toStdout = resultsPath === '/dev/stdout';
   if (toStdout) setLogToStderr(true);
   try {
-    const models = only ?? await catalog(config).refresh(AbortSignal.timeout(30_000));
+    const models = only ?? await catalog({ ...config, model_picker: undefined }).refresh(AbortSignal.timeout(30_000));
     const results = [];
     const summary = [];
     for (const model of models) {

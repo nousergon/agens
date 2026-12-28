@@ -28,25 +28,32 @@ const logger = {
   error: () => log.error({ event: 'slack_sdk_error' }),
 };
 
-// Slack caps a static_select at 100 options of at most 75 characters each; ids past either limit
-// are counted as not shown rather than breaking the view.
-const MAX_OPTIONS = 100;
-const MAX_TEXT = 75;
-
-export function homeView(config: Config, state: State, pickable: readonly string[] | null): types.HomeView {
-  const pick = state.getPick();
-  const { chain: [active], source } = models(config, pick?.model ?? null, pickable);
-  const listed = pickable ?? [];
-  const shown = listed.filter((model) => model.length <= MAX_TEXT).slice(0, MAX_OPTIONS);
-  const option = (model: string) => ({ text: { type: 'plain_text' as const, text: model }, value: model });
+export function homeView(config: Config, state: State, catalog: Catalog): types.HomeView {
+  const listed = catalog.pickable;
+  const pick = state.getPick(listed);
+  const { chain: [active], source } = models(config, pick?.model ?? null, listed);
+  const scheduled = config.router.models[0];
+  const describe = (id: string) => {
+    const version = catalog.version(id);
+    return version ? `${catalog.name(id)} (${version})` : `\`${id}\``;
+  };
+  const lines = [`Conversation model: ${describe(active)} (${source === 'pick' ? 'pick' : 'settings'})`,
+    `Scheduled work: ${describe(scheduled)}`];
+  if (active !== scheduled) lines.push('Scheduled work uses a different model.');
+  const options = (listed ?? []).map((value) => {
+    const version = catalog.version(value);
+    return { text: { type: 'plain_text' as const, text: catalog.name(value) }, value,
+      ...(version && { description: { type: 'plain_text' as const, text: [...version].slice(0, 75).join('') } }) };
+  });
+  const initial = options.find(({ value }) => value === active);
   const notes = [pick ? `Last pick: <@${pick.picked_by}> at ${pick.picked_at}` : 'No pick yet'];
-  if (pickable === null) notes.push('The router model list is unavailable');
-  if (listed.length > shown.length) notes.push(`${listed.length - shown.length} more models not shown`);
-  const section = { type: 'section' as const, text: { type: 'mrkdwn' as const, text: `Active model: \`${active}\` (${source})` } };
+  if (listed === null) notes.push('The router model list is unavailable');
+  if (catalog.size > options.length) notes.push(`${catalog.size - options.length} more models not shown`);
+  const section = { type: 'section' as const, text: { type: 'mrkdwn' as const, text: lines.join('\n') } };
   return { type: 'home', blocks: [
-    shown.length ? { ...section, accessory: { type: 'static_select', action_id: 'model_pick', options: shown.map(option),
+    options.length ? { ...section, accessory: { type: 'static_select', action_id: 'model_pick', options,
       placeholder: { type: 'plain_text', text: 'Pick a model' },
-      ...(shown.includes(active) ? { initial_option: option(active) } : {}) } } : section,
+      ...(initial ? { initial_option: initial } : {}) } } : section,
     { type: 'context', elements: [{ type: 'mrkdwn', text: notes.join(' · ') }] },
   ] };
 }
@@ -245,12 +252,12 @@ export function slack(config: Config, state: State, catalog: Catalog,
         app.event('app_home_opened', async ({ event, client }) => {
           if (event.tab !== 'home') return;
           await catalog.refresh(AbortSignal.timeout(5_000)).catch(() => { log.warn({ event: 'model_list_failed' }); });
-          await client.views.publish({ user_id: event.user, view: homeView(config, state, catalog.pickable) });
+          await client.views.publish({ user_id: event.user, view: homeView(config, state, catalog) });
         });
         app.action<BlockAction>('model_pick', async ({ ack, body, client }) => {
           await ack();
           if (pickModel(config, state, body, catalog.pickable)) {
-            await client.views.publish({ user_id: body.user.id, view: homeView(config, state, catalog.pickable) });
+            await client.views.publish({ user_id: body.user.id, view: homeView(config, state, catalog) });
           }
         });
       }

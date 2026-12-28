@@ -94,7 +94,7 @@ async function main() {
     const models = catalog(config);
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox,
+    const answer = router(config, role, (listed) => state.getPick(listed)?.model ?? null, () => models.pickable, toolbox,
       shared ? () => sharedNotes(shared) : undefined);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.

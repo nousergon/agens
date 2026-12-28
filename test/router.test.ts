@@ -22,7 +22,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function configFile(models: string[], picker?: { choosers: string[]; hide?: string[] }) {
+function configFile(models: string[], picker?: { choosers: string[] }) {
   const path = join(dir, 'config.json');
   writeFileSync(path, JSON.stringify({
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
@@ -235,36 +235,52 @@ it('a pick the router no longer lists falls back to config order', async () => {
   const requests = mockRouter();
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
-  let listed: string[] | null = ['example-second-id'];
-  const answer = router(config, 'Example role', () => 'example-third-id', () => listed);
-  await answer(hello, new AbortController().signal);
-  // Before the router list is known, a stored pick waits rather than counting as stale.
-  listed = null;
-  await answer(hello, new AbortController().signal);
-  expect(requests.map(({ model }) => model)).toEqual(['example-primary-id', 'example-primary-id']);
-  expect(requests[0]).toMatchObject({ fallbacks: ['example-second-id', 'example-third-id'] });
-  expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_stale' });
+  const state = new State(config);
+  state.setPick('example-third-id', 'UREADER', 'then');
+  let listed: string[] | null = null;
+  const answer = router(config, 'Example role', (ids) => state.getPick(ids)?.model ?? null, () => listed);
+  try {
+    await answer(hello, new AbortController().signal);
+    expect(state.getPick()?.model).toBe('example-third-id');
+    listed = ['example-second-id'];
+    await answer(hello, new AbortController().signal);
+    expect(state.getPick()).toBeNull();
+    await answer(hello, new AbortController().signal);
+    expect(requests.map(({ model }) => model)).toEqual(Array(3).fill('example-primary-id'));
+    expect(requests[1]).toMatchObject({ fallbacks: ['example-second-id', 'example-third-id'] });
+    expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_cleared', model: 'example-third-id' });
+  } finally {
+    state.close();
+  }
 });
 
-it('the picker lists the router models for this key, less hidden ids, and keeps the last good list', async () => {
-  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'], hide: ['example-direct-.*', 'example-x'] }));
-  const auth: string[] = [];
-  let reply: Response | Error = Response.json({ object: 'list', data: ['example-b', 'example-direct-one', 'example-a',
-    'example-xy', 'example-x', 'example-a'].map((id) => ({ id, object: 'model', created: 0, owned_by: 'example' })) });
+it('the picker requests names for this key and keeps the last good list', async () => {
+  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const headers: Headers[] = [];
+  const legacy = [{ id: 'example-b' }, { id: 'example-a' }, { id: 'example-a' }];
+  let data: unknown = [...legacy, { id: 'example', display_name: 'Example (API)', description: 'example-5.6' }];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     expect(String(url)).toBe('https://router.example/v1/models');
-    auth.push(String(new Headers(init.headers).get('authorization')));
-    if (reply instanceof Error) throw reply;
-    return reply;
+    headers.push(new Headers(init.headers));
+    return Response.json({ data });
   });
   const models = catalog(config);
+  const signal = new AbortController().signal;
   expect(models.pickable).toBeNull();
-  // A pattern matches the whole id, so example-x hides example-x but not example-xy.
-  expect(await models.refresh(new AbortController().signal)).toEqual(['example-a', 'example-b', 'example-xy']);
-  reply = new Error('down');
-  await expect(models.refresh(new AbortController().signal)).rejects.toThrow();
-  expect(models.pickable).toEqual(['example-a', 'example-b', 'example-xy']);
-  expect(auth[0]).toBe('Bearer test-key');
-  // A hide pattern that does not compile is refused with the config.
-  expect(() => loadConfig(configFile(pickable, { choosers: ['UREADER'], hide: ['('] }))).toThrow('invalid_config');
+  expect(await models.refresh(signal)).toEqual(['example']);
+  expect(headers[0]!.get('authorization')).toBe('Bearer test-key');
+  expect(headers[0]!.get('anthropic-version')).toBe('2023-06-01');
+  data = null;
+  await expect(models.refresh(signal)).rejects.toThrow();
+  expect(models.pickable).toEqual(['example']);
+  expect(models.name('example')).toBe('Example (API)');
+  expect(models.version('example')).toBe('example-5.6');
+  expect(warn).not.toHaveBeenCalled();
+  data = legacy;
+  expect(await models.refresh(signal)).toEqual(['example-a', 'example-b']);
+  expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_names_missing' });
+  await catalog({ ...config, model_picker: undefined }).refresh(signal);
+  expect(headers.at(-1)!.has('anthropic-version')).toBe(false);
+  expect(warn).toHaveBeenCalledTimes(1);
 });

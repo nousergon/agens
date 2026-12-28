@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
+import { log } from './runtime.js';
 import type { Kind } from './events.js';
 
 type Status = 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
@@ -86,8 +87,13 @@ export class State {
       FROM events WHERE kind != 'job'`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
   }
 
-  getPick(): Pick | null {
-    return (this.db.prepare('SELECT model, picked_by, picked_at FROM model_pick').get() as Pick | undefined) ?? null;
+  getPick(listed: readonly string[] | null = null): Pick | null {
+    const pick = this.db.prepare('SELECT model, picked_by, picked_at FROM model_pick').get() as Pick | undefined;
+    if (!pick || listed === null || listed.includes(pick.model)) return pick ?? null;
+    if (this.db.prepare('DELETE FROM model_pick WHERE model = ?').run(pick.model).changes) {
+      log.warn({ event: 'model_pick_cleared', model: pick.model });
+    }
+    return null;
   }
 
   setPick(model: string, by: string, at: string): void {
