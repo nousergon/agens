@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { z } from 'zod';
 import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
@@ -22,6 +23,7 @@ export class Catalog {
   // Each listed model's mode, null for a listed model without one. A model missing here is unclassified.
   private modeOf = new Map<string, string | null>();
   private retryAt = 0;
+  private loading: Promise<void> | undefined;
 
   // `modes` reads the router's list without the anthropic-version header: the one source of every model's `mode`.
   // `named`, only for the App Home picker, reads it with the header for display names and versions, never modes.
@@ -46,17 +48,24 @@ export class Catalog {
     return this.ids;
   }
 
-  // What a model call reads before its first model. It throws only when the caller's own signal aborts: a failed or
+  // What a model call reads before its first model. Calls that start together share one read: one each would spend the
+  // router's request limit before the first model call. It throws only when the caller's own signal aborts: a failed or
   // stalled read logs model_list_failed and leaves every model unclassified, so configured API models still run.
   async load(signal: AbortSignal, event_id?: string): Promise<void> {
+    signal.throwIfAborted();
     if (this.known || Date.now() < this.retryAt) return;
-    try {
-      await this.refresh(signal);
-    } catch (error) {
-      signal.throwIfAborted();
+    // The shared read has only its own deadline, so one caller's abort does not end it for the others.
+    const loading = this.loading ??= this.refresh(AbortSignal.timeout(this.readMs)).then(() => {}, (error: unknown) => {
       this.retryAt = Date.now() + RETRY_MS;
       log.warn({ event: 'model_list_failed', event_id, ...failure(error) });
+    }).finally(() => { this.loading = undefined; });
+    const done = new AbortController();
+    try {
+      await Promise.race([loading, once(signal, 'abort', { signal: done.signal }).catch(() => {})]);
+    } finally {
+      done.abort();
     }
+    signal.throwIfAborted();
   }
 
   // 'plan', 'api', or null when the router's list has not named the model, so its mode is unknown.
