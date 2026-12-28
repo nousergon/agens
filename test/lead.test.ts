@@ -197,6 +197,20 @@ it('an approved start past the live-lead limit, or for a track since unlisted, s
   proposals.close();
 });
 
+it('an older fire table gains the error detail column without losing its rows', () => {
+  fires.close();
+  const path = join(folder, 'older.db');
+  const db = new DatabaseSync(path);
+  db.exec(`CREATE TABLE lead_fires (fire_id TEXT PRIMARY KEY, track TEXT NOT NULL, status TEXT NOT NULL,
+    session_url TEXT, fired_at REAL NOT NULL, ended_at REAL, error TEXT) STRICT;
+    INSERT INTO lead_fires (fire_id, track, status, fired_at, error)
+      VALUES ('old', 'example/strategy#7', 'failed', 0, 'bash_sandbox_unavailable');`);
+  db.close();
+  fires = new Fires(path);
+  expect(fires.get('old')).toMatchObject({ fire_id: 'old', track: 'example/strategy#7', status: 'failed',
+    error: 'bash_sandbox_unavailable', error_detail: null });
+});
+
 it('a lead table from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
   fires.close();
   const path = join(folder, 'old.db');

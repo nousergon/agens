@@ -3,6 +3,7 @@ import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, rea
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
+import type { SandboxDetail } from './bash.js';
 import { loadConfig } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
@@ -22,8 +23,8 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 // `proposal`: the approved start a fire runs under. `outcome`: for an api run that ended, the pull request the host
 // opened (or `opened` without its address). `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
-  ended_at: number | null; error: string | null; proposal: string | null; outcome: string | null; posted: string | null;
-  silenced_at: number | null; run_claimed_at?: number | null };
+  ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
+  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null };
 export type Comment = { body: string; author: string; at: number };
 
 // The outside calls, injected so tests need no network.
@@ -73,7 +74,7 @@ export class Fires {
     // `run_claimed_at`: when an api run took its fire, so a fire is run at most once, whatever starts it twice.
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
-      ['silenced_at', 'REAL']]) {
+      ['silenced_at', 'REAL'], ['error_detail', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -130,11 +131,11 @@ export class Fires {
   // Moves a fire only from a state it is still in, so a check that read an old state cannot overwrite a newer one
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
-       fields: { session_url?: string; ended_at?: number; error?: string } = {}): boolean {
+       fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail } = {}): boolean {
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
-      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fire, JSON.stringify(from))
-      .changes === 1;
+      error = ?, error_detail = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
+      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null, fire,
+      JSON.stringify(from)).changes === 1;
   }
 
   // Fails an api fire whose run never took it, in one statement, so a run that takes it meanwhile keeps it.
@@ -213,6 +214,21 @@ export function steps(run: Fire): string[] {
 export const inTime = (leads: Leads, run: Fire) =>
   run.ended_at !== null && run.ended_at - run.fired_at <= (leads.run!.timeout_s + RUN_MARGIN_S) * 1000;
 
+// Takes the track's lease or refuses the start, logging a busy track or a full limit.
+function lease(leads: Leads, fires: Fires, id: string, track: string, now: number,
+               proposal: string | null = null, cap?: { runs: number; within_ms: number }): void {
+  const begun = fires.begin(id, track, now, leads.max_live, proposal, cap);
+  if (begun === 'capped') throw new FixedError('lead_capped');
+  if (begun === 'running') {
+    log.warn({ event: 'lead_running', track });
+    throw new FixedError('lead_running');
+  }
+  if (begun === 'limit') {
+    log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
+    throw new FixedError('lead_limit');
+  }
+}
+
 // Fires one run for a track. The text names the track and the fire id; the run treats it as untrusted data.
 // A fire first proves the routine's host answers, before it takes the lease: a fire request that cannot connect
 // would otherwise leave a `delivery_unknown` fire that only a person can settle.
@@ -226,15 +242,7 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
     log.warn({ event: 'lead_unreachable', track, ...failure(error) });
     throw new FixedError('routine_unreachable');
   }
-  const begun = fires.begin(id, track, now, leads.max_live);
-  if (begun === 'running') {
-    log.warn({ event: 'lead_running', track });
-    throw new FixedError('lead_running');
-  }
-  if (begun === 'limit') {
-    log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
-    throw new FixedError('lead_limit');
-  }
+  lease(leads, fires, id, track, now);
   try {
     const { session_url } = await routine(JSON.stringify({ track, fire: id }),
       AbortSignal.timeout(60_000));
@@ -261,16 +269,7 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
   const id = randomBytes(8).toString('hex');
   const track = trackKey(target);
   const start = join(leads.run!.out_path, `start-${id}.json`);
-  const begun = fires.begin(id, track, now, leads.max_live, proposal, cap);
-  if (begun === 'capped') throw new FixedError('lead_capped');
-  if (begun === 'running') {
-    log.warn({ event: 'lead_running', track });
-    throw new FixedError('lead_running');
-  }
-  if (begun === 'limit') {
-    log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
-    throw new FixedError('lead_limit');
-  }
+  lease(leads, fires, id, track, now, proposal, cap);
   try {
     mkdirSync(leads.run!.out_path, { recursive: true, mode: 0o700 });
     try {

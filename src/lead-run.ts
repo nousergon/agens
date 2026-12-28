@@ -1,8 +1,8 @@
 import { constants, closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { connect } from './bash.js';
-import type { Toolbox } from './bash.js';
+import { connect, SandboxUnavailable } from './bash.js';
+import type { SandboxDetail, Toolbox } from './bash.js';
 import { loadRole, pinnedFile, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
@@ -57,7 +57,10 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
       return await leadRun(config, fires, state, router(config, role, () => null, () => null, toolbox), toolbox, fireId);
     } catch (error) {
       const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
-      if (fires.move(fireId, ['running', 'silent'], 'failed', { ended_at: Date.now(), error: code })) {
+      const detail: { error_detail?: SandboxDetail } = error instanceof SandboxUnavailable
+        ? { error_detail: `${error.step}, ${error.reason}` } : {};
+      if (fires.move(fireId, ['running', 'silent'], 'failed',
+        { ended_at: Date.now(), error: code, ...detail })) {
         log.warn({ event: 'lead_run_settled', fire: fireId, outcome: 'failed', error: code });
       }
       throw error;
@@ -137,6 +140,11 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
 async function bundle(workdir: string, toolbox: Toolbox, fireId: string, branch: string,
                       signal: AbortSignal): Promise<Buffer> {
   const name = `${fireId}.bundle`;
+  // A reply that names a branch the model never made, or one with no commit since main, is the model's own stop, not a
+  // git failure: each gets its own code so the run explains itself.
+  const counted = await toolbox.exec(`git -C ${CLONE} rev-list --count origin/main..${branch}`, signal);
+  if (counted.exit !== 0) throw new FixedError('lead_branch_missing');
+  if (counted.stdout.trim() === '0') throw new FixedError('lead_no_commit');
   const made = await toolbox.exec(`git -C ${CLONE} bundle create ../${name} origin/main..${branch}`, signal);
   if (made.exit !== 0) throw new FixedError('lead_bundle_failed');
   let fd: number | undefined;

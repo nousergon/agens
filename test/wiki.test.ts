@@ -219,6 +219,18 @@ it('an idle run makes no model call and no commit, and counts the notes it canno
   expect(seen.at(-1)).toMatchObject({ pending_notes: 0, oldest_pending_seconds: null });
 });
 
+it('a run before any teammate has written a note finds no notes, not an error', async () => {
+  // The inbox folder is made by the first note, so a new server's first nightly run failed as unexpected_error.
+  rmSync(join(folder, 'inbox'), { recursive: true });
+  const answer = model({});
+  expect(await consolidate(config.wiki, state, answer, 'first')).toBe(true);
+  expect(answer).not.toHaveBeenCalled();
+  expect(sharedNotes(config.wiki)).toBe('');
+  // A path that is there but cannot be listed is not an empty inbox: the run fails, never reports no notes.
+  writeFileSync(join(folder, 'inbox'), '');
+  await expect(consolidate(config.wiki, state, answer, 'blocked')).rejects.toThrow(/ENOTDIR/);
+});
+
 it('refuses while another consolidation holds the lock, so two writers never edit the wiki at once', async () => {
   note('gen', 'a1', 'Fact.');
   const other = new DatabaseSync(join(repo, '.git', 'agens-wiki.lock'));
