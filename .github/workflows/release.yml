@@ -11,7 +11,11 @@ name: Release
 # identity is image.yml@refs/tags/vX.Y.Z, the identity its RELEASE_IDENTITY policy and every consumer check.
 #
 # For a minor or major release, push a tag (vX.Y.0) on the newest main commit by hand; its push starts image.yml, and
-# the next release here continues from it. A rerun finds an existing tag on the same commit, and any of the three newest tags without an image is built again.
+# the next release here continues from it.
+#
+# Each run first checks the newest release's image: missing with no build ever started (a run that tagged and then
+# stopped) starts one; missing after a failed build turns this run red on main, the alarm, until a person fixes the
+# build and runs image.yml on that tag again. The image build itself is not awaited: its own run is the record.
 #
 # Standards considered: release-please (needs a release pull request per version and a version in package.json, which
 # the image does not read) and semantic-release (bumps from commit message conventions this repository does not use).
@@ -31,10 +35,10 @@ permissions: {}
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 45  # the image build it waits for takes up to 30
+    timeout-minutes: 10
     permissions:
       contents: write  # create the version tag
-      actions: write   # start image.yml on it, and read its run
+      actions: write   # start image.yml on a tag, and read its runs
       packages: read   # whether a version's image exists
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -43,69 +47,54 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Tag the next version if needed, and build every recent tag that has no image
+      - name: Check the last release's image, then tag the next version if needed
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ghcr.io/nousergon/agens
         run: |
           set -euo pipefail
-          outcome=failed tag="" sha="$(git rev-parse HEAD)"
+          outcome=failed tag="" sha=""
           # One structured line for every run, whatever ends it.
           record() {
-            line="$(jq -cn --arg tag "$tag" --arg commit "$sha" --arg outcome "$outcome" --arg run "$GITHUB_RUN_ID" \
-              '{step:"release", tag:$tag, commit:$commit, outcome:$outcome, run_id:$run}')"
-            echo "$line"
-            { echo '```json'; echo "$line"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            jq -cn --arg tag "$tag" --arg commit "$sha" --arg outcome "$outcome" --arg run "$GITHUB_RUN_ID" \
+              '{step:"release", tag:$tag, commit:$commit, outcome:$outcome, run_id:$run}' | tee -a "$GITHUB_STEP_SUMMARY"
           }
           trap record EXIT
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
           # Release tags only: a pre-release such as v1.2.4-rc.1 is never a base.
-          mapfile -t tags < <(git tag --merged HEAD --list 'v*' --sort=-version:refname |
-            grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | head -3)
-          [ "${#tags[@]}" -gt 0 ] || { echo "::error::No release tag on main"; exit 1; }
-          last="${tags[0]}"
-          # What the image is built from: the Containerfile's COPY sources and .dockerignore. A change elsewhere releases nothing.
-          if ! git diff --quiet "$last" HEAD -- Containerfile .dockerignore package.json package-lock.json \
-              tsconfig.json tsconfig.build.json src tools/merged-prs; then
-            tag="${last%.*}.$((${last##*.} + 1))"
-            # A second attempt finds the tag on the same commit; a tag on another commit is never moved.
-            have="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
-              --jq "[.[] | select(.ref == \"refs/tags/$tag\")][0].object.sha // \"\"")"
-            if [ -z "$have" ]; then
-              gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" --silent
-            elif [ "$have" != "$sha" ]; then
-              outcome=tag_conflict; echo "::error::$tag already names $have, not $sha"; exit 1
-            fi
-            tags=("$tag" "${tags[@]}")
+          tag="$(git tag --merged HEAD --list 'v*' --sort=-version:refname |
+            grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | head -1 || true)"
+          [ -n "$tag" ] || { outcome=no_release_tag; exit 1; }
+          sha="$(git rev-parse "$tag^{commit}")"
+
+          # 1. The last release's image. Only a registry answer that the manifest is unknown means missing: any other
+          #    error stops the run, so an outage never rebuilds a published version.
+          if ! err="$(docker buildx imagetools inspect "$IMAGE:${tag#v}" 2>&1 >/dev/null)"; then
+            grep -qiE 'not found|manifest unknown' <<<"$err" || { outcome=registry_unreadable; exit 1; }
+            last="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --branch "$tag" --limit 1 \
+              --json status,conclusion --jq '.[0] | if . == null then "none" elif .status != "completed" then "running" else .conclusion end')"
+            case "$last" in
+              running) outcome=image_building; exit 0 ;;
+              none) gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"; outcome=image_started; exit 0 ;;
+              # Its build failed: red on main until a person fixes it and runs image.yml on the tag again.
+              *) outcome=image_failed; exit 1 ;;
+            esac
           fi
-          # Each recent tag without an image is built now: an earlier run may have tagged and then stopped. Only a
-          # registry answer that the manifest is unknown means missing; any other error stops the run, so an outage
-          # never rebuilds a published version.
-          built=0
-          for t in "${tags[@]}"; do
-            if err="$(docker buildx imagetools inspect "$IMAGE:${t#v}" 2>&1 >/dev/null)"; then continue; fi
-            grep -qiE 'not found|manifest unknown' <<<"$err" || { outcome=registry_unreadable tag="$t" sha="$(git rev-parse "$t^{commit}")"; exit 1; }
-            tag="$t" sha="$(git rev-parse "$t^{commit}")"
-            # The request id names this run's dispatch in the image run's title, so no other run is mistaken for it.
-            request="release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${t#v}"
-            gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$t" -f "request=$request"
-            run=""
-            for _ in $(seq 30); do
-              sleep 10
-              run="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --event workflow_dispatch --limit 20 \
-                --json databaseId,displayTitle --jq "[.[] | select(.displayTitle == \"$request\")][0].databaseId // \"\"")"
-              [ -n "$run" ] && break
-            done
-            [ -n "$run" ] || { outcome=image_not_started; exit 1; }
-            # The release run fails with the image run, so a broken build is red on main, not only on the tag.
-            gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30 >/dev/null || { outcome=image_failed; exit 1; }
-            outcome=published; record
-            built=$((built + 1))
-          done
-          trap - EXIT
-          if [ "$built" -eq 0 ]; then outcome=unchanged tag="$last" sha="$(git rev-parse "$last^{commit}")"; record; fi
+
+          # 2. The next version, when main changed what the image is built from (the Containerfile's COPY sources and
+          #    .dockerignore). A change elsewhere releases nothing.
+          if git diff --quiet "$tag" HEAD -- Containerfile .dockerignore package.json package-lock.json \
+              tsconfig.json tsconfig.build.json src tools/merged-prs; then
+            outcome=unchanged; exit 0
+          fi
+          tag="${tag%.*}.$((${tag##*.} + 1))" sha="$(git rev-parse HEAD)"
+          # A second attempt finds the tag on the same commit; a tag on another commit is never moved.
+          have="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
+            --jq "[.[] | select(.ref == \"refs/tags/$tag\")][0].object.sha // \"\"")"
+          if [ -z "$have" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" --silent
+          elif [ "$have" != "$sha" ]; then
+            outcome=tag_conflict; exit 1
+          fi
+          gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+          outcome=image_started
