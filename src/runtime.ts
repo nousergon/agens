@@ -72,7 +72,7 @@ const FALLBACK_REASONS: Record<MovedOn, string> = {
   model_limit: 'reached its limit',
   model_credit: 'is out of credit',
   model_down: 'is down',
-  model_setup: 'could not sign in',
+  model_setup: 'is not set up correctly',
   model_requester_refused: 'is not available to you',
 };
 

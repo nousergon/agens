@@ -315,7 +315,7 @@ it('an overlong reply goes back to the model once and the second is sent; a fail
 
 // A person once could not tell that a reply came from a fallback model rather than the one they picked.
 it('fallback_reply_says_which_model_answered', async () => {
-  const line = '\n\n_Answered by example-second because example-first could not sign in._';
+  const line = '\n\n_Answered by example-second because example-first is not set up correctly._';
   const fallback = { from: 'example-first', error: 'model_setup' as const };
   const info = vi.spyOn(log, 'info');
   const send = vi.fn();
