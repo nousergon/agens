@@ -78,6 +78,7 @@ export async function planReply(options: {
   let chunks: string[] = [];
   let toolRuns = 0;
   let inTools = false;
+  const callIds = new Set<string>();
   const toolCalled = () => {
     chunks = [];
     if (!inTools) toolRuns += 1;
@@ -120,7 +121,11 @@ export async function planReply(options: {
     .onNotification('session/update', ({ params }) => {
       if (params.sessionId !== sessionId) return;
       const { update } = params;
-      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') toolCalled();
+      // Only a new call starts a step and clears the text before it; an update to a known call changes neither.
+      if (update.sessionUpdate === 'tool_call' && !callIds.has(update.toolCallId)) {
+        callIds.add(update.toolCallId);
+        toolCalled();
+      }
       if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
         chunks.push(update.content.text);
         inTools = false;

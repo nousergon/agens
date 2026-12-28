@@ -2,7 +2,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { tool } from 'ai';
+import { z } from 'zod';
+import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
+import { ModelError } from '../src/errors.js';
 import { Catalog, catalog } from '../src/catalog.js';
 import { evaluate } from '../src/eval.js';
 import { pickFor, router } from '../src/router.js';
@@ -631,4 +635,56 @@ it('budget_type_overrode_class: the notice and retry come only from each model\'
   } finally {
     state.close();
   }
+});
+
+function countingToolbox(max_steps: number) {
+  const ran: string[] = [];
+  const toolbox = {
+    tools: () => ({ bash: tool({ inputSchema: z.object({ command: z.string() }),
+      execute: async ({ command }) => { ran.push(command); return 'done'; } }) }),
+    max_steps, close: async () => {}, failures: () => ({ failed: 0, window_s: 3600 }),
+    exec: async () => { throw new Error('unused'); },
+  } as unknown as Toolbox;
+  return { toolbox, ran };
+}
+const toolCall = (model: string) => Response.json({ model, choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant',
+  content: null, tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'bash', arguments: '{"command":"x"}' } }] } }] });
+
+// Each fallback model started with the whole step allowance again, so one reply could spend it twice.
+it('fallback_reset_step_budget: the next model gets only the steps the chain has left', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    const model = String(JSON.parse(String(init.body)).model);
+    requests.push(model);
+    return model === 'example-first' ? Response.json({ error: { message: 'x' } }, { status: 503 }) : toolCall(model);
+  });
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const { toolbox, ran } = countingToolbox(3);
+  await expect(router(config, 'Role', undefined, undefined, toolbox)(hello, new AbortController().signal))
+    .rejects.toThrow('tool_step_limit');
+  expect(requests).toEqual(['example-first', 'example-second', 'example-second']);
+  expect(ran).toHaveLength(2);
+});
+
+// A model that ran a tool and then failed was followed by another model, or a rerun, that ran its tools again.
+it('fallback_after_tools_repeated_effects: a model that ran a tool ends the chain, and the turn is not retried', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    const model = String(JSON.parse(String(init.body)).model);
+    requests.push(model);
+    return requests.length === 1 ? toolCall(model) : Response.json({ error: { message: 'x' } }, { status: 503 });
+  });
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const { toolbox, ran } = countingToolbox(5);
+  const failed = await router(config, 'Role', undefined, undefined, toolbox)(hello, new AbortController().signal)
+    .catch((error: unknown) => error);
+  expect(failed).toBeInstanceOf(ModelError);
+  expect(failed).toMatchObject({ message: 'model_down', retry: false,
+    chain: [{ model: 'example-first', error: 'model_down', ran_tools: true }] });
+  expect(requests).toEqual(['example-first', 'example-first']);
+  expect(ran).toEqual(['x']);
 });

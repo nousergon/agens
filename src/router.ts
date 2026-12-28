@@ -1,5 +1,6 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, isStepCount } from 'ai';
+import type { ToolSet } from 'ai';
 import { secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
@@ -55,6 +56,17 @@ export function models(config: Config, pick: string | null, pickable: readonly s
   return { chain: [pick, ...config.router.models.filter((model) => model !== pick)], source: 'pick' as const };
 }
 
+// The same tools, each counting its calls, so the chain knows whether a model's tools ran.
+function counted(tools: ToolSet, ran: () => void): ToolSet {
+  return Object.fromEntries(Object.entries(tools).map(([name, definition]) => {
+    const execute = definition.execute;
+    return [name, execute ? { ...definition, execute: (...args: Parameters<typeof execute>) => {
+      ran();
+      return execute(...args);
+    } } : definition];
+  }));
+}
+
 // Model selection is local. Both transports attempt one model and report the same failures.
 export function router(config: Config, role: string, pick: (listed: readonly string[] | null) => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
@@ -68,11 +80,16 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     const listed = pickable();
     const { chain } = models(config, pick(listed), listed);
     const shared = context();
-    const tools = toolbox?.tools(event_id);
+    // One reply has one step budget across the chain, and a model that ran a tool is never followed by another: its
+    // effects can be neither undone nor safely repeated.
+    let toolRuns = 0;
+    const tools = toolbox && counted(toolbox.tools(event_id), () => { toolRuns += 1; });
+    let used = 0;
     let fallback: Fallback | null = null;
     const tried: Attempt[] = [];
     for (const [index, model] of chain.entries()) {
       signal.throwIfAborted();
+      const left = toolbox ? toolbox.max_steps - used : 0;
       try {
         const kind = inventory.kind(model);
         // Only the listed users' own requests run on a plan, or on a model that may be one; anyone else's goes on.
@@ -82,13 +99,13 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         if (kind === 'plan') {
           return { ...await planReply({ model, baseUrl: config.router.base_url, key, turns, signal,
             system: shared ? role + '\n\n' + shared : role,
-            ...(tools && toolbox ? { tools, maxSteps: toolbox.max_steps } : {}) }), fallback };
+            ...(tools ? { tools, maxSteps: left } : {}) }), fallback };
         }
         const result = await generateText({
           model: provider(model),
           system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
           messages: turns.map(({ role, content }) => ({ role, content })),
-          ...(toolbox && tools ? { tools, stopWhen: isStepCount(toolbox.max_steps) } : {}),
+          ...(tools ? { tools, stopWhen: isStepCount(left) } : {}),
           abortSignal: signal,
           maxRetries: 0,
           telemetry: { isEnabled: false },
@@ -105,16 +122,19 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       } catch (error) {
         signal.throwIfAborted();
         const failed = classify(error);
-        tried.push({ model, error: failed });
-        const last = index + 1 === chain.length;
+        const ranTools = toolRuns > 0;
+        tried.push({ model, error: failed, ...(ranTools ? { ran_tools: true } : {}) });
+        // With no tool run, the failed call was one model request; a refused requester made none.
+        if (failed !== 'model_requester_refused') used += 1;
+        const next = index + 1 < chain.length && moved(failed) && !ranTools && (!toolbox || toolbox.max_steps > used);
         // A sign-in or setup failure needs the operator whether or not another model answers, so it logs at error.
         if (failed === 'model_setup') {
-          log.error({ event: 'model_setup_failed', event_id, model, next: !last });
-        } else if ((!last && moved(failed)) || failed === 'model_credit') {
-          log.warn({ event: 'model_failed', event_id, model, error: failed, next: !last });
+          log.error({ event: 'model_setup_failed', event_id, model, next });
+        } else if (next || failed === 'model_credit') {
+          log.warn({ event: 'model_failed', event_id, model, error: failed, next });
         }
         // The chain ends here with every model's class, and the runtime decides the notice and any retry from them.
-        if (last || !moved(failed)) throw new ModelError(failed, error, tried);
+        if (!next || !moved(failed)) throw new ModelError(failed, error, tried);
         fallback ??= { from: model, error: failed };
       }
     }

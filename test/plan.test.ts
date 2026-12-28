@@ -32,7 +32,7 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
-function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model') {
+function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update') {
   const path = join(folder, 'krepis-agent');
   const evidence = join(folder, 'record.json');
   writeFileSync(path, `#!${process.execPath}
@@ -67,6 +67,17 @@ createInterface({ input: process.stdin }).on('close', () => writeFileSync(record
       return;
     }
     let text = 'Hi back';
+    const update = (body) => send({ method: 'session/update', params: { sessionId: 'session', update: body } });
+    if (scenario === 'late-update') {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking. ' } });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'bash' });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hi back' } });
+      // Late news about the call already made, and the same call announced again: neither is a new step.
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'bash' });
+      send({ id, result: { stopReason: 'end_turn', _meta: { workedBy: [{ model: 'sample', family: 'example' }] } } });
+      return;
+    }
     if (scenario === 'tools') {
       const server = session.mcpServers[0];
       const unauthenticated = await fetch(server.url);
@@ -138,6 +149,13 @@ it('tool_server_failure_read_as_down: every failure before the connector runs is
   const make = tool({ inputSchema: z.object({ value: z.string() }), execute: async () => 'ran' });
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: { bash: make } })).rejects.toThrow('model_setup');
   await expect(planReply({ ...base, key: 'bad\nkey', signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
+});
+
+// Every tool_call_update cleared the reply, so a late update to a finished call dropped the answer.
+it('late_tool_update_dropped_reply: only a new tool call clears the text and counts a step', async () => {
+  agent('late-update');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 2 });
 });
 
 it('refuses work a different model claims to have done', async () => {
