@@ -16,6 +16,8 @@ export const commands = {
     does: "Check the wiki's rules without a model." },
   'wiki note': { flags: { config: text, fact: text, source: text, date: text },
     optional: ['date'], does: "Add a note to this teammate's inbox." },
+  'wiki sync': { flags: { config: text },
+    does: 'Refresh the wiki clone from its upstream branch.' },
   'wiki consolidate': { flags: { config: text, 'run-id': text },
     does: 'Merge the inbox notes into the shared wiki.' },
   'wiki publish-reports': { flags: { config: text, 'run-id': text },

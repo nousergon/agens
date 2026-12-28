@@ -378,6 +378,34 @@ async function merge(wiki: Wiki, state: State, answer: Router, box: Inbox, runId
   return { ...out, result };
 }
 
+// Refreshes the clone from its upstream branch, removing untracked files. This clone's only writer is
+// consolidation, so anything not on the remote is from a run that stopped or failed, and its notes are
+// still in their inboxes, so it is discarded.
+function refresh(wiki: Wiki): { from: string; to: string } {
+  const from = git(wiki, 'wiki_sync_failed', ['rev-parse', 'HEAD']).trim();
+  git(wiki, 'wiki_sync_failed', ['fetch', '-q']);
+  git(wiki, 'wiki_sync_failed', ['reset', '-q', '--hard', '@{upstream}']);
+  git(wiki, 'wiki_sync_failed', ['clean', '-q', '-fd']);
+  const to = git(wiki, 'wiki_sync_failed', ['rev-parse', 'HEAD']).trim();
+  return { from, to };
+}
+
+// Refreshes the clone under the consolidation lock. No model call and no push.
+export function sync(wiki: Wiki): void {
+  let held: DatabaseSync | undefined;
+  try {
+    held = lock(wiki.repo_path);
+    const { from, to } = refresh(wiki);
+    log.info({ event: 'wiki_sync_finished', from, to });
+  } catch (error) {
+    const { error: code } = failure(error);
+    log.info({ event: 'wiki_sync_failed', error: code });
+    throw error;
+  } finally {
+    held?.close();
+  }
+}
+
 // The wiki's only writer. It edits a fresh copy of the remote branch, checks it, and pushes exactly
 // one commit per run, so one revert undoes a run. Returns whether every inbox with notes merged.
 export async function consolidate(wiki: Wiki, state: State, answer: Router, runId: string): Promise<boolean> {
@@ -387,13 +415,7 @@ export async function consolidate(wiki: Wiki, state: State, answer: Router, runI
     log.info({ event: 'wiki_consolidate_started', run_id: runId, inboxes: boxes.length,
       notes: boxes.reduce((sum, box) => sum + box.notes.length, 0) });
     let ok = true;
-    if (boxes.length) {
-      // This clone's only writer is this job: anything not on the remote is from a run that
-      // stopped or failed, and its notes are still in their inboxes, so it is discarded.
-      git(wiki, 'wiki_sync_failed', ['fetch', '-q']);
-      git(wiki, 'wiki_sync_failed', ['reset', '-q', '--hard', '@{upstream}']);
-      git(wiki, 'wiki_sync_failed', ['clean', '-q', '-fd']);
-    }
+    refresh(wiki);
     const runs: Merge[] = [];
     for (const box of boxes) {
       const out = await merge(wiki, state, answer, box, runId);
@@ -427,18 +449,18 @@ function arg(value: string | boolean | undefined): string {
   return value;
 }
 
-// `wiki check --dir`, `wiki note --config --fact --source [--date]`, `wiki consolidate --config --run-id` and
-// `wiki publish-reports --config --run-id`. Returns whether the command succeeded.
+// `wiki check --dir`, `wiki note --config --fact --source [--date]`, `wiki sync --config`, `wiki consolidate
+// --config --run-id` and `wiki publish-reports --config --run-id`. Returns whether the command succeeded.
 export async function wiki(args: string[]): Promise<boolean> {
   const [command, ...rest] = args;
   const { values } = parseArgs({ args: rest, options: { ...commands['wiki check'].flags,
-    ...commands['wiki note'].flags, ...commands['wiki consolidate'].flags } });
+    ...commands['wiki note'].flags, ...commands['wiki sync'].flags, ...commands['wiki consolidate'].flags } });
   if (command === 'check') {
     const failures = check(readPages(arg(values.dir)));
     log.info({ event: 'wiki_check_finished', failures });
     return !failures.length;
   }
-  if (command !== 'note' && command !== 'consolidate' && command !== 'publish-reports') {
+  if (command !== 'note' && command !== 'sync' && command !== 'consolidate' && command !== 'publish-reports') {
     throw new FixedError('invalid_command');
   }
   const config = loadConfig(arg(values.config));
@@ -449,6 +471,10 @@ export async function wiki(args: string[]): Promise<boolean> {
   if (command === 'note') {
     addNote(config.wiki, { fact: values.fact, source: values.source, date: values.date ?? today() });
     log.info({ event: 'wiki_note_added', author: config.wiki.author });
+    return true;
+  }
+  if (command === 'sync') {
+    sync(config.wiki);
     return true;
   }
   const runId = arg(values['run-id']);
