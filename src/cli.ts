@@ -11,7 +11,8 @@ import { publishCommand } from './expert.js';
 import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
-import { catalog, router } from './router.js';
+import { catalog } from './catalog.js';
+import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
@@ -89,15 +90,16 @@ async function main() {
   }
   const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id'])) : undefined;
   const state = new State(config);
-  const models = catalog(config);
-  const toolbox = await connect(config, configPath,
-    command === 'serve' ? { state, catalog: models } : undefined)
-    .catch((error: unknown) => { state.close(); throw error; });
+  const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
   try {
+    // Only `serve` reads the picker's named list; a job or a script reads the headerless list for modes alone.
+    const models = catalog(config, command === 'serve');
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    const answer = router(config, role, (listed) => state.getPick(listed)?.model ?? null, () => models.pickable, toolbox,
-      shared ? () => sharedNotes(shared) : undefined);
+    // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
+    const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
+    const answer = router(config, role, pick, pickable, toolbox,
+      shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
       const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
@@ -154,10 +156,10 @@ await main().catch((error: unknown) => {
   process.exitCode = 1;
 });
 
-// A lead run's settings: the run's default model chain and step limit, and its own sandbox folder.
+// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
 function forLeadRun(loaded: Config, fireId: string): Config {
   const run = loaded.leads?.run;
   if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
-  return { ...loaded, router: { ...loaded.router, models: [run.models[0]!, ...run.models.slice(1)] },
+  return { ...loaded, router: { ...loaded.router, models: [run.model] },
     bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
 }

@@ -15,9 +15,6 @@ import { installationToken } from './github.js';
 import { log } from './runtime.js';
 import { noteTool } from './wiki.js';
 import { reportTool } from './report.js';
-import { leadModelTool } from './lead-model.js';
-import type { Catalog } from './router.js';
-import type { State } from './state.js';
 
 type Settings = NonNullable<Config['bash']>;
 
@@ -27,8 +24,7 @@ const OUTPUT_CAP = 16 * 1024;
 // A run killed by its timeout or by the event's deadline has no exit code.
 export type Run = { exit: number | null; stdout: string; stderr: string; truncated: boolean; timed_out: boolean };
 export type Executor = { run(command: string, signal: AbortSignal, event_id?: string): Promise<Run>; close(): Promise<void> };
-type ToolContext = { user?: string };
-export type Toolbox = { tools(event_id?: string, context?: ToolContext): ToolSet; max_steps: number; close(): Promise<void>;
+export type Toolbox = { tools(event_id?: string): ToolSet; max_steps: number; close(): Promise<void>;
   failures(now?: number): ToolFailures;
   // A command the program itself runs in the same sandbox, never one the model wrote.
   exec(command: string, signal: AbortSignal): Promise<Run> };
@@ -263,22 +259,11 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   return { run: call, close: () => SandboxManager.reset() };
 }
 
-export async function connect(config: Config, configPath: string,
-                              conversation?: { state: State; catalog: Catalog }): Promise<Toolbox | undefined> {
+export async function connect(config: Config, configPath: string): Promise<Toolbox | undefined> {
   if (!config.bash) return undefined;
   const held = () => Object.values(config.bash!.env).map((from) => secret(from));
-  const base = toolbox(await sandbox(config, config.bash, configPath), config.bash.max_steps, {
+  return toolbox(await sandbox(config, config.bash, configPath), config.bash.max_steps, {
     ...config.wiki ? noteTool(config.wiki, held) : {},
     ...config.reports ? reportTool(config, held) : {},
   });
-  if (!conversation) return base;
-  return {
-    ...base,
-    tools: (event_id, context) => ({
-      ...base.tools(event_id),
-      ...(context?.user !== undefined && config.users.includes(context.user)
-        ? leadModelTool(context.user, { state: conversation.state, config, catalog: conversation.catalog })
-        : {}),
-    }),
-  };
 }

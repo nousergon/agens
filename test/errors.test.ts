@@ -4,7 +4,9 @@ import { ErrorCode as BoltErrorCode } from '@slack/bolt';
 import { ErrorCode as SocketModeErrorCode } from '@slack/socket-mode';
 import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
 import { expect, it } from 'vitest';
-import { FixedError, failure } from '../src/errors.js';
+import { RequestError } from '@agentclientprotocol/sdk';
+import { APICallError } from 'ai';
+import { classify, FixedError, failure, ModelError } from '../src/errors.js';
 
 it("an unrecognised error's message never becomes a log field", () => {
   const forged = new FixedError('invalid_config');
@@ -75,4 +77,20 @@ it('only recognised fields are logged, even for circular causes and a refused fe
   const refused = await fetch(`http://127.0.0.1:${port}/`).then(() => undefined, (thrown: unknown) => thrown);
   expect(refused).toBeInstanceOf(TypeError);
   expect(failure(refused)).toStrictEqual({ error: 'unexpected_error', name: 'TypeError', code: 'ECONNREFUSED' });
+});
+
+// An error with no fixed class once escaped the chain raw; every failure now maps to exactly one class.
+it('unclassified_error_escaped: classify gives every failure one class', () => {
+  const api = (statusCode?: number, type?: string) => new APICallError({ message: 'x', url: 'u', requestBodyValues: {},
+    ...(statusCode === undefined ? {} : { statusCode }), ...(type ? { data: { error: { type } } } : {}) });
+  expect([
+    api(), api(503), api(500), api(408), api(429), api(402), api(401), api(403), api(404), api(400), api(413),
+    api(422), api(422, 'budget_exceeded'), api(400, 'budget_exceeded'), api(500, 'budget_exceeded'),
+    new RequestError(-32003, 'x'), new RequestError(-1, 'x'), new FixedError('tool_step_limit'),
+    new ModelError('model_requester_refused'), new TypeError('fetch failed'), 'thrown text',
+  ].map(classify)).toEqual([
+    'model_down', 'model_down', 'model_down', 'model_down', 'model_limit', 'model_credit', 'model_setup', 'model_setup',
+    'model_setup', 'model_invalid', 'model_invalid', 'model_invalid', 'model_credit', 'model_invalid', 'model_down',
+    'model_limit', 'model_setup', 'tool_step_limit', 'model_requester_refused', 'model_down', 'model_down',
+  ]);
 });

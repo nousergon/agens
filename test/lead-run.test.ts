@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { showAll } from '../src/act.js';
+import * as bash from '../src/bash.js';
 import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
@@ -41,7 +42,7 @@ beforeEach(() => {
     bash: { workdir: join(folder, 'work') } as Config['bash'],
     leads: { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
       run: { brief_path: join(folder, 'brief.md'), brief_sha256: createHash('sha256').update(brief).digest('hex'),
-        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), models: ['example-flash'], max_steps: 50 } },
+        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), model: 'example-flash', max_steps: 50 } },
   };
   state = new State(config);
   fires = new Fires(config.state_path);
@@ -50,6 +51,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   fires.close();
   state.close();
   rmSync(folder, { recursive: true, force: true });
@@ -163,6 +165,42 @@ it('dependency, initialization, probe and proxy failures reach the fire and its 
   } finally {
     proposals.close();
   }
+});
+
+it('each lead run reads the model catalog before it asks its configured model', async () => {
+  config.context_path = config.leads!.run!.brief_path;
+  config.context_sha256 = config.leads!.run!.brief_sha256;
+  vi.stubEnv('EXAMPLE_KEY', 'invented-key');
+  vi.spyOn(bash, 'connect').mockResolvedValue(sandbox());
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string) => {
+    requests.push(new URL(url).pathname);
+    return url.endsWith('/models') ? Response.json({ data: [{ id: 'example-model', mode: 'chat' }] })
+      : Response.json({ model: 'example-model', choices: [{ message: { content: plan() } }] });
+  });
+  for (const now of [0, 1]) {
+    const run = queue(config.leads!, fires, track, now);
+    expect(await leadRunCommand(config, join(folder, 'config.json'), run.fire_id)).toBe(true);
+  }
+  expect(requests).toEqual(['/v1/models', '/v1/chat/completions', '/v1/models', '/v1/chat/completions']);
+});
+
+// The model list was read under its own 30 s bound before the run's deadline started, so a run could overrun it.
+it('catalog_read_outside_deadline: the model list is read inside the run\'s deadline', async () => {
+  config.context_path = config.leads!.run!.brief_path;
+  config.context_sha256 = config.leads!.run!.brief_sha256;
+  config.leads!.run!.timeout_s = 1;
+  vi.stubEnv('EXAMPLE_KEY', 'invented-key');
+  vi.spyOn(bash, 'connect').mockResolvedValue(sandbox());
+  // A model list that never answers: only the run's deadline ends the read.
+  vi.stubGlobal('fetch', (_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+    init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
+  }));
+  const run = queue(config.leads!, fires, track, 0);
+  const started = Date.now();
+  expect(await leadRunCommand(config, join(folder, 'config.json'), run.fire_id)).toBe(false);
+  expect(Date.now() - started).toBeLessThan(5_000);
+  expect(fires.get(run.fire_id)).toMatchObject({ status: 'failed', error: 'deadline' });
 });
 
 it('a run for a fire that is not running, or not an api track\'s, is refused before any model call', async () => {

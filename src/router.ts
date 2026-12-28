@@ -1,27 +1,33 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, isStepCount } from 'ai';
-import { z } from 'zod';
-import { secret } from './config.js';
+import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
-import { FixedError } from './errors.js';
+import { catalog } from './catalog.js';
+import type { Catalog } from './catalog.js';
+import { classify, FixedError, ModelError } from './errors.js';
+import type { Attempt, ModelClass } from './errors.js';
+import { planReply } from './plan.js';
 import { log } from './runtime.js';
 
 type RouterHeaders = Record<string, string>;
 
 export type Turn = { role: 'user' | 'assistant'; content: string };
-type SkipReason = 'model_limit' | 'model_credit' | 'model_down' | 'model_setup';
-export type Skipped = { model: string; reason: SkipReason };
-type RouterContext = { user?: string; chain?: readonly string[] };
 
-export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string,
-  context?: RouterContext) => Promise<{
+export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string, requester?: string) => Promise<{
   reply: string | null;
   served: string | null;
   headers?: RouterHeaders;
   steps?: number;
-  skipped?: Skipped[];
+  // The first model in the chain that failed and its code, set only when a later model answered.
+  fallback?: Fallback | null;
 }>;
+
+// The failures that move on to the next model; a 400 (model_invalid) is not one of them.
+const movesOn = ['model_limit', 'model_credit', 'model_down', 'model_setup', 'model_requester_refused'] as const;
+export type MovedOn = typeof movesOn[number];
+export type Fallback = { from: string; error: MovedOn };
+const moved = (code: ModelClass): code is MovedOn => (movesOn as readonly string[]).includes(code);
 
 function routerHeaders(headers: Record<string, string> | undefined): RouterHeaders {
   const picked: RouterHeaders = {};
@@ -32,62 +38,13 @@ function routerHeaders(headers: Record<string, string> | undefined): RouterHeade
   return picked;
 }
 
-const model = z.object({ id: z.string() });
-const namedModel = model.extend({ display_name: z.string().nullish(), description: z.string().nullish() });
-type Model = z.infer<typeof namedModel>;
-
-// Health and App Home share the last good list. Before the first successful refresh the
-// list is unknown, so a stored pick waits until it can be checked.
-export class Catalog {
-  private ids: readonly string[] | null = null;
-  private names = new Map<string, Model>();
-
-  constructor(private readonly list: (signal: AbortSignal) => Promise<readonly Model[]>,
-              private readonly picker = true) {}
-
-  async refresh(signal: AbortSignal): Promise<readonly string[]> {
-    const rows = await this.list(signal);
-    const named = this.picker ? rows.filter(({ description }) => description) : [];
-    if (this.picker && !named.length) log.warn({ event: 'model_names_missing' });
-    this.names = new Map(named.map((row) => [row.id, row]));
-    this.ids = [...new Set((named.length ? named : rows).map(({ id }) => id))].sort();
-    return this.ids;
-  }
-
-  name(id: string) {
-    return this.names.get(id)?.display_name || id;
-  }
-
-  version(id: string) {
-    return this.names.get(id)?.description;
-  }
-
-  get size() {
-    return this.ids?.length ?? 0;
-  }
-
-  // Only options that fit Slack's static_select can be picked or kept as a pick.
-  get pickable(): readonly string[] | null {
-    if (!this.picker || !this.ids) return null;
-    return this.ids.filter((id) => this.name(id).length <= 75 && id.length <= 150).slice(0, 100);
-  }
-
-  // Every model the router lists, whatever the picker's display cap.
-  get listed(): readonly string[] | null {
-    return this.ids;
-  }
-}
-
-export function catalog(config: Config): Catalog {
-  const key = secret(config.router.key_env);
-  const picker = !!config.model_picker;
-  const modelList = z.object({ data: z.array(picker ? namedModel : model) });
-  return new Catalog(async (signal) => {
-    const response = await fetch(`${config.router.base_url}/models`, { signal, redirect: 'error',
-      headers: { authorization: `Bearer ${key}`, ...(picker && { 'anthropic-version': '2023-06-01' }) } });
-    if (!response.ok) throw new FixedError('router_models_failed', response);
-    return modelList.parse(await response.json()).data;
-  }, picker);
+// What a router reads for the App Home pick. A pick covers conversations only: a job or a script runs on
+// `router.models`, so neither the pick nor the router's list reaches it, and it never clears a stored pick.
+export function pickFor(conversation: boolean, pick: (listed: readonly string[] | null) => string | null,
+                        inventory: Pick<Catalog, 'pickable'>) {
+  return conversation
+    ? { pick, pickable: () => inventory.pickable }
+    : { pick: () => null, pickable: () => null };
 }
 
 // A confirmed pick leads and the rest of the configured list stays as fallbacks.
@@ -98,137 +55,79 @@ export function models(config: Config, pick: string | null, pickable: readonly s
   return { chain: [pick, ...config.router.models.filter((model) => model !== pick)], source: 'pick' as const };
 }
 
-type FailureFields = { statusCode?: unknown; status?: unknown; code?: unknown; type?: unknown; name?: unknown;
-  data?: { error?: unknown }; responseBody?: unknown; cause?: unknown };
-const skipTypes: Record<string, SkipReason> = {
-  model_limit: 'model_limit', rate_limit_exceeded: 'model_limit', rate_limit_error: 'model_limit',
-  too_many_requests: 'model_limit', requests: 'model_limit',
-  model_credit: 'model_credit', budget_exceeded: 'model_credit', insufficient_quota: 'model_credit',
-  insufficient_funds: 'model_credit', billing_not_active: 'model_credit', credit_exhausted: 'model_credit',
-  model_down: 'model_down', internal_error: 'model_down', service_unavailable: 'model_down',
-  server_error: 'model_down', api_connection_error: 'model_down', timeout: 'model_down',
-  model_setup: 'model_setup', authentication_error: 'model_setup', permission_error: 'model_setup',
-  not_found_error: 'model_setup', invalid_request_error: 'model_setup', model_not_found: 'model_setup',
-  invalid_model: 'model_setup', unsupported_model: 'model_setup', configuration_error: 'model_setup',
-};
-const networkCodes = new Set<unknown>(['ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND',
-  'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT',
-  'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET', 'ABORT_ERR']);
-
-function errorType(error: unknown): string | undefined {
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  for (let depth = 0; depth < 4; depth += 1) {
-    if (typeof current !== 'object' || current === null || seen.has(current)) return undefined;
-    seen.add(current);
-    const fields = current as FailureFields;
-    if (typeof fields.type === 'string') return fields.type;
-    if (typeof fields.code === 'string' && skipTypes[fields.code]) return fields.code;
-    const data = fields.data?.error;
-    if (typeof data === 'string') return data;
-    if (typeof data === 'object' && data !== null) {
-      const detail = data as { type?: unknown; code?: unknown };
-      if (typeof detail.type === 'string') return detail.type;
-      if (typeof detail.code === 'string') return detail.code;
-    }
-    if (typeof fields.responseBody === 'string') {
-      try {
-        const body: unknown = JSON.parse(fields.responseBody);
-        const detail = (body as { error?: { type?: unknown; code?: unknown }; type?: unknown; code?: unknown } | null)?.error
-          ?? body as { type?: unknown; code?: unknown } | null;
-        if (typeof detail?.type === 'string') return detail.type;
-        if (typeof detail?.code === 'string') return detail.code;
-      } catch {
-        // Not JSON: fall through to the status.
-      }
-    }
-    current = fields.cause;
-  }
-  return undefined;
-}
-
-function errorCode(error: unknown): unknown {
-  const seen = new Set<unknown>();
-  let current: unknown = error;
-  for (let depth = 0; depth < 4; depth += 1) {
-    if (typeof current !== 'object' || current === null || seen.has(current)) return undefined;
-    seen.add(current);
-    const fields = current as FailureFields;
-    if (typeof fields.code === 'string') return fields.code;
-    current = fields.cause;
-  }
-  return undefined;
-}
-
-function skipReason(error: unknown): SkipReason | undefined {
-  const type = errorType(error);
-  if (type !== undefined) {
-    const exact = skipTypes[type];
-    if (exact) return exact;
-    if (/rate|limit|too_many/i.test(type)) return 'model_limit';
-    if (/quota|credit|budget|billing/i.test(type)) return 'model_credit';
-    if (/auth|permission|not_found|invalid_model|unsupported|configuration/i.test(type)) return 'model_setup';
-  }
-  const fields = typeof error === 'object' && error !== null ? error as FailureFields : {};
-  const status = typeof fields.statusCode === 'number' ? fields.statusCode
-    : typeof fields.status === 'number' ? fields.status : undefined;
-  if (status === 429) return 'model_limit';
-  if (status === 402) return 'model_credit';
-  if (status !== undefined && status >= 400 && status < 500) return 'model_setup';
-  if (status !== undefined && status >= 500 && status < 600) return 'model_down';
-  const code = errorCode(error);
-  if (networkCodes.has(code)) return 'model_down';
-  const name = typeof fields.name === 'string' ? fields.name : undefined;
-  if (name === 'TimeoutError' || name === 'AI_APIConnectionError') return 'model_down';
-  return undefined;
-}
-
-// No SDK telemetry, retries or warning output: a warning can carry request data, and the router
-// owns retries through its fallbacks.
+// Model selection is local. Both transports attempt one model and report the same failures.
 export function router(config: Config, role: string, pick: (listed: readonly string[] | null) => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
-                       context: () => string = () => ''): Router {
-  const provider = createOpenAICompatible({ name: 'router', baseURL: config.router.base_url,
-    apiKey: secret(config.router.key_env) });
-  return async (turns, signal, event_id, run) => {
+                       context: () => string = () => '', inventory = catalog(config)): Router {
+  const key = secret(config.router.key_env);
+  const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
+  return async (turns, signal, event_id, requester) => {
+    // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
+    // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
+    await inventory.load(signal, event_id);
     const listed = pickable();
-    const chain = run?.chain?.length ? [...run.chain] : models(config, pick(listed), listed).chain;
+    const { chain } = models(config, pick(listed), listed);
     const shared = context();
-    const skipped: Skipped[] = [];
-    const toolContext = run?.user !== undefined ? { user: run.user } : undefined;
-    for (let index = 0; index < chain.length; index += 1) {
-      const model = chain[index]!;
-      const fallbacks = chain.slice(index + 1);
+    // One reply has one step budget across the chain: each model request counts once, where it is made (the AI SDK's
+    // per-call hook, or the plan connector's report). A model that made more than one request had tool calls, run
+    // or not, whose effects can be neither undone nor safely repeated, so no other model follows it.
+    const tools = toolbox?.tools(event_id);
+    let used = 0;
+    let requests = 0;
+    const requested = () => { requests += 1; used += 1; };
+    let fallback: Fallback | null = null;
+    const tried: Attempt[] = [];
+    for (const [index, model] of chain.entries()) {
+      signal.throwIfAborted();
+      const left = toolbox ? toolbox.max_steps - used : 0;
+      requests = 0;
       try {
+        const kind = inventory.kind(model);
+        // Only the listed users' own requests run on a plan, or on a model that may be one; anyone else's goes on.
+        if (kind !== 'api' && requester !== undefined && !config.users.includes(requester)) {
+          throw new ModelError('model_requester_refused');
+        }
+        if (kind === 'plan') {
+          return { ...await planReply({ model, baseUrl: routerUrl(config), key, turns, signal, requested,
+            statePath: config.state_path,
+            system: shared ? role + '\n\n' + shared : role,
+            ...(tools ? { tools, maxSteps: left } : {}) }), fallback };
+        }
         const result = await generateText({
           model: provider(model),
-          // The shared notes are read for each request and sent as their own system message after the role, so the role's
-          // prefix still caches and this data stays apart from the role's instructions.
           system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
           messages: turns.map(({ role, content }) => ({ role, content })),
-          ...(toolbox ? { tools: toolbox.tools(event_id, toolContext), stopWhen: isStepCount(toolbox.max_steps) } : {}),
-          providerOptions: { router: { fallbacks } },
+          ...(tools ? { tools, stopWhen: isStepCount(left) } : {}),
           abortSignal: signal,
           maxRetries: 0,
           telemetry: { isEnabled: false },
           onWarning: () => {},
+          onLanguageModelCallStart: requested,
         });
-        // The loop stopped at max_steps while the model still wanted a tool: there is no reply to send.
         if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
         return {
           reply: result.text.trim() || null,
           served: result.response.modelId || null,
           headers: routerHeaders(result.response.headers),
           steps: result.steps.length,
-          skipped,
+          fallback,
         };
       } catch (error) {
-        if (signal.aborted || index === chain.length - 1) throw error;
-        const reason = skipReason(error);
-        if (!reason) throw error;
-        skipped.push({ model, reason });
+        signal.throwIfAborted();
+        const failed = classify(error);
+        tried.push({ model, error: failed, requests });
+        const next = index + 1 < chain.length && moved(failed) && requests <= 1 && (!toolbox || toolbox.max_steps > used);
+        // A sign-in or setup failure needs the operator whether or not another model answers, so it logs at error.
+        if (failed === 'model_setup') {
+          log.error({ event: 'model_setup_failed', event_id, model, next });
+        } else if (next || failed === 'model_credit') {
+          log.warn({ event: 'model_failed', event_id, model, error: failed, next });
+        }
+        // The chain ends here with every model's class, and the runtime decides the notice and any retry from them.
+        if (!next || !moved(failed)) throw new ModelError(failed, error, tried);
+        fallback ??= { from: model, error: failed };
       }
     }
-    throw new FixedError('router_models_failed');
+    throw new ModelError('model_setup', undefined, tried);
   };
 }

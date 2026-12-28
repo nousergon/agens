@@ -65,7 +65,10 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
       toolbox = await connect(config, configPath);
       if (!toolbox) throw new FixedError('leads_not_configured');
       // The run's configured model alone, never the teammate's pick, and no shared notes.
-      return await leadRun(config, fires, state, router(config, role, () => null, () => null, toolbox), toolbox, fireId);
+      const settings = config.leads?.run;
+      if (!settings) throw new FixedError('leads_not_configured');
+      // The router reads the model list on its first call, inside the run's deadline.
+      return await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId);
     } catch (error) {
       const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
       const detail: { error_detail?: SandboxDetail } = error instanceof SandboxUnavailable
@@ -98,16 +101,11 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const target = fire && leads.tracks.find((listed) => trackKey(listed) === fire.track);
   if (!fire || fire.status !== 'running' || target?.runner !== 'api') throw new FixedError('unknown_fire');
   const signal = AbortSignal.timeout(settings.timeout_s * 1000);
-  const stored = state.getLeadModels(fire.track);
-  const chain = stored?.models.length ? stored.models : settings.models;
-  const withChain: Router = (turns, signal, event_id, context) =>
-    answer(turns, signal, event_id, { ...context, chain });
   // The reply is kept, not sent: the host applies the plan only after the checks below pass.
   let text = '';
-  const outcome = await run(state, withChain, {
+  const outcome = await run(state, answer, {
     record: { event_id: `lead:${fireId}`, kind: 'job' },
     fields: { fire: fireId, track: fire.track },
-    chain,
     started: 'lead_run_started',
     finished: 'lead_run_finished',
     // A brief that is missing or changed fails the run closed, so the fire still settles below.
@@ -149,7 +147,6 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     log.warn({ event: 'lead_run_unsettled', fire: fireId, track: fire.track, error: error ?? 'lead_fire_settled' });
     return false;
   }
-  log.info({ event: 'lead_run_settled', fire: fireId, track: fire.track, outcome: error ? 'failed' : 'ended', error,
-    served: outcome.served, ...(outcome.skipped?.length ? { skipped: outcome.skipped } : {}) });
+  log.info({ event: 'lead_run_settled', fire: fireId, track: fire.track, outcome: error ? 'failed' : 'ended', error });
   return !error;
 }

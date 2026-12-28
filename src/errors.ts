@@ -1,9 +1,12 @@
+import { RequestError } from '@agentclientprotocol/sdk';
 import { ErrorCode as BoltErrorCode } from '@slack/bolt';
 import { ErrorCode as SocketModeErrorCode } from '@slack/socket-mode';
 import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
+import { APICallError } from 'ai';
 
 // Every fixed code this program raises.
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
+  'model_limit', 'model_credit', 'model_down', 'model_setup', 'model_invalid', 'model_requester_refused',
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
   'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed',
   'bash_sandbox_unavailable', 'bash_proxy_set', 'bash_run_failed', 'github_token_failed', 'tool_step_limit', 'invalid_questions', 'unknown_job',
@@ -11,7 +14,7 @@ const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid
   'write_token_readable', 'github_refused', 'github_unconfirmed', 'invalid_note',
   'wiki_not_configured', 'wiki_locked', 'wiki_invalid_reply', 'wiki_check_failed', 'wiki_secret_found', 'wiki_scan_failed', 'wiki_sync_failed',
   'wiki_commit_failed', 'wiki_push_failed', 'leads_not_configured', 'lead_running', 'lead_limit', 'routine_refused', 'routine_limited',
-  'routine_unconfirmed', 'routine_unreachable', 'unknown_fire', 'track_not_listed', 'lead_state_outdated', 'lead_reply_invalid', 'lead_result_unwritten', 'lead_fire_settled', 'lead_run_held', 'lead_model_unknown', 'lead_model_refused', 'model_limit', 'model_credit', 'model_down', 'model_setup', 'expert_outline_failed', 'expert_path_refused', 'report_invalid', 'report_too_long', 'report_path_refused', 'lead_outcome_refused', 'lead_capped'] as const;
+  'routine_unconfirmed', 'routine_unreachable', 'unknown_fire', 'track_not_listed', 'lead_state_outdated', 'lead_reply_invalid', 'lead_result_unwritten', 'lead_fire_settled', 'lead_run_held', 'expert_outline_failed', 'expert_path_refused', 'report_invalid', 'report_too_long', 'report_path_refused', 'lead_outcome_refused', 'lead_capped'] as const;
 export type Code = typeof codes[number];
 
 // The diagnostic values a log line may carry. A value outside these lists logs as 'other'.
@@ -32,7 +35,7 @@ const platformErrors = new Set<unknown>([
   'msg_too_long', 'no_text', 'invalid_arguments', 'request_timeout', 'service_unavailable', 'internal_error',
   'fatal_error',
   // The model router's error type when this key's budget is spent (LiteLLM's `budget_exceeded`).
-  'budget_exceeded', 'model_limit', 'model_credit', 'model_down', 'model_setup',
+  'budget_exceeded',
 ]);
 const names = new Set<unknown>(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError',
   // The AI SDK's own error classes.
@@ -105,9 +108,60 @@ export class FixedError extends Error {
 
   constructor(message: Code, cause?: unknown, fields?: readonly PropertyKey[][]) {
     super(message);
-    if (cause !== undefined) this.diagnosis = diagnose(cause);
+    // A fixed error wrapping another keeps the inner one's diagnosis, which is about the real cause.
+    if (cause !== undefined) this.diagnosis = cause instanceof FixedError ? cause.diagnosis : diagnose(cause);
     if (message === 'invalid_config' && fields !== undefined) this.fields = safeFields(fields);
   }
+}
+
+// The one outcome of a model call that did not answer. Every failure maps to exactly one, in `classify`.
+export type ModelClass = 'model_limit' | 'model_credit' | 'model_down' | 'model_setup' | 'model_invalid'
+  | 'model_requester_refused' | 'tool_step_limit';
+// One model the chain tried, the class of its failure, and the model requests it made (more than one: it had tool calls).
+export type Attempt = { model: string; error: ModelClass; requests: number };
+
+// How a chain ended without a reply. Its message is the last model's class; `chain` holds every model tried, in order.
+export class ModelError extends FixedError {
+  declare readonly message: ModelClass;
+
+  constructor(code: ModelClass, cause?: unknown, readonly chain: readonly Attempt[] = []) {
+    super(code, cause);
+  }
+
+  // Whether the whole turn may be tried again: only when every model it tried was down and none had tool calls, whose
+  // effects a rerun would repeat.
+  get retry(): boolean {
+    return this.chain.length > 0 && this.chain.every(({ error, requests }) => error === 'model_down' && requests <= 1);
+  }
+}
+
+// A sign-in or setup failure (401, 403, or a model the router does not have) needs the operator; another model may
+// sit on another account or key. A 400, or any other 4xx, is the request itself, which the next model would refuse
+// too. A 408 or any 5xx is the router or its upstream failing: the model is down for this call (decision 0030).
+const statusClasses = new Map<number, ModelClass>([
+  [429, 'model_limit'], [402, 'model_credit'], [503, 'model_down'], [408, 'model_down'],
+  [401, 'model_setup'], [403, 'model_setup'], [404, 'model_setup'], [400, 'model_invalid'],
+]);
+// The connector's JSON-RPC errors (ACP), with the same meanings.
+const planClasses = new Map<number, ModelClass>([
+  [-32003, 'model_limit'], [-32004, 'model_credit'], [-32005, 'model_down'],
+  [-32000, 'model_setup'], [-32600, 'model_invalid'], [-32602, 'model_invalid'],
+]);
+
+// The one mapping from a failed model call to its class. A failure with no status, such as a refused connection, a
+// timeout or an error nothing here names, is the model being down for this call.
+export function classify(error: unknown): ModelClass {
+  if (error instanceof ModelError) return error.message;
+  if (error instanceof FixedError && error.message === 'tool_step_limit') return 'tool_step_limit';
+  if (error instanceof RequestError) return planClasses.get(error.code) ?? 'model_setup';
+  if (!APICallError.isInstance(error) || error.statusCode === undefined) return 'model_down';
+  const status = error.statusCode;
+  // A router before its fixed statuses says a spent budget as 422 with LiteLLM's budget_exceeded. Only a 422 counts,
+  // so a 400 still stops and a 401 or 403 still raises the setup alarm.
+  if (status === 422 && (error.data as { error?: { type?: unknown } } | undefined)?.error?.type === 'budget_exceeded') {
+    return 'model_credit';
+  }
+  return statusClasses.get(status) ?? (status >= 400 && status < 500 ? 'model_invalid' : 'model_down');
 }
 
 // The only fields any error contributes to a log line.
