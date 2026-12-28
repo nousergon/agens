@@ -125,9 +125,9 @@ A stop or a crash before the send loses nothing: after a stop the next process a
 
 ### Posts held while the operator is away
 
-A job with `"when_away": "hold"` stores its post instead of sending it. The serving process sends what is waiting once `away.user` is there: at once if they are, otherwise as one message per channel within a minute of their return, each post under a line with its job and time. Away means Slack shows the user as away or in do-not-disturb hours. If Slack can't be asked, or the oldest post has waited `max_hold_h`, everything is sent anyway. Leave `when_away` out, or set `post`, for anything urgent.
+A job with `"when_away": "hold"` stores its post instead of sending it. The serving process sends what is waiting once `away.user` is there: at once if they are, otherwise as one message per channel within a minute of their return, each post under a line with its job and time. Away means Slack shows the user as away or in do-not-disturb hours. If Slack can't be asked, everything is sent; a post that has waited `max_hold_h` is sent in any case. A post too long for one Slack message is sent in parts. Leave `when_away` out, or set `post`, for anything urgent.
 
-Before sending, the channel's members are checked again, as for any job. A post that Slack refused is tried again every minute until a day after `max_hold_h`. A send that may have arrived is never repeated. Both ends count as failed in the health file. Replies, follow-ups and cards are never held.
+Before sending, the channel's members are checked again, as for any job. A post that Slack refused goes back to waiting: it is tried again every minute while the operator is there or once `max_hold_h` has passed, until a day after that. A send that may have arrived is never repeated. A post whose job was removed or moved to another channel meanwhile is dropped. All three ends count as failed in the health file. Replies, follow-ups and cards are never held.
 
 It needs the bot scopes `users:read` and `dnd:read`; reinstall the app after adding them. The job must use the serving process's `state_path`, and nothing is sent while no `serve` runs.
 

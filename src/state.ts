@@ -137,11 +137,12 @@ export class State {
       .all() as HeldPost[];
   }
 
-  // Marked before the send, in one statement, so no post is ever sent by two passes or two processes.
-  takeHeld(channel: string, jobs: readonly string[]): HeldPost[] {
-    return (this.db.prepare(`UPDATE held_posts SET status = 'sending' WHERE status = 'waiting' AND channel = ?
-      AND job IN (SELECT value FROM json_each(?)) RETURNING id, job, channel, text, held_at`)
-      .all(channel, JSON.stringify(jobs)) as HeldPost[]).sort((a, b) => a.id - b.id);
+  // Marks one message's posts before its send, all or none, so no post is ever sent by two passes or two processes.
+  takeHeld(ids: readonly number[]): boolean {
+    return this.db.prepare(`UPDATE held_posts SET status = 'sending' WHERE id IN (SELECT value FROM json_each(?1))
+      AND NOT EXISTS (SELECT 1 FROM json_each(?1) AS wanted LEFT JOIN held_posts AS held
+        ON held.id = wanted.value AND held.status = 'waiting' WHERE held.id IS NULL)`)
+      .run(JSON.stringify(ids)).changes === ids.length;
   }
 
   // Sent: gone. Unknown: never sent again, counted as failed, and its text is dropped.

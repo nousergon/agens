@@ -3,9 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { messages, sendHeld } from '../src/away.js';
+import { messages, parts, sendHeld } from '../src/away.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
+import { escape } from '../src/events.js';
 import { job, loadJob } from '../src/job.js';
 import { log } from '../src/runtime.js';
 import { isAway } from '../src/slack.js';
@@ -99,7 +100,7 @@ it('a post that waited for max_hold_h is sent although the operator is still awa
 
 it('a send whose outcome is unknown is never repeated and counts as failed; one that Slack refused is tried again', async () => {
   await run('sweep', 'Two reviews wait.');
-  const answers = [new FixedError('slack_send_failed', { code: 'slack_webapi_platform_error', data: { error: 'internal_error' } }),
+  const answers = [new FixedError('slack_send_failed', { code: 'slack_webapi_platform_error', data: { error: 'channel_not_found' } }),
     new FixedError('slack_send_failed', { code: 'slack_webapi_request_error' })];
   const client = slack(async () => { throw answers.shift()!; });
   await pass(client, false);
@@ -143,6 +144,59 @@ it('posts that do not fit into one Slack message go on in the next one, uncut an
   const made = messages(posts);
   expect(made.map((each) => each.posts.map((post) => post.id))).toEqual([[0], [1, 2]]);
   for (const post of posts) expect(made.some(({ text }) => text.includes(post.text))).toBe(true);
+});
+
+it.each(['internal_error', 'fatal_error'])('a send that Slack answers with %s may have arrived, so it is not repeated', async (error) => {
+  await run('sweep', 'Two reviews wait.');
+  const client = slack(async () => { throw new FixedError('slack_send_failed', { code: 'slack_webapi_platform_error', data: { error } }); });
+  await pass(client, false);
+  await pass(client, false);
+  expect(client.post).toHaveBeenCalledTimes(1);
+  expect(state.outcomes().failed).toBe(1);
+});
+
+it('a crash during the first of several messages leaves the others to the next process', async () => {
+  await run('sweep', 'a'.repeat(30_000));
+  await run('check', 'b'.repeat(30_000));
+  let sending = () => {};
+  const started = new Promise<void>((done) => { sending = done; });
+  void pass(slack(() => { sending(); return new Promise(() => {}); }), false);
+  await started;
+  expect(state.abandonHeld()).toBe(1);
+  const client = slack();
+  await pass(client, false);
+  expect(client.post.mock.calls).toEqual([['CREPORT', 'b'.repeat(30_000)]]);
+});
+
+it('a post too long for one Slack message arrives whole, in parts that each fit', async () => {
+  const text = `${'&'.repeat(9_000)}\n${'line\n'.repeat(9_000)}end`;
+  expect(parts(text).join('')).toBe(text);
+  const client = slack();
+  await run('sweep', text);
+  await pass(client, false);
+  expect(client.post.mock.calls.length).toBeGreaterThan(1);
+  for (const [, sent] of client.post.mock.calls) expect(escape(sent).length).toBeLessThanOrEqual(39_000);
+});
+
+it('a post that waited too long does not take a newer one in another channel with it', async () => {
+  config.jobs!.check!.channel = 'COTHER';
+  const client = slack();
+  await run('sweep', 'Old.');
+  vi.setSystemTime(now + 23 * HOUR);
+  await run('check', 'New.');
+  await pass(client, true, now + 24 * HOUR);
+  expect(client.post.mock.calls).toEqual([['CREPORT', 'Old.']]);
+  expect(state.heldPosts().map((post) => post.job)).toEqual(['check']);
+});
+
+it('a post whose job moved to another channel meanwhile is dropped, counted as failed and logged', async () => {
+  const client = slack();
+  await run('sweep', 'Private.');
+  config.jobs!.sweep!.channel = 'COTHER';
+  await pass(client, false);
+  expect(client.post).not.toHaveBeenCalled();
+  expect(state.outcomes().failed).toBe(1);
+  expect(warn).toHaveBeenCalledWith({ event: 'held_dropped', posts: 1, jobs: ['sweep'] });
 });
 
 it.each([

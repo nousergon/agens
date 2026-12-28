@@ -11,12 +11,41 @@ import type { HeldPost, State } from './state.js';
 
 // Slack cuts a message's text at 40,000 characters, counted after escaping.
 const MESSAGE_CHARS = 39_000;
+// Leaves room for the line that names the job and its time.
+const PART_CHARS = MESSAGE_CHARS - 500;
 const GIVE_UP_MS = 86_400_000;
-// Slack answered and refused, so nothing was posted. Any other failure leaves that open.
-const REFUSED = new Set<unknown>(['slack_webapi_platform_error', 'slack_webapi_rate_limited_error']);
+
+// Slack answered and refused, so nothing was posted. Any other failure leaves that open, and so do the two answers
+// that Slack documents as possibly half done.
+function refused(error: unknown): boolean {
+  const { code, platform } = (error instanceof FixedError && error.diagnosis) || {};
+  return code === 'slack_webapi_rate_limited_error'
+    || (code === 'slack_webapi_platform_error' && platform !== 'internal_error' && platform !== 'fatal_error');
+}
+
+// A text longer than one message, cut into parts that each fit, at a line end where there is one.
+export function parts(text: string): string[] {
+  const made: string[] = [];
+  let part = '';
+  let size = 0;
+  for (const line of text.split(/(?<=\n)/)) {
+    const units = escape(line).length > PART_CHARS ? [...line] : [line];
+    for (const unit of units) {
+      const length = escape(unit).length;
+      if (size + length > PART_CHARS) {
+        made.push(part);
+        part = '';
+        size = 0;
+      }
+      part += unit;
+      size += length;
+    }
+  }
+  return [...made, part];
+}
 
 // Whole posts, oldest first, in as few messages as fit. A post alone is sent as it is; several get a line each that
-// names the job and its time. Nothing is cut.
+// names the job and its time.
 export function messages(posts: readonly HeldPost[]): { posts: HeldPost[]; text: string }[] {
   if (posts.length === 1) return [{ posts: [...posts], text: posts[0]!.text }];
   const made: { posts: HeldPost[]; text: string }[] = [];
@@ -35,44 +64,48 @@ export function messages(posts: readonly HeldPost[]): { posts: HeldPost[]; text:
 // it cannot tell, the operator counts as there: a post too early is better than one that never comes.
 export async function sendHeld(config: Config, state: State, slack: JobSlack, isAway: () => Promise<boolean>,
                                now = Date.now()): Promise<void> {
-  const waiting = state.heldPosts();
-  if (!waiting.length) return;
+  // A job that was removed or moved to another channel since: its post was meant for a place no longer agreed on.
+  const [kept, moved] = [true, false].map((same) =>
+    state.heldPosts().filter((post) => (config.jobs?.[post.job]?.channel === post.channel) === same)) as [HeldPost[], HeldPost[]];
+  if (moved.length) {
+    log.warn({ event: 'held_dropped', posts: moved.length, jobs: [...new Set(moved.map((post) => post.job))] });
+    state.settleHeld(moved.map((post) => post.id), 'unknown');
+  }
   const cap = (config.away?.max_hold_h ?? 0) * 3_600_000;
-  const overdue = now - waiting[0]!.held_at >= cap;
-  if (!overdue) {
-    try {
-      if (await isAway()) return;
-    } catch (error) {
+  let waiting = kept.filter((post) => now - post.held_at >= cap);
+  if (waiting.length < kept.length) {
+    const away = await isAway().catch((error: unknown) => {
       log.warn({ event: 'presence_unread', ...failure(error) });
-    }
+      return false;
+    });
+    if (!away) waiting = kept;
   }
   for (const channel of new Set(waiting.map((post) => post.channel))) {
+    const posts = waiting.filter((post) => post.channel === channel);
     try {
-      await sendChannel(config, state, slack, channel);
+      await sendChannel(config, state, slack, channel, posts);
     } catch (error) {
       log.warn({ event: 'held_unsent', ...failure(error) });
       // A post that can't be sent for a day after its cap never will be: it ends as a failure that health shows.
-      state.settleHeld(waiting.filter((post) => post.channel === channel && now - post.held_at > cap + GIVE_UP_MS)
-        .map((post) => post.id), 'unknown');
+      const given = new Set(posts.filter((post) => now - post.held_at > cap + GIVE_UP_MS).map((post) => post.id));
+      state.settleHeld(state.heldPosts().map((post) => post.id).filter((id) => given.has(id)), 'unknown');
     }
   }
 }
 
-async function sendChannel(config: Config, state: State, slack: JobSlack, channel: string): Promise<void> {
+async function sendChannel(config: Config, state: State, slack: JobSlack, channel: string, waiting: HeldPost[]): Promise<void> {
   // Who is in the channel may have changed since the job checked it.
-  const jobs = new Set(state.heldPosts().filter((post) => post.channel === channel).map((post) => post.job));
-  for (const name of jobs) {
+  for (const name of new Set(waiting.map((post) => post.job))) {
     await privateChannel(config, slack, { channel, teammates: config.jobs?.[name]?.teammates ?? [] }, AbortSignal.timeout(30_000));
   }
-  const batch = messages(state.takeHeld(channel, [...jobs]));
-  for (const [index, { posts, text }] of batch.entries()) {
+  for (const { posts, text } of messages(waiting)) {
     const ids = posts.map((post) => post.id);
+    // Another pass or process has them. Only what is being sent now is marked, so a crash leaves the rest waiting.
+    if (!state.takeHeld(ids)) return;
     try {
       await slack.post(channel, text);
     } catch (error) {
-      const refused = error instanceof FixedError && REFUSED.has(error.diagnosis?.code);
-      if (!refused) state.settleHeld(ids, 'unknown');
-      state.settleHeld(batch.slice(refused ? index : index + 1).flatMap((each) => each.posts.map((post) => post.id)), 'waiting');
+      state.settleHeld(ids, refused(error) ? 'waiting' : 'unknown');
       throw error;
     }
     state.settleHeld(ids, 'sent');
