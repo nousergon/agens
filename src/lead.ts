@@ -20,8 +20,8 @@ type RoutineTrack = Extract<Track, { runner: 'routine' }>;
 // idempotency key, so such a fire is never repeated; a person settles it. `silent`: no "stopped at" line within
 // `silent_minutes` of the run's last line. Both hold the lease, so no second run starts.
 type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 'failed';
-// `proposal`: the approved start a fire runs under. `outcome`: for an api run that ended, the pull request the host
-// opened (or `opened` without its address). `posted`: the JSON list of steps its card's thread shows.
+// `proposal`: the approved start a fire runs under. `outcome`: `applied` for a plan the host applied, or
+// a pull request URL (or `opened` without its address) for older runs. `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
   outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null };
@@ -30,8 +30,8 @@ export type Comment = { body: string; author: string; at: number };
 // The outside calls, injected so tests need no network.
 export type Routine = (text: string, signal: AbortSignal) => Promise<{ session_url: string }>;
 export type Comments = (track: Track, since: number, signal: AbortSignal) => Promise<Comment[]>;
-// How many of the track issue's sub-issues are still open: the work a lead could take.
-export type OpenItems = (track: Track, signal: AbortSignal) => Promise<number>;
+type ItemSummary = { open_items: number; newest_item_at: string | null };
+export type OpenItems = (track: Track, signal: AbortSignal) => Promise<number | ItemSummary>;
 export type Reach = (signal: AbortSignal) => Promise<void>;
 
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
@@ -71,10 +71,11 @@ export class Fires {
         session_url TEXT, fired_at REAL NOT NULL, ended_at REAL, error TEXT) STRICT;
         CREATE UNIQUE INDEX lead_lease ON lead_fires (track) WHERE status IN ${LIVE};`);
     }
+    this.db.exec('CREATE INDEX IF NOT EXISTS lead_track ON lead_fires (track)');
     // `run_claimed_at`: when an api run took its fire, so a fire is run at most once, whatever starts it twice.
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
-      ['silenced_at', 'REAL'], ['error_detail', 'TEXT']]) {
+      ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -95,7 +96,7 @@ export class Fires {
   // pass the limit together. 'running': a fire already holds this track. 'limit': `max` runs are live already; the
   // refusal is recorded as its own row, so every hit is counted.
   // 'capped': a continuation of the approved start `proposal` that may not run: it ran `cap` times already, or one of
-  // its runs did not end in time with a pull request (`cap.within_ms`), checked in the same transaction.
+  // its runs did not end in time with a successful host outcome (`cap.within_ms`), checked in the same transaction.
   begin(fire: string, track: string, now: number, max: number, proposal: string | null = null,
         cap?: { runs: number; within_ms: number }):
     'ok' | 'running' | 'limit' | 'capped' {
@@ -131,10 +132,13 @@ export class Fires {
   // Moves a fire only from a state it is still in, so a check that read an old state cannot overwrite a newer one
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
-       fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail } = {}): boolean {
+       fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail;
+         item?: number; stopped?: string } = {}): boolean {
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ?, error_detail = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
-      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null, fire,
+      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?
+      WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
+      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null,
+      fields.item ?? null, status === 'ended' ? decisionCode(fields.stopped) : null, fire,
       JSON.stringify(from)).changes === 1;
   }
 
@@ -173,6 +177,20 @@ export class Fires {
     this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended'`).run(outcome, fire);
   }
 
+  // A success resets every reason, even if another fire ended before serve looked. An approved api run
+  // isn't successful until the host confirms its outcome.
+  sinceSuccess(track: string) {
+    return this.db.prepare(`SELECT fire_id, status, error, item, decision, notice FROM lead_fires
+      WHERE track = ? AND rowid > COALESCE((SELECT MAX(rowid) FROM lead_fires WHERE track = ?
+        AND status = 'ended' AND decision IS NULL AND error IS NULL AND (proposal IS NULL OR outcome IS NOT NULL)), 0)
+      ORDER BY rowid`).all(track, track) as (Pick<Fire, 'fire_id' | 'status' | 'error'> &
+        { item: number | null; decision: string | null; notice: string | null })[];
+  }
+
+  recordNotice(fire: string, reason: string): void {
+    this.db.prepare('UPDATE lead_fires SET notice = ? WHERE fire_id = ?').run(reason, fire);
+  }
+
   // Fires of an approved start from the last week, oldest first: `showAll` posts the steps each has not posted yet.
   recentGranted(now: number): Fire[] {
     return this.db.prepare(`SELECT * FROM lead_fires WHERE proposal IS NOT NULL AND fired_at > ?
@@ -205,7 +223,9 @@ export function steps(run: Fire): string[] {
   const out = ['started'];
   if (run.silenced_at !== null) out.push('silent');
   if (run.status === 'failed') out.push(`failed:${run.error ?? ''}`);
-  if (run.status === 'ended' && run.outcome !== null) out.push(`opened:${run.outcome}`);
+  if (run.status === 'ended' && run.outcome !== null) {
+    out.push(run.outcome === 'applied' ? 'applied' : `opened:${run.outcome}`);
+  }
   return out;
 }
 
@@ -289,7 +309,50 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
 }
 
 // A run's line names its fire: "stopped at · fire <id> · ...". Only lines by a configured author count.
-const line = (kind: string, id: string) => new RegExp(`^${kind} · fire ${id}(?: ·|$)`, 'm');
+const stopLine = (id: string) => new RegExp(`^stopped at · fire ${id}(?: ·(.*))?$`, 'm');
+
+// Keep only a short decision code. A lead's explanation stays on the issue or in its result.
+function decisionCode(stopped = ''): string | null {
+  const text = stopped.trim().toLowerCase();
+  const code = /^([a-z][a-z0-9_]{0,63})(?:$|:|\s+#\d+\b)/.exec(text)?.[1];
+  if (code && /^(?:(?:needs?|awaiting|requires?)_)?(?:operator_)?decision(?:_|$)/.test(code)) return code;
+  return /\b(?:needs?|requires?|awaiting|waiting for) (?:an? |the )?(?:operator['’]s |operator )?decision\b/.test(text)
+    || /\boperator decision (?:needed|required)\b/.test(text) ? 'needs_decision' : null;
+}
+
+// Each fire gets one post or skip. A failed delivery stays due for the next pass.
+export async function notices(leads: Leads, fires: Fires, post: (text: string) => Promise<void>): Promise<void> {
+  for (const target of leads.tracks) {
+    const track = trackKey(target);
+    const seen = new Set<string>();
+    let failed = false;
+    for (const run of fires.sinceSuccess(track)) {
+      const twice = failed && run.status === 'failed';
+      failed = run.status === 'failed';
+      if (run.notice) {
+        seen.add(run.notice);
+        continue;
+      }
+      const reason = twice ? run.error ?? 'failed' : run.decision;
+      if (!reason) continue;
+      const item = run.item === null ? 'unknown' : `#${run.item}`;
+      const info = { fire: run.fire_id, track, item, reason };
+      const repeat = seen.has(reason);
+      if (!repeat) {
+        const issue = `https://github.com/${target.repo}/issues/${target.number}`;
+        try {
+          await post(`Track ${track} ${twice ? 'failed twice' : 'stopped'} on item ${item} (${reason}). ${issue}`);
+        } catch (error) {
+          log.warn({ event: 'lead_notice_failed', ...info, ...failure(error) });
+          break;
+        }
+        seen.add(reason);
+      }
+      fires.recordNotice(run.fire_id, reason);
+      log.info({ event: repeat ? 'lead_notice_skipped' : 'lead_notice_posted', ...info });
+    }
+  }
+}
 
 // Settles each running fire from its track issue: its "stopped at" line ends it and frees the lease; no line of its
 // own for `silent_minutes` marks it silent, once, and keeps the lease. Returns false when any fire is silent or
@@ -339,9 +402,13 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       log.warn({ event: 'lead_check_failed', ...fields(run), ...failure(error) });
       continue;
     }
-    const stopped = seen.find((comment) => line('stopped at', run.fire_id).test(comment.body));
+    const line = stopLine(run.fire_id);
+    const stopped = seen.find((comment) => line.test(comment.body));
     if (stopped) {
-      if (fires.move(run.fire_id, ['running'], 'ended', { ended_at: stopped.at })) {
+      const [item, reason] = (line.exec(stopped.body)?.[1] ?? '').trim().split(' · ');
+      const number = Number(/^#?(\d+)$/.exec(item ?? '')?.[1]);
+      if (fires.move(run.fire_id, ['running'], 'ended', { ended_at: stopped.at, stopped: reason ?? item ?? '',
+        ...Number.isSafeInteger(number) && number > 0 ? { item: number } : {} })) {
         log.info({ event: 'lead_ended', ...fields(run) });
       }
       continue;
@@ -356,18 +423,20 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
     }
   }
   // The last line, for the host: each listed track, whether a lead holds it, and its open sub-issues. A track with open
-  // items and no lead is idle. An unreadable count is null and fails the check, never zero.
+  // items and no lead is idle. An unreadable count or time fails the check.
   const held = new Set(fires.live().map((run) => run.track));
-  const tracks: { track: string; live: boolean; open_items: number | null }[] = [];
+  const tracks: { track: string; live: boolean; open_items: number | null; newest_item_at: string | null }[] = [];
   for (const target of leads.tracks) {
-    let open: number | null = null;
+    let items: ItemSummary | null = null;
     try {
-      open = await openItems(target, AbortSignal.timeout(30_000));
+      const result = await openItems(target, AbortSignal.timeout(30_000));
+      items = typeof result === 'number' ? { open_items: result, newest_item_at: null } : result;
     } catch (error) {
       ok = false;
       log.warn({ event: 'lead_items_unread', track: trackKey(target), ...failure(error) });
     }
-    tracks.push({ track: trackKey(target), live: held.has(trackKey(target)), open_items: open });
+    tracks.push({ track: trackKey(target), live: held.has(trackKey(target)),
+      open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
   }
   if (proposals) {
     for (const row of tracks) {
@@ -381,15 +450,15 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   return ok;
 }
 
-// How long an ended api run may wait for the host's push and pull request (its two bot calls) before the check calls
-// the host step lost.
+// How long an ended api run may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
 const OutcomeFile = z.union([
+  z.object({ fire: z.string(), outcome: z.literal('applied') }),
   z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().url().nullish() }),
   z.object({ fire: z.string(), outcome: z.literal('failed'), reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) }),
 ]);
 
-// Settles each ended run of an approved start from the host's `outcome-<fire>.json`: the pull request it opened, or
+// Settles each ended run of an approved start from the host's `outcome-<fire>.json`: the plan it applied, or
 // the host step that refused, which fails the fire. False when a run's outcome is unreadable or overdue.
 function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
   let ok = true;
@@ -435,7 +504,10 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
       log.warn({ event: 'lead_outcome_unread', ...fields(run), error: 'lead_outcome_invalid' });
       continue;
     }
-    if (parsed.data.outcome === 'opened') {
+    if (parsed.data.outcome === 'applied') {
+      fires.setOutcome(run.fire_id, 'applied');
+      log.info({ event: 'lead_applied', ...fields(run) });
+    } else if (parsed.data.outcome === 'opened') {
       fires.setOutcome(run.fire_id, parsed.data.url ?? 'opened');
       log.info({ event: 'lead_opened', ...fields(run), url: parsed.data.url ?? null });
     } else if (fires.move(run.fire_id, ['ended'], 'failed', { ended_at: run.ended_at ?? now, error: parsed.data.reason })) {
@@ -446,7 +518,7 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
 }
 
 // Starts the next run of a standing start: the track's latest approved start allows more runs, and every run it
-// started so far opened a pull request. A failed, refused or silent run stops it until a person approves again.
+// started so far succeeded. A failed, refused or silent run stops it until a person approves again.
 // Respects `max_live` before taking the lease, so a waiting track records no refusal every five minutes.
 function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string, now: number):
   'started' | 'none' | 'failed' {
@@ -551,21 +623,33 @@ function comments(token: () => Promise<string>): Comments {
   };
 }
 
-// The track issue's open sub-issues, from GitHub's own summary on the issue: one call, nothing counted here.
-function openItems(token: () => Promise<string>): OpenItems {
+const SubIssues = z.array(z.discriminatedUnion('state', [
+  z.object({ state: z.literal('open'), updated_at: z.iso.datetime({ offset: true }) }),
+  z.object({ state: z.literal('closed') }),
+]));
+
+// Count and date the same set of open sub-issues, across all pages.
+export function openItems(token: () => Promise<string>): OpenItems {
   return async (track, signal) => {
-    const response = await fetch(`${API}/repos/${track.repo}/issues/${track.number}`, { signal, headers: {
-      authorization: `Bearer ${await token()}`, accept: 'application/vnd.github+json',
-      'x-github-api-version': '2022-11-28', 'user-agent': 'agens' } }).catch((error: unknown) => {
-      throw new FixedError('github_unconfirmed', error);
-    });
-    const issue = (response.ok ? await response.json().catch(() => null) : null) as
-      { sub_issues_summary?: { total?: unknown; completed?: unknown } } | null;
-    const { total, completed } = issue?.sub_issues_summary ?? {};
-    if (!Number.isInteger(total) || !Number.isInteger(completed) || (completed as number) > (total as number)) {
-      throw new FixedError('github_unconfirmed', response);
+    let count = 0;
+    let newest: string | null = null;
+    for (let page = 1; page <= 10; page++) {
+      const response = await fetch(`${API}/repos/${track.repo}/issues/${track.number}/sub_issues`
+        + `?per_page=100&page=${page}`, { signal, headers: {
+        authorization: `Bearer ${await token()}`, accept: 'application/vnd.github+json',
+        'x-github-api-version': '2022-11-28', 'user-agent': 'agens' } }).catch((error: unknown) => {
+        throw new FixedError('github_unconfirmed', error);
+      });
+      const rows = SubIssues.safeParse(response.ok ? await response.json().catch(() => null) : null);
+      if (!rows.success) throw new FixedError('github_unconfirmed', response);
+      for (const row of rows.data) {
+        if (row.state === 'closed') continue;
+        count++;
+        if (newest === null || Date.parse(row.updated_at) > Date.parse(newest)) newest = row.updated_at;
+      }
+      if (rows.data.length < 100) return { open_items: count, newest_item_at: newest };
     }
-    return (total as number) - (completed as number);
+    throw new FixedError('github_unconfirmed');
   };
 }
 

@@ -36,9 +36,9 @@ function routerHeaders(headers: Record<string, string> | undefined): RouterHeade
   return picked;
 }
 
-const modelItem = z.object({ id: z.string(), mode: z.string().optional() });
-const modelList = z.object({ data: z.array(modelItem) });
-type Model = z.infer<typeof modelItem>;
+const model = z.object({ id: z.string(), mode: z.string().nullish() });
+const namedModel = model.extend({ display_name: z.string().nullish(), description: z.string().nullish() });
+type Model = z.infer<typeof namedModel>;
 
 const routerErrors = new Map<number, ModelError['message']>([
   [429, 'model_limit'], [402, 'model_credit'], [503, 'model_down'],
@@ -53,23 +53,28 @@ function httpError(status: number | undefined): ModelError['message'] | undefine
   return routerErrors.get(status ?? 0) ?? (status !== undefined && status >= 500 && status < 600 ? 'model_down' : undefined);
 }
 
-// The router's own model list for this key, less the ids model_picker.hide matches. It is read
-// when health beats and when the Home tab opens; a failed read keeps the last good list. Before
-// the first good read nothing is known to be pickable.
+// Health and App Home share the last good list. Before the first successful refresh the
+// list is unknown, so a stored pick waits until it can be checked.
 export class Catalog {
   private ids: readonly string[] | null = null;
+  private names = new Map<string, Model>();
   private planModels = new Set<string>();
-  private readonly hide: RegExp[];
 
-  constructor(private readonly list: (signal: AbortSignal) => Promise<readonly (Model | string)[]>, hide: readonly string[] = []) {
-    this.hide = hide.map((pattern) => new RegExp(`^(?:${pattern})$`));
-  }
+  // `modes` is the router's list without the anthropic-version header, which carries each model's `mode`. It is read
+  // only when the picker's named list carries no mode, in the same refresh, so names and modes come from one moment.
+  constructor(private readonly list: (signal: AbortSignal) => Promise<readonly Model[]>,
+              private readonly picker = true,
+              private readonly modes?: (signal: AbortSignal) => Promise<readonly Model[]>) {}
 
+  // Both reads finish before anything changes, so a failure of either keeps the last good state.
   async refresh(signal: AbortSignal): Promise<readonly string[]> {
-    const rows = (await this.list(signal)).map((row) => typeof row === 'string' ? { id: row, mode: undefined } : row);
-    const ids = rows.map(({ id }) => id).filter((id) => !this.hide.some((pattern) => pattern.test(id)));
-    this.planModels = new Set(rows.filter(({ mode }) => mode === 'claude-plan').map(({ id }) => id));
-    this.ids = [...new Set(ids)].sort();
+    const rows = await this.list(signal);
+    const modeRows = this.modes && !rows.some(({ mode }) => mode != null) ? await this.modes(signal) : rows;
+    const named = this.picker ? rows.filter(({ description }) => description) : [];
+    if (this.picker && !named.length) log.warn({ event: 'model_names_missing' });
+    this.names = new Map(named.map((row) => [row.id, row]));
+    this.planModels = new Set(modeRows.filter(({ mode }) => mode === 'claude-plan').map(({ id }) => id));
+    this.ids = [...new Set((named.length ? named : rows).map(({ id }) => id))].sort();
     return this.ids;
   }
 
@@ -77,34 +82,58 @@ export class Catalog {
     return this.planModels.has(model);
   }
 
+  // Whether a refresh has succeeded, so modes are known.
+  get known(): boolean {
+    return this.ids !== null;
+  }
+
+  name(id: string) {
+    return this.names.get(id)?.display_name || id;
+  }
+
+  version(id: string) {
+    return this.names.get(id)?.description;
+  }
+
+  get size() {
+    return this.ids?.length ?? 0;
+  }
+
+  // Only options that fit Slack's static_select can be picked or kept as a pick.
   get pickable(): readonly string[] | null {
-    return this.ids;
+    if (!this.picker || !this.ids) return null;
+    return this.ids.filter((id) => this.name(id).length <= 75 && id.length <= 150).slice(0, 100);
   }
 }
 
 export function catalog(config: Config): Catalog {
   const key = secret(config.router.key_env);
-  return new Catalog(async (signal) => {
+  const picker = !!config.model_picker;
+  const modelList = z.object({ data: z.array(model) });
+  const namedList = z.object({ data: z.array(namedModel) });
+  // With the header the router adds names and versions; without it, the list carries each model's `mode`.
+  const read = async (signal: AbortSignal, named: boolean): Promise<readonly Model[]> => {
     const response = await fetch(`${config.router.base_url}/models`, { signal, redirect: 'error',
-      headers: { authorization: `Bearer ${key}` } });
+      headers: { authorization: `Bearer ${key}`, ...(named && { 'anthropic-version': '2023-06-01' }) } });
     if (!response.ok) {
       const code = httpError(response.status);
       throw code ? new ModelError(code, response) : new FixedError('router_models_failed', response);
     }
-    return modelList.parse(await response.json()).data;
-  }, config.model_picker?.hide);
+    return (named ? namedList : modelList).parse(await response.json()).data;
+  };
+  return new Catalog((signal) => read(signal, picker), picker, picker ? (signal) => read(signal, false) : undefined);
 }
 
 // What a router reads for the App Home pick. A pick covers conversations only: a job or a script runs on
-// `router.models`, so neither the pick nor the router's list reaches it.
-export function pickFor(conversation: boolean, pick: () => string | null, inventory: Pick<Catalog, 'pickable'>) {
+// `router.models`, so neither the pick nor the router's list reaches it, and it never clears a stored pick.
+export function pickFor(conversation: boolean, pick: (listed: readonly string[] | null) => string | null,
+                        inventory: Pick<Catalog, 'pickable'>) {
   return conversation
     ? { pick, pickable: () => inventory.pickable }
     : { pick: () => null, pickable: () => null };
 }
 
-// The picked model leads and the rest of the configured list stays as fallbacks. A pick the router
-// no longer lists is ignored, so the config order applies; so is any pick while the list is unknown.
+// A confirmed pick leads and the rest of the configured list stays as fallbacks.
 export function models(config: Config, pick: string | null, pickable: readonly string[] | null) {
   if (pick === null || !config.model_picker || !pickable?.includes(pick)) {
     return { chain: config.router.models, source: 'config' as const };
@@ -113,17 +142,15 @@ export function models(config: Config, pick: string | null, pickable: readonly s
 }
 
 // Model selection is local. Both transports attempt one model and report the same failures.
-export function router(config: Config, role: string, pick: () => string | null = () => null,
+export function router(config: Config, role: string, pick: (listed: readonly string[] | null) => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
                        context: () => string = () => '', inventory = catalog(config)): Router {
   const key = secret(config.router.key_env);
   const provider = createOpenAICompatible({ name: 'router', baseURL: config.router.base_url, apiKey: key });
   return async (turns, signal, event_id, requester) => {
-    if (inventory.pickable === null) await inventory.refresh(signal);
-    const picked = pick();
+    if (!inventory.known) await inventory.refresh(signal);
     const listed = pickable();
-    const { chain, source } = models(config, picked, listed);
-    if (picked !== null && listed !== null && source === 'config') log.warn({ event: 'model_pick_stale' });
+    const { chain } = models(config, pick(listed), listed);
     const shared = context();
     const tools = toolbox?.tools(event_id);
     let fallback: Fallback | null = null;

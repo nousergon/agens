@@ -9,14 +9,6 @@ const nonempty = z.string().trim().min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
-function compiles(pattern: string): boolean {
-  try {
-    new RegExp(pattern);
-    return true;
-  } catch {
-    return false;
-  }
-}
 const text = (max: number) => z.string().max(max).regex(/\S/);
 // A local or HTTPS endpoint, with no credentials, query or fragment in the URL.
 const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
@@ -77,9 +69,7 @@ const schema = z.object({
     key_env: envName,
     models: z.tuple([nonempty], nonempty),
   }),
-  // hide: patterns, each matched against a whole model id, that keep router models off the picker.
-  model_picker: z.strictObject({ choosers: z.tuple([id], id), hide: z.array(nonempty.refine(compiles)).default([]) })
-    .optional(),
+  model_picker: z.strictObject({ choosers: z.tuple([id], id) }).optional(),
   // Opt-in: reading a thread needs the bot's history scopes, which an existing install may lack.
   thread_history: z.strictObject({
     max_messages: z.int().min(1).max(200),
@@ -153,7 +143,7 @@ const schema = z.object({
       z.strictObject({ runner: z.literal('api'), repo: repoName, number: z.int().min(1) }),
     ])).min(1).max(50),
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
-    // to for the host, which starts each run and pushes its branch through the operator's bot.
+    // to for the host, which starts each run and applies its plan through the operator's bot.
     // `model` is the one model every run uses, whatever the teammate's own pick; `max_steps` is the run's tool-call
     // limit in place of `bash.max_steps`.
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
@@ -332,7 +322,7 @@ const schema = z.object({
   }
 }, whenInvalid)
 // A lead run's sandbox folder and the folder the host reads its results from lie outside the teammate's sandbox
-// folder and each other, so no request of the teammate's can change a lead's clone or what the host pushes.
+// folder and each other, so no request of the teammate's can change a lead's run folder or what the host applies.
 .superRefine((config, ctx) => {
   if (!isRecord(config)) return;
   const leads = isRecord(config.leads) ? config.leads : undefined;

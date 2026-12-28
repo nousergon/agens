@@ -53,7 +53,8 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
   const toStdout = resultsPath === '/dev/stdout';
   if (toStdout) setLogToStderr(true);
   try {
-    const inventory = catalog(config);
+    // The headerless list: every id for this key, with each model's mode.
+    const inventory = catalog({ ...config, model_picker: undefined });
     const listed = await inventory.refresh(AbortSignal.timeout(30_000));
     const models = only ?? listed;
     const results = [];

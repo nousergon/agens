@@ -142,7 +142,7 @@ const LATE_MS = 10 * 60_000;
 
 // Everything a card and its thread must show that needs no write token: expired cards, lead start outcomes, a start
 // or run still not begun after LATE_MS, and each step of each run of an approved start, in order, so the person
-// learns of every start, pull request, failure and stop without asking. Only `serve` runs it, in one loop, so one
+// learns of every start, success, failure and stop without asking. Only `serve` runs it, in one loop, so one
 // process posts every line in order. A line is recorded after Slack accepted it, so a failed post, or a process
 // stopped before Slack answered, is posted on a later pass. Returns false when any update or post failed.
 export async function showAll(config: Config, store: Proposals, client: CardClient, now = Date.now(),
@@ -197,9 +197,11 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
   const [kind] = step.split(':', 1);
   switch (kind) {
     case 'started': return `${which} started.`;
+    case 'applied':
     case 'opened': {
-      const opened = run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
-      return `${which} ${opened}. ${n >= runs ? 'That was the last approved run.'
+      const result = kind === 'applied' ? 'finished. The host applied its issue plan'
+        : run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
+      return `${which} ${result}. ${n >= runs ? 'That was the last approved run.'
         : !late ? 'The next starts within five minutes while the track has open items.'
           : 'It ran past its deadline, so no further run starts until a new approval.'}`;
     }

@@ -1,0 +1,115 @@
+name: Release
+
+# The one release step. A push to main that changed what the image is built from tags that commit as the next patch
+# version vX.Y.Z and starts image.yml once on that tag. image.yml builds, smoke-tests, signs and attests the image
+# exactly as for a tag pushed by hand, and reports its own failure. This run watches and polls nothing, and it never
+# moves a tag. The Git tag is the version's only home, so no pull request edits a version and nothing pushes a commit to
+# main. Nothing reaches a server from here: a deployment pins an image digest in its own reviewed config, so the order
+# in which builds finish does not matter.
+#
+# Why a dispatch: a tag created with the workflow's own token starts no `push` workflow (GitHub's rule against
+# recursive runs), but a `workflow_dispatch` it sends does, and that run's ref is the tag. So the signature's identity
+# stays image.yml@refs/tags/vX.Y.Z, the identity image.yml's RELEASE_IDENTITY and every consumer check.
+#
+# A run that stops after tagging and before its dispatch is red and raises the alarm. The next run repairs it: when the
+# newest release's image is not in the registry, it dispatches that tag again. Only the newest is checked, one lookup a
+# run; older releases are not scanned, because a deployment pins and verifies a digest of its own. A second dispatch of
+# a tag that is built does nothing, because image.yml skips a version that is already published.
+#
+# For a minor or major release, push a tag (vX.Y.0) on the newest main commit by hand. Its push starts image.yml, and
+# the next release here continues from it.
+#
+# Standards considered: release-please (a release pull request per version, one more merge each time, and a version in
+# package.json that the image does not read) and semantic-release (bumps from commit-message conventions this
+# repository does not use). Both add a second home for the version. A patch bump from the last tag keeps the tag the
+# only one, as krepis does. Building in this run was rejected because its signature would name main, not the tag.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One release at a time. A waiting run may be replaced by a newer one, whose commit holds its changes too.
+concurrency:
+  group: release
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write  # create the tag
+      actions: write   # dispatch image.yml
+      packages: read   # ask the registry whether the newest release's image exists
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: main  # the tip: runs can start out of order
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Tag and dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          outcome=failed tag='' sha=''
+          record() {
+            jq -cn --arg tag "$tag" --arg commit "$sha" --arg outcome "$outcome" --arg run "$GITHUB_RUN_ID" \
+              '{step: "release", tag: $tag, commit: $commit, outcome: $outcome, run_id: $run}' | tee -a "$GITHUB_STEP_SUMMARY"
+          }
+          trap record EXIT
+          IMAGE="$(yq -e '.env.IMAGE' .github/workflows/image.yml)"  # its one home
+          dispatch() { gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$1"; }
+          # Only the registry's answer that this very tag is not found means missing; any other error stops the run.
+          published() {
+            local err
+            err="$(docker buildx imagetools inspect "$IMAGE:${1#v}" 2>&1 >/dev/null)" && return 0
+            grep -qFx "ERROR: $IMAGE:${1#v}: not found" <<<"$err" || { outcome=registry_unreadable; exit 1; }
+            return 1
+          }
+
+          tag="$(grep -m1 -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
+            < <(git tag --merged HEAD --list --sort=-version:refname 'v*'))"
+          sha="$(git rev-parse "$tag^{commit}")"
+          repaired=''
+          # Only a tag whose own image.yml skips a published version and raises the alarm: an older one could publish
+          # a version twice. Every release before this workflow is published.
+          if grep -qF 'name: Skip a version already published' < <(git show "$tag:.github/workflows/image.yml" 2>/dev/null) &&
+              ! published "$tag"; then
+            dispatch "$tag"; repaired=",dispatched_$tag"
+          fi
+
+          # The next version, when main changed what the image is built from (the Containerfile's COPY sources and
+          # .dockerignore). A change elsewhere releases nothing.
+          if git diff --quiet "$tag" HEAD -- Containerfile .dockerignore package.json package-lock.json \
+              tsconfig.json tsconfig.build.json src tools/merged-prs; then
+            outcome="unchanged$repaired"; exit 0
+          fi
+          tag="${tag%.*}.$((${tag##*.} + 1))" sha="$(git rev-parse HEAD)"
+          # The commit a tag names, peeled: an annotated tag's own object is not its commit.
+          have="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}" |
+            sort -k2 | awk 'END {print $1}')"
+          if [ -z "$have" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" --silent
+          elif [ "$have" != "$sha" ]; then
+            outcome=tag_conflict; exit 1  # never moved
+          fi
+          # A tag pushed by hand started its own build too; the later of the two finds the version published.
+          dispatch "$tag"
+          outcome="tagged$repaired"
+
+  # The alarm for a release that could not be tagged or dispatched (red on main).
+  notify-failure:
+    needs: release
+    if: ${{ failure() || cancelled() }}
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
+    secrets: inherit

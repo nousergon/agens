@@ -94,7 +94,8 @@ async function main() {
     const models = catalog(config);
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    const { pick, pickable } = pickFor(command === 'serve', () => state.getPick()?.model ?? null, models);
+    // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
+    const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
     const answer = router(config, role, pick, pickable, toolbox,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
@@ -107,12 +108,13 @@ async function main() {
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
       const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true);
-      // End each running request with a plain notice, stop the sandbox's proxy, then let the signal take its
-      // default course.
+      // End each running request with a plain notice, stop the sandbox's proxy, then exit 0. Re-raising the signal
+      // does nothing in a container, where this process is PID 1 and the kernel drops a signal's default action, so
+      // the stop would hang until the runtime killed it and recorded a failure.
       for (const signal of ['SIGTERM', 'SIGINT'] as const) {
         process.once(signal, () => {
           void runtime.stop().finally(() => (toolbox?.close() ?? Promise.resolve())
-            .finally(() => process.kill(process.pid, signal)));
+            .finally(() => process.exit(0)));
         });
       }
       await transport.start(runtime);

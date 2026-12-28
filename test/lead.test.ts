@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { check, fire, Fires, routine, settle, start } from '../src/lead.js';
+import { check, fire, Fires, notices, openItems, routine, settle, start } from '../src/lead.js';
 import type { Comment, OpenItems, Reach, Routine, Track } from '../src/lead.js';
 import { Proposals } from '../src/proposal.js';
 import { log } from '../src/runtime.js';
@@ -73,6 +73,23 @@ it('a refused or rate-limited fire created no session, so the lease is free agai
     expect(run.status).toBe(code === 'routine_refused' ? 'failed' : 'refused');
   }
   expect((await fire(leads, fires, ok, t(7), 1, up)).status).toBe('running');
+});
+
+it('two consecutive failures on one track notify once, retrying an unsuccessful post', async () => {
+  const fail = async () => { throw new FixedError('routine_refused'); };
+  const post = vi.fn(async () => {}).mockRejectedValueOnce(new FixedError('slack_send_failed'));
+  await fire(leads, fires, fail, t(7), 0, up);
+  await fire(leads, fires, fail, t(8), MIN, up);
+  await notices(leads, fires, post);
+  expect(post).not.toHaveBeenCalled();
+  await fire(leads, fires, fail, t(7), 2 * MIN, up);
+  await notices(leads, fires, post);
+  expect(post).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('example/strategy#7 failed twice on item unknown (routine_refused)'));
+  await notices(leads, fires, post);
+  expect(post).toHaveBeenCalledTimes(2);
+  await fire(leads, fires, fail, t(7), 3 * MIN, up);
+  await notices(leads, fires, post);
+  expect(post).toHaveBeenCalledTimes(2);
 });
 
 it('only the run\'s own "stopped at" line, by a configured author, ends it and frees the lease', async () => {
@@ -228,21 +245,47 @@ it('a lead table from before tracks spanned repositories is replaced when empty 
   expect(fires.begin('g', 'example/strategy#7', 0, 1)).toBe('ok');
 });
 
-it('the check ends with each track: a track with open items and no lead is idle, an unread count fails', async () => {
+it('the check reports the newest open item per track across pages and null when none are open', async () => {
+  const lines: unknown[] = [];
+  vi.spyOn(log, 'info').mockImplementation(((line: unknown) => { lines.push(line); }) as never);
+  const first = '2026-01-01T01:00:00Z';
+  const second = '2026-01-02T01:00:00Z';
+  const closed = { state: 'closed', updated_at: '2026-01-03T01:00:00Z' };
+  const open = (updated_at: string) => ({ state: 'open', updated_at });
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([open(first), ...Array(99).fill(closed)]))
+    .mockResolvedValueOnce(Response.json([open(second), open(first)]))
+    .mockResolvedValueOnce(Response.json([open(first)]))
+    .mockResolvedValueOnce(Response.json([closed]));
+  try {
+    await fire(leads, fires, ok, t(7), 0, up);
+    expect(await check(leads, fires, async () => [], openItems(async () => 'token'), MIN)).toBe(true);
+    expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 1, tracks: [
+      { track: 'example/strategy#7', live: true, open_items: 3, newest_item_at: second },
+      { track: 'example/strategy#8', live: false, open_items: 1, newest_item_at: first },
+      { track: 'example/strategy#9', live: false, open_items: 0, newest_item_at: null }] });
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
+it('an unreadable item time or count fails the check and leaves the track unread', async () => {
   const lines: unknown[] = [];
   vi.spyOn(log, 'info').mockImplementation(((line: unknown) => { lines.push(line); }) as never);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await fire(leads, fires, ok, t(7), 0, up);
-  const counts: OpenItems = async (track) => {
-    if (track.number === 9) throw new FixedError('github_unconfirmed');
-    return track.number === 8 ? 2 : 1;
-  };
-  expect(await check(leads, fires, async () => [], counts, MIN)).toBe(false);
-  expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 1, tracks: [
-    { track: 'example/strategy#7', live: true, open_items: 1 },
-    { track: 'example/strategy#8', live: false, open_items: 2 },
-    { track: 'example/strategy#9', live: false, open_items: null }] });
-  vi.restoreAllMocks();
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([{ state: 'open', updated_at: 'invalid' }]))
+    .mockResolvedValueOnce(Response.json([{ state: 'open' }]))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  try {
+    expect(await check(leads, fires, async () => [], openItems(async () => 'token'), MIN)).toBe(false);
+    expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 0, tracks: [
+      { track: 'example/strategy#7', live: false, open_items: null, newest_item_at: null },
+      { track: 'example/strategy#8', live: false, open_items: null, newest_item_at: null },
+      { track: 'example/strategy#9', live: false, open_items: null, newest_item_at: null }] });
+  } finally {
+    vi.restoreAllMocks();
+  }
 });
 
 it('a person cannot settle a fire that already ended or failed', async () => {
