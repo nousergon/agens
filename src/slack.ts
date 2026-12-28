@@ -1,6 +1,6 @@
 import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
 import { WebClient } from '@slack/web-api';
-import type { BlockAction, types } from '@slack/bolt';
+import type { BlockAction } from '@slack/bolt';
 import { card, collect, decide, keepCards } from './approve.js';
 import { REPLY_DEADLINE_S, slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
@@ -8,7 +8,7 @@ import { slackPost, slackReply } from './events.js';
 import { Fires, notices } from './lead.js';
 import { failure, FixedError } from './errors.js';
 import type { Code } from './errors.js';
-import { models } from './router.js';
+import { homeView } from './home.js';
 import type { Catalog } from './catalog.js';
 import { ACKNOWLEDGED, log } from './runtime.js';
 import type { History, Offer, Runtime, Send } from './runtime.js';
@@ -16,6 +16,8 @@ import { Proposals } from './proposal.js';
 import type { JobSlack } from './job.js';
 import type { State } from './state.js';
 import type { Turn } from './router.js';
+
+export { homeView };
 
 // Bolt and its receiver log only a fixed event name, never SDK text that may carry payloads.
 const logger = {
@@ -27,36 +29,6 @@ const logger = {
   warn: () => {},
   error: () => log.error({ event: 'slack_sdk_error' }),
 };
-
-export function homeView(config: Config, state: State, catalog: Catalog): types.HomeView {
-  const listed = catalog.pickable;
-  const pick = state.getPick(listed);
-  const { chain: [active], source } = models(config, pick?.model ?? null, listed);
-  const scheduled = config.router.models[0];
-  const describe = (id: string) => {
-    const version = catalog.version(id);
-    return version ? `${catalog.name(id)} (${version})` : `\`${id}\``;
-  };
-  const lines = [`Conversation model: ${describe(active)} (${source === 'pick' ? 'pick' : 'settings'})`,
-    `Scheduled work: ${describe(scheduled)}`];
-  if (active !== scheduled) lines.push('Scheduled work uses a different model.');
-  const options = (listed ?? []).map((value) => {
-    const version = catalog.version(value);
-    return { text: { type: 'plain_text' as const, text: catalog.name(value) }, value,
-      ...(version && { description: { type: 'plain_text' as const, text: [...version].slice(0, 75).join('') } }) };
-  });
-  const initial = options.find(({ value }) => value === active);
-  const notes = [pick ? `Last pick: <@${pick.picked_by}> at ${pick.picked_at}` : 'No pick yet'];
-  if (listed === null) notes.push('The router model list is unavailable');
-  if (catalog.size > options.length) notes.push(`${catalog.size - options.length} more models not shown`);
-  const section = { type: 'section' as const, text: { type: 'mrkdwn' as const, text: lines.join('\n') } };
-  return { type: 'home', blocks: [
-    options.length ? { ...section, accessory: { type: 'static_select', action_id: 'model_pick', options,
-      placeholder: { type: 'plain_text', text: 'Pick a model' },
-      ...(initial ? { initial_option: initial } : {}) } } : section,
-    { type: 'context', elements: [{ type: 'mrkdwn', text: notes.join(' · ') }] },
-  ] };
-}
 
 // Only a listed chooser in this workspace and app may pick, and only a model the router lists.
 export function pickModel(config: Config, state: State, body: BlockAction, pickable: readonly string[] | null): boolean {
@@ -267,12 +239,16 @@ export function slack(config: Config, state: State, catalog: Catalog,
       const deadline = (config.reply_deadline_s ?? REPLY_DEADLINE_S) * 1000;
       app.event('message', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
       app.event('app_mention', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
-      if (config.model_picker) {
+      if (config.model_picker || config.leads?.run) {
         app.event('app_home_opened', async ({ event, client }) => {
           if (event.tab !== 'home') return;
-          await catalog.refresh(AbortSignal.timeout(5_000)).catch(() => { log.warn({ event: 'model_list_failed' }); });
+          if (config.model_picker) {
+            await catalog.refresh(AbortSignal.timeout(5_000)).catch(() => { log.warn({ event: 'model_list_failed' }); });
+          }
           await client.views.publish({ user_id: event.user, view: homeView(config, state, catalog) });
         });
+      }
+      if (config.model_picker) {
         app.action<BlockAction>('model_pick', async ({ ack, body, client }) => {
           await ack();
           if (pickModel(config, state, body, catalog.pickable)) {

@@ -24,7 +24,8 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 // a pull request URL (or `opened` without its address) for older runs. `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
-  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null };
+  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null;
+  served?: string | null; tried?: string | null };
 export type Comment = { body: string; author: string; at: number };
 
 // The outside calls, injected so tests need no network.
@@ -74,7 +75,7 @@ export class Fires {
     this.db.exec('CREATE INDEX IF NOT EXISTS lead_track ON lead_fires (track)');
     // `run_claimed_at`: when an api run took its fire, so a fire is run at most once, whatever starts it twice.
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
-    for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
+    for (const [name, type] of [['served', 'TEXT'], ['tried', 'TEXT'], ['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
       ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
@@ -133,12 +134,14 @@ export class Fires {
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
        fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail;
-         item?: number; stopped?: string } = {}): boolean {
+         item?: number; stopped?: string; served?: string | null; tried?: string } = {}): boolean {
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?
+      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?,
+      served = COALESCE(?, served), tried = COALESCE(?, tried)
       WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
       fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null,
-      fields.item ?? null, status === 'ended' ? decisionCode(fields.stopped) : null, fire,
+      fields.item ?? null, status === 'ended' ? decisionCode(fields.stopped) : null,
+      fields.served ?? null, fields.tried ?? null, fire,
       JSON.stringify(from)).changes === 1;
   }
 
