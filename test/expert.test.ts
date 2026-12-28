@@ -134,7 +134,7 @@ it('a page with a secret, a broken outline or a bad agent name is refused and le
   expect(git(bare(), 'rev-parse', 'main')).toBe(head);
 });
 
-it('a run refuses to write through a link committed in the wiki, and waits for no other writer of the clone', () => {
+it('a run refuses to write through a link committed in the wiki or at the page itself, never creating its target, and waits for no other writer of the clone', () => {
   publishExpert(paths(write(good())));
   rmSync(join(repo, 'experts', 'neo'), { recursive: true });
   symlinkSync(folder, join(repo, 'experts', 'neo'));
@@ -148,9 +148,9 @@ it('a run refuses to write through a link committed in the wiki, and waits for n
   } finally {
     held.close();
   }
-});
 
-it('a run refuses a link at the page itself, even one whose target does not exist yet', () => {
+  // A fresh clone for a dangling link at the page itself: its target must still not be created.
+  repo = wikiRepo(mkdtempSync(join(folder, 'page-')), join(folder, 'page.git'));
   publishExpert(paths(write(good())));
   const outside = join(folder, 'outside.md');
   rmSync(join(repo, 'experts', 'neo', 'index.md'));

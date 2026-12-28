@@ -71,7 +71,7 @@ describe('thread history', () => {
   const caps = { max_messages: 20, max_chars: 10_000 };
   const earlier = [{ role: 'user', content: 'Earlier' }, { role: 'assistant', content: 'Earlier reply' }] as const;
 
-  it('a top-level mention starts a thread, so no history read is spent on it', async () => {
+  it('a top-level mention starts a thread without a history read, while a threaded reply reaches the model after the earlier turns', async () => {
     config.thread_history = caps;
     const answer = model();
     const history = vi.fn(async () => [...earlier]);
@@ -80,17 +80,19 @@ describe('thread history', () => {
     expect(history).not.toHaveBeenCalled();
     expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-event', 'UREADER');
     expect(result).toMatchObject({ status: 'delivered' });
-  });
 
-  it('a threaded reply reaches the model after the earlier turns, so it is not answered out of context', async () => {
-    config.thread_history = caps;
-    const answer = model();
-    const history = vi.fn(async () => [...earlier]);
-    await new Runtime(config, state, answer, vi.fn(), history, undefined, true).receive(envelope, signal);
-    expect(history).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
-      threaded: true }), expect.any(AbortSignal));
-    expect(answer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], expect.any(AbortSignal),
-      'example-event', 'UREADER');
+    const threadState = new State({ ...config, state_path: join(folder, 'thread.db') });
+    try {
+      const threadAnswer = model();
+      const threadHistory = vi.fn(async () => [...earlier]);
+      await new Runtime(config, threadState, threadAnswer, vi.fn(), threadHistory, undefined, true).receive(envelope, signal);
+      expect(threadHistory).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
+        threaded: true }), expect.any(AbortSignal));
+      expect(threadAnswer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], expect.any(AbortSignal),
+        'example-event', 'UREADER');
+    } finally {
+      threadState.close();
+    }
   });
 
   it('an unreadable thread fails closed, and the person is told so instead of hearing nothing', async () => {

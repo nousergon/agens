@@ -338,8 +338,18 @@ it('a sandbox that cannot start says which step failed and a fixed cause, never 
       error: 'bash_proxy_set' }]);
 });
 
-// Every row of CAUSES, with a message copied from bubblewrap or @anthropic-ai/sandbox-runtime.
-it('every sandbox cause pattern matches a real runtime or bubblewrap message', () => {
+// The krepis#623 lead run's sandbox stopped at the probe with cause `other`, and nothing said what bubblewrap printed.
+// Every row of CAUSES is checked here too, with a message copied from bubblewrap or @anthropic-ai/sandbox-runtime.
+it('an_unmatched_sandbox_message_is_logged_without_its_paths_or_addresses_and_every_cause_pattern_matches_a_real_message', () => {
+  expect(unmatched('\nbwrap: Can\'t mkdir /var/lib/agent/leads/abc: Read-only file system\nmore'))
+    .toBe("bwrap: Can't mkdir <path>: Read-only file system");
+  // A path with spaces or a colon inside leaves nothing of itself behind.
+  expect(unmatched('bwrap: Can\'t bind /srv/my work:dir/x y: No space left')).toBe("bwrap: Can't bind <path>: No space left");
+  expect(unmatched('refused at "/tmp/x y"')).toBe('refused at " <path>');
+  expect(unmatched('bwrap: /a b: also /c d')).toBe('bwrap: <path>');
+  expect(unmatched('connect to x10.1.2.3 refused')).toBe('connect to x<address> refused');
+  expect(unmatched('x'.repeat(400))).toHaveLength(160);
+
   const cases: { message: string; cause: string }[] = [
     // @anthropic-ai/sandbox-runtime dist/sandbox/linux-sandbox-utils.js (checkLinuxDependencies)
     { message: 'bubblewrap (bwrap) not installed', cause: 'bubblewrap_missing' },
@@ -387,18 +397,6 @@ it('every sandbox cause pattern matches a real runtime or bubblewrap message', (
   expect(new Set(cases.map(({ cause }) => cause))).toEqual(new Set(['bubblewrap_missing', 'socat_missing', 'ripgrep_missing',
     'uid_map_refused', 'nested_userns_refused', 'namespace_refused', 'proc_mount_refused', 'args_profile_refused',
     'proc_path_refused', 'loopback_refused', 'seccomp_failed', 'permission_denied', 'file_missing']));
-});
-
-// The krepis#623 lead run's sandbox stopped at the probe with cause `other`, and nothing said what bubblewrap printed.
-it('an_unmatched_sandbox_message_is_logged_without_its_paths_or_addresses', () => {
-  expect(unmatched('\nbwrap: Can\'t mkdir /var/lib/agent/leads/abc: Read-only file system\nmore'))
-    .toBe("bwrap: Can't mkdir <path>: Read-only file system");
-  // A path with spaces or a colon inside leaves nothing of itself behind.
-  expect(unmatched('bwrap: Can\'t bind /srv/my work:dir/x y: No space left')).toBe("bwrap: Can't bind <path>: No space left");
-  expect(unmatched('refused at "/tmp/x y"')).toBe('refused at " <path>');
-  expect(unmatched('bwrap: /a b: also /c d')).toBe('bwrap: <path>');
-  expect(unmatched('connect to x10.1.2.3 refused')).toBe('connect to x<address> refused');
-  expect(unmatched('x'.repeat(400))).toHaveLength(160);
 });
 
 // Real isolation needs bubblewrap, socat, ripgrep and user namespaces that may mount a fresh /proc. CI installs them;

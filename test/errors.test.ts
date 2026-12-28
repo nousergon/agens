@@ -23,15 +23,22 @@ it("an unrecognised error's message never becomes a log field", () => {
   expect(inspect(fixed, { depth: Infinity, showHidden: true })).not.toContain('secret text');
 });
 
-it('only recognised names, codes, platform errors and status classes become log fields', () => {
+it('only recognised fields are logged, even for circular causes and a refused fetch connection', async () => {
   const error = (fields: object) => Object.assign(new Error('secret text'), fields);
   const statuses = [[399, 'other'], [400, '4xx'], [499, '4xx'], [500, '5xx'], [599, '5xx'], [600, 'other']] as const;
+  const first = new Error('secret text');
+  first.cause = new Error('secret text', { cause: first });
+  const self = new Error('secret text');
+  self.cause = self;
+
   const cases: Array<[unknown, object]> = [
     ['secret text', { name: 'other' }],
     [null, { name: 'other' }],
     [{ name: 'Error', code: 'ECONNRESET' }, { name: 'other', code: 'ECONNRESET' }],
     ...[WebApiErrorCode.HTTPError, SocketModeErrorCode.WebsocketError, BoltErrorCode.AuthorizationError, 'ENOENT',
       'ENOSPC', 'ERR_SQLITE_ERROR'].map((code): [unknown, object] => [error({ code }), { name: 'Error', code }]),
+    [first, { name: 'Error' }],
+    [self, { name: 'Error' }],
     [new TypeError('secret text'), { name: 'TypeError' }],
     [error({ code: 'EPIPE' }), { name: 'Error', code: 'EPIPE' }],
     [error({ cause: error({ code: 'UND_ERR_CONNECT_TIMEOUT' }) }), { name: 'Error', code: 'UND_ERR_CONNECT_TIMEOUT' }],
@@ -59,27 +66,17 @@ it('only recognised names, codes, platform errors and status classes become log 
   for (const [input, expected] of cases) {
     expect(failure(input)).toStrictEqual({ error: 'unexpected_error', ...expected });
   }
-});
 
-it('a circle of causes ends', () => {
-  const first = new Error('secret text');
-  const second = new Error('secret text');
-  (first as { cause?: unknown }).cause = second;
-  (second as { cause?: unknown }).cause = first;
-  expect(failure(first)).toStrictEqual({ error: 'unexpected_error', name: 'Error' });
-  const self = new Error('secret text');
-  (self as { cause?: unknown }).cause = self;
-  expect(failure(self)).toStrictEqual({ error: 'unexpected_error', name: 'Error' });
-});
-
-it('a refused connection names its code', async () => {
   const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
   const { port } = server.address() as { port: number };
   await new Promise<void>((resolve) => server.close(() => resolve()));
-  const error = await fetch(`http://127.0.0.1:${port}/`).then(() => undefined, (thrown: unknown) => thrown);
-  expect(error).toBeInstanceOf(TypeError);
-  expect(failure(error)).toStrictEqual({ error: 'unexpected_error', name: 'TypeError', code: 'ECONNREFUSED' });
+  const refused = await fetch(`http://127.0.0.1:${port}/`).then(() => undefined, (thrown: unknown) => thrown);
+  expect(refused).toBeInstanceOf(TypeError);
+  expect(failure(refused)).toStrictEqual({ error: 'unexpected_error', name: 'TypeError', code: 'ECONNREFUSED' });
 });
 
 // An error with no fixed class once escaped the chain raw; every failure now maps to exactly one class.
