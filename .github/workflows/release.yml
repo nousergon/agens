@@ -1,26 +1,27 @@
 name: Release
 
-# The one release step, as krepis and nousergon-lib release themselves. A push to main that changed what the image is
-# built from tags that commit as the next patch version vX.Y.Z, then starts image.yml on that tag, which builds,
-# smoke-tests, signs and attests the image exactly as for a tag pushed by hand. The Git tag is the version's only home,
-# so no pull request edits a version and nothing pushes a commit to main. Nothing reaches a server from here: a
-# deployment pins an image digest in its own reviewed config.
+# The one release step. A push to main that changed what the image is built from tags that commit as the next patch
+# version vX.Y.Z and starts image.yml once on that tag. image.yml builds, smoke-tests, signs and attests the image
+# exactly as for a tag pushed by hand, and reports its own failure. This run watches and polls nothing, and it never
+# moves a tag. The Git tag is the version's only home, so no pull request edits a version and nothing pushes a commit to
+# main. Nothing reaches a server from here: a deployment pins an image digest in its own reviewed config, so the order
+# in which builds finish does not matter.
 #
 # Why a dispatch: a tag created with the workflow's own token starts no `push` workflow (GitHub's rule against
-# recursive runs), but a `workflow_dispatch` it sends does. image.yml then runs on the tag's ref, so the signature's
-# identity is image.yml@refs/tags/vX.Y.Z, the identity its RELEASE_IDENTITY policy and every consumer check.
+# recursive runs), but a `workflow_dispatch` it sends does, and that run's ref is the tag. So the signature's identity
+# stays image.yml@refs/tags/vX.Y.Z, the identity image.yml's RELEASE_IDENTITY and every consumer check.
 #
-# For a minor or major release, push a tag (vX.Y.0) on the newest main commit by hand; its push starts image.yml, and
+# A run that stopped after tagging is repaired by the next run: a release tag with no image.yml run at all is
+# dispatched again. A second dispatch of a tag that is already built does nothing, because image.yml skips a version
+# that is already published.
+#
+# For a minor or major release, push a tag (vX.Y.0) on the newest main commit by hand. Its push starts image.yml, and
 # the next release here continues from it.
 #
-# Each run first checks the newest release's image: missing with no build ever started (a run that tagged and then
-# stopped) starts one; the run then waits for that tag's build to end. A failed build turns this run red on main, the
-# alarm, and tags nothing newer until a person fixes the build and runs image.yml on that tag again. Only then does the
-# run tag main if it changed, so a newer tag never hides a failed build. The new tag's own build is checked by the next run.
-#
-# Standards considered: release-please (needs a release pull request per version and a version in package.json, which
-# the image does not read) and semantic-release (bumps from commit message conventions this repository does not use).
-# Both add a second home for the version; a patch bump from the last tag keeps the tag the only one, as krepis does.
+# Standards considered: release-please (a release pull request per version, one more merge each time, and a version in
+# package.json that the image does not read) and semantic-release (bumps from commit-message conventions this
+# repository does not use). Both add a second home for the version. A patch bump from the last tag keeps the tag the
+# only one, as krepis does. Building in this run was rejected because its signature would name main, not the tag.
 
 on:
   push:
@@ -36,11 +37,10 @@ permissions: {}
 jobs:
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 45  # it may wait for the last image build, which takes up to 30
+    timeout-minutes: 5
     permissions:
-      contents: write  # create the version tag
-      actions: write   # start image.yml on a tag, and read its runs
-      packages: read   # whether a version's image exists
+      contents: write  # create the tag
+      actions: write   # dispatch image.yml
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -48,65 +48,40 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check the last release's image, then tag the next version if needed
+      - name: Tag and dispatch
         env:
           GH_TOKEN: ${{ github.token }}
-          IMAGE: ghcr.io/nousergon/agens
         run: |
           set -euo pipefail
-          outcome=failed tag="" sha=""
-          # One structured line for every run, whatever ends it.
+          outcome=failed tag='' sha=''
           record() {
             jq -cn --arg tag "$tag" --arg commit "$sha" --arg outcome "$outcome" --arg run "$GITHUB_RUN_ID" \
-              '{step:"release", tag:$tag, commit:$commit, outcome:$outcome, run_id:$run}' | tee -a "$GITHUB_STEP_SUMMARY"
+              '{step: "release", tag: $tag, commit: $commit, outcome: $outcome, run_id: $run}' | tee -a "$GITHUB_STEP_SUMMARY"
           }
           trap record EXIT
-          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN" >/dev/null
-          # Release tags only: a pre-release such as v1.2.4-rc.1 is never a base.
-          tag="$(git tag --merged HEAD --list 'v*' --sort=-version:refname |
-            grep -E '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' | head -1 || true)"
-          [ -n "$tag" ] || { outcome=no_release_tag; exit 1; }
+          dispatch() { gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$1"; }
+          started() { [ "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --branch "$1" --limit 1 --json databaseId --jq length)" != 0 ]; }
+
+          tag="$(grep -m1 -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' < <(git tag --merged HEAD --list --sort=-version:refname 'v*'))"
           sha="$(git rev-parse "$tag^{commit}")"
+          # A run that tagged and then stopped before its dispatch.
+          repaired=''
+          if ! started "$tag"; then dispatch "$tag"; repaired=",dispatched_$tag"; fi
 
-          # 1. The last release's image. Only a registry answer that the manifest is unknown means missing: any other
-          #    error stops the run, so an outage never rebuilds a published version.
-          image=published
-          if ! err="$(docker buildx imagetools inspect "$IMAGE:${tag#v}" 2>&1 >/dev/null)"; then
-            grep -qxE "ERROR: ${IMAGE//./\\.}:${tag#v}: not found|.*MANIFEST_UNKNOWN.*" <<<"$err" || { outcome=registry_unreadable; exit 1; }
-            state() { gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --branch "$tag" --limit 1 \
-              --json databaseId,status,conclusion --jq '.[0] | if . == null then "none" else "\(.databaseId) \(.status) \(.conclusion)" end'; }
-            last="$(state)"
-            if [ "$last" = none ]; then
-              # A run that tagged and then stopped: build that tag now.
-              gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"; image=started
-              for _ in $(seq 30); do sleep 10; last="$(state)"; [ "$last" != none ] && break; done
-              [ "$last" != none ] || { outcome=image_not_started; exit 1; }
-            fi
-            # The newest release's build always ends before a newer tag is made, so a failed build is never skipped.
-            gh run watch "${last%% *}" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30 >/dev/null || {
-              # Red on main, and no newer tag, until a person fixes the build and runs image.yml on this tag again.
-              outcome=image_failed; exit 1; }
-            # A run that passed long ago does not prove the image is there now.
-            docker buildx imagetools inspect "$IMAGE:${tag#v}" >/dev/null 2>&1 || { outcome=image_failed; exit 1; }
-            image=published_now
-          fi
-          outcome=failed
-
-          # 2. The next version, when main changed what the image is built from (the Containerfile's COPY sources and
-          #    .dockerignore). A change elsewhere releases nothing.
+          # The next version, when main changed what the image is built from (the Containerfile's COPY sources and
+          # .dockerignore). A change elsewhere releases nothing.
           if git diff --quiet "$tag" HEAD -- Containerfile .dockerignore package.json package-lock.json \
               tsconfig.json tsconfig.build.json src tools/merged-prs; then
-            outcome="unchanged,last_image_$image"; exit 0
+            outcome="unchanged$repaired"; exit 0
           fi
           tag="${tag%.*}.$((${tag##*.} + 1))" sha="$(git rev-parse HEAD)"
-          # A second attempt finds the tag on the same commit; a tag on another commit is never moved.
           have="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
             --jq "[.[] | select(.ref == \"refs/tags/$tag\")][0].object.sha // \"\"")"
-          if [ -n "$have" ]; then
-            # Made by a person or an earlier run: its own push or dispatch builds it, and the next run checks its image.
-            [ "$have" = "$sha" ] || { outcome=tag_conflict; exit 1; }
-            outcome=tag_exists; exit 0
+          if [ -z "$have" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" --silent
+          elif [ "$have" != "$sha" ]; then
+            outcome=tag_conflict; exit 1  # never moved
           fi
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" --silent
-          gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
-          outcome="tagged,image_started"
+          # A tag pushed by hand started its own build; a second one would only find the version published.
+          started "$tag" || dispatch "$tag"
+          outcome="tagged$repaired"

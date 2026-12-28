@@ -90,10 +90,27 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      - name: Skip a version already published
+        id: have
+        env:
+          TAG: ${{ steps.meta.outputs.tags }}
+        run: |
+          # A tag is set only after its digest is signed, attested and verified (the last step), so a version that has
+          # one is complete. Building it again could only replace a published version with another digest.
+          # Only the registry's answer that the manifest is unknown means not published; any other error stops here.
+          if err="$(docker buildx imagetools inspect "$TAG" 2>&1 >/dev/null)"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG is already published; nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+          elif ! grep -qE "^ERROR: .*: not found$|MANIFEST_UNKNOWN" <<<"$err"; then
+            echo "::error::Cannot tell whether $TAG is published: $err"; exit 1
+          fi
+
       - name: Reproducible timestamps from the commit
+        if: steps.have.outputs.published != 'true'
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       - name: Build and push by digest
+        if: steps.have.outputs.published != 'true'
         id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
@@ -106,18 +123,22 @@ jobs:
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true
 
       - name: Smoke test the pushed digest
+        if: steps.have.outputs.published != 'true'
         env:
           REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
         run: scripts/image-smoke.sh "$REF"
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab  # v4.1.4
+        if: steps.have.outputs.published != 'true'
 
       - name: Sign (cosign keyless)
+        if: steps.have.outputs.published != 'true'
         env:
           REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
         run: cosign sign --yes "$REF"
 
       - name: Attest build provenance (SLSA v1)
+        if: steps.have.outputs.published != 'true'
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
         with:
           subject-name: ${{ env.IMAGE }}
@@ -125,6 +146,7 @@ jobs:
           push-to-registry: true
 
       - name: Verify as a consumer does
+        if: steps.have.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
@@ -136,6 +158,7 @@ jobs:
             --cert-identity-regex "$RELEASE_IDENTITY" --cert-oidc-issuer "$OIDC_ISSUER" >/dev/null
 
       - name: Tag the verified digest, then record
+        if: steps.have.outputs.published != 'true'
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
           TAG: ${{ steps.meta.outputs.tags }}
@@ -148,3 +171,10 @@ jobs:
             '{step:"image_publish", ref:$ref, commit:$commit, digest:$digest, outcome:"published", run_id:$run}')"
           echo "$line"
           { echo '```json'; echo "$line"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  # The alarm for a release whose image was not published: every run of this workflow is a release.
+  notify-failure:
+    needs: publish
+    if: ${{ failure() }}
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
+    secrets: inherit
