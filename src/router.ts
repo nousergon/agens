@@ -71,7 +71,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     // One reply has one step budget across the chain: each model request counts once, where it is made (the AI SDK's
     // per-call hook, or the plan connector's report). A model that made more than one request had tool calls, run
     // or not, whose effects can be neither undone nor safely repeated, so no other model follows it.
-    const tools = toolbox?.tools(event_id);
+    const tools = toolbox?.tools(event_id, requester);
     let used = 0;
     let requests = 0;
     const requested = () => { requests += 1; used += 1; };

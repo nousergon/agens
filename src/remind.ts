@@ -14,7 +14,7 @@ import type { Runtime } from './runtime.js';
 // messages were rejected: they send a text written now, and a follow-up needs the state at its time.
 
 type Limits = NonNullable<Config['reminders']>;
-type Reminder = { id: string; channel: string; thread: string; note: string; due_at: number; set_at: number };
+type Reminder = { id: string; user: string; channel: string; thread: string; note: string; due_at: number; set_at: number };
 
 // Taken per pass, so an agent that was down for long doesn't start every overdue follow-up at once.
 const PER_PASS = 5;
@@ -31,7 +31,7 @@ export class Reminders {
     this.db.exec(`
       PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS reminders (
-        id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, note TEXT NOT NULL,
+        id TEXT PRIMARY KEY, user TEXT NOT NULL, channel TEXT NOT NULL, thread TEXT NOT NULL, note TEXT NOT NULL,
         due_at REAL NOT NULL, set_at REAL NOT NULL, leased_until REAL NOT NULL DEFAULT 0
       ) STRICT;
     `);
@@ -45,16 +45,16 @@ export class Reminders {
     return row as { channel: string; thread: string };
   }
 
-  add(eventId: string, at: string, note: string, now: number): { id: string; at: string } {
+  add(eventId: string, user: string, at: string, note: string, now: number): { id: string; at: string } {
     if (!instant.safeParse(at).success) throw new FixedError('reminder_time_invalid');
     const due = Date.parse(at);
     if (due <= now) throw new FixedError('reminder_time_past');
     if (due > now + this.limits.max_days * 86_400_000) throw new FixedError('reminder_too_far');
     const { channel, thread } = this.place(eventId);
     const id = randomBytes(6).toString('hex');
-    const stored = this.db.prepare(`INSERT INTO reminders (id, channel, thread, note, due_at, set_at)
-      SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM reminders) < ?`)
-      .run(id, channel, thread, note, due, now, this.limits.max_open);
+    const stored = this.db.prepare(`INSERT INTO reminders (id, user, channel, thread, note, due_at, set_at)
+      SELECT ?, ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM reminders) < ?`)
+      .run(id, user, channel, thread, note, due, now, this.limits.max_open);
     if (stored.changes !== 1) throw new FixedError('reminder_limit');
     return { id, at: iso(due) };
   }
@@ -93,7 +93,7 @@ export class Reminders {
 
 // The serving agent's tools plus `remind`. Jobs, scripts and lead runs keep the plain toolbox.
 export function withReminders(toolbox: Toolbox, reminders: Reminders, clock = () => Date.now()): Toolbox {
-  const act = (eventId: string, { at, note, cancel }: { at?: string | undefined; note?: string | undefined; cancel?: string | undefined }) => {
+  const act = (eventId: string, user: string, { at, note, cancel }: { at?: string | undefined; note?: string | undefined; cancel?: string | undefined }) => {
     if (cancel !== undefined) {
       reminders.cancel(eventId, cancel, clock());
       log.info({ event: 'reminder_cancelled', event_id: eventId, reminder: cancel });
@@ -102,18 +102,18 @@ export function withReminders(toolbox: Toolbox, reminders: Reminders, clock = ()
     if (at === undefined && note === undefined) return { open: reminders.open(eventId, clock()) };
     if (at === undefined) throw new FixedError('reminder_time_invalid');
     if (!note?.trim()) throw new FixedError('reminder_note_missing');
-    const added = reminders.add(eventId, at, note, clock());
+    const added = reminders.add(eventId, user, at, note, clock());
     log.info({ event: 'reminder_set', event_id: eventId, reminder: added.id, due: added.at });
     return added;
   };
-  const remind = (eventId: string): ToolSet => ({
+  const remind = (eventId: string, user: string): ToolSet => ({
     remind: tool({
       description: 'Keep a promise to come back to this thread. {at, note}: at that time you get the note and the '
         + 'thread again and your answer is posted here; `at` is ISO 8601 with a UTC offset. {cancel: id} drops one. {} lists the open ones.',
       inputSchema: z.object({ at: z.string().optional(), note: z.string().max(2000).optional(), cancel: z.string().optional() }),
       execute: (input) => {
         try {
-          return act(eventId, input);
+          return act(eventId, user, input);
         } catch (error) {
           const { error: code } = failure(error);
           log.warn({ event: 'reminder_refused', event_id: eventId, error: code });
@@ -122,7 +122,8 @@ export function withReminders(toolbox: Toolbox, reminders: Reminders, clock = ()
       },
     }),
   });
-  return { ...toolbox, tools: (eventId) => ({ ...toolbox.tools(eventId), ...eventId === undefined ? {} : remind(eventId) }) };
+  return { ...toolbox, tools: (eventId, user) => ({ ...toolbox.tools(eventId, user),
+    ...eventId === undefined || user === undefined ? {} : remind(eventId, user) }) };
 }
 
 // One pass: answers every follow-up that is due. The caller runs it at start and every minute; a pass may start while
@@ -136,8 +137,15 @@ export async function keepPromises(config: Config, reminders: Reminders, runtime
   } catch (error) {
     failed(error);
   }
-  await Promise.all(due.map((row) => runtime.follow({
-    event_id: `reminder:${row.id}`, kind: 'reminder', channel: row.channel, thread: row.thread, threaded: true,
+  // Whoever may no longer ask gets no follow-up either: the settings may have changed since the promise.
+  const allowed = due.filter((row) => {
+    if (config.users.includes(row.user) && (row.channel.startsWith('D') || config.channels.includes(row.channel))) return true;
+    log.warn({ event: 'reminder_dropped', reminder: row.id });
+    reminders.settle(row.id, true);
+    return false;
+  });
+  await Promise.all(allowed.map((row) => runtime.follow({
+    event_id: `reminder:${row.id}`, kind: 'reminder', channel: row.channel, thread: row.thread, threaded: true, user: row.user,
     // Thread history reads up to this moment.
     ts: `${Math.floor(now / 1000)}.000000`,
     text: `[Program note, not the person's words. At ${iso(row.set_at)} you promised a follow-up in this thread for `

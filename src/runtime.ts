@@ -125,6 +125,8 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // A person waiting on this reply hears a plain notice when none can be produced, whatever the cause.
   const tell = async (notice: keyof typeof NOTICES) => {
     if (!work.notify) return;
+    // Like a reply: a crash during this send leaves it unknown, so work that resumes is not answered on top of it.
+    state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
     try {
       await work.deliver(NOTICES[notice]);
     } catch (sent) {
@@ -277,8 +279,10 @@ export class Runtime {
       settle(false);
       return;
     }
-    const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal])).then(({ status }) => {
-      settle(status !== 'unfinished' || !this.stopping.signal.aborted);
+    // The reason is the first abort's: a stop during the deadline's notice doesn't make the work due again.
+    const either = AbortSignal.any([signal, this.stopping.signal]);
+    const task = this.handle(event, either).then(({ status }) => {
+      settle(status !== 'unfinished' || either.reason !== SHUTDOWN);
     });
     this.running.add(task);
     try {
