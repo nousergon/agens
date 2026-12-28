@@ -71,10 +71,21 @@ export class Reminders {
 
   cancel(eventId: string, id: string, now: number): void {
     const { channel, thread } = this.place(eventId);
-    if (this.db.prepare('DELETE FROM reminders WHERE id = ? AND channel = ? AND thread = ? AND leased_until <= ?')
-      .run(id, channel, thread, now).changes !== 1) throw new FixedError('reminder_unknown');
-    // A process that is late but alive finds this before its send.
-    this.db.prepare("UPDATE events SET status = 'cancelled' WHERE event_id = 'reminder:' || ? AND status = 'unfinished'").run(id);
+    // Both or neither: a process that is late but alive finds the cancel before its send, and a send that has started
+    // can't be cancelled any more.
+    this.db.exec('BEGIN IMMEDIATE');
+    let gone: boolean;
+    try {
+      gone = this.db.prepare(`DELETE FROM reminders WHERE id = ?1 AND channel = ?2 AND thread = ?3 AND leased_until <= ?4
+        AND NOT EXISTS (SELECT 1 FROM events WHERE event_id = 'reminder:' || ?1 AND status != 'unfinished')`)
+        .run(id, channel, thread, now).changes === 1;
+      if (gone) this.db.prepare("UPDATE events SET status = 'cancelled' WHERE event_id = 'reminder:' || ?").run(id);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    if (!gone) throw new FixedError('reminder_unknown');
   }
 
   // Leases the first one due to this caller. One statement, so two processes never take the same row. A lease outlives
