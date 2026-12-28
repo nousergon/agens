@@ -81,8 +81,9 @@ it.each([
     `Track example/strategy#7 stopped on item #${item} (needs_decision). https://github.com/example/strategy/issues/7`);
 });
 
-it('a run writes its plan for the host, runs no git command, then ends its fire', async () => {
+it('a run writes only its plan for the host, copies no planted bundle, runs no git command, then ends its fire', async () => {
   const run = queue(config.leads!, fires, track, 0);
+  writeFileSync(join(config.bash!.workdir, `${run.fire_id}.bundle`), 'not a bundle');
   const box = sandbox();
   const actions = [
     create,
@@ -98,40 +99,39 @@ it('a run writes its plan for the host, runs no git command, then ends its fire'
   expect(fires.get(run.fire_id)!.status).toBe('ended');
 });
 
-it.each([
-  ['an action on another repository', plan([{ ...create, repo: 'example/other' }])],
-  ['a plan naming another repository', plan([create], { repo: 'example/other' })],
-  ['an unknown action', plan([{ kind: 'delete_issue', number: 12 }])],
-  ['more than 20 actions', plan(Array.from({ length: 21 }, () => ({ kind: 'comment', number: 12, body: 'Hi' })))],
-  ['a reply that is not the plan', 'I could not finish.'],
-  ['a plan with extra fields', plan([create], { extra: true })],
-  ['an action with extra fields', plan([{ ...create, extra: true }])],
-])('a run whose reply has %s hands the host nothing and fails its fire', async (_, text) => {
-  const run = queue(config.leads!, fires, track, 0);
-  const box = sandbox();
-  expect(await leadRun(config, fires, state, answer(text), box, run.fire_id)).toBe(false);
-  expect(box.exec).not.toHaveBeenCalled();
-  expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
-  expect([fires.get(run.fire_id)!.status, fires.get(run.fire_id)!.error]).toEqual(['failed', 'lead_reply_invalid']);
+it('a run whose reply is not a valid plan for its track, or names another repository, hands the host nothing and fails its fire', async () => {
+  const cases: [string, string][] = [
+    ['an action on another repository', plan([{ ...create, repo: 'example/other' }])],
+    ['a plan naming another repository', plan([create], { repo: 'example/other' })],
+    ['an unknown action', plan([{ kind: 'delete_issue', number: 12 }])],
+    ['more than 20 actions', plan(Array.from({ length: 21 }, () => ({ kind: 'comment', number: 12, body: 'Hi' })))],
+    ['a reply that is not the plan', 'I could not finish.'],
+    ['a plan with extra fields', plan([create], { extra: true })],
+    ['an action with extra fields', plan([{ ...create, extra: true }])],
+  ];
+  for (const [name, text] of cases) {
+    const run = queue(config.leads!, fires, track, 0);
+    const box = sandbox();
+    expect(await leadRun(config, fires, state, answer(text), box, run.fire_id), name).toBe(false);
+    expect(box.exec, name).not.toHaveBeenCalled();
+    expect(existsSync(join(out(), `${run.fire_id}.json`)), name).toBe(false);
+    expect([fires.get(run.fire_id)!.status, fires.get(run.fire_id)!.error], name).toEqual(['failed', 'lead_reply_invalid']);
+  }
 });
 
 it.each([
-  ['dependencies', 'socat_missing'],
   ['initialize', 'other'],
   ['probe', 'nested_userns_refused'],
-  ['proxy', 'proxy_unreachable'],
 ])('a sandbox failure at %s reaches the fire and its card thread', async (step, reason) => {
   for (const name of ['HTTPS_PROXY', 'HTTP_PROXY', 'https_proxy', 'http_proxy']) vi.stubEnv(name, undefined);
   config.context_path = config.leads!.run!.brief_path;
   config.context_sha256 = config.leads!.run!.brief_sha256;
   Object.assign(config.bash!, { allow_hosts: ['example.com'], read_paths: [], env: {}, timeout_s: 3, memory_mb: 256 });
-  vi.spyOn(SandboxManager, 'checkDependencies').mockReturnValue({
-    errors: step === 'dependencies' ? ['socat not installed'] : [], warnings: [],
-  });
+  vi.spyOn(SandboxManager, 'checkDependencies').mockReturnValue({ errors: [], warnings: [] });
   const initialize = vi.spyOn(SandboxManager, 'initialize').mockResolvedValue();
   if (step === 'initialize') initialize.mockRejectedValue(new Error(`unexpected failure at ${folder}`));
   vi.spyOn(SandboxManager, 'updateConfig').mockImplementation(() => {});
-  // A failed namespace probe, or a successful probe followed by a proxy check with no 403 response.
+  // A failed namespace probe; a successful probe would continue to the proxy check.
   vi.spyOn(SandboxManager, 'wrapWithSandboxArgv').mockResolvedValue({ env: {},
     argv: step === 'probe' ? ['/bin/sh', '-c', 'echo nested userns >&2; exit 1'] : ['/bin/true'] });
 

@@ -351,17 +351,6 @@ it('a run that stopped after recording its merge but before the push leaves the 
   expect(inbox('gen')).toEqual([]);
 });
 
-it('a note with a secret is refused when it is written, and nothing is left in the inbox', () => {
-  expect(() => addNote(config.wiki, { fact: 'Key LEAK here.', source: 'deploy log', date: '2026-12-22' }))
-    .toThrow('wiki_secret_found');
-  expect(() => addNote(config.wiki, { fact: 'Scanner BROKEN here.', source: 'deploy log', date: '2026-12-22' }))
-    .toThrow('wiki_scan_failed');
-  // A quoted key is scanned as written: its JSON form would hide it from the key rule.
-  expect(() => addNote(config.wiki, { fact: 'api_key = "SECRETVALUE"', source: 'deploy log', date: '2026-12-22' }))
-    .toThrow('wiki_secret_found');
-  expect(existsSync(join(folder, 'inbox', 'gen')) ? inbox('gen') : []).toEqual([]);
-});
-
 it('a secret in the pages about to be pushed, or a scan that cannot run, pushes nothing and keeps the note', async () => {
   for (const [fact, code] of [['Key LEAK here.', 'wiki_secret_found'], ['Scanner BROKEN here.', 'wiki_scan_failed']]) {
     note('gen', 'a1', fact!);
@@ -440,7 +429,16 @@ it('a teammate writes only its own inbox, and a bash workdir that overlaps the i
   expect(loadConfig(file).bash?.workdir).toBe(join(folder, 'work'));
 });
 
-it('the note tool writes only this teammate\'s inbox, refuses a secret or a held credential, and never shows the model a path', async () => {
+it('the note tool and addNote refuse a secret or a held credential without leaving a note, write only this teammate\'s inbox, and never show the model a path', async () => {
+  expect(() => addNote(config.wiki, { fact: 'Key LEAK here.', source: 'deploy log', date: '2026-12-22' }))
+    .toThrow('wiki_secret_found');
+  expect(() => addNote(config.wiki, { fact: 'Scanner BROKEN here.', source: 'deploy log', date: '2026-12-22' }))
+    .toThrow('wiki_scan_failed');
+  // A quoted key is scanned as written: its JSON form would hide it from the key rule.
+  expect(() => addNote(config.wiki, { fact: 'api_key = "SECRETVALUE"', source: 'deploy log', date: '2026-12-22' }))
+    .toThrow('wiki_secret_found');
+  expect(existsSync(join(folder, 'inbox', 'gen')) ? inbox('gen') : []).toEqual([]);
+
   const { note: write } = noteTool(config.wiki, () => ['opaque-sandbox-credential', 'k7Q']);
   const call = (input: { fact: string; source: string }) =>
     write!.execute!(input, { toolCallId: 't', messages: [], context: {} }) as Promise<unknown>;

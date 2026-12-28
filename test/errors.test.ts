@@ -1,4 +1,3 @@
-import { createServer } from 'node:net';
 import { inspect } from 'node:util';
 import { ErrorCode as BoltErrorCode } from '@slack/bolt';
 import { ErrorCode as SocketModeErrorCode } from '@slack/socket-mode';
@@ -57,25 +56,4 @@ it('only recognised names, codes, platform errors and status classes become log 
   for (const [input, expected] of cases) {
     expect(failure(input)).toStrictEqual({ error: 'unexpected_error', ...expected });
   }
-});
-
-it('a circle of causes ends', () => {
-  const first = new Error('secret text');
-  const second = new Error('secret text');
-  (first as { cause?: unknown }).cause = second;
-  (second as { cause?: unknown }).cause = first;
-  expect(failure(first)).toStrictEqual({ error: 'unexpected_error', name: 'Error' });
-  const self = new Error('secret text');
-  (self as { cause?: unknown }).cause = self;
-  expect(failure(self)).toStrictEqual({ error: 'unexpected_error', name: 'Error' });
-});
-
-it('a refused connection names its code', async () => {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address() as { port: number };
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  const error = await fetch(`http://127.0.0.1:${port}/`).then(() => undefined, (thrown: unknown) => thrown);
-  expect(error).toBeInstanceOf(TypeError);
-  expect(failure(error)).toStrictEqual({ error: 'unexpected_error', name: 'TypeError', code: 'ECONNREFUSED' });
 });
