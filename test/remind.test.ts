@@ -270,6 +270,18 @@ it('a follow-up that a crash left leased can be seen and cancelled again once th
   expect(next.send).not.toHaveBeenCalled();
 });
 
+it('a cancel that comes after the send has started is refused', async () => {
+  const killed = serving();
+  killed.asked('Ev1');
+  const { id } = killed.remind('Ev1', { at: at(HOUR), note: 'Report.' });
+  let sending = () => {};
+  const started = new Promise<void>((done) => { sending = done; });
+  killed.send.mockImplementation(() => { sending(); return new Promise(() => {}); });
+  void killed.pass(HOUR);
+  await started;
+  expect(killed.remind('Ev1', { cancel: id }, 5 * HOUR)).toMatchObject({ error: 'reminder_unknown' });
+});
+
 it('a follow-up can promise the next one in the same thread', async () => {
   const process = serving(async (_turns, _signal, event) => {
     if (process.model.mock.calls.length === 1) process.remind(event!, { at: at(2 * HOUR), note: 'Again.' }, HOUR);
