@@ -1,9 +1,10 @@
-import { readFileSync } from 'node:fs';
-import { card, header, inbox } from './approve.js';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { card, header, outcome as outcomeText, unattendedAllowed } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
-import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
+import { parse, Proposals, UNATTENDED } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
 import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
@@ -21,7 +22,7 @@ export type GitHub = {
 // GitHub's REST API. A 4xx to a write means nothing was written; anything else without a URL back
 // may have written.
 export function github(apiUrl: string, token: string): GitHub {
-  const request = async (method: 'GET' | 'POST', path: string, signal: AbortSignal, payload?: object) => {
+  const request = async (method: 'GET' | 'POST' | 'PATCH', path: string, signal: AbortSignal, payload?: object) => {
     try {
       return await fetch(`${apiUrl.replace(/\/$/, '')}${path}`, { method, signal,
         ...payload ? { body: JSON.stringify(payload) } : {},
@@ -40,10 +41,31 @@ export function github(apiUrl: string, token: string): GitHub {
     return 'pull_request' in issue && issue.pull_request != null ? 'pull_request' : 'issue';
   };
   const post: GitHub['post'] = async (action, signal) => {
-    const response = action.kind === 'github_issue_create'
-      ? await request('POST', `/repos/${action.repo}/issues`, signal,
-        { title: action.title, body: action.body, labels: action.labels ?? [] })
-      : await request('POST', `/repos/${action.repo}/issues/${action.number}/comments`, signal, { body: action.body });
+    let response;
+    if (action.kind === 'github_issue_create') {
+      response = await request('POST', `/repos/${action.repo}/issues`, signal,
+        { title: action.title, body: action.body, labels: action.labels ?? [] });
+    } else if (action.kind === 'github_issue_edit') {
+      let labels: string[] | undefined;
+      if (action.labels_add?.length || action.labels_remove?.length) {
+        const current = await request('GET', `/repos/${action.repo}/issues/${action.number}`, signal);
+        const issue: unknown = current.ok ? await current.json().catch(() => null) : null;
+        const listed = typeof issue === 'object' && issue !== null && 'labels' in issue
+          ? (issue as { labels?: unknown }).labels : undefined;
+        if (current.status >= 400 && current.status < 500) throw new FixedError('github_refused', current);
+        if (!Array.isArray(listed)) throw new FixedError('github_unconfirmed', current);
+        const names = listed.flatMap((label) => typeof label === 'string' ? [label]
+          : typeof label === 'object' && label !== null && 'name' in label && typeof label.name === 'string'
+            ? [label.name] : []);
+        const remove = new Set(action.labels_remove ?? []);
+        labels = [...new Set([...names.filter((name) => !remove.has(name)), ...(action.labels_add ?? [])])];
+      }
+      response = await request('PATCH', `/repos/${action.repo}/issues/${action.number}`, signal,
+        { ...action.body !== undefined ? { body: action.body } : {}, ...labels !== undefined ? { labels } : {} });
+    } else {
+      response = await request('POST', `/repos/${action.repo}/issues/${action.number}/comments`, signal,
+        { body: action.body });
+    }
     if (response.status >= 400 && response.status < 500) throw new FixedError('github_refused', response);
     const url: unknown = (await response.json().catch(() => ({})) as { html_url?: unknown }).html_url;
     if (!response.ok || typeof url !== 'string' || !/^https:\/\/[^\s<>|]+$/.test(url)) {
@@ -65,20 +87,138 @@ async function targetRefusal(gh: GitHub, action: Action): Promise<string | undef
 
 const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo });
 
-// One pass: perform each approved GitHub write at most once and show its outcome on its card. Everything else a card
-// or thread shows is `showAll`'s, which only `serve` runs. Returns false when any action or card update did not
-// succeed. `gh` is undefined with no write token: an approved GitHub row is then refused unsent.
+// One action in the lead plan's shape, which the host applies from the write file.
+function planAction(action: GitHubAction) {
+  if (action.kind === 'github_issue_create') {
+    return { kind: 'create_issue', title: action.title, body: action.body, labels: action.labels ?? [] };
+  }
+  if (action.kind === 'github_issue_edit') {
+    return { kind: 'edit_issue', number: action.number,
+      ...action.body !== undefined ? { body: action.body } : {},
+      ...action.labels_add !== undefined ? { labels_add: action.labels_add } : {},
+      ...action.labels_remove !== undefined ? { labels_remove: action.labels_remove } : {} };
+  }
+  return { kind: 'comment', number: action.number, body: action.body };
+}
+
+function attribute(config: Config, row: Row, action: GitHubAction): void {
+  if (row.decided_by !== UNATTENDED) return;
+  if (action.kind === 'github_issue_edit') {
+    if (action.body !== undefined) action.body = `${header(config, row)}\n\n${action.body}`;
+  } else {
+    action.body = `${header(config, row)}\n\n${action.body}`;
+  }
+}
+
+// Reads the host's outcome file for one write. Only a small regular file is read; a link is refused.
+function readWriteOutcome(outPath: string, id: string):
+  { kind: 'none' } | { kind: 'invalid'; error: string } |
+  { kind: 'outcome'; outcome: 'done' | 'failed'; url: string | null; error: string | null } {
+  for (const name of [`outcome-${id}.json`, `write-outcome-${id}.json`]) {
+    const path = join(outPath, name);
+    let text: string | undefined;
+    let fd: number | undefined;
+    try {
+      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const seen = fstatSync(fd);
+      if (!seen.isFile() || seen.size > 4096) return { kind: 'invalid', error: 'write_outcome_refused' };
+      const buffer = Buffer.alloc(4097);
+      const size = readSync(fd, buffer, 0, buffer.length, 0);
+      if (size > 4096) return { kind: 'invalid', error: 'write_outcome_refused' };
+      text = buffer.subarray(0, size).toString('utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      return { kind: 'invalid', error: 'write_outcome_unread' };
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    let value: unknown;
+    try { value = JSON.parse(text); } catch { return { kind: 'invalid', error: 'write_outcome_invalid' }; }
+    if (typeof value !== 'object' || value === null) return { kind: 'invalid', error: 'write_outcome_invalid' };
+    const record = value as Record<string, unknown>;
+    const ref = record.write ?? record.proposal ?? record.id;
+    if (ref !== id) return { kind: 'invalid', error: 'write_outcome_invalid' };
+    const result = record.outcome ?? record.status ?? record.result;
+    if (['done', 'applied', 'ok', 'success', 'opened'].includes(String(result))) {
+      const url = record.url ?? record.html_url ?? record.link;
+      if (url != null && (typeof url !== 'string' || !/^https:\/\/[^\s<>|]+$/.test(url))) {
+        return { kind: 'invalid', error: 'write_outcome_invalid' };
+      }
+      return { kind: 'outcome', outcome: 'done', url: typeof url === 'string' ? url : null, error: null };
+    }
+    if (['failed', 'error', 'refused'].includes(String(result))) {
+      const reason = record.reason ?? record.error ?? record.code;
+      if (reason != null && (typeof reason !== 'string' || !reason.trim() || reason.length > 64)) {
+        return { kind: 'invalid', error: 'write_outcome_invalid' };
+      }
+      return { kind: 'outcome', outcome: 'failed', url: null,
+        error: typeof reason === 'string' ? reason.trim() : 'host_failed' };
+    }
+    return { kind: 'invalid', error: 'write_outcome_invalid' };
+  }
+  return { kind: 'none' };
+}
+
+// One pass: perform each approved GitHub write at most once and show its outcome on its card. Without a write token,
+// an approved write is handed to the host as a `write-<id>.json` file in the lead run folder; the row stays approved
+// until the host's `outcome-<id>.json` arrives, then it is finished and posted on its card's thread. Everything else a
+// card or thread shows is `showAll`'s, which only `serve` runs. Returns false when any action or card update did not
+// succeed.
 export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient): Promise<boolean> {
   let ok = true;
   const show = async (row: Row) => { if (!await showCard(client, row)) ok = false; };
+  const host = !gh && config.leads?.run;
   for (const row of store.approved('github')) {
     const action = parse(row.content);
     if (action.kind === 'lead_start') continue;
-    // Config may have changed since the tap: a repo or inbox removed since then is refused unsent.
-    let refusal = !gh ? 'github_token_missing' : !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
-      : row.decided_by === UNATTENDED && !inbox(config, action) ? 'unattended_not_allowed' : undefined;
+    // Config may have changed since the tap: a repo or kind removed since then is refused unsent.
+    let refusal = !gh && !host ? 'github_token_missing' : !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
+      : row.decided_by === UNATTENDED && !unattendedAllowed(config, action) ? 'unattended_not_allowed' : undefined;
+    if (refusal) {
+      if (store.refuse(row.id, refusal)) {
+        ok = false;
+        log.warn({ event: 'action_refused', ...fields(row), reason: refusal });
+        await show(store.get(row.id)!);
+      }
+      continue;
+    }
+    if (host) {
+      attribute(config, row, action);
+      const found = readWriteOutcome(host.out_path, row.id);
+      if (found.kind === 'invalid') {
+        ok = false;
+        log.warn({ event: 'write_outcome_unread', ...fields(row), error: found.error });
+        continue;
+      }
+      if (found.kind === 'outcome') {
+        store.finish(row.id, found.outcome, found.url, found.error);
+        log.info({ event: 'action_finished', ...fields(row), sha256: row.sha256, decided_by: row.decided_by,
+          outcome: found.outcome, error: found.error, cause: undefined });
+        if (found.outcome !== 'done') ok = false;
+        const updated = store.get(row.id)!;
+        await show(updated);
+        if (updated.card_ts && updated.shown === null) {
+          if (await post(client, updated, outcomeText(updated), {})) store.setShown(updated);
+          else ok = false;
+        }
+        continue;
+      }
+      const path = join(host.out_path, `write-${row.id}.json`);
+      try {
+        mkdirSync(host.out_path, { recursive: true, mode: 0o700 });
+        writeFileSync(path, JSON.stringify({ write: row.id, repo: action.repo, action: planAction(action) }) + '\n',
+          { flag: 'wx', mode: 0o600 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+          rmSync(path, { force: true });
+          ok = false;
+          log.warn({ event: 'action_write_failed', ...fields(row), ...failure(error) });
+        }
+      }
+      continue;
+    }
     try {
-      refusal ??= await targetRefusal(gh!, action);
+      refusal = await targetRefusal(gh!, action);
     } catch (error) {
       ok = false;
       log.warn({ event: 'target_check_failed', ...fields(row), ...failure(error) });
@@ -93,9 +233,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
       continue;
     }
     if (!store.claim(row.id)) continue;
-    if (row.decided_by === UNATTENDED) {
-      action.body = `${header(config, row)}\n\n${action.body}`;
-    }
+    attribute(config, row, action);
     let outcome: 'done' | 'failed' | 'delivery_unknown' = 'done';
     let url: string | null = null;
     let cause: ReturnType<typeof failure> | undefined;
@@ -258,8 +396,10 @@ export async function actCommand(config: Config): Promise<boolean> {
   new State(config).close();
   const store = new Proposals(config.state_path);
   try {
-    // With no write token, only lead starts are proposed: act shows their outcomes and refuses any GitHub row unsent.
-    const client = writesEnabled(config) ? github(approvals.github_api_url, token(approvals.github_token_file!)) : undefined;
+    // With no write token, act hands approved GitHub writes to the host's lead run folder, when configured, and
+    // otherwise refuses any GitHub row unsent. Lead starts are performed by the lead unit.
+    const client = approvals.github_token_file
+      ? github(approvals.github_api_url, token(approvals.github_token_file)) : undefined;
     return await act(config, store, client, webClient(config));
   } finally {
     store.close();

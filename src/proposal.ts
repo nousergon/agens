@@ -15,6 +15,9 @@ const schema = z.discriminatedUnion('kind', [
   comment('github_pr_comment'),
   z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, title: text(256),
     body: z.string().max(60_000), labels: z.array(text(50)).max(10).optional() }),
+  z.strictObject({ kind: z.literal('github_issue_edit'), repo: repoName, number: z.int().min(1),
+    body: z.string().max(60_000).optional(), labels_add: z.array(text(50)).max(10).optional(),
+    labels_remove: z.array(text(50)).max(10).optional() }),
   // Start one run of a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
   // `runs`: a standing start. After each successful run, `agens lead check` starts the next while the
   // track has open items, up to this many runs; a failed or silent run stops it.
@@ -36,13 +39,21 @@ function canonical(action: Action): string {
     return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number,
       ...action.runs && action.runs > 1 ? { runs: action.runs } : {} });
   }
+  if (action.kind === 'github_issue_edit') {
+    return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number,
+      ...action.body !== undefined ? { body: action.body } : {},
+      ...action.labels_add !== undefined ? { labels_add: action.labels_add } : {},
+      ...action.labels_remove !== undefined ? { labels_remove: action.labels_remove } : {} });
+  }
   return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number, body: action.body });
 }
 
 export const parse = (content: string): Action => schema.parse(JSON.parse(content));
 
-// Whether GitHub writes may be proposed: only with a write token for `agens act`. Without one, lead starts only.
-export const writesEnabled = (config: Config): boolean => !!config.approvals?.github_token_file;
+// Whether GitHub writes may be proposed: with a write token for `agens act`, or with a lead run folder the
+// host reads so approved writes can be handed to it. Without either, only lead starts can be proposed.
+export const writesEnabled = (config: Config): boolean =>
+  !!config.approvals?.github_token_file || !!config.leads?.run;
 
 // The kinds intake admits under this config, each with its fields as the schema states them (`?` when optional).
 export function proposable(config: Config): string[] {

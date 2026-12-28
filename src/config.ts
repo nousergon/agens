@@ -120,10 +120,12 @@ const schema = z.object({
     // Without it, only lead starts can be proposed: no GitHub write is ever approved.
     github_token_file: nonempty.optional(),
     github_api_url: endpoint.default('https://api.github.com'),
-    // Off unless enabled: PR comments to these track inboxes run without a tap, up to max_per_hour.
+    // Off unless enabled: PR comments to these track inboxes and listed issue kinds run without a tap,
+    // up to max_per_hour. `lead_start` can never be listed.
     unattended: z.strictObject({
       enabled: z.boolean(),
       inboxes: z.array(z.strictObject({ repo: repoName, number: z.int().min(1) })),
+      kinds: z.array(z.enum(['github_issue_create', 'github_issue_comment', 'github_issue_edit'])).optional(),
       max_per_hour: z.int().min(1).max(1000).default(30),
       // The header's first word and last clause, around the proposal id and hash.
       tag: z.string().regex(/^[a-z][a-z0-9-]*$/).default('agent-instruction'),

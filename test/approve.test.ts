@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BlockAction } from '@slack/bolt';
@@ -363,4 +363,86 @@ it('only a serving model is told its proposal folder, ahead of the person\'s wor
   void _file;
   expect(proposalNote({ ...config, approvals: rest }, 'Ev-1')).toBe('');
   expect(proposalNote({ ...config, bash: { workdir: join(folder, 'elsewhere') } as Config['bash'] }, 'Ev-1')).toBe('');
+});
+
+describe('unattended issue writes handed to the host', () => {
+  const issue = { kind: 'github_issue_create', repo: 'example/queue', title: 'T', body: 'B' };
+  const rules = (kinds: ('github_issue_create' | 'github_issue_comment' | 'github_issue_edit')[], max_per_hour = 30) => ({
+    enabled: true, inboxes: [], kinds, max_per_hour, tag: 'agent-instruction', attribution: 'not an approval',
+  });
+  function host() {
+    const { github_token_file: _file, ...rest } = config.approvals!;
+    void _file;
+    config.approvals = rest;
+    const out_path = join(folder, 'runs');
+    config.leads = {
+      tracks: [{ runner: 'api', repo: 'example/queue', number: 12 }], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+      run: { brief_path: join(folder, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path,
+        workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 },
+    };
+    return out_path;
+  }
+
+  it('unattended_issue_runs_without_tap', async () => {
+    const out = host();
+    config.approvals!.unattended = rules(['github_issue_create']);
+    const slack = await offered({ 'a.json': issue });
+    const row = pending();
+    expect(row).toMatchObject({ status: 'approved', decided_by: 'unattended' });
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    const file = JSON.parse(readFileSync(join(out, `write-${row.id}.json`), 'utf8')) as
+      { write: string; repo: string; action: { kind: string; title: string; body: string; labels: string[] } };
+    expect(file).toMatchObject({ write: row.id, repo: 'example/queue',
+      action: { kind: 'create_issue', title: 'T', labels: [] } });
+    expect(file.action.body).toMatch(/^agent-instruction /);
+    expect(store.get(row.id)).toMatchObject({ status: 'approved' });
+  });
+
+  it('unattended_kind_backstop', async () => {
+    config.approvals!.unattended = rules(['github_issue_create'], 1);
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+    await offered({ 'a.json': issue, 'b.json': { ...issue, title: 'T2' } });
+    expect(rows().map((row) => [row.status, row.decided_by])).toEqual([['approved', 'unattended'], ['pending', null]]);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({
+      event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit: 1,
+    }));
+  });
+
+  it('unlisted_kind_waits', async () => {
+    config.approvals!.unattended = rules(['github_issue_create']);
+    const slack = await offered({ 'a.json': { kind: 'github_issue_edit', repo: 'example/queue', number: 7, body: 'B' } });
+    expect(pending()).toMatchObject({ status: 'pending', decided_by: null });
+    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('proposal_approve');
+  });
+
+  it('write_outcome_marks_row', async () => {
+    const out = host();
+    config.approvals!.unattended = rules(['github_issue_create']);
+    const slack = await offered({ 'a.json': issue });
+    const row = pending();
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    writeFileSync(join(out, `outcome-${row.id}.json`),
+      JSON.stringify({ write: row.id, outcome: 'done', url: 'https://github.example/i/1' }));
+    slack.postMessage.mockClear();
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(store.get(row.id)).toMatchObject({ status: 'done', url: 'https://github.example/i/1', error: null });
+    expect(slack.postMessage).toHaveBeenCalledTimes(1);
+    expect(slack.postMessage.mock.calls[0]![0]).toMatchObject({ thread_ts: row.card_ts });
+    expect(slack.postMessage.mock.calls[0]![0].text).toContain('https://github.example/i/1');
+    // A second pass posts nothing more.
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(slack.postMessage).toHaveBeenCalledTimes(1);
+    // A failed outcome marks the row failed and posts once too.
+    propose({ 'b.json': { ...issue, title: 'T2' } });
+    await collect(config, store, slack.client, event);
+    const second = rows().at(-1)!;
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    writeFileSync(join(out, `outcome-${second.id}.json`),
+      JSON.stringify({ write: second.id, outcome: 'failed', reason: 'plan_apply_failed' }));
+    slack.postMessage.mockClear();
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(second.id)).toMatchObject({ status: 'failed', error: 'plan_apply_failed' });
+    expect(slack.postMessage).toHaveBeenCalledTimes(1);
+    expect(slack.postMessage.mock.calls[0]![0].text).toContain('plan_apply_failed');
+  });
 });
