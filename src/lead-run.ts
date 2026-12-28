@@ -113,11 +113,16 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     deliver: async (reply) => { text = reply; },
   }, signal);
   let error = outcome.status === 'delivered' ? undefined : outcome.error ?? 'lead_run_failed';
+  let details: { item?: number; stopped: string } | undefined;
   const written: string[] = [];
   if (!error) {
     try {
       // A retry after a crash finds the reply stored rather than delivered again.
       const result = parseReply(text || outcome.reply || '', target.repo);
+      const named = Number(/#(\d+)\b/.exec(result.stopped)?.[1]);
+      const item = Number.isSafeInteger(named) && named > 0 ? named
+        : result.actions.findLast((action) => 'number' in action)?.number;
+      details = { stopped: result.stopped, ...item ? { item } : {} };
       // A fire a person settled, or one that was called stopped, while the model worked gets nothing to apply.
       if (!['running', 'silent'].includes(fires.get(fireId)?.status ?? '')) throw new FixedError('lead_fire_settled');
       const name = `${fireId}.json`;
@@ -132,7 +137,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     }
   }
   const moved = fires.move(fireId, ['running', 'silent'], error ? 'failed' : 'ended',
-    { ended_at: Date.now(), ...error ? { error } : {} });
+    { ended_at: Date.now(), ...details, ...error ? { error } : {} });
   if (!moved) {
     // Settled elsewhere meanwhile: the host must find nothing to apply for it.
     for (const name of written) rmSync(join(settings.out_path, name), { force: true });

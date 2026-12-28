@@ -5,7 +5,8 @@ import { card, collect, decide, keepCards } from './approve.js';
 import { REPLY_DEADLINE_S, slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
 import { slackPost, slackReply } from './events.js';
-import { FixedError } from './errors.js';
+import { Fires, notices } from './lead.js';
+import { failure, FixedError } from './errors.js';
 import type { Code } from './errors.js';
 import { models } from './router.js';
 import type { Catalog } from './router.js';
@@ -180,6 +181,33 @@ export function jobSlack(client: JobClient): JobSlack {
   };
 }
 
+// Serve posts to the first configured channel. Wait for Slack before scheduling the next pass.
+export function keepNotices(config: Config, client: Pick<JobClient, 'chat'>, every = 60_000): () => Promise<void> {
+  const { leads, channels: [channel] } = config;
+  if (!leads || !channel) return async () => {};
+  const fires = new Fires(config.state_path);
+  const post = (text: string) => boundary('slack_send_failed', async () => {
+    await client.chat.postMessage(slackPost(channel, text));
+  });
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let pass: Promise<void>;
+  const tick = () => {
+    pass = notices(leads, fires, post).catch((error: unknown) => {
+      log.warn({ event: 'lead_notice_failed', ...failure(error) });
+    }).then(() => {
+      if (!stopped) timer = setTimeout(tick, every).unref();
+    });
+  };
+  tick();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await pass;
+    fires.close();
+  };
+}
+
 export function webClient(config: Config): WebClient {
   return new WebClient(slackBotToken(config), { logger, logLevel: LogLevel.ERROR, retryConfig: { retries: 0 },
     rejectRateLimitedCalls: true, timeout: 30_000 });
@@ -239,6 +267,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
       log.info({ event: 'socket_mode_started' });
       // Cards whose post failed are posted at start and on an interval, with or without new events.
       if (proposals) keepCards(proposals, app.client);
+      keepNotices(config, app.client);
     },
   };
 }
