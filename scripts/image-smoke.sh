@@ -40,14 +40,14 @@ cp examples/fake-router.mjs "$work/"
 chmod -R a+rX "$work"
 
 # krepis-agent, which src/plan.ts starts through /bin/sh, is on the node user's PATH and answers an ACP initialize
-# with a result. No sign-in and no network: placeholder credentials, and the fake router names example-model.
+# with a result. No sign-in and no network: placeholder credentials, and the fake router names example-plan as its plan model.
 docker run --rm --network none --read-only --tmpfs /tmp -v "$work/fake-router.mjs:/x/fake-router.mjs:ro" \
   -e KREPIS_ROUTER_URL=http://127.0.0.1:8787 -e KREPIS_ROUTER_KEY=smoke -e CLAUDE_CODE_OAUTH_TOKEN=smoke \
   --entrypoint node "$image" --input-type=module -e "
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 await import('/x/fake-router.mjs');
-const agent = spawn('/bin/sh', ['-c', 'exec krepis-agent example-model'], { stdio: ['pipe', 'pipe', 'inherit'] });
+const agent = spawn('/bin/sh', ['-c', 'exec krepis-agent example-plan'], { stdio: ['pipe', 'pipe', 'inherit'] });
 agent.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
   params: { protocolVersion: 1, clientCapabilities: {} } }) + '\\n');
 setTimeout(() => { console.log('image smoke: krepis-agent initialize timed out'); process.exit(1); }, 30000).unref();
