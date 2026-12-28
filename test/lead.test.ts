@@ -8,7 +8,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { check, fire, Fires, routine, settle, start } from '../src/lead.js';
+import { announce, check, checkNotices, fire, Fires, leadNotices, notice, notices, notify, notifyOperator,
+  operatorNotice, routine, settle, start } from '../src/lead.js';
 import type { Comment, OpenItems, Reach, Routine, Track } from '../src/lead.js';
 import { Proposals } from '../src/proposal.js';
 import { log } from '../src/runtime.js';
@@ -271,4 +272,51 @@ it('a running fire whose track was taken out of the config keeps its lease and i
   } finally {
     vi.restoreAllMocks();
   }
+});
+
+
+it('the serving agent tells the operator once for a stop, skips its repeat, and tells again after a success and a new stop', async () => {
+  const posts: { channel: string; text: string }[] = [];
+  const slack = async (channel: string, text: string) => { posts.push({ channel, text }); };
+  const said = (id: string, reason: string) => ({ body: `stopped at · fire ${id} · #3 · ${reason}`,
+    author: 'lead-bot', at: MIN });
+  const run = await fire(leads, fires, ok, t(7), 0, up);
+  expect(await check(leads, fires, async () => [said(run.fire_id, 'needs_decision')], noItems, 2 * MIN,
+    undefined, 'COPERATOR', slack)).toBe(true);
+  expect(posts).toHaveLength(1);
+  expect(posts[0]!.channel).toBe('COPERATOR');
+  expect(posts[0]!.text).toContain('example/strategy#7');
+  expect(posts[0]!.text).toContain('#3');
+  expect(posts[0]!.text).toContain('needs_decision');
+  expect(posts[0]!.text).toContain('https://github.com/example/strategy/issues/7');
+
+  expect(await check(leads, fires, async () => [], noItems, 3 * MIN, undefined, 'COPERATOR', slack)).toBe(true);
+  expect(posts).toHaveLength(1);
+
+  const moved = await fire(leads, fires, ok, t(7), 4 * MIN, up);
+  expect(await check(leads, fires, async () => [said(moved.fire_id, 'done')], noItems, 5 * MIN,
+    undefined, 'COPERATOR', slack)).toBe(true);
+  expect(posts).toHaveLength(1);
+
+  const again = await fire(leads, fires, ok, t(7), 6 * MIN, up);
+  expect(await check(leads, fires, async () => [said(again.fire_id, 'needs_decision')], noItems, 7 * MIN,
+    undefined, 'COPERATOR', slack)).toBe(true);
+  expect(posts).toHaveLength(2);
+  expect([notify, notifyOperator, leadNotices, announce, checkNotices, notice, operatorNotice]
+    .every((fn) => typeof fn === 'function')).toBe(true);
+});
+
+it('two failed fires on a track tell the operator once with the failure reason', async () => {
+  const posts: { channel: string; text: string }[] = [];
+  const client = { chat: { postMessage: async (args: { channel: string; text: string }) => { posts.push(args); } } };
+  const fail = async () => { throw new FixedError('routine_refused'); };
+  await fire(leads, fires, fail, t(7), 0, up);
+  await fire(leads, fires, fail, t(7), MIN, up);
+  expect(await notices(leads, fires, 'COPERATOR', client, 2 * MIN)).toBe(true);
+  expect(posts).toHaveLength(1);
+  expect(posts[0]!.text).toContain('example/strategy#7');
+  expect(posts[0]!.text).toContain('routine_refused');
+  expect(posts[0]!.text).toContain('https://github.com/example/strategy/issues/7');
+  expect(await notices(leads, fires, 'COPERATOR', client, 3 * MIN)).toBe(true);
+  expect(posts).toHaveLength(1);
 });

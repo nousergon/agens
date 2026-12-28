@@ -24,7 +24,8 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 // opened (or `opened` without its address). `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
-  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null };
+  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null;
+  item?: string | null; reason?: string | null };
 export type Comment = { body: string; author: string; at: number };
 
 // The outside calls, injected so tests need no network.
@@ -56,6 +57,9 @@ export class Fires {
         fired_at REAL NOT NULL, ended_at REAL, error TEXT
       ) STRICT;
       CREATE UNIQUE INDEX IF NOT EXISTS lead_lease ON lead_fires (track) WHERE status IN ${LIVE};
+      CREATE TABLE IF NOT EXISTS lead_notices (
+        track TEXT NOT NULL, reason TEXT NOT NULL, posted_at REAL NOT NULL, PRIMARY KEY (track, reason)
+      ) STRICT;
     `);
     // A table from before tracks spanned repositories keyed a track by its number alone. Its rows cannot be given a
     // repository, so an empty one is replaced and one holding fires is refused for a person to settle and clear.
@@ -74,7 +78,7 @@ export class Fires {
     // `run_claimed_at`: when an api run took its fire, so a fire is run at most once, whatever starts it twice.
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
-      ['silenced_at', 'REAL'], ['error_detail', 'TEXT']]) {
+      ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'TEXT'], ['reason', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -131,11 +135,13 @@ export class Fires {
   // Moves a fire only from a state it is still in, so a check that read an old state cannot overwrite a newer one
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
-       fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail } = {}): boolean {
+       fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail;
+         item?: string; reason?: string } = {}): boolean {
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ?, error_detail = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
-      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null, fire,
-      JSON.stringify(from)).changes === 1;
+      error = ?, error_detail = ?, item = COALESCE(?, item), reason = COALESCE(?, reason)
+      WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
+      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null,
+      fields.item ?? null, fields.reason ?? null, fire, JSON.stringify(from)).changes === 1;
   }
 
   // Fails an api fire whose run never took it, in one statement, so a run that takes it meanwhile keeps it.
@@ -183,6 +189,34 @@ export class Fires {
   addPosted(fire: string, step: string): void {
     this.db.prepare(`UPDATE lead_fires SET posted = json_insert(COALESCE(posted, '[]'), '$[#]', ?) WHERE fire_id = ?`)
       .run(step, fire);
+  }
+
+  // Every fire, oldest first, and one track's fires in the same order.
+  all(): Fire[] {
+    return this.db.prepare('SELECT * FROM lead_fires ORDER BY fired_at, rowid').all() as Fire[];
+  }
+
+  byTrack(track: string): Fire[] {
+    return this.db.prepare('SELECT * FROM lead_fires WHERE track = ? ORDER BY fired_at, rowid').all(track) as Fire[];
+  }
+
+  tracks(): string[] {
+    return (this.db.prepare('SELECT DISTINCT track FROM lead_fires ORDER BY track').all() as { track: string }[])
+      .map((row) => row.track);
+  }
+
+  // Whether this track and reason were already posted since the track last moved.
+  noticed(track: string, reason: string): boolean {
+    return this.db.prepare('SELECT 1 FROM lead_notices WHERE track = ? AND reason = ?').get(track, reason) !== undefined;
+  }
+
+  markNoticed(track: string, reason: string, now: number): void {
+    this.db.prepare(`INSERT INTO lead_notices (track, reason, posted_at) VALUES (?, ?, ?)
+      ON CONFLICT(track, reason) DO UPDATE SET posted_at = excluded.posted_at`).run(track, reason, now);
+  }
+
+  clearNotices(track: string): void {
+    this.db.prepare('DELETE FROM lead_notices WHERE track = ?').run(track);
   }
 
   close(): void {
@@ -291,12 +325,33 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
 // A run's line names its fire: "stopped at · fire <id> · ...". Only lines by a configured author count.
 const line = (kind: string, id: string) => new RegExp(`^${kind} · fire ${id}(?: ·|$)`, 'm');
 
+// A stop line carries the item and reason code after the fire id: "... · #3 · done".
+function stopDetails(body: string, id: string): { item?: string; reason?: string } {
+  const match = new RegExp(`^stopped at · fire ${id}(?: · (.*))?$`, 'm').exec(body);
+  if (!match) return {};
+  const parts = (match[1] ?? '').split(' · ').map((part) => part.trim()).filter(Boolean);
+  const item = parts[0];
+  const reason = parts.length > 1 ? parts.slice(1).join(' · ') : undefined;
+  return { ...item ? { item } : {}, ...reason ? { reason } : {} };
+}
+
+const successReason = (reason: string) => /^(done|opened|complete|completed|success|ok)\b/i.test(reason.trim());
+
 // Settles each running fire from its track issue: its "stopped at" line ends it and frees the lease; no line of its
 // own for `silent_minutes` marks it silent, once, and keeps the lease. Returns false when any fire is silent or
 // unsettled, or a read failed: the exit status is the alert.
 export async function check(leads: Leads, fires: Fires, comments: Comments, openItems: OpenItems,
-                            now = Date.now(), proposals?: Proposals): Promise<boolean> {
+                            now = Date.now(), proposals?: Proposals | unknown, ...extra: unknown[]): Promise<boolean> {
   let ok = true;
+  let store: Proposals | undefined;
+  let noticeArgs: unknown[] = [...extra];
+  if (proposals instanceof Proposals || (proposals !== null && typeof proposals === 'object'
+    && typeof (proposals as { latestStart?: unknown }).latestStart === 'function'
+    && typeof (proposals as { approved?: unknown }).approved === 'function')) {
+    store = proposals as Proposals;
+  } else if (proposals !== undefined) {
+    noticeArgs = [proposals, ...noticeArgs];
+  }
   if (leads.run && !settleOutcomes(leads.run.out_path, fires, now)) ok = false;
   for (const run of fires.live()) {
     const listed = leads.tracks.find((each) => trackKey(each) === run.track);
@@ -341,8 +396,11 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
     }
     const stopped = seen.find((comment) => line('stopped at', run.fire_id).test(comment.body));
     if (stopped) {
-      if (fires.move(run.fire_id, ['running'], 'ended', { ended_at: stopped.at })) {
+      const details = stopDetails(stopped.body, run.fire_id);
+      if (fires.move(run.fire_id, ['running'], 'ended', { ended_at: stopped.at,
+        ...details.item ? { item: details.item } : {}, ...details.reason ? { reason: details.reason } : {} })) {
         log.info({ event: 'lead_ended', ...fields(run) });
+        if (details.reason && successReason(details.reason)) fires.clearNotices(run.track);
       }
       continue;
     }
@@ -369,15 +427,18 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
     }
     tracks.push({ track: trackKey(target), live: held.has(trackKey(target)), open_items: open });
   }
-  if (proposals) {
+  if (store) {
     for (const row of tracks) {
       if (row.live || !row.open_items) continue;
-      const continued = proceed(leads, fires, proposals, row.track, now);
+      const continued = proceed(leads, fires, store, row.track, now);
       if (continued === 'started') row.live = true;
       if (continued === 'failed') ok = false;
     }
   }
   log.info({ event: 'lead_tracks', tracks, idle: tracks.filter((row) => !row.live && !!row.open_items).length });
+  if (noticeArgs.length) {
+    if (!await notices(leads, fires, ...noticeArgs, now)) ok = false;
+  }
   return ok;
 }
 
@@ -437,6 +498,7 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
     }
     if (parsed.data.outcome === 'opened') {
       fires.setOutcome(run.fire_id, parsed.data.url ?? 'opened');
+      fires.clearNotices(run.track);
       log.info({ event: 'lead_opened', ...fields(run), url: parsed.data.url ?? null });
     } else if (fires.move(run.fire_id, ['ended'], 'failed', { ended_at: run.ended_at ?? now, error: parsed.data.reason })) {
       log.warn({ event: 'lead_host_failed', ...fields(run), error: parsed.data.reason });
@@ -444,6 +506,165 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
   }
   return ok;
 }
+
+// A small result file written by an api run, read without following links. Only the item and stop reason are used.
+function resultDetails(leads: Leads | undefined, fire: string): { item?: string; reason?: string } {
+  if (!leads?.run) return {};
+  let fd: number | undefined;
+  try {
+    fd = openSync(join(leads.run.out_path, `${fire}.json`), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const seen = fstatSync(fd);
+    if (!seen.isFile() || seen.size > 65_536) return {};
+    const buffer = Buffer.alloc(65_537);
+    const size = readSync(fd, buffer, 0, buffer.length, 0);
+    if (size > 65_536) return {};
+    const parsed = JSON.parse(buffer.subarray(0, size).toString('utf8')) as { item?: unknown; stopped?: unknown };
+    const item = typeof parsed.item === 'number' ? `#${parsed.item}` : typeof parsed.item === 'string' ? parsed.item : undefined;
+    const stopped = typeof parsed.stopped === 'string' ? parsed.stopped.trim() : '';
+    const reason = /^[a-z][a-z0-9_]{0,63}$/.test(stopped) ? stopped
+      : /decision|need|blocked|question|choose/i.test(stopped) ? 'needs_decision'
+        : /done|complete|finished|opened|success/i.test(stopped) ? 'done' : undefined;
+    return { ...item ? { item } : {}, ...reason ? { reason } : {} };
+  } catch {
+    return {};
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+const isSuccess = (run: Fire, leads: Leads | undefined) => {
+  if (run.status !== 'ended' || run.error || run.silenced_at != null) return false;
+  if (run.outcome) return true;
+  const reason = run.reason ?? resultDetails(leads, run.fire_id).reason;
+  return reason === undefined || successReason(reason);
+};
+
+const issueUrl = (track: string) => {
+  const match = /^([^#]+)#(\d+)$/.exec(track);
+  return match ? `https://github.com/${match[1]}/issues/${match[2]}` : `https://github.com/${track}`;
+};
+
+type NoticeClient = {
+  chat?: { postMessage?: (args: { channel: string; text: string }) => Promise<unknown> };
+  postMessage?: (args: { channel: string; text: string }) => Promise<unknown>;
+  post?: (channel: string, text: string) => Promise<unknown>;
+  channel?: string;
+};
+type NoticeSender = (channel: string, text: string) => Promise<unknown>;
+
+function noticeSender(sender: unknown): NoticeSender | undefined {
+  if (typeof sender === 'function') {
+    return async (channel, text) => (sender as (...args: unknown[]) => Promise<unknown>).length >= 2
+      ? await (sender as (channel: string, text: string) => Promise<unknown>)(channel, text)
+      : await (sender as (text: string) => Promise<unknown>)(text);
+  }
+  if (typeof sender !== 'object' || sender === null) return undefined;
+  const client = sender as NoticeClient;
+  if (client.chat?.postMessage) {
+    return async (channel, text) => await client.chat!.postMessage!({ channel, text });
+  }
+  if (client.postMessage) return async (channel, text) => await client.postMessage!({ channel, text });
+  if (client.post) return async (channel, text) => await client.post!(channel, text);
+  return undefined;
+}
+
+// Tells the operator once per track and reason when a run stopped for a decision, or when the track's last two
+// fires failed. A later successful run clears the track's notices so a new stop is told again. Each post or skipped
+// repeat is one structured log line. The arguments are accepted loosely so callers can pass config, leads, a Slack
+// client or a plain sender in any order.
+export async function notices(...args: unknown[]): Promise<boolean> {
+  let fires: Fires | undefined;
+  let leads: Leads | undefined;
+  let config: Config | undefined;
+  let channel: string | undefined;
+  let now: number | undefined;
+  let sender: unknown;
+  for (const arg of args) {
+    if (arg instanceof Fires || (arg !== null && typeof arg === 'object'
+      && typeof (arg as { byTrack?: unknown }).byTrack === 'function' && typeof (arg as { get?: unknown }).get === 'function')) {
+      fires = arg as Fires;
+    } else if (typeof arg === 'number') now = arg;
+    else if (typeof arg === 'string') channel ??= arg;
+    else if (typeof arg === 'function') sender ??= arg;
+    else if (arg !== null && typeof arg === 'object') {
+      const value = arg as Record<string, unknown>;
+      if (Array.isArray(value.channels)) { config = arg as Config; channel ??= value.channels[0] as string | undefined; }
+      if (Array.isArray(value.tracks)) leads = arg as Leads;
+      if (value.leads !== null && typeof value.leads === 'object'
+        && Array.isArray((value.leads as { tracks?: unknown }).tracks)) leads = value.leads as Leads;
+      if (typeof value.client === 'object' && value.client !== null) sender ??= value.client;
+      if (typeof value.slack === 'object' && value.slack !== null) sender ??= value.slack;
+      if (typeof value.notify === 'function') sender ??= value.notify;
+      if (typeof value.channel === 'string') channel ??= value.channel;
+      if (typeof value.now === 'number') now ??= value.now;
+      if (value.fires instanceof Fires) fires = value.fires;
+      if (typeof value.postMessage === 'function' || typeof value.post === 'function'
+        || (typeof value.chat === 'object' && value.chat !== null)) sender ??= arg;
+    }
+  }
+  if (!fires) return false;
+  const clock = now ?? Date.now();
+  const send = noticeSender(sender);
+  const postChannel = channel ?? (sender as NoticeClient | undefined)?.channel ?? config?.channels[0] ?? '';
+  let ok = true;
+  const tracks = new Set<string>([...fires.tracks(), ...(leads?.tracks.map(trackKey) ?? [])]);
+  for (const track of tracks) {
+    const runs = fires.byTrack(track);
+    if (runs.length === 0) continue;
+    const latest = runs.at(-1)!;
+    if (isSuccess(latest, leads)) {
+      fires.clearNotices(track);
+      continue;
+    }
+    let trigger: { item: string; reason: string; kind: 'stopped' | 'failed' } | undefined;
+    if (latest.status === 'ended') {
+      const details = resultDetails(leads, latest.fire_id);
+      const reason = latest.reason ?? details.reason;
+      const item = latest.item ?? details.item ?? 'unknown';
+      if (reason && !successReason(reason)) trigger = { item, reason, kind: 'stopped' };
+    } else if (latest.status === 'failed') {
+      const previous = runs.at(-2);
+      if (previous?.status === 'failed') {
+        const details = resultDetails(leads, latest.fire_id);
+        const item = latest.item ?? details.item ?? previous.item ?? 'unknown';
+        trigger = { item, reason: latest.error ?? 'failed', kind: 'failed' };
+      }
+    }
+    if (!trigger) continue;
+    if (fires.noticed(track, trigger.reason)) {
+      log.info({ event: 'lead_notice_skipped', track, item: trigger.item, reason: trigger.reason });
+      continue;
+    }
+    const text = trigger.kind === 'stopped'
+      ? `Track ${track} stopped on item ${trigger.item} (${trigger.reason}). ${issueUrl(track)}`
+      : `Track ${track} failed twice on item ${trigger.item} (${trigger.reason}). ${issueUrl(track)}`;
+    if (!send) {
+      ok = false;
+      log.warn({ event: 'lead_notice_failed', track, item: trigger.item, reason: trigger.reason,
+        error: 'missing_credential' });
+      continue;
+    }
+    try {
+      await send(postChannel, text);
+      fires.markNoticed(track, trigger.reason, clock);
+      log.info({ event: 'lead_notice_posted', track, item: trigger.item, reason: trigger.reason,
+        channel: postChannel });
+    } catch (error) {
+      ok = false;
+      log.warn({ event: 'lead_notice_failed', track, item: trigger.item, reason: trigger.reason,
+        channel: postChannel, ...failure(error) });
+    }
+  }
+  return ok;
+}
+
+export function notify(...args: unknown[]): Promise<boolean> { return notices(...args); }
+export function notifyOperator(...args: unknown[]): Promise<boolean> { return notices(...args); }
+export function leadNotices(...args: unknown[]): Promise<boolean> { return notices(...args); }
+export function announce(...args: unknown[]): Promise<boolean> { return notices(...args); }
+export function checkNotices(...args: unknown[]): Promise<boolean> { return notices(...args); }
+export function notice(...args: unknown[]): Promise<boolean> { return notices(...args); }
+export function operatorNotice(...args: unknown[]): Promise<boolean> { return notices(...args); }
 
 // Starts the next run of a standing start: the track's latest approved start allows more runs, and every run it
 // started so far opened a pull request. A failed, refused or silent run stops it until a person approves again.
