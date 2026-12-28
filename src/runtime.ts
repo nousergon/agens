@@ -1,6 +1,6 @@
 import pino from 'pino';
 import type { Config } from './config.js';
-import { outside } from './config.js';
+import { outside, REPLY_DEADLINE_S } from './config.js';
 import { failure, ModelError } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
@@ -267,6 +267,25 @@ export class Runtime {
     }
   }
 
+  // Answers each promised follow-up that is due as a request of the person it was promised to: the same admission, so
+  // whoever may no longer ask gets none, the same lifecycle, and the same notices at a stop or a crash.
+  async followUp(now = Date.now()): Promise<void> {
+    if (this.stopping.signal.aborted) return;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const deadline = (this.config.reply_deadline_s ?? REPLY_DEADLINE_S) * 1000;
+    await Promise.all(this.state.dueReminders(now).map(async (row) => {
+      const outcome = await this.receive({ team_id: this.config.workspace, api_app_id: this.config.app, event_id: row.event_id,
+        event: { ...row.channel.startsWith('D') ? { type: 'message', channel_type: 'im' } : { type: 'app_mention' },
+          user: row.user, channel: row.channel, thread_ts: row.thread, ts: (now / 1000).toFixed(6),
+          text: `[Program note, not the person's words. At ${iso(row.set_at)} you promised a follow-up in this thread for `
+            + `${iso(row.due_at)}. It is now ${iso(now)}. Do what your note says and answer the person.]\n\n${row.note}` },
+      }, AbortSignal.timeout(deadline));
+      if (outcome) return;
+      log.warn({ event: 'reminder_dropped', event_id: row.event_id });
+      this.state.release(row.event_id);
+    }));
+  }
+
   private async handle(event: Event, signal: AbortSignal): Promise<Outcome> {
     let answered = false;
     const result = await run(this.state, this.answer, {
@@ -290,8 +309,8 @@ export class Runtime {
       ...this.config.reply_max_words
         ? { shorten: { max_words: this.config.reply_max_words, reports: this.config.reports !== undefined } } : {},
       ...this.acknowledge ? { acknowledge: async () => {
-        this.state.hold(event.event_id, event.channel, event.thread);
-        await this.send(event, ACKNOWLEDGED);
+        // One that was held before it came here is a promised follow-up, which nobody just asked for.
+        if (this.state.hold(event.event_id, event.channel, event.thread)) await this.send(event, ACKNOWLEDGED);
       } } : {},
     }, signal);
     // Released only once the reply or a notice reached the person; otherwise `recover` sends the notice later.
