@@ -23,7 +23,7 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
-function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel') {
+function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model') {
   const path = join(folder, 'krepis-agent');
   const evidence = join(folder, 'record.json');
   writeFileSync(path, `#!${process.execPath}
@@ -74,7 +74,8 @@ createInterface({ input: process.stdin }).on('close', () => writeFileSync(record
     }
     send({ method: 'session/update', params: { sessionId: 'session',
       update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
-    send({ id, result: { stopReason: 'end_turn' } });
+    send({ id, result: { stopReason: 'end_turn',
+      _meta: { workedBy: [{ model: scenario === 'wrong-model' ? 'different' : 'sample', family: 'example' }] } } });
   });
 `);
   chmodSync(path, 0o755);
@@ -85,6 +86,11 @@ it('reads a streamed plan reply from the named ACP command', async () => {
   agent('reply');
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
     .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
+});
+
+it('refuses work a different model claims to have done', async () => {
+  agent('wrong-model');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
 });
 
 it('offers only its own tools through the bearer-authenticated MCP server', async () => {

@@ -71,7 +71,10 @@ export function catalog(config: Config): Catalog {
   return new Catalog(async (signal) => {
     const response = await fetch(`${config.router.base_url}/models`, { signal, redirect: 'error',
       headers: { authorization: `Bearer ${key}` } });
-    if (!response.ok) throw new FixedError('router_models_failed', response);
+    if (!response.ok) {
+      const code = routerErrors.get(response.status);
+      throw code ? new ModelError(code, response) : new FixedError('router_models_failed', response);
+    }
     return modelList.parse(await response.json()).data;
   }, config.model_picker?.hide);
 }

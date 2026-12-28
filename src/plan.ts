@@ -105,7 +105,8 @@ export async function planReply(options: {
   const { agent } = connection;
   const cancel = () => {
     // Write the ACP cancellation before closing the transport or sending a process signal.
-    void (sessionId ? agent.notify('session/cancel', { sessionId }) : Promise.resolve())
+    const written = sessionId ? agent.notify('session/cancel', { sessionId }) : Promise.resolve();
+    void Promise.race([written, delay(250, undefined, { ref: false })])
       .catch(() => undefined).finally(() => connection.close(signal.reason));
   };
   signal.addEventListener('abort', cancel, { once: true });
@@ -122,7 +123,11 @@ export async function planReply(options: {
     signal.throwIfAborted();
     if (result.stopReason === 'max_turn_requests') throw new FixedError('tool_step_limit');
     if (result.stopReason !== 'end_turn') throw new ModelError('model_invalid');
-    return { reply: chunks.join('').trim() || null, served: model, steps: (server?.calls() ?? 0) + 1 };
+    const authors = z.array(z.object({ model: z.string(), family: z.string() })).safeParse(result._meta?.workedBy);
+    if (!authors.success || authors.data.length !== 1 || authors.data[0]?.model !== model) {
+      throw new ModelError('model_setup');
+    }
+    return { reply: chunks.join('').trim() || null, served: authors.data[0].model, steps: (server?.calls() ?? 0) + 1 };
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof FixedError) throw error;
