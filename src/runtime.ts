@@ -122,21 +122,28 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
       log.warn({ event: 'acknowledgement_unsent', ...work.fields, ...failure(error) });
     }
   }
-  // A person waiting on this reply hears a plain notice when none can be produced, whatever the cause.
-  const tell = async (notice: keyof typeof NOTICES) => {
-    if (!work.notify) return;
-    // Like a reply: a crash during this send leaves it unknown, so work that resumes is not answered on top of it.
-    state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
+  // Another process took this work over after its lease, or it was cancelled: whatever that recorded stands.
+  const lost = (): Outcome => {
+    state.done(result.event_id);
+    log.warn({ event: 'send_not_ours', ...work.fields });
+    return { ...state.result(result.event_id)!, steps: result.steps };
+  };
+  // A person waiting on this reply hears a plain notice when none can be produced, whatever the cause. It is a send
+  // like the reply: at most one of the two starts, once.
+  const refuse = async (notice: keyof typeof NOTICES, status: Result['status'], error: string): Promise<Outcome> => {
+    if (!work.notify) return finish(status, error);
+    if (!state.beginSend(result)) return lost();
     try {
       await work.deliver(NOTICES[notice]);
     } catch (sent) {
       log.warn({ event: 'notice_unsent', ...work.fields, notice, ...failure(sent) });
     }
+    return finish(status, error);
   };
   const ended = async () => {
-    if (signal.reason !== SHUTDOWN) await tell('deadline');
-    else if (!work.resumes) await tell('restart');
-    return finish('unfinished', 'deadline');
+    if (!work.resumes) return refuse(signal.reason === SHUTDOWN ? 'restart' : 'deadline', 'unfinished', 'deadline');
+    // Unfinished means due again, so work that resumes ends so only at a stop.
+    return signal.reason === SHUTDOWN ? finish('unfinished', 'deadline') : refuse('deadline', 'failed', 'deadline');
   };
   let turns: Turn[];
   try {
@@ -144,8 +151,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   } catch (error) {
     cause = failure(error);
     if (signal.aborted) return await ended();
-    await tell('history');
-    return finish('failed', work.refusal);
+    return refuse('history', 'failed', work.refusal);
   }
   if (signal.aborted) return await ended();
   // A failed model call is tried once more only when every model was down. Otherwise the person is told plainly,
@@ -168,14 +174,12 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
       if (!work.notify) return finish('failed', code);
       // Only a chain whose every model was down is tried once more; any other class would fail, and alarm, again.
       if (error instanceof ModelError && error.retry && attempt === 1) continue;
-      await tell(notice);
-      return finish('failed', code);
+      return refuse(notice, 'failed', code);
     }
   }
   if (signal.aborted) return await ended();
   if (!result.reply || !result.served) {
-    await tell('model');
-    return finish('failed', 'incomplete_router_response');
+    return refuse('model', 'failed', 'incomplete_router_response');
   }
   const count = wordCount(result.reply);
   if (work.shorten && count > work.shorten.max_words) {
@@ -197,9 +201,8 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     }
   }
 
-  // A crash after this write leaves delivery unknown; a repeat cannot send again, even across
-  // processes or restarts. After a restart the row counts as failed.
-  state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
+  // After a restart the row counts as failed.
+  if (!state.beginSend(result)) return lost();
   try {
     await work.deliver(result.reply + fallbackLine(result.served, fallback));
   } catch (error) {
@@ -279,10 +282,8 @@ export class Runtime {
       settle(false);
       return;
     }
-    // The reason is the first abort's: a stop during the deadline's notice doesn't make the work due again.
-    const either = AbortSignal.any([signal, this.stopping.signal]);
-    const task = this.handle(event, either).then(({ status }) => {
-      settle(status !== 'unfinished' || either.reason !== SHUTDOWN);
+    const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal])).then(({ status }) => {
+      settle(status !== 'unfinished');
     });
     this.running.add(task);
     try {

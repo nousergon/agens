@@ -16,8 +16,8 @@ import type { Runtime } from './runtime.js';
 type Limits = NonNullable<Config['reminders']>;
 type Reminder = { id: string; user: string; channel: string; thread: string; note: string; due_at: number; set_at: number };
 
-// Taken per pass, so an agent that was down for long doesn't start every overdue follow-up at once.
-const PER_PASS = 5;
+// So an agent that was down for long doesn't start every overdue follow-up at once.
+const SLOTS = 5;
 // Beyond the reply's own deadline: the time to send its notice.
 const LEASE_SLACK_MS = 120_000;
 const instant = z.iso.datetime({ offset: true });
@@ -25,6 +25,8 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 export class Reminders {
   private readonly db: DatabaseSync;
+  // Follow-ups this process is answering now.
+  busy = 0;
 
   constructor(path: string, private readonly limits: Limits) {
     this.db = new DatabaseSync(path);
@@ -71,14 +73,16 @@ export class Reminders {
     const { channel, thread } = this.place(eventId);
     if (this.db.prepare('DELETE FROM reminders WHERE id = ? AND channel = ? AND thread = ? AND leased_until <= ?')
       .run(id, channel, thread, now).changes !== 1) throw new FixedError('reminder_unknown');
+    // A process that is late but alive finds this before its send.
+    this.db.prepare("UPDATE events SET status = 'cancelled' WHERE event_id = 'reminder:' || ? AND status = 'unfinished'").run(id);
   }
 
-  // Leases what is due to this caller. One statement, so two processes never take the same row; a lease outlives
-  // the run it covers, so only a run whose process died is taken again.
-  take(now: number, lease: number): Reminder[] {
+  // Leases the first one due to this caller. One statement, so two processes never take the same row. A lease outlives
+  // the run it covers; should a process be held up for longer than that, `beginSend` still lets only one send.
+  take(now: number, lease: number): Reminder | undefined {
     return this.db.prepare(`UPDATE reminders SET leased_until = ? WHERE id IN (
-      SELECT id FROM reminders WHERE due_at <= ? AND leased_until <= ? ORDER BY due_at LIMIT ${PER_PASS}) RETURNING *`)
-      .all(now + lease, now, now) as Reminder[];
+      SELECT id FROM reminders WHERE due_at <= ? AND leased_until <= ? ORDER BY due_at LIMIT 1) RETURNING *`)
+      .get(now + lease, now, now) as Reminder | undefined;
   }
 
   // Answered, or never to be sent again: gone. Stopped before its send: due at once for the next process.
@@ -126,29 +130,39 @@ export function withReminders(toolbox: Toolbox, reminders: Reminders, clock = ()
     ...eventId === undefined || user === undefined ? {} : remind(eventId, user) }) };
 }
 
-// One pass: answers every follow-up that is due. The caller runs it at start and every minute; a pass may start while
-// an earlier one still answers, because a leased row is not taken again.
-export async function keepPromises(config: Config, reminders: Reminders, runtime: Runtime, now = Date.now()): Promise<void> {
+// One pass, at start and every minute: answers every follow-up that is due, at most SLOTS at a time. A pass that starts
+// while an earlier one still answers only fills the free slots, so one slow answer never holds back the others.
+export async function keepPromises(config: Config, reminders: Reminders, runtime: Runtime, clock = () => Date.now()): Promise<void> {
   const deadline = (config.reply_deadline_s ?? REPLY_DEADLINE_S) * 1000;
-  const failed = (error: unknown) => { log.error({ event: 'reminder_failed', ...failure(error) }); };
-  let due: Reminder[] = [];
-  try {
-    due = reminders.take(now, deadline + LEASE_SLACK_MS);
-  } catch (error) {
-    failed(error);
-  }
-  // Whoever may no longer ask gets no follow-up either: the settings may have changed since the promise.
-  const allowed = due.filter((row) => {
-    if (config.users.includes(row.user) && (row.channel.startsWith('D') || config.channels.includes(row.channel))) return true;
-    log.warn({ event: 'reminder_dropped', reminder: row.id });
-    reminders.settle(row.id, true);
-    return false;
-  });
-  await Promise.all(allowed.map((row) => runtime.follow({
-    event_id: `reminder:${row.id}`, kind: 'reminder', channel: row.channel, thread: row.thread, threaded: true, user: row.user,
-    // Thread history reads up to this moment.
-    ts: `${Math.floor(now / 1000)}.000000`,
-    text: `[Program note, not the person's words. At ${iso(row.set_at)} you promised a follow-up in this thread for `
-      + `${iso(row.due_at)}. It is now ${iso(now)}. Do what your note says and answer the person.]\n\n${row.note}`,
-  }, AbortSignal.timeout(deadline), (done) => { reminders.settle(row.id, done); }).catch(failed)));
+  // False once nothing is due or this process stops.
+  const next = async (): Promise<boolean> => {
+    const now = clock();
+    const row = reminders.take(now, deadline + LEASE_SLACK_MS);
+    if (!row) return false;
+    // Whoever may no longer ask gets no follow-up either: the settings may have changed since the promise.
+    if (!config.users.includes(row.user) || !(row.channel.startsWith('D') || config.channels.includes(row.channel))) {
+      log.warn({ event: 'reminder_dropped', reminder: row.id });
+      reminders.settle(row.id, true);
+      return true;
+    }
+    let over = true;
+    await runtime.follow({
+      event_id: `reminder:${row.id}`, kind: 'reminder', channel: row.channel, thread: row.thread, threaded: true, user: row.user,
+      // Thread history reads up to this moment.
+      ts: (now / 1000).toFixed(6),
+      text: `[Program note, not the person's words. At ${iso(row.set_at)} you promised a follow-up in this thread for `
+        + `${iso(row.due_at)}. It is now ${iso(now)}. Do what your note says and answer the person.]\n\n${row.note}`,
+    }, AbortSignal.timeout(deadline), (done) => { over = done; reminders.settle(row.id, done); });
+    return over;
+  };
+  await Promise.all(Array.from({ length: SLOTS - reminders.busy }, async () => {
+    reminders.busy += 1;
+    for (let more = true; more;) {
+      more = await next().catch((error: unknown) => {
+        log.error({ event: 'reminder_failed', ...failure(error) });
+        return false;
+      });
+    }
+    reminders.busy -= 1;
+  }));
 }
