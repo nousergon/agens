@@ -102,7 +102,8 @@ const schema = z.object({
   // A job may add hosts and credentials to the sandbox and raise its own step and time limits; the live agent never
   // gets them, because only `forJob` merges them in.
   // `teammates`: other agents' bots that may also be in the job's channel, and so may read its post.
-  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), prompt_path: nonempty,
+  // `wait_for`: one of `users`. While Slack shows them as away, the job does nothing and its timer tries again.
+  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), wait_for: id.optional(), prompt_path: nonempty,
     prompt_sha256: digest,
     timeout_s: z.int().min(10).max(3600).default(120),
     bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
@@ -287,8 +288,9 @@ const schema = z.object({
   const jobs = isRecord(config.jobs) ? config.jobs : undefined;
   if (!channels || !jobs) return;
   for (const [name, job] of Object.entries(jobs)) {
-    if (!isRecord(job) || typeof job.channel !== 'string') continue;
-    if (!channels.includes(job.channel)) fail(ctx, [['jobs', name, 'channel']]);
+    if (!isRecord(job)) continue;
+    if (typeof job.channel === 'string' && !channels.includes(job.channel)) fail(ctx, [['jobs', name, 'channel']]);
+    if (typeof job.wait_for === 'string' && Array.isArray(config.users) && !config.users.includes(job.wait_for)) fail(ctx, [['jobs', name, 'wait_for']]);
   }
 }, whenInvalid)
 .superRefine((config, ctx) => {

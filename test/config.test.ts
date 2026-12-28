@@ -146,6 +146,11 @@ it('names the App private key field when the agent or a job reads it', () => {
   });
 });
 
+it('refuses a job that waits for someone who is not an allowed user', () => {
+  expect(failed({ ...base(), jobs: { daily: { ...job(), wait_for: 'UOTHER' } } })).toStrictEqual({
+    error: 'invalid_config', fields: ['jobs.daily.wait_for'] });
+});
+
 it('refuses reminders without bash, because the model would have no tool loop to use them in', () => {
   expect(failed({ ...base(), reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });
 });
