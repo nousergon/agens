@@ -145,3 +145,7 @@ it('names the App private key field when the agent or a job reads it', () => {
     error: 'invalid_config', fields: ['jobs.daily.bash.env', 'bash.github_app.private_key_env'],
   });
 });
+
+it('refuses reminders without bash, because the model would have no tool loop to use them in', () => {
+  expect(failed({ ...base(), reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });
+});

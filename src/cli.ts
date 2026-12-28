@@ -13,6 +13,7 @@ import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
 import { catalog, router } from './router.js';
 import { log, Runtime } from './runtime.js';
+import { keepPromises, Reminders, withReminders } from './remind.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
@@ -94,7 +95,10 @@ async function main() {
     const models = catalog(config);
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    const answer = router(config, role, (listed) => state.getPick(listed)?.model ?? null, () => models.pickable, toolbox,
+    const reminders = command === 'serve' && config.reminders && toolbox
+      ? new Reminders(config.state_path, config.reminders) : undefined;
+    const answer = router(config, role, (listed) => state.getPick(listed)?.model ?? null, () => models.pickable,
+      reminders && toolbox ? withReminders(toolbox, reminders) : toolbox,
       shared ? () => sharedNotes(shared) : undefined);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
@@ -121,6 +125,10 @@ async function main() {
       // Answer what a stopped process left, then retry any notice that failed to send, every five minutes.
       await runtime.recover();
       setInterval(() => { void runtime.recover(); }, 300_000).unref();
+      if (reminders) {
+        void keepPromises(config, reminders, runtime);
+        setInterval(() => { void keepPromises(config, reminders, runtime); }, 60_000).unref();
+      }
       return;
     } else {
       // Script events are never threaded; there is no earlier thread to read.

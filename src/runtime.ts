@@ -41,6 +41,8 @@ export type Work = {
   // A person is waiting on this reply: a failed model call is retried once and then answered with a fixed notice.
   // Scheduled work is retried by its own timer, so it posts nothing on failure.
   notify?: boolean;
+  // The next process takes this work up again after a stop, so a stop is not told to the person.
+  resumes?: boolean;
   // Tells the person at once, before any model call, that the request arrived and is being worked on.
   acknowledge?: () => Promise<void>;
   // A reply over max_words goes back to the model once with `shortenNote`. The second reply is sent
@@ -115,7 +117,8 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     }
   };
   const ended = async () => {
-    await tell(signal.reason === SHUTDOWN ? 'restart' : 'deadline');
+    if (signal.reason !== SHUTDOWN) await tell('deadline');
+    else if (!work.resumes) await tell('restart');
     return finish('unfinished', 'deadline');
   };
   let turns: Turn[];
@@ -248,7 +251,26 @@ export class Runtime {
     }
   }
 
+  // Answers a promised follow-up. `settle` learns whether it is over: true once it was answered or may never be sent
+  // again, false when this process stops before the send, so the next one takes it up. It runs before `stop` returns.
+  async follow(event: Event, signal: AbortSignal, settle: (done: boolean) => void): Promise<void> {
+    if (this.stopping.signal.aborted) {
+      settle(false);
+      return;
+    }
+    const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal])).then(({ status }) => {
+      settle(status !== 'unfinished' || !this.stopping.signal.aborted);
+    });
+    this.running.add(task);
+    try {
+      await task;
+    } finally {
+      this.running.delete(task);
+    }
+  }
+
   private async handle(event: Event, signal: AbortSignal): Promise<Outcome> {
+    const promised = event.kind === 'reminder';
     let answered = false;
     const result = await run(this.state, this.answer, {
       record: { event_id: event.event_id, kind: event.kind },
@@ -267,9 +289,10 @@ export class Runtime {
         answered = true;
       },
       notify: true,
+      resumes: promised,
       ...this.config.reply_max_words
         ? { shorten: { max_words: this.config.reply_max_words, reports: this.config.reports !== undefined } } : {},
-      ...this.acknowledge ? { acknowledge: async () => {
+      ...this.acknowledge && !promised ? { acknowledge: async () => {
         this.state.hold(event.event_id, event.channel, event.thread);
         await this.send(event, ACKNOWLEDGED);
       } } : {},

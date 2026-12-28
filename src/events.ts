@@ -24,7 +24,8 @@ const envelope = z.object({
   }),
 });
 
-export type Kind = 'dm' | 'mention';
+// A reminder is the agent's own follow-up, due now in the thread it was promised in.
+export type Kind = 'dm' | 'mention' | 'reminder';
 // ts is the admitted message's own timestamp. threaded is true when it was posted inside a thread.
 export type Event = { event_id: string; kind: Kind; text: string; channel: string; thread: string; ts: string;
   threaded: boolean };

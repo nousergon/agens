@@ -27,6 +27,7 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `wiki.ts` | Add a note to this teammate's inbox. Consolidate the shared wiki: lock, start from the remote branch, one model call per inbox through the shared lifecycle, write fact lines from the notes themselves, check, one commit and push per run, then delete the merged notes. |
 | `tools/merged-prs` | Count the pull requests merged across an organization in one fixed local-time window, reading every page of one search, and print the window, count, completeness, per-repository counts and query. Installed on the image's PATH for the bash sandbox. |
 | `expert.ts` | Publish one teammate's expert page without a model: check its outline, scan it, commit only `experts/<agent>/index.md`, push, and write the reader's copy, diff and index. |
+| `remind.ts` | The `remind` tool of the serving agent: store, list and cancel a conversation's promised follow-ups in the state database. Every minute, lease those that are due to one process and answer them through the runtime. |
 | `report.ts` | The `report` tool: return the pinned report rules when a report starts; check a report's length, scan it and write it to the outbox, returning its link. Publish the outbox without a model: commit only `reports/<author>/`, push, then empty it. |
 | `wiki-check.ts` | Parse and render pages and check the wiki's rules without a model, naming each failure by a fixed code. |
 | `script.ts` | Read script events, write the local outbox and produce the result contract. |
