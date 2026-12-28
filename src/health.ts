@@ -35,8 +35,8 @@ export class Health {
   }
 
   private model() {
-    const { chain: [active], source } = models(this.config, this.state.getPick()?.model ?? null,
-      this.catalog.pickable);
+    const listed = this.catalog.pickable;
+    const { chain: [active], source } = models(this.config, this.state.getPick(listed)?.model ?? null, listed);
     return { active, source };
   }
 
