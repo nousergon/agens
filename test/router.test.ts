@@ -167,7 +167,7 @@ it('a refused model call is retried once and then answered with a fixed notice; 
       { body: { error: { message: 'scan timed out', type: 'internal_error' } }, status: 500, calls: 2, notice: NOTICES.model,
         error: 'model_down' },
       { body: { error: { message: 'Budget has been exceeded', type: 'budget_exceeded' } }, status: 422, calls: 1,
-        notice: NOTICES.budget, error: 'router_request_failed' }];
+        notice: NOTICES.budget, error: 'model_credit' }];
     for (const [index, { body, status, calls, notice, error }] of cases.entries()) {
       let requests = 0;
       vi.stubGlobal('fetch', async (url: string) => {
@@ -283,6 +283,8 @@ it.each([
   [429, 'model_limit', true], [402, 'model_credit', true], [503, 'model_down', true],
   // A router that doesn't yet map its upstream failures to 503 still moves on to the next model.
   [500, 'model_down', true], [502, 'model_down', true], [504, 'model_down', true],
+  // The same router's spent budget before its fixed statuses: 422 with LiteLLM's budget_exceeded.
+  [422, 'model_credit', true],
   [401, 'model_setup', false], [400, 'model_invalid', false],
 ] as const)('handles HTTP %i as %s before deciding whether to ask the next model', async (status, code, next) => {
   const config = loadConfig(configFile(['example-first', 'example-second']));
@@ -290,7 +292,7 @@ it.each([
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     if (url.endsWith('/models')) return Response.json({ data: [] });
     requests.push(JSON.parse(String(init.body)));
-    return requests.length === 1 ? Response.json({ error: { message: 'upstream detail' } }, { status })
+    return requests.length === 1 ? Response.json({ error: { message: 'upstream detail', ...status === 422 ? { type: 'budget_exceeded' } : {} } }, { status })
       : Response.json({ model: 'example-second', choices: [{ message: { content: 'Hi' } }] });
   });
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);

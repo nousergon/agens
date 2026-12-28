@@ -137,7 +137,10 @@ export function router(config: Config, role: string, pick: () => string | null =
         };
       } catch (error) {
         signal.throwIfAborted();
-        const code = APICallError.isInstance(error) ? httpError(error.statusCode) : undefined;
+        // A router before its fixed statuses says a spent budget as 422 budget_exceeded; it is the same class as 402.
+        const spent = APICallError.isInstance(error)
+          && (error.data as { error?: { type?: unknown } } | undefined)?.error?.type === 'budget_exceeded';
+        const code = APICallError.isInstance(error) ? (spent ? 'model_credit' : httpError(error.statusCode)) : undefined;
         const problem = code ? new ModelError(code, error) : error;
         if (!(problem instanceof ModelError)) throw problem;
         const next = index + 1 < chain.length
