@@ -257,7 +257,7 @@ A track lead works one listed track issue: a Claude Code routine fired for it (`
 
 ## Run the image
 
-Each `vX.Y.Z` tag publishes the image named by `IMAGE` in [the release workflow](.github/workflows/image.yml)'s `env` block. It is signed with Sigstore cosign (keyless) and carries SLSA build provenance. There is no `latest` tag: pin a digest, or resolve a version tag to its digest. Verify both before use, against the identity policy in that `env` block. The commands are in the workflow's header. The image runs as the `node` user and holds no config, role or credentials. Supply them at run time:
+A change to main that touches what the image is built from is tagged as the next patch version by [release.yml](.github/workflows/release.yml), which then starts the image build on that tag. Each `vX.Y.Z` tag publishes the image named by `IMAGE` in [the image workflow](.github/workflows/image.yml)'s `env` block. It is signed with Sigstore cosign (keyless) and carries SLSA build provenance. There is no `latest` tag: pin a digest, or resolve a version tag to its digest. Verify both before use, against the identity policy in that `env` block. The commands are in the workflow's header. The image runs as the `node` user and holds no config, role or credentials. Supply them at run time:
 
 | Path in the container | Mount |
 | --- | --- |
