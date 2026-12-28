@@ -285,7 +285,6 @@ it.each([
   [500, 'model_down', true], [502, 'model_down', true], [504, 'model_down', true],
   // The same router's spent budget before its fixed statuses: 422 with LiteLLM's budget_exceeded.
   [422, 'model_credit', true],
-  [401, 'model_setup', false], [400, 'model_invalid', false],
 ] as const)('handles HTTP %i as %s before deciding whether to ask the next model', async (status, code, next) => {
   const config = loadConfig(configFile(['example-first', 'example-second']));
   const requests: Array<Record<string, unknown>> = [];
@@ -306,6 +305,51 @@ it.each([
   }
   expect(requests.map(({ model, fallbacks }) => [model, fallbacks])).toEqual(next
     ? [['example-first', undefined], ['example-second', undefined]] : [['example-first', undefined]]);
+});
+
+// A sign-in failure on one model once ended the turn although another model, on another key or account, could answer.
+it('setup_failure_moves_to_next_model', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    requests.push(String(JSON.parse(String(init.body)).model));
+    return requests.length === 1 ? Response.json({ error: { message: 'bad key test-key' } }, { status: 401 })
+      : Response.json({ model: 'example-second', choices: [{ message: { content: 'Hi' } }] });
+  });
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  await expect(router(config, 'Example role')(hello, new AbortController().signal, 'example-event')).resolves
+    .toMatchObject({ reply: 'Hi', served: 'example-second', fallback: { from: 'example-first', error: 'model_setup' } });
+  expect(requests).toEqual(['example-first', 'example-second']);
+  expect(error.mock.calls).toEqual([[{ event: 'model_setup_failed', event_id: 'example-event', model: 'example-first', next: true }]]);
+  expect(warn).not.toHaveBeenCalled();
+  // With no model after it, the setup failure is the outcome, and it is still logged for the operator.
+  const alone = loadConfig(configFile(['example-first']));
+  requests.length = 0;
+  await expect(router(alone, 'Example role')(hello, new AbortController().signal, 'example-event')).rejects.toThrow('model_setup');
+  expect(error).toHaveBeenLastCalledWith({ event: 'model_setup_failed', event_id: 'example-event', model: 'example-first', next: false });
+  // The first model answering is no fallback.
+  vi.stubGlobal('fetch', async (url: string) => url.endsWith('/models') ? Response.json({ data: [] })
+    : Response.json({ model: 'example-first', choices: [{ message: { content: 'Hi' } }] }));
+  await expect(router(config, 'Example role')(hello, new AbortController().signal)).resolves.toMatchObject({ fallback: null });
+});
+
+// A malformed request is refused by every model alike, so trying the next one only spends usage.
+it('invalid_request_stops', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    requests.push(String(JSON.parse(String(init.body)).model));
+    return Response.json({ error: { message: 'bad request' } }, { status: 400 });
+  });
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  await expect(router(config, 'Example role')(hello, new AbortController().signal)).rejects.toThrow('model_invalid');
+  expect(requests).toEqual(['example-first']);
+  expect(warn).not.toHaveBeenCalled();
+  expect(error).not.toHaveBeenCalled();
 });
 
 it('a requester outside users never starts a plan model and is answered by the next model', async () => {

@@ -5,7 +5,7 @@ import { failure, ModelError } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
-import type { Router, Turn } from './router.js';
+import type { Fallback, MovedOn, Router, Turn } from './router.js';
 import type { Result, State } from './state.js';
 
 const stdout = pino.destination(1);
@@ -67,6 +67,19 @@ export const NOTICES = {
   unfinished: 'I could not finish that or tell you why at the time. Please ask me again.',
   history: 'I could not read the earlier messages in this thread, so I did not answer. Please try again.',
 } as const;
+// Why the first model did not answer, in the line that names the model that did. One entry per failure that moves on.
+const FALLBACK_REASONS: Record<MovedOn, string> = {
+  model_limit: 'reached its limit',
+  model_credit: 'is out of credit',
+  model_down: 'is down',
+  model_setup: 'could not sign in',
+  model_requester_refused: 'is not available to you',
+};
+
+// The line a delivered reply ends with when a later model in the chain answered it.
+function fallbackLine(served: string, fallback: Fallback | null): string {
+  return fallback ? `\n\n_Answered by ${served} because ${fallback.from} ${FALLBACK_REASONS[fallback.error]}._` : '';
+}
 export const ACKNOWLEDGED = 'Got it. I am working on it and will reply here.';
 // The abort reason a stopping process gives the requests it is still working on.
 const SHUTDOWN = 'shutdown';
@@ -85,6 +98,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   const result: Outcome = { event_id: work.record.event_id, kind: work.record.kind, status: 'unfinished', reply: null, seconds: null, served: null, error: null, steps: null };
   const started = performance.now();
   let headers: Record<string, string> | undefined;
+  let fallback: Fallback | null = null;
   let cause: ReturnType<typeof failure> | undefined;
   const finish = (status: Result['status'], error: string | null) => {
     result.status = status;
@@ -92,7 +106,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     result.error = error;
     state.save(result);
     state.done(result.event_id);
-    log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, error,
+    log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, fallback, error,
       cause, router_headers: headers, steps: result.steps ?? undefined });
     return result;
   };
@@ -137,6 +151,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
+      fallback = reply.fallback ?? null;
       result.steps = reply.steps ?? null;
       break;
     } catch (error) {
@@ -167,6 +182,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
         result.reply = second.reply;
         result.served = second.served;
         headers = second.headers;
+        fallback = second.fallback ?? null;
         result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
         log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
       }
@@ -180,7 +196,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // processes or restarts. After a restart the row counts as failed.
   state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
   try {
-    await work.deliver(result.reply);
+    await work.deliver(result.reply + fallbackLine(result.served, fallback));
   } catch (error) {
     cause = failure(error);
     return finish('delivery_unknown', 'delivery_unconfirmed');

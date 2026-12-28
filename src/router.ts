@@ -17,7 +17,15 @@ export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: st
   served: string | null;
   headers?: RouterHeaders;
   steps?: number;
+  // The first model in the chain that failed and its code, set only when a later model answered.
+  fallback?: Fallback | null;
 }>;
+
+// The failures that move on to the next model; a 400 (model_invalid) is not one of them.
+const movesOn = ['model_limit', 'model_credit', 'model_down', 'model_setup', 'model_requester_refused'] as const;
+export type MovedOn = typeof movesOn[number];
+export type Fallback = { from: string; error: MovedOn };
+const moved = (code: ModelError['message']): code is MovedOn => (movesOn as readonly string[]).includes(code);
 
 function routerHeaders(headers: Record<string, string> | undefined): RouterHeaders {
   const picked: RouterHeaders = {};
@@ -37,6 +45,8 @@ const routerErrors = new Map<number, ModelError['message']>([
   [401, 'model_setup'], [403, 'model_setup'], [400, 'model_invalid'],
 ]);
 
+// A limit, credit, availability, sign-in or setup failure (401, 403) moves on to the next model: another model may sit
+// on another account or key. A 400 is the request itself, which the next model would refuse too, so it stops the turn.
 // Any other 5xx is the router or its upstream failing: the model is down for this call (decision 0030), so the next
 // model is tried rather than the turn ending on a router that maps its errors less finely.
 function httpError(status: number | undefined): ModelError['message'] | undefined {
@@ -116,15 +126,16 @@ export function router(config: Config, role: string, pick: () => string | null =
     if (picked !== null && listed !== null && source === 'config') log.warn({ event: 'model_pick_stale' });
     const shared = context();
     const tools = toolbox?.tools(event_id);
+    let fallback: Fallback | null = null;
     for (const [index, model] of chain.entries()) {
       signal.throwIfAborted();
       try {
         if (inventory.isPlan(model)) {
           // Only the listed users' own requests run on a plan; anyone else's goes on to the next model.
           if (requester !== undefined && !config.users.includes(requester)) throw new ModelError('model_requester_refused');
-          return await planReply({ model, baseUrl: config.router.base_url, key, turns, signal,
+          return { ...await planReply({ model, baseUrl: config.router.base_url, key, turns, signal,
             system: shared ? role + '\n\n' + shared : role,
-            ...(tools && toolbox ? { tools, maxSteps: toolbox.max_steps } : {}) });
+            ...(tools && toolbox ? { tools, maxSteps: toolbox.max_steps } : {}) }), fallback };
         }
         const result = await generateText({
           model: provider(model),
@@ -142,6 +153,7 @@ export function router(config: Config, role: string, pick: () => string | null =
           served: result.response.modelId || null,
           headers: routerHeaders(result.response.headers),
           steps: result.steps.length,
+          fallback,
         };
       } catch (error) {
         signal.throwIfAborted();
@@ -151,12 +163,16 @@ export function router(config: Config, role: string, pick: () => string | null =
         const code = APICallError.isInstance(error) ? (spent ? 'model_credit' : httpError(error.statusCode)) : undefined;
         const problem = code ? new ModelError(code, error) : error;
         if (!(problem instanceof ModelError)) throw problem;
-        const next = index + 1 < chain.length
-          && ['model_limit', 'model_credit', 'model_down', 'model_requester_refused'].includes(problem.message);
-        if (next || problem.message === 'model_credit') {
-          log.warn({ event: 'model_failed', event_id, model, error: problem.message, next });
+        const failed = problem.message;
+        const next = index + 1 < chain.length && moved(failed);
+        // A sign-in or setup failure needs the operator whether or not another model answers, so it logs at error.
+        if (failed === 'model_setup') {
+          log.error({ event: 'model_setup_failed', event_id, model, next });
+        } else if (next || failed === 'model_credit') {
+          log.warn({ event: 'model_failed', event_id, model, error: failed, next });
         }
-        if (!next) throw problem;
+        if (!next || !moved(failed)) throw problem;
+        fallback ??= { from: model, error: failed };
       }
     }
     throw new ModelError('model_setup');

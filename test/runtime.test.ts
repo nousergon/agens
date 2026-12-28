@@ -8,6 +8,7 @@ import { admit } from '../src/events.js';
 import type { Config } from '../src/config.js';
 import { Health } from '../src/health.js';
 import { FixedError } from '../src/errors.js';
+import { job } from '../src/job.js';
 import { Catalog } from '../src/router.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
@@ -308,4 +309,48 @@ it('an overlong reply goes back to the model once and the second is sent; a fail
   const third = vi.fn();
   await new Runtime(config, state, slow, third, none).receive({ ...envelope, event_id: 'third-event' }, stop.signal);
   expect(texts(third)).toEqual([long]);
+});
+
+// A person once could not tell that a reply came from a fallback model rather than the one they picked.
+it('fallback_reply_says_which_model_answered', async () => {
+  const line = '\n\n_Answered by example-second because example-first could not sign in._';
+  const fallback = { from: 'example-first', error: 'model_setup' as const };
+  const info = vi.spyOn(log, 'info');
+  const send = vi.fn();
+  await new Runtime(config, state, vi.fn(async () => ({ reply: 'Hello back.', served: 'example-second', fallback })), send, none)
+    .receive(envelope, signal);
+  expect(texts(send)).toEqual(['Hello back.' + line]);
+  expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_finished', served: 'example-second', fallback }));
+
+  // The first model answered: no line.
+  const plain = vi.fn();
+  await new Runtime(config, state, vi.fn(async () => ({ reply: 'Hello back.', served: 'example-first', fallback: null })), plain, none)
+    .receive({ ...envelope, event_id: 'plain-event' }, signal);
+  expect(texts(plain)).toEqual(['Hello back.']);
+
+  // After the shorten pass the second answer's fallback wins, whichever way it goes.
+  config.reply_max_words = 5;
+  const long = 'word '.repeat(10).trim();
+  const shortened = vi.fn();
+  await new Runtime(config, state, vi.fn()
+    .mockResolvedValueOnce({ reply: long, served: 'example-first', fallback: null })
+    .mockResolvedValueOnce({ reply: 'Short.', served: 'example-third', fallback: { from: 'example-first', error: 'model_limit' } }),
+  shortened, none).receive({ ...envelope, event_id: 'shortened-event' }, signal);
+  expect(texts(shortened)).toEqual(['Short.\n\n_Answered by example-third because example-first reached its limit._']);
+  const cleared = vi.fn();
+  await new Runtime(config, state, vi.fn()
+    .mockResolvedValueOnce({ reply: long, served: 'example-second', fallback })
+    .mockResolvedValueOnce({ reply: 'Short.', served: 'example-first', fallback: null }),
+  cleared, none).receive({ ...envelope, event_id: 'cleared-event' }, signal);
+  expect(texts(cleared)).toEqual(['Short.']);
+  delete config.reply_max_words;
+
+  // A scheduled job's post carries the same line.
+  const posted: string[] = [];
+  await job(config, state, vi.fn(async () => ({ reply: 'Report.', served: 'example-second',
+    fallback: { from: 'example-first', error: 'model_down' as const } })),
+  { members: async () => ['UBOT', 'UREADER'], post: async (_channel, reply) => { posted.push(reply); } },
+  { name: 'weekly', runId: 'run-1', channel: 'CREPORT', prompt: 'Report', timeout_s: 60 }, signal);
+  expect(posted).toEqual(['Report.\n\n_Answered by example-second because example-first is down._']);
+  info.mockRestore();
 });
