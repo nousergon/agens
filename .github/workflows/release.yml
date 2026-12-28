@@ -11,9 +11,9 @@ name: Release
 # recursive runs), but a `workflow_dispatch` it sends does, and that run's ref is the tag. So the signature's identity
 # stays image.yml@refs/tags/vX.Y.Z, the identity image.yml's RELEASE_IDENTITY and every consumer check.
 #
-# A run that stopped after tagging is repaired by the next run: a release tag with no image.yml run at all and no image
-# in the registry is dispatched again. A second dispatch of a tag that is already built does nothing, because image.yml skips a version
-# that is already published.
+# Every run also builds again each release whose image is missing from the registry, the only record it trusts: a
+# run that stopped after tagging, or a failed build. A second dispatch of a tag that is built does nothing, because
+# image.yml skips a version that is already published.
 #
 # For a minor or major release, push a tag (vX.Y.0) on the newest main commit by hand. Its push starts image.yml, and
 # the next release here continues from it.
@@ -68,13 +68,6 @@ jobs:
           trap record EXIT
           IMAGE="$(yq -e '.env.IMAGE' .github/workflows/image.yml)"  # its one home
           dispatch() { gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$1"; }
-          # A failed lookup stops the run (red on main): it never reads as an answer.
-          started() {
-            local n
-            n="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --branch "$1" --limit 1 --json databaseId --jq length)" ||
-              { outcome=run_list_failed; exit 1; }
-            [ "$n" != 0 ]
-          }
           # Only the registry's answer that this very tag is not found means missing; any other error stops the run.
           published() {
             local err
@@ -83,15 +76,16 @@ jobs:
             return 1
           }
 
-          mapfile -t recent < <(grep -m5 -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
+          mapfile -t releases < <(grep -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
             < <(git tag --merged HEAD --list --sort=-version:refname 'v*'))
-          tag="${recent[0]}" sha="$(git rev-parse "${recent[0]}^{commit}")"
-          # Repair: a run that tagged and then stopped before its dispatch, among the five newest releases (a tag
-          # pushed by hand above it does not hide one). Only an image that is missing, from a tag no build ever ran
-          # for: an older tag's image.yml may lack the guard against publishing a version twice.
+          tag="${releases[0]}" sha="$(git rev-parse "${releases[0]}^{commit}")"
+          # Repair, with the registry as the only record: every release whose image is not there is built again. That
+          # covers a run that stopped after tagging and a build that failed. A build still running is queued behind
+          # itself (image.yml's concurrency) and then finds its version published and skips. A failed build is built
+          # again by every run until it is fixed, and each failure raises image.yml's alarm.
           repaired=''
-          for old in "${recent[@]}"; do
-            if ! started "$old" && ! published "$old"; then dispatch "$old"; repaired="$repaired,dispatched_$old"; fi
+          for old in "${releases[@]}"; do
+            published "$old" || { dispatch "$old"; repaired="$repaired,dispatched_$old"; }
           done
 
           # The next version, when main changed what the image is built from (the Containerfile's COPY sources and
@@ -109,6 +103,6 @@ jobs:
           elif [ "$have" != "$sha" ]; then
             outcome=tag_conflict; exit 1  # never moved
           fi
-          # A tag pushed by hand started its own build; a second one would only find the version published.
-          started "$tag" || dispatch "$tag"
+          # A tag pushed by hand started its own build too; the later of the two finds the version published.
+          dispatch "$tag"
           outcome="tagged$repaired"
