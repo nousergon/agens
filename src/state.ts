@@ -74,10 +74,10 @@ export class State {
     return true;
   }
 
-  // An unfinished end never covers another process's later one.
+  // A reminder's unfinished end never covers what the process that took it over has recorded.
   save(result: Result): void {
     this.db.prepare(`UPDATE events SET status = ?1, reply = ?2, seconds = ?3, served = ?4, error = ?5
-      WHERE event_id = ?6 AND (?1 != 'unfinished' OR status = 'unfinished')`)
+      WHERE event_id = ?6 AND (?1 != 'unfinished' OR kind != 'reminder' OR status = 'unfinished')`)
       .run(result.status, result.reply, result.seconds, result.served, result.error, result.event_id);
   }
 

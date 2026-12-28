@@ -147,11 +147,17 @@ it('names the App private key field when the agent or a job reads it', () => {
 });
 
 it('refuses reminders without bash, because the model would have no tool loop to use them in', () => {
-  expect(failed({ ...base(), reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });
+  expect(failed({ ...base(), state_path: '/srv/state.db', reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });
+});
+
+it('refuses reminders with an in-memory state, which would forget every promise at a stop', () => {
+  expect(failed({ ...base(), bash: { workdir: '/srv/work' }, reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['state_path', 'reminders'] });
 });
 
 it('refuses a held job that nobody would send, and a presence that no allowed user has', () => {
   const jobs = { daily: { ...job(), when_away: 'hold' } };
-  expect(failed({ ...base(), jobs })).toStrictEqual({ error: 'invalid_config', fields: ['away', 'jobs.daily.when_away'] });
-  expect(failed({ ...base(), jobs, away: { user: 'UOTHER' } })).toStrictEqual({ error: 'invalid_config', fields: ['away.user'] });
+  const stored = { ...base(), state_path: '/srv/state.db' };
+  expect(failed({ ...stored, jobs })).toStrictEqual({ error: 'invalid_config', fields: ['away', 'jobs.daily.when_away'] });
+  expect(failed({ ...base(), jobs, away: { user: base().users[0] } })).toStrictEqual({ error: 'invalid_config', fields: ['state_path', 'jobs.daily.when_away'] });
+  expect(failed({ ...stored, jobs, away: { user: 'UOTHER' } })).toStrictEqual({ error: 'invalid_config', fields: ['away.user'] });
 });

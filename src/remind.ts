@@ -14,7 +14,7 @@ import type { Runtime } from './runtime.js';
 // messages were rejected: they send a text written now, and a follow-up needs the state at its time.
 
 type Limits = NonNullable<Config['reminders']>;
-type Reminder = { id: string; user: string; channel: string; thread: string; note: string; due_at: number; set_at: number };
+type Reminder = { id: string; user: string; channel: string; thread: string; note: string; due_at: number; set_at: number; leased_until: number };
 
 // So an agent that was down for long doesn't start every overdue follow-up at once.
 const SLOTS = 5;
@@ -79,7 +79,10 @@ export class Reminders {
       gone = this.db.prepare(`DELETE FROM reminders WHERE id = ?1 AND channel = ?2 AND thread = ?3 AND leased_until <= ?4
         AND NOT EXISTS (SELECT 1 FROM events WHERE event_id = 'reminder:' || ?1 AND status != 'unfinished')`)
         .run(id, channel, thread, now).changes === 1;
-      if (gone) this.db.prepare("UPDATE events SET status = 'cancelled' WHERE event_id = 'reminder:' || ?").run(id);
+      if (gone) {
+        this.db.prepare(`INSERT INTO events (event_id, kind, status) VALUES ('reminder:' || ?, 'reminder', 'cancelled')
+          ON CONFLICT (event_id) DO UPDATE SET status = 'cancelled'`).run(id);
+      }
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
@@ -96,9 +99,11 @@ export class Reminders {
       .get(now + lease, now, now) as Reminder | undefined;
   }
 
-  // Answered, or never to be sent again: gone. Stopped before its send: due at once for the next process.
-  settle(id: string, done: boolean): void {
-    this.db.prepare(done ? 'DELETE FROM reminders WHERE id = ?' : 'UPDATE reminders SET leased_until = 0 WHERE id = ?').run(id);
+  // Answered, or never to be sent again: gone. Stopped before its send: due at once for the next process, unless this
+  // lease has run out and another process holds the row.
+  settle(row: Reminder, done: boolean): void {
+    if (done) this.db.prepare('DELETE FROM reminders WHERE id = ?').run(row.id);
+    else this.db.prepare('UPDATE reminders SET leased_until = 0 WHERE id = ? AND leased_until = ?').run(row.id, row.leased_until);
   }
 
   close(): void {
@@ -153,7 +158,7 @@ export async function keepPromises(config: Config, reminders: Reminders, runtime
     // Whoever may no longer ask gets no follow-up either: the settings may have changed since the promise.
     if (!config.users.includes(row.user) || !(row.channel.startsWith('D') || config.channels.includes(row.channel))) {
       log.warn({ event: 'reminder_dropped', reminder: row.id });
-      reminders.settle(row.id, true);
+      reminders.settle(row, true);
       return true;
     }
     let over = true;
@@ -163,7 +168,7 @@ export async function keepPromises(config: Config, reminders: Reminders, runtime
       ts: (now / 1000).toFixed(6),
       text: `[Program note, not the person's words. At ${iso(row.set_at)} you promised a follow-up in this thread for `
         + `${iso(row.due_at)}. It is now ${iso(now)}. Do what your note says and answer the person.]\n\n${row.note}`,
-    }, AbortSignal.timeout(deadline), (done) => { over = done; reminders.settle(row.id, done); });
+    }, AbortSignal.timeout(deadline), (done) => { over = done; reminders.settle(row, done); });
     return over;
   };
   await Promise.all(Array.from({ length: SLOTS - reminders.busy }, async () => {

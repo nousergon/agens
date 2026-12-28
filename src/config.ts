@@ -300,10 +300,13 @@ const schema = z.object({
   if (away && typeof away.user === 'string' && Array.isArray(config.users) && !config.users.includes(away.user)) {
     fail(ctx, [['away', 'user']]);
   }
-  // Without `away` nobody would ever send a held post.
+  // Without `away` nobody would ever send a held post, and an in-memory state ends with the job's own process.
   for (const [name, job] of Object.entries(isRecord(config.jobs) ? config.jobs : {})) {
     if (config.away === undefined && isRecord(job) && job.when_away === 'hold') fail(ctx, [['away'], ['jobs', name, 'when_away']]);
+    if (config.state_path === ':memory:' && isRecord(job) && job.when_away === 'hold') fail(ctx, [['state_path'], ['jobs', name, 'when_away']]);
   }
+  // A promise has to outlive the process.
+  if (config.state_path === ':memory:' && config.reminders !== undefined) fail(ctx, [['state_path'], ['reminders']]);
 }, whenInvalid)
 .superRefine((config, ctx) => {
   if (!isRecord(config) || config.bash !== undefined) return;
