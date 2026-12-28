@@ -10,7 +10,8 @@ export type JobSlack = {
   members: (channel: string, signal: AbortSignal) => Promise<string[]>;
   post: (channel: string, reply: string) => Promise<void>;
 };
-export type JobSpec = { name: string; runId: string; channel: string; prompt: string; timeout_s: number };
+export type JobSpec = { name: string; runId: string; channel: string; teammates?: readonly string[]; prompt: string;
+  timeout_s: number };
 
 export const runId = /^[A-Za-z0-9:._-]{1,128}$/;
 
@@ -20,16 +21,16 @@ export function loadJob(config: Config, name: string, id: string): JobSpec {
   const job = Object.hasOwn(jobs, name) ? jobs[name] : undefined;
   if (!job) throw new FixedError('unknown_job');
   if (!runId.test(id)) throw new FixedError('invalid_run_id');
-  return { name, runId: id, channel: job.channel, timeout_s: job.timeout_s,
+  return { name, runId: id, channel: job.channel, ...(job.teammates ? { teammates: job.teammates } : {}), timeout_s: job.timeout_s,
     prompt: pinnedFile(job.prompt_path, job.prompt_sha256, 'prompt_pin_mismatch') };
 }
 
-// A report carries private text, so its channel may hold only this bot and allowed users. The
-// bot must be listed too: a list without it is not this channel's whole membership.
-async function privateChannel(config: Config, slack: JobSlack, channel: string, signal: AbortSignal) {
-  const members = await slack.members(channel, signal);
-  if (!members.includes(config.bot_user) ||
-      !members.every((member) => member === config.bot_user || config.users.includes(member))) {
+// A report carries private text, so its channel may hold only this bot, allowed users and the job's named
+// teammates. The bot must be listed too: a list without it is not this channel's whole membership.
+async function privateChannel(config: Config, slack: JobSlack, spec: JobSpec, signal: AbortSignal) {
+  const members = await slack.members(spec.channel, signal);
+  const allowed = [config.bot_user, ...config.users, ...spec.teammates ?? []];
+  if (!members.includes(config.bot_user) || !members.every((member) => allowed.includes(member))) {
     throw new FixedError('job_channel_not_private');
   }
 }
@@ -43,7 +44,7 @@ export function job(config: Config, state: State, answer: Router, slack: JobSlac
     started: 'job_started',
     finished: 'job_finished',
     prepare: async (signal) => {
-      await privateChannel(config, slack, spec.channel, signal);
+      await privateChannel(config, slack, spec, signal);
       return [{ role: 'user', content: spec.prompt }];
     },
     refusal: 'job_channel_not_private',
