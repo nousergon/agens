@@ -124,9 +124,10 @@ export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
   url: string | null; error: string | null; shown: string | null;
-  handoff: 'pending' | 'queued' | null; handoff_dir: string | null;
+  handoff: 'pending' | 'staged' | 'queued' | null; handoff_dir: string | null;
   outcome_shown: string | null; outcome_claim: string | null; outcome_claim_at: number | null;
 };
+type HandoffStep = 'staged' | 'queued' | { refused: string };
 export const UNATTENDED = 'unattended';
 // Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
 const IN_FLIGHT_MS = 15 * 60_000;
@@ -189,8 +190,8 @@ export class Proposals {
   uncarded(now: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NULL
       AND (status = 'approved' OR (status = 'pending' AND expires_at > ?)
-        OR (kind != 'lead_start' AND (status IN ('done', 'failed')
-          OR (status = 'delivery_unknown' AND error IS NOT 'send_pending')))) ORDER BY rowid`).all(now) as Row[];
+        OR (kind != 'lead_start' AND (handoff IS NOT NULL OR decided_at > ?) AND (status IN ('done', 'failed')
+          OR (status = 'delivery_unknown' AND error IS NOT 'send_pending')))) ORDER BY rowid`).all(now, now - RECENT_MS) as Row[];
   }
 
   setCard(id: string, ts: string): void {
@@ -220,18 +221,17 @@ export class Proposals {
       ORDER BY decided_at, rowid`).all(kind === 'lead_start' ? 1 : 0) as Row[];
   }
 
-  // Expired cards from the last week, and lead starts, whose card does not show their outcome yet. A start claimed and still in flight (`send_pending`) is
-  // left alone until the lead unit's run could no longer be going, then shown as unknown. `shown` records the status
-  // and error a card showed, so a later outcome still reaches it.
+  // Limit direct write retries to the last week because older executors never recorded successful
+  // card updates. Leave an in-flight claim alone until the run could no longer be going.
   unshown(now: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NOT NULL
       AND ((kind = 'lead_start' AND (status IN ('done', 'failed')
           OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?))))
-        OR (kind != 'lead_start' AND handoff IS NULL AND (status IN ('done', 'failed')
+        OR (kind != 'lead_start' AND handoff IS NULL AND decided_at > ? AND (status IN ('done', 'failed')
           OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?))))
         OR (status = 'expired' AND expires_at > ?))
       AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`)
-      .all(now - IN_FLIGHT_MS, now - IN_FLIGHT_MS, now - RECENT_MS) as Row[];
+      .all(now - IN_FLIGHT_MS, now - RECENT_MS, now - IN_FLIGHT_MS, now - RECENT_MS) as Row[];
   }
 
   // Host-handled writes whose outcome has not reached both its card and its thread yet.
@@ -242,14 +242,33 @@ export class Proposals {
         OR outcome_shown IS NOT (status || ':' || COALESCE(error, ''))) ORDER BY rowid`).all() as Row[];
   }
 
-  handoffStart(id: string, dir: string): boolean {
-    return this.db.prepare(`UPDATE proposals SET handoff = 'pending', handoff_dir = ?
-      WHERE id = ? AND status = 'approved' AND handoff IS NULL`).run(dir, id).changes === 1;
+  handoffStart(id: string, dir: string, state: 'pending' | 'queued' = 'pending'): boolean {
+    return this.db.prepare(`UPDATE proposals SET handoff = ?, handoff_dir = ?
+      WHERE id = ? AND status = 'approved' AND handoff IS NULL`).run(state, dir, id).changes === 1;
   }
 
-  handoffQueued(id: string): boolean {
-    return this.db.prepare(`UPDATE proposals SET handoff = 'queued'
-      WHERE id = ? AND status = 'approved' AND handoff = 'pending'`).run(id).changes === 1;
+  // Serialize each filesystem transition with recovery and revocation. Commit staging before
+  // publishing, so a missing staged file after a crash means the rename already happened.
+  advanceHandoff(id: string, advance: (row: Row) => HandoffStep): HandoffStep | undefined {
+    let next: HandoffStep | undefined;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const row = this.get(id);
+      if (row?.status === 'approved' && (row.handoff === 'pending' || row.handoff === 'staged')) {
+        next = advance(row);
+        if (typeof next === 'string') {
+          this.db.prepare('UPDATE proposals SET handoff = ? WHERE id = ?').run(next, id);
+        } else {
+          this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?, handoff = NULL, handoff_dir = NULL
+            WHERE id = ?`).run(next.refused, id);
+        }
+      }
+      this.db.exec('COMMIT');
+      return next;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   // Atomically claim delivery of one host write's outcome so concurrent passes post it once. A stale claim
@@ -303,12 +322,13 @@ export class Proposals {
   // mid-send is never retried, by this process or another.
   claim(id: string): boolean {
     return this.db.prepare(`UPDATE proposals SET status = 'delivery_unknown', error = 'send_pending'
-      WHERE id = ? AND status = 'approved'`).run(id).changes === 1;
+      WHERE id = ? AND status = 'approved' AND handoff IS NULL`).run(id).changes === 1;
   }
 
   // Refused before any claim, so nothing was sent.
   refuse(id: string, error: string): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ? WHERE id = ? AND status = 'approved'`)
+    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?
+      WHERE id = ? AND status = 'approved' AND handoff IS NULL`)
       .run(error, id).changes === 1;
   }
 
@@ -317,7 +337,8 @@ export class Proposals {
   }
 
   finishApproved(id: string, status: 'done' | 'failed', url: string | null, error: string | null): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ? WHERE id = ? AND status = 'approved'`)
+    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ?
+      WHERE id = ? AND status = 'approved' AND handoff IS NOT NULL`)
       .run(status, url, error, id).changes === 1;
   }
 

@@ -1,11 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { card, header, outcome as outcomeText, unattendedAllowed } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
-import { installationToken } from './github.js';
 import { parse, Proposals, UNATTENDED } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
 import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
@@ -77,11 +77,12 @@ export function github(apiUrl: string, token: string | (() => Promise<string>)):
         const view = prepared ?? await editTarget(action.repo, action.number, signal);
         const remove = new Set((action.labels_remove ?? []).map((name) => name.toLowerCase()));
         const gone = [...new Set(view.labels.filter((name) => remove.has(name.toLowerCase())))];
+        // Fetch normalizes dot segments even when percent-encoded.
+        if (gone.some((name) => name === '.' || name === '..')) throw new FixedError('github_refused');
         let wrote = false;
         for (const name of gone) {
           const removed = await request('DELETE',
             `/repos/${action.repo}/issues/${action.number}/labels/${encodeURIComponent(name)}`, signal);
-          if (removed.status === 404) continue;
           if (removed.status >= 400 && removed.status < 500) {
             throw new FixedError(wrote ? 'github_unconfirmed' : 'github_refused', removed);
           }
@@ -152,7 +153,7 @@ function planAction(action: GitHubAction) {
 }
 
 function attribute(config: Config, row: Row, action: GitHubAction): void {
-  if (row.decided_by !== UNATTENDED) return;
+  if (row.decided_by !== UNATTENDED || !config.approvals!.unattended) return;
   if (action.kind === 'github_issue_edit') {
     if (action.body !== undefined) action.body = `${header(config, row)}\n\n${action.body}`;
   } else {
@@ -211,7 +212,7 @@ function readWriteOutcome(outPath: string, id: string):
 
 // A complete write file is a small regular JSON object naming this proposal and one lead-plan action.
 // A missing file, a link, an oversized file or a truncated/partial file is not accepted as queued.
-function inspectWriteFile(path: string, id: string): 'none' | 'valid' | 'invalid' {
+function inspectWriteFile(path: string, expected: object): 'none' | 'valid' | 'invalid' {
   let fd: number | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -226,14 +227,7 @@ function inspectWriteFile(path: string, id: string): 'none' | 'valid' | 'invalid
     }
     if (size > 512 * 1024) return 'invalid';
     const value: unknown = JSON.parse(buffer.subarray(0, size).toString('utf8'));
-    if (typeof value !== 'object' || value === null) return 'invalid';
-    const record = value as Record<string, unknown>;
-    const action = record.action;
-    if (record.write !== id || typeof record.repo !== 'string' || typeof action !== 'object' || action === null) {
-      return 'invalid';
-    }
-    const kind = (action as Record<string, unknown>).kind;
-    return kind === 'create_issue' || kind === 'edit_issue' || kind === 'comment' ? 'valid' : 'invalid';
+    return isDeepStrictEqual(value, expected) ? 'valid' : 'invalid';
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'none' : 'invalid';
   } finally {
@@ -241,32 +235,30 @@ function inspectWriteFile(path: string, id: string): 'none' | 'valid' | 'invalid
   }
 }
 
-// Records the handoff before writing and only moves a complete, fsynced temporary file into place,
-// so a crash can leave a recoverable pending row but never a partial file taken as queued. An
-// already complete file is adopted rather than overwritten.
-function writeHandoff(store: Proposals, row: Row, action: GitHubAction, dir: string): void {
-  const finalPath = join(dir, `write-${row.id}.json`);
-  const tmpPath = `${finalPath}.tmp`;
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const existing = inspectWriteFile(finalPath, row.id);
-  if (existing === 'valid') {
-    if (row.handoff === null && !store.handoffStart(row.id, dir)) return;
-    store.handoffQueued(row.id);
-    return;
-  }
-  if (existing === 'invalid') rmSync(finalPath, { force: true });
-  if (row.handoff === null && !store.handoffStart(row.id, dir)) return;
-  const content = Buffer.from(JSON.stringify({ write: row.id, repo: action.repo, action: planAction(action) }) + '\n');
-  const fd = openSync(tmpPath, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
-  try {
-    let offset = 0;
-    while (offset < content.length) offset += writeSync(fd, content, offset, content.length - offset);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  renameSync(tmpPath, finalPath);
-  store.handoffQueued(row.id);
+// Only a committed staged file can be published. A crash before that commit leaves a disposable
+// temporary file. After rename, even if the host has taken the write, the source is gone for good.
+function writeHandoff(store: Proposals, id: string, dir: string, expected: object, refusal?: string): string | undefined {
+  const path = join(dir, `write-${id}.json`);
+  const tmp = `${path}.tmp`;
+  const advance = () => store.advanceHandoff(id, (row) => {
+    if (row.handoff === 'staged') {
+      const staged = inspectWriteFile(tmp, expected);
+      if (staged === 'none') return 'queued';
+      if (refusal) return { refused: refusal };
+      if (staged !== 'valid') throw new Error('write_file_invalid');
+      renameSync(tmp, path);
+      return 'queued';
+    }
+    if (inspectWriteFile(path, expected) === 'valid') return 'queued';
+    if (refusal) return { refused: refusal };
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    rmSync(tmp, { force: true });
+    writeFileSync(tmp, JSON.stringify(expected) + '\n', { flag: 'wx', mode: 0o600, flush: true });
+    return 'staged';
+  });
+  const first = advance();
+  const result = first === 'staged' ? advance() : first;
+  return typeof result === 'object' ? result.refused : undefined;
 }
 
 // Delivers a finished host write's outcome to both its card and its thread. One claim covers both,
@@ -318,44 +310,36 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
     .filter((row) => row.kind !== 'lead_start' && row.handoff === null && row.status !== 'expired')
     .map((row) => row.id));
   const host = !gh && config.leads?.run;
-  const hostReader = host && config.bash?.github_app
-    ? github(config.approvals!.github_api_url, installationToken(config.bash.github_app)) : undefined;
-  const refuse = async (row: Row, reason: string) => {
-    if (!store.refuse(row.id, reason)) return;
+  const refused = async (row: Row, reason: string) => {
     ok = false;
     log.warn({ event: 'action_refused', ...fields(row), reason });
     await show(store.get(row.id)!);
   };
-  for (const listed of store.approved('github')) {
-    let row = listed;
+  for (const row of store.approved('github')) {
     const action = parse(row.content);
     if (action.kind === 'lead_start') continue;
-    // Adopt a complete write file or an outcome left by an earlier version that did not record the
-    // handoff in the row, so it is neither refused nor sent directly after a config or token change.
-    if (row.handoff === null && config.leads?.run) {
-      const dir = config.leads.run.out_path;
-      if (inspectWriteFile(join(dir, `write-${row.id}.json`), row.id) === 'valid'
-          || readWriteOutcome(dir, row.id).kind === 'outcome') {
-        store.handoffStart(row.id, dir);
-        store.handoffQueued(row.id);
-        row = store.get(row.id) ?? row;
-      }
-    }
-    // A write already handed off stays with the host: a later config change or a newly added
-    // write token neither refuses it nor sends it directly to GitHub. Wait for its outcome.
-    if (row.handoff !== null) {
-      const dir = row.handoff_dir ?? config.leads?.run?.out_path;
-      if (!dir) {
+    const dir = row.handoff_dir ?? config.leads?.run?.out_path;
+    let refusal = !gh && !host && !row.handoff ? 'github_token_missing'
+      : !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
+      : row.decided_by === UNATTENDED && !unattendedAllowed(config, action) ? 'unattended_not_allowed' : undefined;
+    attribute(config, row, action);
+    const expected = { write: row.id, repo: action.repo, action: planAction(action) };
+    const found = dir ? readWriteOutcome(dir, row.id) : undefined;
+    // A host write stays with the host even if a token is later configured. Recognize files
+    // left before handoffs were recorded only when they match the approved write in full.
+    const existing = !row.handoff && dir && inspectWriteFile(join(dir, `write-${row.id}.json`), expected) === 'valid';
+    if (row.handoff || host || found?.kind === 'outcome' || existing) {
+      if (!dir || !found) {
         ok = false;
         log.warn({ event: 'write_outcome_unread', ...fields(row), error: 'write_outcome_unread' });
         continue;
       }
-      const found = readWriteOutcome(dir, row.id);
       if (found.kind === 'invalid') {
         ok = false;
         log.warn({ event: 'write_outcome_unread', ...fields(row), error: found.error });
         continue;
       }
+      if (!row.handoff && !store.handoffStart(row.id, dir, existing ? 'queued' : 'pending')) continue;
       if (found.kind === 'outcome') {
         const finished = store.finishApproved(row.id, found.outcome, found.url, found.error);
         if (finished) {
@@ -365,49 +349,21 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
         }
         continue;
       }
-      if (row.handoff === 'pending') {
-        attribute(config, row, action);
+      if (!existing && row.handoff !== 'queued') {
+        let reason;
         try {
-          writeHandoff(store, row, action, dir);
+          reason = writeHandoff(store, row.id, dir, expected, refusal);
         } catch (error) {
           ok = false;
           log.warn({ event: 'action_write_failed', ...fields(row), ...failure(error) });
+          continue;
         }
+        if (reason) await refused(row, reason);
       }
       continue;
     }
-    // Config may have changed since the tap: a repo or kind removed since then is refused unsent.
-    let refusal = !gh && !host ? 'github_token_missing' : !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
-      : row.decided_by === UNATTENDED && !unattendedAllowed(config, action) ? 'unattended_not_allowed' : undefined;
     if (refusal) {
-      await refuse(row, refusal);
-      continue;
-    }
-    attribute(config, row, action);
-    if ('body' in action && typeof action.body === 'string' && action.body.length > 60_000) {
-      await refuse(row, 'body_too_long');
-      continue;
-    }
-    if (host) {
-      if (action.kind !== 'github_issue_create' && hostReader) {
-        try {
-          refusal = await targetRefusal(hostReader, action);
-        } catch (error) {
-          ok = false;
-          log.warn({ event: 'target_check_failed', ...fields(row), ...failure(error) });
-          continue;
-        }
-        if (refusal) {
-          await refuse(row, refusal);
-          continue;
-        }
-      }
-      try {
-        writeHandoff(store, row, action, host.out_path);
-      } catch (error) {
-        ok = false;
-        log.warn({ event: 'action_write_failed', ...fields(row), ...failure(error) });
-      }
+      if (store.refuse(row.id, refusal)) await refused(row, refusal);
       continue;
     }
     try {
@@ -418,7 +374,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
       continue;
     }
     if (refusal) {
-      await refuse(row, refusal);
+      if (store.refuse(row.id, refusal)) await refused(row, refusal);
       continue;
     }
     let prepared: { labels: string[]; url: string } | undefined;

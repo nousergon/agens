@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import type { BlockAction } from '@slack/bolt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, showAll } from '../src/act.js';
@@ -283,6 +284,16 @@ it('a card is posted on the interval once Slack recovers, and a card missing pas
 describe('unattended track inboxes', () => {
   const inbox = { kind: 'github_pr_comment', repo: 'example/queue', number: 7, body: 'Next step.' };
 
+  it('adds attribution after accepting a maximum-length PR comment', async () => {
+    config.approvals!.unattended = { enabled: true, inboxes: [inbox], max_per_hour: 1,
+      tag: 'agent-instruction', attribution: 'not an approval' };
+    const body = 'x'.repeat(60_000);
+    const slack = await offered({ 'a.json': { ...inbox, body } });
+    const send = vi.fn<GitHub['post']>(async () => 'https://github.example/x');
+    expect(await act(config, store, gh(send, 'pull_request'), slack.client)).toBe(true);
+    expect(send.mock.calls[0]![0].body?.endsWith('\n\n' + body)).toBe(true);
+  });
+
   it('with unattended off, even a listed inbox PR comment waits for a tap', async () => {
     config.approvals!.unattended = { enabled: false, inboxes: [{ repo: 'example/queue', number: 7 }], max_per_hour: 30,
       tag: 'agent-instruction', attribution: 'not an approval' };
@@ -389,6 +400,7 @@ describe('unattended issue writes handed to the host', () => {
     const slack = await offered({ 'a.json': issue });
     const row = pending();
     expect(row).toMatchObject({ status: 'approved', decided_by: 'unattended' });
+    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('unattended issue policy, without a tap');
     expect(await act(config, store, undefined, slack.client)).toBe(true);
     const file = JSON.parse(readFileSync(join(out, `write-${row.id}.json`), 'utf8')) as
       { write: string; repo: string; action: { kind: string; title: string; body: string; labels: string[] } };
@@ -396,6 +408,82 @@ describe('unattended issue writes handed to the host', () => {
       action: { kind: 'create_issue', title: 'T', labels: [] } });
     expect(file.action.body).toMatch(/^agent-instruction /);
     expect(store.get(row.id)).toMatchObject({ status: 'approved' });
+  });
+
+  it('hands comments and edits to the host without reading the sandbox App key', async () => {
+    const out = host();
+    config.bash = { workdir: folder, timeout_s: 60, memory_mb: 2048, max_steps: 1, allow_hosts: [], env: {}, read_paths: [],
+      github_app: { owner: 'example', repositories: ['other'],
+        app_id_env: 'EXAMPLE_ID', private_key_env: 'EXAMPLE_KEY', target: 'GH_TOKEN', permissions: { issues: 'read' } } };
+    config.approvals!.unattended = rules(['github_issue_comment', 'github_issue_edit']);
+    expect(proposalNote(config, event.event_id)).toContain('without a tap: github_issue_comment, github_issue_edit');
+    const body = 'x'.repeat(60_000);
+    const slack = await offered({ 'a.json': { ...comment, body },
+      'b.json': { ...comment, kind: 'github_issue_edit', labels_add: ['ready'] } });
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    const files = rows().map((row) => JSON.parse(readFileSync(join(out, `write-${row.id}.json`), 'utf8')) as
+      { action: { body: string } });
+    expect(files[0]!.action.body.endsWith('\n\n' + body)).toBe(true);
+    expect(files[1]!.action).toMatchObject({ kind: 'edit_issue', number: 7, labels_add: ['ready'] });
+  });
+
+  it.each(['repo', 'kind', 'disabled', 'removed'])('rechecks %s before retrying an unsent write', async (change) => {
+    const out = host();
+    config.approvals!.unattended = rules(['github_issue_create']);
+    const slack = await offered({ 'a.json': issue });
+    const row = pending();
+    expect(store.handoffStart(row.id, out)).toBe(true);
+    if (change === 'repo') config.approvals!.repos = ['example/other'];
+    if (change === 'kind') config.approvals!.unattended.kinds = [];
+    if (change === 'disabled') config.approvals!.unattended.enabled = false;
+    if (change === 'removed') delete config.approvals!.unattended;
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)).toMatchObject({ status: 'failed',
+      error: change === 'repo' ? 'repo_not_allowed' : 'unattended_not_allowed' });
+    expect(existsSync(join(out, `write-${row.id}.json`))).toBe(false);
+  });
+
+  it('replaces a different write with the complete frozen action', async () => {
+    const out = host();
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    decide(config, store, click(row));
+    mkdirSync(out);
+    const path = join(out, `write-${row.id}.json`);
+    writeFileSync(path, JSON.stringify({ write: row.id, repo: 'example/other', action: { kind: 'comment' } }));
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({ write: row.id, repo: comment.repo,
+      action: { kind: 'comment', number: comment.number, body: comment.body } });
+  });
+
+  it('does not republish after the host takes a write before the queued update commits', async () => {
+    const out = host();
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    decide(config, store, click(row));
+    const db = new DatabaseSync(config.state_path);
+    db.exec(`CREATE TRIGGER stop_queue BEFORE UPDATE OF handoff ON proposals
+      WHEN NEW.handoff = 'queued' BEGIN SELECT RAISE(ABORT, 'stopped'); END;`);
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    db.exec('DROP TRIGGER stop_queue');
+    db.close();
+    rmSync(join(out, `write-${row.id}.json`));
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(store.get(row.id)).toMatchObject({ handoff: 'queued', status: 'approved' });
+    expect(existsSync(join(out, `write-${row.id}.json`))).toBe(false);
+  });
+
+  it.each(['issue', 'missing'] as const)('a late direct target read of %s cannot claim or refuse a host write', async (target) => {
+    host();
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    decide(config, store, click(row));
+    const post = vi.fn(async () => 'https://github.example/1');
+    const direct = act(config, store, { post, target: async () => target }, slack.client);
+    await act(config, store, undefined, slack.client);
+    await direct;
+    expect(post).not.toHaveBeenCalled();
+    expect(store.get(row.id)).toMatchObject({ handoff: 'queued', status: 'approved' });
   });
 
   it('unattended_kind_backstop', async () => {
@@ -429,6 +517,7 @@ describe('unattended issue writes handed to the host', () => {
     expect(slack.postMessage).toHaveBeenCalledTimes(1);
     expect(slack.postMessage.mock.calls[0]![0]).toMatchObject({ thread_ts: row.card_ts });
     expect(slack.postMessage.mock.calls[0]![0].text).toContain('https://github.example/i/1');
+    expect(slack.postMessage.mock.calls[0]![0].text).toContain('unattended issue policy');
     // A second pass posts nothing more.
     expect(await act(config, store, undefined, slack.client)).toBe(true);
     expect(slack.postMessage).toHaveBeenCalledTimes(1);

@@ -557,3 +557,23 @@ it('an approved start a lead check takes while an earlier late notice is posted 
   expect(await showAll(config, store, { chat: { postMessage: lines, update } }, tapped + 11 * 60_000)).toBe(true);
   expect(lines).toHaveBeenCalledTimes(1);
 });
+
+it('never deletes a dot segment and treats a missing label endpoint as refused', async () => {
+  const request = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 404 }));
+  const client = github('https://github.example', 'token');
+  for (const name of ['.', '..', 'ready']) {
+    await expect(client.post({ kind: 'github_issue_edit', repo: comment.repo, number: 7, labels_remove: [name] },
+      AbortSignal.timeout(1000), { labels: [name], url: 'https://github.example/7' })).rejects.toThrow('github_refused');
+  }
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(request.mock.calls[0]![0]).toBe('https://github.example/repos/example/queue/issues/7/labels/ready');
+});
+
+it('leaves historical direct GitHub cards alone', async () => {
+  const [row] = await approved('Earlier');
+  store.finish(row!.id, 'done', 'https://github.example/7', null);
+  db().prepare('UPDATE proposals SET decided_at = 0').run();
+  expect(await showAll(config, store, slack)).toBe(true);
+  expect(await act(config, store, gh(async () => ''), slack)).toBe(true);
+  expect(update).not.toHaveBeenCalled();
+});

@@ -117,7 +117,7 @@ const schema = z.object({
     repos: z.tuple([repoName], repoName),
     outbox_path: nonempty,
     expire_minutes: z.int().min(1).max(10_080),
-    // Without it, only lead starts can be proposed: no GitHub write is ever approved.
+    // Without it, approved GitHub writes require a host lead run folder.
     github_token_file: nonempty.optional(),
     github_api_url: endpoint.default('https://api.github.com'),
     // Off unless enabled: PR comments to these track inboxes and listed issue kinds run without a tap,

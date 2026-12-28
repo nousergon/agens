@@ -49,7 +49,8 @@ export function header(config: Config, row: Row): string {
 }
 
 export function outcome(row: Row): string {
-  const by = row.decided_by === UNATTENDED ? 'a track inbox, without a tap' : `<@${row.decided_by}>`;
+  const by = row.decided_by !== UNATTENDED ? `<@${row.decided_by}>`
+    : row.kind === 'github_pr_comment' ? 'a track inbox, without a tap' : 'the unattended issue policy, without a tap';
   switch (row.status) {
     case 'approved': return `Approved by ${by}. Waiting for the ${row.kind === 'lead_start' ? 'lead unit' : 'executor'}.`;
     case 'rejected': return `Rejected by ${by}.`;
@@ -112,7 +113,7 @@ function fits(rendered: { text: string; blocks: unknown[] }): boolean {
 const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo });
 
 // A PR comment to a listed track inbox runs without a tap while unattended is on and the hour's
-// backstop is not reached. Every other proposal waits for an approver.
+// backstop is not reached.
 function inbox(config: Config, action: Action): boolean {
   const rules = config.approvals!.unattended;
   return !!rules && rules.enabled && action.kind === 'github_pr_comment' &&
