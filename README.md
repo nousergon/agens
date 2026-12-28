@@ -119,7 +119,7 @@ WantedBy=timers.target
 
 ### Promised follow-ups
 
-With `reminders` set, the serving agent can promise to come back to a thread: `remind({at, note})` stores a follow-up for that thread, `remind({cancel: id})` drops it, and `remind({})` lists the thread's open ones. `at` is ISO 8601 with a UTC offset. When it is due, within a minute, the model gets the thread again (with `thread_history`) and its own note, and its answer is posted in the thread. If no answer can be produced, the person gets the usual fixed notice.
+With `reminders` set, the serving agent can promise to come back to a thread: `remind({at, note})` stores a follow-up for that thread, `remind({cancel: id})` drops it, and `remind({})` lists the thread's open ones. `at` is ISO 8601 with a UTC offset. When it is due, within a minute and at most five at a time, the model gets the thread again (with `thread_history`) and its own note, and its answer is posted in the thread. If no answer can be produced, the person gets the usual fixed notice.
 
 A stop or a crash before the send loses nothing: after a stop the next process answers at its start, after a crash once the lease of `reply_deadline_s` plus two minutes has run out. A follow-up whose send had started is never sent again; it counts as failed in the health file. One whose person or channel is no longer allowed is dropped with a `reminder_dropped` log line. No other command gets the tool.
 

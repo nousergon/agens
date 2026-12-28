@@ -45,7 +45,7 @@ function serving(answer: Router = async () => ({ reply: 'As promised.', served: 
   const send = vi.fn<Send>(async () => {});
   const history = vi.fn(async () => [{ role: 'user' as const, content: 'Tell me at 3 PM' }]);
   const runtime = new Runtime(config, state, model, send, history, undefined, true);
-  const pass = (ms: number) => keepPromises(config, reminders, runtime, start + ms);
+  const pass = (ms: number) => keepPromises(config, reminders, runtime, () => start + ms);
   const remind = (event: string, input: object, now = 0) => {
     const tools = withReminders(plain, reminders, () => start + now).tools(event, 'UREADER');
     return tools.remind!.execute!(input, {} as never) as Record<string, unknown>;
@@ -159,6 +159,50 @@ it.each([['person', 'users'], ['channel', 'channels']] as const)('a follow-up wh
   expect(next.send).not.toHaveBeenCalled();
   next.asked('Ev2');
   expect(next.remind('Ev2', {})).toEqual({ open: [] });
+});
+
+it('a process held up beyond its lease sends nothing once another has answered, or once the follow-up is cancelled', async () => {
+  const release: (() => void)[] = [];
+  const late = serving(() => new Promise((done) => { release.push(() => { done({ reply: 'Late.', served: 'm' }); }); }));
+  late.asked('Ev1');
+  late.remind('Ev1', { at: at(HOUR), note: 'One.' });
+  const { id } = late.remind('Ev1', { at: at(HOUR), note: 'Two.' });
+  const passing = late.pass(HOUR);
+  await vi.waitFor(() => { expect(release).toHaveLength(2); });
+
+  const next = serving();
+  next.asked('Ev2');
+  expect(next.remind('Ev2', { cancel: id }, 2 * HOUR)).toEqual({ cancelled: id });
+  await next.pass(2 * HOUR);
+  for (const each of release) each();
+  await passing;
+  expect(next.sent()).toEqual([['CEXAMPLE', '100.1', 'As promised.']]);
+  expect(late.send).not.toHaveBeenCalled();
+});
+
+it('more follow-ups than slots are all answered in one pass, five at a time, also when a pass starts meanwhile', async () => {
+  config.reminders!.max_open = 8;
+  let running = 0;
+  let most = 0;
+  const process = serving(async () => {
+    most = Math.max(most, running += 1);
+    await new Promise((done) => { setTimeout(done, 5); });
+    running -= 1;
+    return { reply: 'As promised.', served: 'example-served' };
+  });
+  process.asked('Ev1');
+  for (let i = 0; i < 8; i += 1) process.remind('Ev1', { at: at(HOUR), note: `Report ${i}.` });
+  await Promise.all([process.pass(HOUR), process.pass(HOUR)]);
+  expect(process.send).toHaveBeenCalledTimes(8);
+  expect(most).toBe(5);
+});
+
+it('a message posted in the same second as the check is part of the thread that is read', async () => {
+  const process = serving();
+  process.asked('Ev1');
+  process.remind('Ev1', { at: at(HOUR), note: 'Report.' });
+  await process.pass(HOUR + 700);
+  expect(process.history).toHaveBeenCalledWith(expect.objectContaining({ ts: `${(start + HOUR) / 1000}.700000` }), expect.any(AbortSignal));
 });
 
 it('two follow-ups due together are each answered in their own thread, also when the first gets no model answer', async () => {

@@ -74,9 +74,18 @@ export class State {
     return true;
   }
 
+  // An unfinished end never covers another process's later one.
   save(result: Result): void {
-    this.db.prepare('UPDATE events SET status = ?, reply = ?, seconds = ?, served = ?, error = ? WHERE event_id = ?')
+    this.db.prepare(`UPDATE events SET status = ?1, reply = ?2, seconds = ?3, served = ?4, error = ?5
+      WHERE event_id = ?6 AND (?1 != 'unfinished' OR status = 'unfinished')`)
       .run(result.status, result.reply, result.seconds, result.served, result.error, result.event_id);
+  }
+
+  // The one step before any send, in one statement: of two processes that work on the same event only the first may
+  // send, and none after a cancel. A crash after it leaves the delivery unknown, never repeated.
+  beginSend(result: Result): boolean {
+    return this.db.prepare(`UPDATE events SET status = 'delivery_unknown', reply = ?, served = ?, error = 'send_pending'
+      WHERE event_id = ? AND status = 'unfinished'`).run(result.reply, result.served, result.event_id).changes === 1;
   }
 
   result(eventId: string): Result | undefined {
