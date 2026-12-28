@@ -83,13 +83,16 @@ jobs:
             return 1
           }
 
-          tag="$(grep -m1 -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' < <(git tag --merged HEAD --list --sort=-version:refname 'v*'))"
-          sha="$(git rev-parse "$tag^{commit}")"
-          # A run that tagged and then stopped before its dispatch.
+          mapfile -t recent < <(grep -m5 -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
+            < <(git tag --merged HEAD --list --sort=-version:refname 'v*'))
+          tag="${recent[0]}" sha="$(git rev-parse "${recent[0]}^{commit}")"
+          # Repair: a run that tagged and then stopped before its dispatch, among the five newest releases (a tag
+          # pushed by hand above it does not hide one). Only an image that is missing, from a tag no build ever ran
+          # for: an older tag's image.yml may lack the guard against publishing a version twice.
           repaired=''
-          # Only an image that is missing, from a tag no build ever ran for: an older tag's image.yml may lack the guard
-          # against publishing a version twice.
-          if ! started "$tag" && ! published "$tag"; then dispatch "$tag"; repaired=",dispatched_$tag"; fi
+          for old in "${recent[@]}"; do
+            if ! started "$old" && ! published "$old"; then dispatch "$old"; repaired="$repaired,dispatched_$old"; fi
+          done
 
           # The next version, when main changed what the image is built from (the Containerfile's COPY sources and
           # .dockerignore). A change elsewhere releases nothing.
@@ -98,8 +101,9 @@ jobs:
             outcome="unchanged$repaired"; exit 0
           fi
           tag="${tag%.*}.$((${tag##*.} + 1))" sha="$(git rev-parse HEAD)"
-          have="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" \
-            --jq "[.[] | select(.ref == \"refs/tags/$tag\")][0].object.sha // \"\"")"
+          # The commit a tag names, peeled: an annotated tag's own object is not its commit.
+          have="$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$tag" "refs/tags/$tag^{}" |
+            sort -k2 | awk 'END {print $1}')"
           if [ -z "$have" ]; then
             gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$sha" --silent
           elif [ "$have" != "$sha" ]; then
