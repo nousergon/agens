@@ -89,9 +89,11 @@ async function main() {
   }
   const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id'])) : undefined;
   const state = new State(config);
-  const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
+  const models = catalog(config);
+  const toolbox = await connect(config, configPath,
+    command === 'serve' ? { state, catalog: models } : undefined)
+    .catch((error: unknown) => { state.close(); throw error; });
   try {
-    const models = catalog(config);
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
     const answer = router(config, role, (listed) => state.getPick(listed)?.model ?? null, () => models.pickable, toolbox,
@@ -152,10 +154,10 @@ await main().catch((error: unknown) => {
   process.exitCode = 1;
 });
 
-// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
+// A lead run's settings: the run's default model chain and step limit, and its own sandbox folder.
 function forLeadRun(loaded: Config, fireId: string): Config {
   const run = loaded.leads?.run;
   if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
-  return { ...loaded, router: { ...loaded.router, models: [run.model] },
+  return { ...loaded, router: { ...loaded.router, models: [run.models[0]!, ...run.models.slice(1)] },
     bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
 }

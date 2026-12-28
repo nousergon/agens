@@ -34,6 +34,9 @@ export type Work = {
   fields: Record<string, string>;
   started: string;
   finished: string;
+  // The listed user whose conversation this is, and a lead track's own model chain when one is set.
+  user?: string;
+  chain?: readonly string[];
   // Builds the turns. A throw fails the work closed with `refusal` before any model call.
   prepare: (signal: AbortSignal) => Promise<Turn[]>;
   refusal: string;
@@ -92,7 +95,8 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     state.save(result);
     state.done(result.event_id);
     log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, error,
-      cause, router_headers: headers, steps: result.steps ?? undefined });
+      cause, router_headers: headers, steps: result.steps ?? undefined,
+      ...(result.skipped?.length ? { skipped: result.skipped } : {}) });
     return result;
   };
 
@@ -128,15 +132,25 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     return finish('failed', work.refusal);
   }
   if (signal.aborted) return await ended();
+  const answerContext = {
+    ...(work.user !== undefined ? { user: work.user } : {}),
+    ...(work.chain !== undefined ? { chain: work.chain } : {}),
+  };
+  const call = (messages: readonly Turn[]) => work.user !== undefined || work.chain !== undefined
+    ? answer.length >= 4
+      ? answer(messages, signal, work.record.event_id, answerContext)
+      : answer(messages, signal, work.record.event_id)
+    : answer(messages, signal, work.record.event_id);
   // A failed model call is tried once more, except when the loop hit its step limit or the router says the budget
   // is spent. Then the person is told plainly, in a fixed notice, rather than hearing nothing.
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const reply = await answer(turns, signal, work.record.event_id);
+      const reply = await call(turns);
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
       result.steps = reply.steps ?? null;
+      if (reply.skipped?.length) result.skipped = reply.skipped;
       break;
     } catch (error) {
       cause = failure(error);
@@ -158,13 +172,14 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   if (work.shorten && count > work.shorten.max_words) {
     log.info({ event: 'reply_over_limit', ...work.fields, words: count, max_words: work.shorten.max_words });
     try {
-      const second = await answer([...turns, { role: 'assistant', content: result.reply },
-        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }], signal, work.record.event_id);
+      const second = await call([...turns, { role: 'assistant', content: result.reply },
+        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }]);
       if (second.reply && second.served) {
         result.reply = second.reply;
         result.served = second.served;
         headers = second.headers;
         result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
+        if (second.skipped?.length) result.skipped = second.skipped;
         log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
       }
     } catch (error) {
@@ -253,6 +268,7 @@ export class Runtime {
     const result = await run(this.state, this.answer, {
       record: { event_id: event.event_id, kind: event.kind },
       fields: { event_id: event.event_id, kind: event.kind },
+      ...(event.user !== undefined ? { user: event.user } : {}),
       started: 'event_admitted',
       finished: 'reply_finished',
       // Fail closed: a thread that cannot be read is never answered as if it were empty.

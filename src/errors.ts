@@ -11,7 +11,7 @@ const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid
   'write_token_readable', 'github_refused', 'github_unconfirmed', 'invalid_note',
   'wiki_not_configured', 'wiki_locked', 'wiki_invalid_reply', 'wiki_check_failed', 'wiki_secret_found', 'wiki_scan_failed', 'wiki_sync_failed',
   'wiki_commit_failed', 'wiki_push_failed', 'leads_not_configured', 'lead_running', 'lead_limit', 'routine_refused', 'routine_limited',
-  'routine_unconfirmed', 'routine_unreachable', 'unknown_fire', 'track_not_listed', 'lead_state_outdated', 'lead_reply_invalid', 'lead_result_unwritten', 'lead_fire_settled', 'lead_run_held', 'expert_outline_failed', 'expert_path_refused', 'report_invalid', 'report_too_long', 'report_path_refused', 'lead_outcome_refused', 'lead_capped'] as const;
+  'routine_unconfirmed', 'routine_unreachable', 'unknown_fire', 'track_not_listed', 'lead_state_outdated', 'lead_reply_invalid', 'lead_result_unwritten', 'lead_fire_settled', 'lead_run_held', 'lead_model_unknown', 'lead_model_refused', 'model_limit', 'model_credit', 'model_down', 'model_setup', 'expert_outline_failed', 'expert_path_refused', 'report_invalid', 'report_too_long', 'report_path_refused', 'lead_outcome_refused', 'lead_capped'] as const;
 export type Code = typeof codes[number];
 
 // The diagnostic values a log line may carry. A value outside these lists logs as 'other'.
@@ -32,7 +32,7 @@ const platformErrors = new Set<unknown>([
   'msg_too_long', 'no_text', 'invalid_arguments', 'request_timeout', 'service_unavailable', 'internal_error',
   'fatal_error',
   // The model router's error type when this key's budget is spent (LiteLLM's `budget_exceeded`).
-  'budget_exceeded',
+  'budget_exceeded', 'model_limit', 'model_credit', 'model_down', 'model_setup',
 ]);
 const names = new Set<unknown>(['Error', 'TypeError', 'RangeError', 'SyntaxError', 'AbortError', 'TimeoutError',
   // The AI SDK's own error classes.

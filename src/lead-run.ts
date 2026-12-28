@@ -98,11 +98,16 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const target = fire && leads.tracks.find((listed) => trackKey(listed) === fire.track);
   if (!fire || fire.status !== 'running' || target?.runner !== 'api') throw new FixedError('unknown_fire');
   const signal = AbortSignal.timeout(settings.timeout_s * 1000);
+  const stored = state.getLeadModels(fire.track);
+  const chain = stored?.models.length ? stored.models : settings.models;
+  const withChain: Router = (turns, signal, event_id, context) =>
+    answer(turns, signal, event_id, { ...context, chain });
   // The reply is kept, not sent: the host applies the plan only after the checks below pass.
   let text = '';
-  const outcome = await run(state, answer, {
+  const outcome = await run(state, withChain, {
     record: { event_id: `lead:${fireId}`, kind: 'job' },
     fields: { fire: fireId, track: fire.track },
+    chain,
     started: 'lead_run_started',
     finished: 'lead_run_finished',
     // A brief that is missing or changed fails the run closed, so the fire still settles below.
@@ -144,6 +149,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     log.warn({ event: 'lead_run_unsettled', fire: fireId, track: fire.track, error: error ?? 'lead_fire_settled' });
     return false;
   }
-  log.info({ event: 'lead_run_settled', fire: fireId, track: fire.track, outcome: error ? 'failed' : 'ended', error });
+  log.info({ event: 'lead_run_settled', fire: fireId, track: fire.track, outcome: error ? 'failed' : 'ended', error,
+    served: outcome.served, ...(outcome.skipped?.length ? { skipped: outcome.skipped } : {}) });
   return !error;
 }
