@@ -226,6 +226,9 @@ it('a run before any teammate has written a note finds no notes, not an error', 
   expect(await consolidate(config.wiki, state, answer, 'first')).toBe(true);
   expect(answer).not.toHaveBeenCalled();
   expect(sharedNotes(config.wiki)).toBe('');
+  // A path that is there but cannot be listed is not an empty inbox: the run fails, never reports no notes.
+  writeFileSync(join(folder, 'inbox'), '');
+  await expect(consolidate(config.wiki, state, answer, 'blocked')).rejects.toThrow(/ENOTDIR/);
 });
 
 it('refuses while another consolidation holds the lock, so two writers never edit the wiki at once', async () => {
