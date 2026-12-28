@@ -1,0 +1,85 @@
+name: Release
+
+# The one release step, as krepis and nousergon-lib release themselves. A push to main that changed what the image is
+# built from tags that commit as the next patch version vX.Y.Z, then starts image.yml on that tag, which builds,
+# smoke-tests, signs and attests the image exactly as for a tag pushed by hand. The Git tag is the version's only home,
+# so no pull request edits a version and nothing pushes a commit to main. Nothing reaches a server from here: a
+# deployment pins an image digest in its own reviewed config.
+#
+# Why a dispatch: a tag created with the workflow's own token starts no `push` workflow (GitHub's rule against
+# recursive runs), but a `workflow_dispatch` it sends does. image.yml then runs on the tag's ref, so the signature's
+# identity is image.yml@refs/tags/vX.Y.Z, the identity its RELEASE_IDENTITY policy and every consumer check.
+#
+# For a minor or major release, push a tag (vX.Y.0) on the newest main commit by hand; its push starts image.yml, and
+# the next release here continues from it. A rerun finds an existing tag on the same commit and only starts the image.
+#
+# Standards considered: release-please (needs a release pull request per version and a version in package.json, which
+# the image does not read) and semantic-release (bumps from commit message conventions this repository does not use).
+# Both add a second home for the version; a patch bump from the last tag keeps the tag the only one, as krepis does.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One release at a time. A waiting run may be replaced by a newer one, whose commit holds its changes too.
+concurrency:
+  group: release
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write  # create the version tag
+      actions: write   # start image.yml on it
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: main  # the tip: runs can start out of order
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Next version
+        id: next
+        run: |
+          set -euo pipefail
+          last="$(git tag --merged HEAD --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-version:refname | head -1)"
+          [[ "$last" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo "::error::No release tag on main"; exit 1; }
+          sha="$(git rev-parse HEAD)"
+          # What the image is built from (Containerfile's COPY lines). A change elsewhere releases nothing.
+          if git diff --quiet "$last" HEAD -- Containerfile package.json package-lock.json tsconfig.json tsconfig.build.json src tools; then
+            tag=""
+          else
+            tag="${last%.*}.$((${last##*.} + 1))"
+          fi
+          printf 'tag=%s\nsha=%s\nlast=%s\n' "$tag" "$sha" "$last" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Tag the release and start the image build
+        if: steps.next.outputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.next.outputs.tag }}
+          SHA: ${{ steps.next.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # A second attempt finds the tag on the same commit; a tag on another commit is never moved.
+          have="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '[.[] | select(.ref == "refs/tags/'"$TAG"'")][0].object.sha // ""')"
+          if [ -z "$have" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$TAG" -f "sha=$SHA" --silent
+          elif [ "$have" != "$SHA" ]; then
+            echo "::error::$TAG already names $have, not $SHA"; exit 1
+          fi
+          gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+          line="$(jq -cn --arg tag "$TAG" --arg commit "$SHA" --arg run "$GITHUB_RUN_ID" \
+            '{step:"release_tag", tag:$tag, commit:$commit, outcome:"image_started", run_id:$run}')"
+          echo "$line"
+          { echo '```json'; echo "$line"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Nothing to release
+        if: ${{ !steps.next.outputs.tag }}
+        env:
+          LAST: ${{ steps.next.outputs.last }}
+        run: echo "{\"step\":\"release_tag\",\"outcome\":\"unchanged\",\"last\":\"$LAST\",\"run_id\":\"$GITHUB_RUN_ID\"}"
