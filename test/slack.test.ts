@@ -14,7 +14,7 @@ import type { Event } from '../src/events.js';
 import { check, fire, Fires } from '../src/lead.js';
 import { Catalog } from '../src/catalog.js';
 import { log, Runtime } from '../src/runtime.js';
-import { keepNotices, slack, slackManifest, threadHistory } from '../src/slack.js';
+import { keepNotices, slack, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -172,83 +172,6 @@ it('slack failures at start or after connecting never log a credential', async (
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
-
-describe('slack app manifest', () => {
-  const base: Config = {
-    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
-    context_path: 'role.md', context_sha256: '0'.repeat(64), state_path: ':memory:',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
-  };
-  const scopes = (output: string) => output.split('\n')
-    .filter((line) => line.startsWith('      - ') && line.includes(':'))
-    .map((line) => line.slice('      - '.length));
-  const events = (output: string) => output.split('\n')
-    .filter((line) => line.startsWith('      - ') && !line.includes(':'))
-    .map((line) => line.slice('      - '.length));
-
-  it('a minimal config gives only the base Socket Mode manifest', () => {
-    const output = slackManifest(base, 'Example Agent');
-    expect(output).toContain('display_information:\n  name: Example Agent\n');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
-    expect(events(output)).toEqual(['app_mention', 'message.im']);
-    expect(output).toContain('socket_mode_enabled: true');
-    expect(output).not.toContain('app_home');
-    expect(output).not.toContain('interactivity');
-    expect(output).not.toContain('TEXAMPLE');
-    expect(output).not.toContain('AEXAMPLE');
-    expect(output).not.toContain('UBOT');
-  });
-
-  it('model_picker adds the Home tab, app_home_opened and interactivity', () => {
-    const output = slackManifest({ ...base, health_path: '/tmp/health', model_picker: { choosers: ['UREADER'] } }, 'Example');
-    expect(output).toContain('home_tab_enabled: true');
-    expect(events(output)).toContain('app_home_opened');
-    expect(output).toContain('interactivity:\n    is_enabled: true');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
-  });
-
-  it('approvals adds the Home tab, app_home_opened and interactivity', () => {
-    const output = slackManifest({ ...base, approvals: { approvers: ['UREADER'], repos: ['example/repo'],
-      outbox_path: '/tmp/outbox', expire_minutes: 60, github_api_url: 'https://api.github.example' } }, 'Example');
-    expect(output).toContain('home_tab_enabled: true');
-    expect(events(output)).toContain('app_home_opened');
-    expect(output).toContain('interactivity:\n    is_enabled: true');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
-  });
-
-  it('thread_history adds the history scopes once each and keeps them sorted', () => {
-    const output = slackManifest({ ...base, thread_history: { max_messages: 20, max_chars: 4000 } }, 'Example');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'channels:history', 'chat:write',
-      'groups:history', 'im:history', 'im:read']);
-  });
-
-  it('jobs add the channel read scopes', () => {
-    const output = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
-      prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'channels:read', 'chat:write',
-      'groups:read', 'im:history', 'im:read']);
-  });
-
-  it('prints the manifest from the command without ids or tokens', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'agens-manifest-'));
-    try {
-      const settings = { ...config(dir, 0), slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN',
-        app_token_env: 'EXAMPLE_APP_TOKEN' } };
-      writeFileSync(join(dir, 'config.json'), JSON.stringify(settings));
-      const run = await cli(dir, 0, ['slack', 'manifest', '--config', join(dir, 'config.json'),
-        '--name', 'Example Agent'], { EXAMPLE_BOT_TOKEN: token, EXAMPLE_APP_TOKEN: appToken });
-      expect(run).toMatchObject({ code: 0, stderr: '' });
-      expect(run.stdout).toContain('name: Example Agent');
-      expect(run.stdout).not.toContain('TEXAMPLE');
-      expect(run.stdout).not.toContain('AEXAMPLE');
-      expect(run.stdout).not.toContain('UBOT');
-      expect(run.stdout).not.toContain(token);
-      expect(run.stdout).not.toContain(appToken);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
 
 describe('thread history reader', () => {
   const event: Event = { event_id: 'example-event', kind: 'mention', text: 'Current question', channel: 'CEXAMPLE',

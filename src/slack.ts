@@ -17,46 +17,6 @@ import type { JobSlack } from './job.js';
 import type { State } from './state.js';
 import type { Turn } from './router.js';
 
-// A YAML scalar for the app name: plain when safe, otherwise JSON quoting, which YAML also accepts.
-function scalar(value: string): string {
-  return /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(value) ? value : JSON.stringify(value);
-}
-
-// The Slack app manifest for this config: only the events, scopes and settings the config uses.
-export function slackManifest(config: Config, name: string): string {
-  const scopes = new Set(['app_mentions:read', 'chat:write', 'im:read', 'im:history']);
-  const events = ['app_mention', 'message.im'];
-  if (config.thread_history) {
-    for (const scope of ['channels:history', 'groups:history', 'im:history']) scopes.add(scope);
-  }
-  if (config.jobs) {
-    for (const scope of ['channels:read', 'groups:read']) scopes.add(scope);
-  }
-  const home = Boolean(config.model_picker || config.approvals);
-  if (home) events.push('app_home_opened');
-  const lines = [
-    'display_information:',
-    `  name: ${scalar(name)}`,
-    'features:',
-    '  bot_user:',
-    `    display_name: ${scalar(name)}`,
-    '    always_online: false',
-  ];
-  if (home) {
-    lines.push('  app_home:',
-      '    home_tab_enabled: true',
-      '    messages_tab_enabled: true',
-      '    messages_tab_read_only_enabled: false');
-  }
-  lines.push('oauth_config:', '  scopes:', '    bot:');
-  for (const scope of [...scopes].sort()) lines.push(`      - ${scope}`);
-  lines.push('settings:', '  event_subscriptions:', '    bot_events:');
-  for (const event of events) lines.push(`      - ${event}`);
-  if (home) lines.push('  interactivity:', '    is_enabled: true');
-  lines.push('  socket_mode_enabled: true');
-  return `${lines.join('\n')}\n`;
-}
-
 // Bolt and its receiver log only a fixed event name, never SDK text that may carry payloads.
 const logger = {
   getLevel: () => LogLevel.ERROR,
@@ -226,6 +186,25 @@ export function jobSlack(client: JobClient): JobSlack {
     post: (channel, reply) =>
       boundary('slack_send_failed', async () => { await client.chat.postMessage(slackPost(channel, reply)); }),
   };
+}
+
+// The two read-only Web API methods that tell whether a person is there (scopes `users:read` and `dnd:read`).
+export type PresenceClient = {
+  users: { getPresence: (args: { user: string }) => Promise<{ presence?: string }> };
+  dnd: { info: (args: { user: string }) => Promise<{ dnd_enabled?: boolean; next_dnd_start_ts?: number; next_dnd_end_ts?: number }> };
+};
+
+// Away, or in do-not-disturb hours. When Slack can't tell, the person counts as there: too early beats never.
+export async function isAway(client: PresenceClient, user: string, now = Date.now() / 1000): Promise<boolean> {
+  try {
+    const [{ presence }, dnd] = await boundary('slack_presence_failed', () =>
+      Promise.all([client.users.getPresence({ user }), client.dnd.info({ user })]));
+    return presence === 'away'
+      || (dnd.dnd_enabled === true && (dnd.next_dnd_start_ts ?? Infinity) <= now && now < (dnd.next_dnd_end_ts ?? 0));
+  } catch (error) {
+    log.warn({ event: 'presence_unread', ...failure(error) });
+    return false;
+  }
 }
 
 // Serve posts to the first configured channel. Wait for Slack before scheduling the next pass.

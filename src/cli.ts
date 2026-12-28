@@ -12,10 +12,11 @@ import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
 import { catalog } from './catalog.js';
+import { withReminders } from './remind.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { jobSlack, slack, slackManifest, webClient } from './slack.js';
+import { isAway, jobSlack, slack, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -35,11 +36,6 @@ async function main() {
   // Refused before any flag is parsed, so an unknown command reports itself whatever follows it.
   if (!known(process.argv.slice(2))) throw new FixedError('invalid_command');
   process.umask(0o077);
-  if (process.argv[2] === 'slack' && process.argv[3] === 'manifest') {
-    const { values } = parseArgs({ args: process.argv.slice(4), options: commands['slack manifest'].flags });
-    process.stdout.write(slackManifest(loadConfig(required(values.config)), required(values.name)));
-    return;
-  }
   if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-expert') {
     if (!publishCommand(process.argv.slice(4))) process.exitCode = 1;
     return;
@@ -103,12 +99,20 @@ async function main() {
     const shared = config.wiki;
     // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
     const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
-    const answer = router(config, role, pick, pickable, toolbox,
+    const answer = router(config, role, pick, pickable,
+      command === 'serve' && toolbox && config.reminders ? withReminders(toolbox, config.reminders, state) : toolbox,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
-      // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
-      const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
-      if (result.status !== 'delivered') process.exitCode = 1;
+      const client = webClient(config);
+      const person = config.jobs?.[spec.name]?.wait_for;
+      if (person && await isAway(client, person)) {
+        // Nothing is recorded, so the same run id runs when the timer finds them back.
+        log.info({ event: 'job_waiting', job: spec.name, run_id: spec.runId });
+      } else {
+        // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
+        const result = await job(config, state, answer, jobSlack(client), spec, AbortSignal.timeout(spec.timeout_s * 1000));
+        if (result.status !== 'delivered') process.exitCode = 1;
+      }
     } else if (command === 'serve') {
       const health = config.health_path
         ? new Health(config.health_path, config, state, models, toolbox) : undefined;
@@ -130,6 +134,11 @@ async function main() {
       // Answer what a stopped process left, then retry any notice that failed to send, every five minutes.
       await runtime.recover();
       setInterval(() => { void runtime.recover(); }, 300_000).unref();
+      const followUp = () => void runtime.followUp().catch((error: unknown) => {
+        log.error({ event: 'reminder_failed', ...failure(error) });
+      });
+      followUp();
+      setInterval(followUp, 60_000).unref();
       return;
     } else {
       // Script events are never threaded; there is no earlier thread to read.
