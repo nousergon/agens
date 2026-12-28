@@ -11,9 +11,10 @@ name: Release
 # recursive runs), but a `workflow_dispatch` it sends does, and that run's ref is the tag. So the signature's identity
 # stays image.yml@refs/tags/vX.Y.Z, the identity image.yml's RELEASE_IDENTITY and every consumer check.
 #
-# Every run also builds again each release whose image is missing from the registry, the only record it trusts: a
-# run that stopped after tagging, or a failed build. A second dispatch of a tag that is built does nothing, because
-# image.yml skips a version that is already published.
+# A run that stops after tagging and before its dispatch is red and raises the alarm. The next run repairs it: when the
+# newest release's image is not in the registry, it dispatches that tag again. Only the newest is checked, one lookup a
+# run; older releases are not scanned, because a deployment pins and verifies a digest of its own. A second dispatch of
+# a tag that is built does nothing, because image.yml skips a version that is already published.
 #
 # For a minor or major release, push a tag (vX.Y.0) on the newest main commit by hand. Its push starts image.yml, and
 # the next release here continues from it.
@@ -41,7 +42,7 @@ jobs:
     permissions:
       contents: write  # create the tag
       actions: write   # dispatch image.yml
-      packages: read   # ask the registry whether a release's image exists
+      packages: read   # ask the registry whether the newest release's image exists
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -76,21 +77,11 @@ jobs:
             return 1
           }
 
-          mapfile -t releases < <(grep -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
-            < <(git tag --merged HEAD --list --sort=-version:refname 'v*'))
-          tag="${releases[0]}" sha="$(git rev-parse "${releases[0]}^{commit}")"
-          # Repair, with the registry as the only record: every release whose image is not there is built again. That
-          # covers a run that stopped after tagging and a build that failed. A build still running is queued behind
-          # itself (image.yml's concurrency) and then finds its version published and skips. A failed build is built
-          # again by every run until it is fixed, and each failure raises image.yml's alarm.
+          tag="$(grep -m1 -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
+            < <(git tag --merged HEAD --list --sort=-version:refname 'v*'))"
+          sha="$(git rev-parse "$tag^{commit}")"
           repaired=''
-          for old in "${releases[@]}"; do
-            # Only a release whose own image.yml skips a published version and raises the alarm: a tag from before
-            # this workflow runs its older image.yml, and all of those are published.
-            grep -qF 'name: Skip a version already published' < <(git show "$old:.github/workflows/image.yml" 2>/dev/null) ||
-              continue
-            published "$old" || { dispatch "$old"; repaired="$repaired,dispatched_$old"; }
-          done
+          if ! published "$tag"; then dispatch "$tag"; repaired=",dispatched_$tag"; fi
 
           # The next version, when main changed what the image is built from (the Containerfile's COPY sources and
           # .dockerignore). A change elsewhere releases nothing.
@@ -114,6 +105,6 @@ jobs:
   # The alarm for a release that could not be tagged or dispatched (red on main).
   notify-failure:
     needs: release
-    if: ${{ failure() }}
+    if: ${{ failure() || cancelled() }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
     secrets: inherit
