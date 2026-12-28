@@ -11,7 +11,7 @@ import { publishCommand } from './expert.js';
 import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
-import { catalog, router } from './router.js';
+import { catalog, pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, webClient } from './slack.js';
@@ -94,7 +94,8 @@ async function main() {
     const models = catalog(config);
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox,
+    const { pick, pickable } = pickFor(command === 'serve', () => state.getPick()?.model ?? null, models);
+    const answer = router(config, role, pick, pickable, toolbox,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.

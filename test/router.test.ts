@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
-import { catalog, router } from '../src/router.js';
+import { catalog, pickFor, router } from '../src/router.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
@@ -326,4 +326,15 @@ it('a requester outside users never starts a plan model and is answered by the n
   const alone = loadConfig(configFile(['example-first']));
   await expect(router(alone, 'Role')(hello, new AbortController().signal, 'example-event', 'UOUTSIDER'))
     .rejects.toThrow('model_requester_refused');
+});
+
+// A job or a script once ran on the App Home pick because the shared catalog filled its pickable list.
+it('pick_reached_scheduled_work: a job or script never reads the pick or the router list', () => {
+  const inventory = { pickable: ['example-second-id'] as readonly string[] };
+  const scheduled = pickFor(false, () => 'example-second-id', inventory);
+  expect(scheduled.pick()).toBeNull();
+  expect(scheduled.pickable()).toBeNull();
+  const conversation = pickFor(true, () => 'example-second-id', inventory);
+  expect(conversation.pick()).toBe('example-second-id');
+  expect(conversation.pickable()).toEqual(['example-second-id']);
 });

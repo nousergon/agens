@@ -85,6 +85,14 @@ export function catalog(config: Config): Catalog {
   }, config.model_picker?.hide);
 }
 
+// What a router reads for the App Home pick. A pick covers conversations only: a job or a script runs on
+// `router.models`, so neither the pick nor the router's list reaches it.
+export function pickFor(conversation: boolean, pick: () => string | null, inventory: Pick<Catalog, 'pickable'>) {
+  return conversation
+    ? { pick, pickable: () => inventory.pickable }
+    : { pick: () => null, pickable: () => null };
+}
+
 // The picked model leads and the rest of the configured list stays as fallbacks. A pick the router
 // no longer lists is ignored, so the config order applies; so is any pick while the list is unknown.
 export function models(config: Config, pick: string | null, pickable: readonly string[] | null) {
