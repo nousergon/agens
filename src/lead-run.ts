@@ -57,7 +57,8 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
       const settings = config.leads?.run;
       if (!settings) throw new FixedError('leads_not_configured');
       const inventory = catalog(config);
-      await inventory.refresh(AbortSignal.timeout(settings.timeout_s * 1000));
+      // A bounded read of the model list, so it can't add the run's whole deadline to the run.
+      await inventory.refresh(AbortSignal.timeout(30_000));
       return await leadRun(config, fires, state,
         router(config, role, undefined, undefined, toolbox, undefined, inventory), toolbox, fireId);
     } catch (error) {

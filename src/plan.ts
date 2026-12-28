@@ -68,7 +68,9 @@ const planErrors = new Map<number, ModelError['message']>([
 
 function prompt(turns: readonly Turn[]) {
   if (turns.length === 1) return turns[0]!.content;
-  return JSON.stringify(turns.map(({ role, content }) => ({ role, content })));
+  // Earlier turns as a plain transcript, then the message to answer, as the API path sends them as messages.
+  const earlier = turns.slice(0, -1).map(({ role, content }) => `${role === 'user' ? 'Person' : 'You'}: ${content}`);
+  return `Earlier in this conversation:\n\n${earlier.join('\n\n')}\n\nAnswer this message:\n\n${turns.at(-1)!.content}`;
 }
 
 export async function planReply(options: {
@@ -92,6 +94,8 @@ export async function planReply(options: {
   settings.on('error', () => settings.destroy());
   settings.end(baseUrl.replace(/\/v1\/?$/, '') + '\n' + key.replace(/^sk-/, '') + '\n');
   child.stdin!.on('error', () => child.stdin!.destroy());
+  // A start that fails (no shell, no permission) surfaces as a closed transport below, never as an unhandled 'error'.
+  child.on('error', () => {});
   const closed = once(child, 'close').then(() => undefined, () => undefined);
   const chunks: string[] = [];
   let sessionId: string | undefined;

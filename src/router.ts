@@ -37,6 +37,12 @@ const routerErrors = new Map<number, ModelError['message']>([
   [401, 'model_setup'], [403, 'model_setup'], [400, 'model_invalid'],
 ]);
 
+// Any other 5xx is the router or its upstream failing: the model is down for this call (decision 0030), so the next
+// model is tried rather than the turn ending on a router that maps its errors less finely.
+function httpError(status: number | undefined): ModelError['message'] | undefined {
+  return routerErrors.get(status ?? 0) ?? (status !== undefined && status >= 500 && status < 600 ? 'model_down' : undefined);
+}
+
 // The router's own model list for this key, less the ids model_picker.hide matches. It is read
 // when health beats and when the Home tab opens; a failed read keeps the last good list. Before
 // the first good read nothing is known to be pickable.
@@ -72,7 +78,7 @@ export function catalog(config: Config): Catalog {
     const response = await fetch(`${config.router.base_url}/models`, { signal, redirect: 'error',
       headers: { authorization: `Bearer ${key}` } });
     if (!response.ok) {
-      const code = routerErrors.get(response.status);
+      const code = httpError(response.status);
       throw code ? new ModelError(code, response) : new FixedError('router_models_failed', response);
     }
     return modelList.parse(await response.json()).data;
@@ -106,6 +112,7 @@ export function router(config: Config, role: string, pick: () => string | null =
       signal.throwIfAborted();
       try {
         if (inventory.isPlan(model)) {
+          // Only the listed users' own requests run on a plan; anyone else's goes on to the next model.
           if (requester !== undefined && !config.users.includes(requester)) throw new ModelError('model_requester_refused');
           return await planReply({ model, baseUrl: config.router.base_url, key, turns, signal,
             system: shared ? role + '\n\n' + shared : role,
@@ -130,11 +137,11 @@ export function router(config: Config, role: string, pick: () => string | null =
         };
       } catch (error) {
         signal.throwIfAborted();
-        const code = APICallError.isInstance(error) ? routerErrors.get(error.statusCode ?? 0) : undefined;
+        const code = APICallError.isInstance(error) ? httpError(error.statusCode) : undefined;
         const problem = code ? new ModelError(code, error) : error;
         if (!(problem instanceof ModelError)) throw problem;
         const next = index + 1 < chain.length
-          && ['model_limit', 'model_credit', 'model_down'].includes(problem.message);
+          && ['model_limit', 'model_credit', 'model_down', 'model_requester_refused'].includes(problem.message);
         if (next || problem.message === 'model_credit') {
           log.warn({ event: 'model_failed', event_id, model, error: problem.message, next });
         }

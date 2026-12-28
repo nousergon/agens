@@ -132,7 +132,7 @@ it('router_failure_logs_only_its_diagnosis', async () => {
       event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
     }, new AbortController().signal);
     expect(info).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'reply_finished',
-      error: 'router_request_failed', cause: { error: 'unexpected_error', name: 'AI_APICallError', platform: 'other', status: '5xx' } }));
+      error: 'model_down', cause: { error: 'model_down', name: 'AI_APICallError', platform: 'other', status: '5xx' } }));
     expect(JSON.stringify(info.mock.calls)).not.toMatch(/test-key|Hello|Example role/);
     for (const spy of output) expect(spy).not.toHaveBeenCalled();
   } finally {
@@ -164,10 +164,11 @@ it('a refused model call is retried once and then answered with a fixed notice; 
   vi.spyOn(log, 'info').mockImplementation(() => log);
   try {
     const cases = [
-      { body: { error: { message: 'scan timed out', type: 'internal_error' } }, status: 500, calls: 2, notice: NOTICES.model },
+      { body: { error: { message: 'scan timed out', type: 'internal_error' } }, status: 500, calls: 2, notice: NOTICES.model,
+        error: 'model_down' },
       { body: { error: { message: 'Budget has been exceeded', type: 'budget_exceeded' } }, status: 422, calls: 1,
-        notice: NOTICES.budget }];
-    for (const [index, { body, status, calls, notice }] of cases.entries()) {
+        notice: NOTICES.budget, error: 'router_request_failed' }];
+    for (const [index, { body, status, calls, notice, error }] of cases.entries()) {
       let requests = 0;
       vi.stubGlobal('fetch', async (url: string) => {
         if (url.endsWith('/models')) return Response.json({ data: [] });
@@ -179,7 +180,7 @@ it('a refused model call is retried once and then answered with a fixed notice; 
         event_id: `example-event-${index}`, team_id: config.workspace, api_app_id: config.app,
         event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
       }, new AbortController().signal);
-      expect(result).toMatchObject({ status: 'failed', error: 'router_request_failed' });
+      expect(result).toMatchObject({ status: 'failed', error });
       expect(requests).toBe(calls);
       expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', notice]);
     }
@@ -280,6 +281,8 @@ it('the picker lists the router models for this key, less hidden ids, and keeps 
 
 it.each([
   [429, 'model_limit', true], [402, 'model_credit', true], [503, 'model_down', true],
+  // A router that doesn't yet map its upstream failures to 503 still moves on to the next model.
+  [500, 'model_down', true], [502, 'model_down', true], [504, 'model_down', true],
   [401, 'model_setup', false], [400, 'model_invalid', false],
 ] as const)('handles HTTP %i as %s before deciding whether to ask the next model', async (status, code, next) => {
   const config = loadConfig(configFile(['example-first', 'example-second']));
@@ -303,11 +306,22 @@ it.each([
     ? [['example-first', undefined], ['example-second', undefined]] : [['example-first', undefined]]);
 });
 
-it('a requester outside users cannot start a plan model', async () => {
+it('a requester outside users never starts a plan model and is answered by the next model', async () => {
   const config = loadConfig(configFile(['example-first', 'example-second']));
-  const fetch = vi.fn(async () => Response.json({ data: [{ id: 'example-first', mode: 'claude-plan' }] }));
-  vi.stubGlobal('fetch', fetch);
+  const requests: Array<Record<string, unknown>> = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: 'example-first', mode: 'claude-plan' }, { id: 'example-second' }] });
+    requests.push(JSON.parse(String(init.body)));
+    return Response.json({ model: 'example-second', choices: [{ message: { content: 'Hi' } }] });
+  });
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-event', 'UOUTSIDER'))
+    .resolves.toMatchObject({ served: 'example-second' });
+  expect(requests.map(({ model }) => model)).toEqual(['example-second']);
+  expect(warn.mock.calls).toEqual([[{ event: 'model_failed', event_id: 'example-event', model: 'example-first',
+    error: 'model_requester_refused', next: true }]]);
+  // With no model after it, the refusal is the outcome.
+  const alone = loadConfig(configFile(['example-first']));
+  await expect(router(alone, 'Role')(hello, new AbortController().signal, 'example-event', 'UOUTSIDER'))
     .rejects.toThrow('model_requester_refused');
-  expect(fetch).toHaveBeenCalledTimes(1);
 });
