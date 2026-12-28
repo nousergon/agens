@@ -120,6 +120,8 @@ WantedBy=timers.target
 
 With `reminders` set, the serving agent gets a `remind({at, note})` tool. It stores a follow-up for the conversation's thread in the state database. Within a minute of `at` (ISO 8601 with a UTC offset), also when the process was down at that time, the model gets the thread again (with `thread_history`) and its own note, and its answer is posted there.
 
+As for every request, one serving process at a time uses a state database: a second one would report the first one's running requests as unfinished.
+
 From then on it is a request of the person it was promised to: the same admission, deadline and notices. A stop or crash while it is answered ends in the usual notice, never in a second answer.
 
 ### Approved actions
