@@ -1,0 +1,143 @@
+import type { PromptResponse } from '@agentclientprotocol/sdk';
+import { ClientApp, ndJsonStream, RequestError } from '@agentclientprotocol/sdk';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import type { Tool, ToolSet } from 'ai';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Readable, Writable } from 'node:stream';
+import { setTimeout as delay } from 'node:timers/promises';
+import { z } from 'zod';
+import { FixedError, ModelError } from './errors.js';
+import type { Turn } from './router.js';
+
+async function serveTools(tools: ToolSet, signal: AbortSignal) {
+  const token = randomBytes(32).toString('hex');
+  let calls = 0;
+  const server = createServer(async (request, response) => {
+    if (request.url !== '/mcp' || request.headers.authorization !== `Bearer ${token}`) {
+      response.writeHead(401).end();
+      return;
+    }
+    // A stateless Streamable HTTP transport belongs to one request.
+    const mcp = new McpServer({ name: 'agens', version: '1' });
+    const transport = new StreamableHTTPServerTransport({ enableJsonResponse: true });
+    response.once('close', () => { void mcp.close(); });
+    try {
+      for (const [name, definition] of Object.entries(tools)) {
+        const local = definition as Tool<Record<string, unknown>, unknown>;
+        const execute = local.execute;
+        if (!execute) continue;
+        mcp.registerTool(name, { inputSchema: local.inputSchema as unknown as z.ZodObject,
+          ...(typeof local.description === 'string' ? { description: local.description } : {}) }, async (args, request) => {
+          calls += 1;
+          try {
+            const result = await execute(args, {
+              toolCallId: String(request.requestId), messages: [], context: undefined, abortSignal: AbortSignal.any([signal, request.signal]),
+            });
+            return { content: [{ type: 'text', text: typeof result === 'string' ? result : JSON.stringify(result) }] };
+          } catch (error) {
+            return { isError: true, content: [{ type: 'text', text: error instanceof FixedError ? error.message : 'tool_failed' }] };
+          }
+        });
+      }
+      await mcp.connect(transport);
+      await transport.handleRequest(request, response);
+    } catch {
+      if (!response.headersSent) response.writeHead(500);
+      response.end();
+    }
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return {
+    descriptor: { type: 'http' as const, name: 'agens', url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
+      headers: [{ name: 'Authorization', value: `Bearer ${token}` }] },
+    calls: () => calls,
+    close: () => { server.close(); server.closeAllConnections(); },
+  };
+}
+
+const planErrors = new Map<number, ModelError['message']>([
+  [-32003, 'model_limit'], [-32004, 'model_credit'], [-32005, 'model_down'],
+  [-32000, 'model_setup'], [-32600, 'model_invalid'], [-32602, 'model_invalid'],
+]);
+
+function prompt(turns: readonly Turn[]) {
+  if (turns.length === 1) return turns[0]!.content;
+  return JSON.stringify(turns.map(({ role, content }) => ({ role, content })));
+}
+
+export async function planReply(options: {
+  model: string; baseUrl: string; key: string; system: string; turns: readonly Turn[]; signal: AbortSignal;
+  tools?: ToolSet; maxSteps?: number;
+}) {
+  const { model, baseUrl, key, system, turns, signal } = options;
+  signal.throwIfAborted();
+  if (/[\r\n]/.test(key)) throw new ModelError('model_setup');
+  const server = options.tools && Object.keys(options.tools).length ? await serveTools(options.tools, signal) : undefined;
+  // The connector inherits the deployment's environment directly. Pass the two router settings over a
+  // private pipe, keeping the key out of the process arguments and leaving stdin to ACP.
+  const child = spawn('/bin/sh', ['-ec', [
+    'IFS= read -r KREPIS_ROUTER_URL <&3',
+    'IFS= read -r KREPIS_ROUTER_KEY <&3',
+    'exec 3<&-',
+    'export KREPIS_ROUTER_URL KREPIS_ROUTER_KEY',
+    'exec krepis-agent "$1"',
+  ].join('\n'), 'krepis-agent', model], { stdio: ['pipe', 'pipe', 'ignore', 'pipe'] });
+  const settings = child.stdio[3] as Writable;
+  settings.on('error', () => settings.destroy());
+  settings.end(baseUrl.replace(/\/v1\/?$/, '') + '\n' + key.replace(/^sk-/, '') + '\n');
+  child.stdin!.on('error', () => child.stdin!.destroy());
+  const closed = once(child, 'close').then(() => undefined, () => undefined);
+  const chunks: string[] = [];
+  let sessionId: string | undefined;
+  const connection = new ClientApp()
+    .onNotification('session/update', ({ params }) => {
+      if (params.sessionId === sessionId && params.update.sessionUpdate === 'agent_message_chunk'
+          && params.update.content.type === 'text') chunks.push(params.update.content.text);
+    })
+    .onRequest('session/request_permission', () => ({ outcome: { outcome: 'cancelled' } }))
+    .connect(ndJsonStream(Writable.toWeb(child.stdin!), Readable.toWeb(child.stdout!) as unknown as ReadableStream<Uint8Array>));
+  const { agent } = connection;
+  const cancel = () => {
+    // Write the ACP cancellation before closing the transport or sending a process signal.
+    void (sessionId ? agent.notify('session/cancel', { sessionId }) : Promise.resolve())
+      .catch(() => undefined).finally(() => connection.close(signal.reason));
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    signal.throwIfAborted();
+    const hello = await agent.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+    if (server && !hello.agentCapabilities?.mcpCapabilities?.http) throw new ModelError('model_setup');
+    ({ sessionId } = await agent.request('session/new', {
+      cwd: process.cwd(), mcpServers: server ? [server.descriptor] : [],
+      _meta: { krepis: { externalTools: true, systemPrompt: system,
+        ...(options.maxSteps === undefined ? {} : { maxTurns: options.maxSteps }) } },
+    }));
+    const result = await agent.request<PromptResponse>('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt(turns) }] });
+    signal.throwIfAborted();
+    if (result.stopReason === 'max_turn_requests') throw new FixedError('tool_step_limit');
+    if (result.stopReason !== 'end_turn') throw new ModelError('model_invalid');
+    return { reply: chunks.join('').trim() || null, served: model, steps: (server?.calls() ?? 0) + 1 };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof FixedError) throw error;
+    if (error instanceof RequestError) throw new ModelError(planErrors.get(error.code) ?? 'model_setup', error);
+    throw new ModelError(sessionId ? 'model_down' : 'model_setup', error);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    child.stdin!.end();
+    connection.close();
+    server?.close();
+    await Promise.race([closed, delay(1500, undefined, { ref: false })]);
+    if (child.exitCode === null && child.signalCode === null && child.pid) {
+      child.kill();
+      await Promise.race([closed, delay(500, undefined, { ref: false })]);
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }
+}

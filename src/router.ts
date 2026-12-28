@@ -1,17 +1,18 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, isStepCount } from 'ai';
+import { APICallError, generateText, isStepCount } from 'ai';
 import { z } from 'zod';
 import { secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
-import { FixedError } from './errors.js';
+import { FixedError, ModelError } from './errors.js';
+import { planReply } from './plan.js';
 import { log } from './runtime.js';
 
 type RouterHeaders = Record<string, string>;
 
 export type Turn = { role: 'user' | 'assistant'; content: string };
 
-export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string) => Promise<{
+export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string, requester?: string) => Promise<{
   reply: string | null;
   served: string | null;
   headers?: RouterHeaders;
@@ -27,23 +28,37 @@ function routerHeaders(headers: Record<string, string> | undefined): RouterHeade
   return picked;
 }
 
-const modelList = z.object({ data: z.array(z.object({ id: z.string() })) });
+const modelItem = z.object({ id: z.string(), mode: z.string().optional() });
+const modelList = z.object({ data: z.array(modelItem) });
+type Model = z.infer<typeof modelItem>;
+
+const routerErrors = new Map<number, ModelError['message']>([
+  [429, 'model_limit'], [402, 'model_credit'], [503, 'model_down'],
+  [401, 'model_setup'], [403, 'model_setup'], [400, 'model_invalid'],
+]);
 
 // The router's own model list for this key, less the ids model_picker.hide matches. It is read
 // when health beats and when the Home tab opens; a failed read keeps the last good list. Before
 // the first good read nothing is known to be pickable.
 export class Catalog {
   private ids: readonly string[] | null = null;
+  private planModels = new Set<string>();
   private readonly hide: RegExp[];
 
-  constructor(private readonly list: (signal: AbortSignal) => Promise<readonly string[]>, hide: readonly string[] = []) {
+  constructor(private readonly list: (signal: AbortSignal) => Promise<readonly (Model | string)[]>, hide: readonly string[] = []) {
     this.hide = hide.map((pattern) => new RegExp(`^(?:${pattern})$`));
   }
 
   async refresh(signal: AbortSignal): Promise<readonly string[]> {
-    const ids = (await this.list(signal)).filter((id) => !this.hide.some((pattern) => pattern.test(id)));
+    const rows = (await this.list(signal)).map((row) => typeof row === 'string' ? { id: row, mode: undefined } : row);
+    const ids = rows.map(({ id }) => id).filter((id) => !this.hide.some((pattern) => pattern.test(id)));
+    this.planModels = new Set(rows.filter(({ mode }) => mode === 'claude-plan').map(({ id }) => id));
     this.ids = [...new Set(ids)].sort();
     return this.ids;
+  }
+
+  isPlan(model: string): boolean {
+    return this.planModels.has(model);
   }
 
   get pickable(): readonly string[] | null {
@@ -57,7 +72,7 @@ export function catalog(config: Config): Catalog {
     const response = await fetch(`${config.router.base_url}/models`, { signal, redirect: 'error',
       headers: { authorization: `Bearer ${key}` } });
     if (!response.ok) throw new FixedError('router_models_failed', response);
-    return modelList.parse(await response.json()).data.map(({ id }) => id);
+    return modelList.parse(await response.json()).data;
   }, config.model_picker?.hide);
 }
 
@@ -70,39 +85,59 @@ export function models(config: Config, pick: string | null, pickable: readonly s
   return { chain: [pick, ...config.router.models.filter((model) => model !== pick)], source: 'pick' as const };
 }
 
-// No SDK telemetry, retries or warning output: a warning can carry request data, and the router
-// owns retries through its fallbacks.
+// Model selection is local. Both transports attempt one model and report the same failures.
 export function router(config: Config, role: string, pick: () => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
-                       context: () => string = () => ''): Router {
-  const provider = createOpenAICompatible({ name: 'router', baseURL: config.router.base_url,
-    apiKey: secret(config.router.key_env) });
-  return async (turns, signal, event_id) => {
+                       context: () => string = () => '', inventory = catalog(config)): Router {
+  const key = secret(config.router.key_env);
+  const provider = createOpenAICompatible({ name: 'router', baseURL: config.router.base_url, apiKey: key });
+  return async (turns, signal, event_id, requester) => {
+    if (inventory.pickable === null) await inventory.refresh(signal);
     const picked = pick();
     const listed = pickable();
-    const { chain: [model, ...fallbacks], source } = models(config, picked, listed);
+    const { chain, source } = models(config, picked, listed);
     if (picked !== null && listed !== null && source === 'config') log.warn({ event: 'model_pick_stale' });
     const shared = context();
-    const result = await generateText({
-      model: provider(model!),
-      // The shared notes are read for each request and sent as their own system message after the role, so the role's
-      // prefix still caches and this data stays apart from the role's instructions.
-      system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
-      messages: turns.map(({ role, content }) => ({ role, content })),
-      ...(toolbox ? { tools: toolbox.tools(event_id), stopWhen: isStepCount(toolbox.max_steps) } : {}),
-      providerOptions: { router: { fallbacks } },
-      abortSignal: signal,
-      maxRetries: 0,
-      telemetry: { isEnabled: false },
-      onWarning: () => {},
-    });
-    // The loop stopped at max_steps while the model still wanted a tool: there is no reply to send.
-    if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
-    return {
-      reply: result.text.trim() || null,
-      served: result.response.modelId || null,
-      headers: routerHeaders(result.response.headers),
-      steps: result.steps.length,
-    };
+    const tools = toolbox?.tools(event_id);
+    for (const [index, model] of chain.entries()) {
+      signal.throwIfAborted();
+      try {
+        if (inventory.isPlan(model)) {
+          if (requester !== undefined && !config.users.includes(requester)) throw new ModelError('model_requester_refused');
+          return await planReply({ model, baseUrl: config.router.base_url, key, turns, signal,
+            system: shared ? role + '\n\n' + shared : role,
+            ...(tools && toolbox ? { tools, maxSteps: toolbox.max_steps } : {}) });
+        }
+        const result = await generateText({
+          model: provider(model),
+          system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
+          messages: turns.map(({ role, content }) => ({ role, content })),
+          ...(toolbox && tools ? { tools, stopWhen: isStepCount(toolbox.max_steps) } : {}),
+          abortSignal: signal,
+          maxRetries: 0,
+          telemetry: { isEnabled: false },
+          onWarning: () => {},
+        });
+        if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
+        return {
+          reply: result.text.trim() || null,
+          served: result.response.modelId || null,
+          headers: routerHeaders(result.response.headers),
+          steps: result.steps.length,
+        };
+      } catch (error) {
+        signal.throwIfAborted();
+        const code = APICallError.isInstance(error) ? routerErrors.get(error.statusCode ?? 0) : undefined;
+        const problem = code ? new ModelError(code, error) : error;
+        if (!(problem instanceof ModelError)) throw problem;
+        const next = index + 1 < chain.length
+          && ['model_limit', 'model_credit', 'model_down'].includes(problem.message);
+        if (next || problem.message === 'model_credit') {
+          log.warn({ event: 'model_failed', event_id, model, error: problem.message, next });
+        }
+        if (!next) throw problem;
+      }
+    }
+    throw new ModelError('model_setup');
   };
 }

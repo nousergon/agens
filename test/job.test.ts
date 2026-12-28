@@ -84,7 +84,7 @@ it('posts the reply top-level, escaped, to the job channel, so a report never la
   const { slack, postMessage } = client();
   const answer = model();
   await job(config, state, answer, slack, spec(), signal);
-  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, 'job:weekly:2026-12-23T09:00:00Z');
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, 'job:weekly:2026-12-23T09:00:00Z', undefined);
   expect(postMessage).toHaveBeenCalledWith({ channel: 'CREPORT', text: 'Weekly &lt;report&gt; &amp; notes.',
     mrkdwn: false, unfurl_links: false, unfurl_media: false });
 });
@@ -166,6 +166,7 @@ it('the job command exits 1 and posts nothing when the router fails, then a same
         posts.push(body);
         return json(200, { ok: true, ts: '1.000001' });
       }
+      if (request.url === '/v1/models') return json(200, { data: [{ id: 'example-model' }] });
       if (request.url === '/v1/chat/completions' && routerUp) {
         return json(200, { model: 'example-served', choices: [{ message: { role: 'assistant', content: reply } }] });
       }

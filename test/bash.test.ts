@@ -277,7 +277,7 @@ it('eval runs each router model through the bash loop without fallbacks, never s
     { model: 'example-b', asked: 2, passed: 1, errors: 0, seconds: seconds(2) }]);
   expect(info.mock.calls.map(([line]) => line as Record<string, unknown>).filter(({ event }) => event === 'eval_model_finished'))
     .toEqual(table.summary.map((entry: Record<string, unknown>) => ({ event: 'eval_model_finished', ...entry })));
-  expect(new Set(fakeRouterServer.bodies.map(({ fallbacks }) => JSON.stringify(fallbacks)))).toEqual(new Set(['[]']));
+  expect(fakeRouterServer.bodies.every((body) => !Object.hasOwn(body, 'fallbacks'))).toBe(true);
   expect(new Set(outbound.mock.calls.map(([url]) => new URL(String(url)).origin))).toEqual(new Set([new URL(fakeRouterServer.url).origin]));
   for (const invalid of [[{ id: 'same', question: 'a', check: { exact: '1' } }, { id: 'same', question: 'b', check: { exact: '2' } }],
     [{ id: 'a b', question: 'a', check: { exact: '1' } }], [{ id: 'a', question: 'a', check: { regex: '(' } }],

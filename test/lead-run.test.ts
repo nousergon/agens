@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { showAll } from '../src/act.js';
+import * as bash from '../src/bash.js';
 import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
@@ -55,6 +56,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
   fires.close();
   state.close();
   rmSync(folder, { recursive: true, force: true });
@@ -160,6 +162,24 @@ it.each([
   } finally {
     proposals.close();
   }
+});
+
+it('each lead run reads the model catalog before it asks its configured model', async () => {
+  config.context_path = config.leads!.run!.brief_path;
+  config.context_sha256 = config.leads!.run!.brief_sha256;
+  vi.stubEnv('EXAMPLE_KEY', 'invented-key');
+  vi.spyOn(bash, 'connect').mockResolvedValue(sandbox((path) => writeFileSync(path, BUNDLE)));
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string) => {
+    requests.push(new URL(url).pathname);
+    return url.endsWith('/models') ? Response.json({ data: [{ id: 'example-model', mode: 'chat' }] })
+      : Response.json({ model: 'example-model', choices: [{ message: { content: reply() } }] });
+  });
+  for (const now of [0, 1]) {
+    const run = queue(config.leads!, fires, track, now);
+    expect(await leadRunCommand(config, join(folder, 'config.json'), run.fire_id)).toBe(true);
+  }
+  expect(requests).toEqual(['/v1/models', '/v1/chat/completions', '/v1/models', '/v1/chat/completions']);
 });
 
 it('a run for a fire that is not running, or not an api track\'s, is refused before any model call', async () => {

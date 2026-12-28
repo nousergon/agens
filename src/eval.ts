@@ -53,7 +53,9 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
   const toStdout = resultsPath === '/dev/stdout';
   if (toStdout) setLogToStderr(true);
   try {
-    const models = only ?? await catalog(config).refresh(AbortSignal.timeout(30_000));
+    const inventory = catalog(config);
+    const listed = await inventory.refresh(AbortSignal.timeout(30_000));
+    const models = only ?? listed;
     const results = [];
     const summary = [];
     for (const model of models) {
@@ -62,7 +64,7 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
       let errors = 0;
       let totalSeconds = 0;
       const answer = router({ ...config, model_picker: undefined, router: { ...config.router, models: [model] } }, role,
-        undefined, undefined, toolbox);
+        undefined, undefined, toolbox, undefined, inventory);
       for (const { id, question, check: expected } of parsed.data) {
         const started = performance.now();
         const row = { model, id, pass: false, steps: null as number | null, seconds: 0, error: null as string | null };

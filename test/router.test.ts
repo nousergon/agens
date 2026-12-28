@@ -35,7 +35,8 @@ function configFile(models: string[], picker?: { choosers: string[]; hide?: stri
 
 function mockRouter(extra: Record<string, unknown> = {}, headers: Record<string, string> = {}) {
   const requests: Array<Record<string, unknown>> = [];
-  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
     requests.push(JSON.parse(String(init.body)));
     return Response.json({
       model: 'example-served-id',
@@ -117,7 +118,8 @@ it('unknown_router_fields_do_not_fail_a_reply', async () => {
 });
 
 it('router_failure_logs_only_its_diagnosis', async () => {
-  vi.stubGlobal('fetch', async () => Response.json({ error: { message: 'Echo: test-key Hello' } }, { status: 500 }));
+  vi.stubGlobal('fetch', async (url: string) => url.endsWith('/models') ? Response.json({ data: [] })
+    : Response.json({ error: { message: 'Echo: test-key Hello' } }, { status: 500 }));
   const output = (['debug', 'info', 'warn', 'error', 'log'] as const)
     .map((level) => vi.spyOn(console, level).mockImplementation(() => {}));
   const config = loadConfig(configFile(['example-primary-id']));
@@ -149,6 +151,7 @@ it('credential_read_from_a_named_file_never_needs_the_environment', async () => 
   let auth: string | null = null;
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
     auth = new Headers(init.headers).get('authorization');
+    if (_url.endsWith('/models')) return Response.json({ data: [] });
     return Response.json({ model: 'served', choices: [{ message: { content: 'Hi' } }] });
   });
   await router(config, 'Example role')(hello, new AbortController().signal);
@@ -166,7 +169,11 @@ it('a refused model call is retried once and then answered with a fixed notice; 
         notice: NOTICES.budget }];
     for (const [index, { body, status, calls, notice }] of cases.entries()) {
       let requests = 0;
-      vi.stubGlobal('fetch', async () => { requests += 1; return Response.json(body, { status }); });
+      vi.stubGlobal('fetch', async (url: string) => {
+        if (url.endsWith('/models')) return Response.json({ data: [] });
+        requests += 1;
+        return Response.json(body, { status });
+      });
       const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
       const result = await new Runtime(config, state, router(config, 'Example role'), send, async () => [], undefined, true).receive({
         event_id: `example-event-${index}`, team_id: config.workspace, api_app_id: config.app,
@@ -178,8 +185,11 @@ it('a refused model call is retried once and then answered with a fixed notice; 
     }
     // A retry that succeeds is the reply; the person never sees the notice.
     let requests = 0;
-    vi.stubGlobal('fetch', async () => (requests += 1) === 1 ? Response.json({ error: { message: 'x' } }, { status: 500 })
-      : Response.json({ model: 'served', choices: [{ message: { content: 'Hi' } }] }));
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/models')) return Response.json({ data: [] });
+      return ++requests === 1 ? Response.json({ error: { message: 'x' } }, { status: 500 })
+        : Response.json({ model: 'served', choices: [{ message: { content: 'Hi' } }] });
+    });
     const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
     expect(await new Runtime(config, state, router(config, 'Example role'), send, async () => [], undefined, true).receive({
       event_id: 'example-event-retry', team_id: config.workspace, api_app_id: config.app,
@@ -193,7 +203,7 @@ it('a refused model call is retried once and then answered with a fixed notice; 
 
 const pickable = ['example-primary-id', 'example-second-id', 'example-third-id'];
 
-it('the next request starts with the picked model and keeps the rest as fallbacks', async () => {
+it('the next request starts with the picked model and sends one name', async () => {
   const requests = mockRouter();
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
@@ -203,8 +213,8 @@ it('the next request starts with the picked model and keeps the rest as fallback
   pick = null;
   await answer(hello, new AbortController().signal);
   expect(requests.map(({ model, fallbacks }) => [model, fallbacks])).toEqual([
-    ['example-third-id', ['example-primary-id', 'example-second-id']],
-    ['example-primary-id', ['example-second-id', 'example-third-id']],
+    ['example-third-id', undefined],
+    ['example-primary-id', undefined],
   ]);
   expect(warn).not.toHaveBeenCalled();
   // With no pick, the fallbacks keep the config's own order, unsorted.
@@ -212,7 +222,6 @@ it('the next request starts with the picked model and keeps the rest as fallback
   await router(unsorted, 'Example role')(hello, new AbortController().signal);
   expect(requests.at(-1)).toEqual({
     model: 'example-primary-id',
-    fallbacks: ['example-third-id', 'example-second-id'],
     messages: [{ role: 'system', content: 'Example role' }, { role: 'user', content: 'Hello' }],
   });
 });
@@ -242,7 +251,7 @@ it('a pick the router no longer lists falls back to config order', async () => {
   listed = null;
   await answer(hello, new AbortController().signal);
   expect(requests.map(({ model }) => model)).toEqual(['example-primary-id', 'example-primary-id']);
-  expect(requests[0]).toMatchObject({ fallbacks: ['example-second-id', 'example-third-id'] });
+  expect(requests[0]).not.toHaveProperty('fallbacks');
   expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_stale' });
 });
 
@@ -267,4 +276,38 @@ it('the picker lists the router models for this key, less hidden ids, and keeps 
   expect(auth[0]).toBe('Bearer test-key');
   // A hide pattern that does not compile is refused with the config.
   expect(() => loadConfig(configFile(pickable, { choosers: ['UREADER'], hide: ['('] }))).toThrow('invalid_config');
+});
+
+it.each([
+  [429, 'model_limit', true], [402, 'model_credit', true], [503, 'model_down', true],
+  [401, 'model_setup', false], [400, 'model_invalid', false],
+] as const)('handles HTTP %i as %s before deciding whether to ask the next model', async (status, code, next) => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const requests: Array<Record<string, unknown>> = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    requests.push(JSON.parse(String(init.body)));
+    return requests.length === 1 ? Response.json({ error: { message: 'upstream detail' } }, { status })
+      : Response.json({ model: 'example-second', choices: [{ message: { content: 'Hi' } }] });
+  });
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const run = router(config, 'Example role')(hello, new AbortController().signal);
+  if (next) {
+    await expect(run).resolves.toMatchObject({ served: 'example-second' });
+    expect(warn.mock.calls).toEqual([[{ event: 'model_failed', event_id: undefined, model: 'example-first', error: code, next }]]);
+  } else {
+    await expect(run).rejects.toThrow(code);
+    expect(warn).not.toHaveBeenCalled();
+  }
+  expect(requests.map(({ model, fallbacks }) => [model, fallbacks])).toEqual(next
+    ? [['example-first', undefined], ['example-second', undefined]] : [['example-first', undefined]]);
+});
+
+it('a requester outside users cannot start a plan model', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const fetch = vi.fn(async () => Response.json({ data: [{ id: 'example-first', mode: 'claude-plan' }] }));
+  vi.stubGlobal('fetch', fetch);
+  await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-event', 'UOUTSIDER'))
+    .rejects.toThrow('model_requester_refused');
+  expect(fetch).toHaveBeenCalledTimes(1);
 });

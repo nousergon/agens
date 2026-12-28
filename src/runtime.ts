@@ -1,7 +1,7 @@
 import pino from 'pino';
 import type { Config } from './config.js';
 import { outside } from './config.js';
-import { failure } from './errors.js';
+import { failure, ModelError } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
@@ -38,9 +38,10 @@ export type Work = {
   prepare: (signal: AbortSignal) => Promise<Turn[]>;
   refusal: string;
   deliver: (reply: string) => Promise<void>;
-  // A person is waiting on this reply: a failed model call is retried once and then answered with a fixed notice.
+  // A person is waiting on this reply: send a fixed notice if the model list cannot answer.
   // Scheduled work is retried by its own timer, so it posts nothing on failure.
   notify?: boolean;
+  requester?: string;
   // Tells the person at once, before any model call, that the request arrived and is being worked on.
   acknowledge?: () => Promise<void>;
   // A reply over max_words goes back to the model once with `shortenNote`. The second reply is sent
@@ -132,7 +133,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // is spent. Then the person is told plainly, in a fixed notice, rather than hearing nothing.
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const reply = await answer(turns, signal, work.record.event_id);
+      const reply = await answer(turns, signal, work.record.event_id, work.requester);
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
@@ -141,10 +142,11 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     } catch (error) {
       cause = failure(error);
       if (signal.aborted) return await ended();
-      const code = cause.error === 'tool_step_limit' ? cause.error : 'router_request_failed';
-      const notice = code === 'tool_step_limit' ? 'step_limit' : cause.platform === 'budget_exceeded' ? 'budget' : 'model';
+      const code = error instanceof ModelError ? error.message
+        : cause.error === 'tool_step_limit' ? cause.error : 'router_request_failed';
+      const notice = code === 'tool_step_limit' ? 'step_limit' : cause.platform === 'budget_exceeded' || code === 'model_credit' ? 'budget' : 'model';
       if (!work.notify) return finish('failed', code);
-      if (notice === 'model' && attempt === 1) continue;
+      if (notice === 'model' && !(error instanceof ModelError) && attempt === 1) continue;
       await tell(notice);
       return finish('failed', code);
     }
@@ -159,7 +161,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     log.info({ event: 'reply_over_limit', ...work.fields, words: count, max_words: work.shorten.max_words });
     try {
       const second = await answer([...turns, { role: 'assistant', content: result.reply },
-        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }], signal, work.record.event_id);
+        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }], signal, work.record.event_id, work.requester);
       if (second.reply && second.served) {
         result.reply = second.reply;
         result.served = second.served;
@@ -267,6 +269,7 @@ export class Runtime {
         answered = true;
       },
       notify: true,
+      ...(event.user ? { requester: event.user } : {}),
       ...this.config.reply_max_words
         ? { shorten: { max_words: this.config.reply_max_words, reports: this.config.reports !== undefined } } : {},
       ...this.acknowledge ? { acknowledge: async () => {

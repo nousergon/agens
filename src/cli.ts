@@ -95,7 +95,7 @@ async function main() {
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
     const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox,
-      shared ? () => sharedNotes(shared) : undefined);
+      shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
       const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));

@@ -4,6 +4,7 @@ import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
 
 // Every fixed code this program raises.
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
+  'model_limit', 'model_credit', 'model_down', 'model_setup', 'model_invalid', 'model_requester_refused',
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
   'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed',
   'bash_sandbox_unavailable', 'bash_proxy_set', 'bash_run_failed', 'github_token_failed', 'tool_step_limit', 'invalid_questions', 'unknown_job',
@@ -107,6 +108,15 @@ export class FixedError extends Error {
     super(message);
     if (cause !== undefined) this.diagnosis = diagnose(cause);
     if (message === 'invalid_config' && fields !== undefined) this.fields = safeFields(fields);
+  }
+}
+
+export class ModelError extends FixedError {
+  declare readonly message: 'model_limit' | 'model_credit' | 'model_down' | 'model_setup' | 'model_invalid'
+    | 'model_requester_refused';
+
+  constructor(code: ModelError['message'], cause?: unknown) {
+    super(code, cause);
   }
 }
 

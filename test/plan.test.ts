@@ -1,0 +1,134 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { tool } from 'ai';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import type { Config } from '../src/config.js';
+import { router } from '../src/router.js';
+import { planReply } from '../src/plan.js';
+
+let folder: string;
+const base = { model: 'sample', baseUrl: 'http://127.0.0.1:7123/v1', key: 'invented', system: 'Answer plainly.',
+  turns: [{ role: 'user', content: 'Hi' }] as const };
+
+beforeEach(() => {
+  folder = mkdtempSync(join(tmpdir(), 'agens-acp-'));
+  vi.stubEnv('PATH', folder + delimiter + process.env.PATH);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  rmSync(folder, { recursive: true, force: true });
+});
+
+function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel') {
+  const path = join(folder, 'krepis-agent');
+  const evidence = join(folder, 'record.json');
+  writeFileSync(path, `#!${process.execPath}
+const { createInterface } = require('node:readline');
+const { writeFileSync } = require('node:fs');
+const record = ${JSON.stringify(evidence)};
+const scenario = ${JSON.stringify(scenario)};
+const send = (body) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...body }) + '\\n');
+const methods = [];
+let session;
+createInterface({ input: process.stdin }).on('close', () => writeFileSync(record, JSON.stringify(methods)))
+  .on('line', async (line) => {
+    const { method, params, id } = JSON.parse(line);
+    methods.push(method);
+    if (method === 'initialize') {
+      if (process.argv[2] !== 'sample' || process.env.KREPIS_ROUTER_URL !== 'http://127.0.0.1:7123'
+          || process.env.KREPIS_ROUTER_KEY !== 'invented') process.exit(2);
+      send({ id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+    }
+    if (method === 'session/new') {
+      session = params;
+      if (!session._meta.krepis.externalTools || session._meta.krepis.systemPrompt !== 'Answer plainly.') process.exit(3);
+      send({ id, result: { sessionId: 'session' } });
+    }
+    if (method !== 'session/prompt') return;
+    if (scenario === 'cancel') {
+      writeFileSync(record, JSON.stringify(methods));
+      return;
+    }
+    if (scenario === 'limit') {
+      send({ id, error: { code: -32003, message: 'Limit reached', data: { resetsAt: '2027-01-04T00:00:00Z' } } });
+      return;
+    }
+    let text = 'Hi back';
+    if (scenario === 'tools') {
+      const server = session.mcpServers[0];
+      const unauthenticated = await fetch(server.url);
+      if (unauthenticated.status !== 401 || new URL(server.url).hostname !== '127.0.0.1') process.exit(4);
+      for (const name of ['bash', 'report']) {
+        const response = await fetch(server.url, { method: 'POST',
+          headers: { [server.headers[0].name]: server.headers[0].value, 'content-type': 'application/json',
+            accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: { value: name } } }),
+        });
+        const payload = await response.json();
+        text += ' ' + payload.result.content[0].text;
+      }
+    }
+    send({ method: 'session/update', params: { sessionId: 'session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    send({ id, result: { stopReason: 'end_turn' } });
+  });
+`);
+  chmodSync(path, 0o755);
+  return () => JSON.parse(readFileSync(evidence, 'utf8')) as string[];
+}
+
+it('reads a streamed plan reply from the named ACP command', async () => {
+  agent('reply');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
+});
+
+it('offers only its own tools through the bearer-authenticated MCP server', async () => {
+  agent('tools');
+  const make = (result: string) => tool({ inputSchema: z.object({ value: z.string() }),
+    execute: async ({ value }) => result + ' ' + value });
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: {
+    bash: make('ran'), report: make('saved'),
+  } })).resolves.toMatchObject({ reply: 'Hi back ran bash saved report', steps: 3 });
+});
+
+it('returns the plan limits as a typed model failure', async () => {
+  agent('limit');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_limit');
+});
+
+it('sends session/cancel before the child sees EOF', async () => {
+  const calls = agent('cancel');
+  const abort = new AbortController();
+  const pending = planReply({ ...base, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]) });
+  const failed = expect(pending).rejects.toThrow('test deadline');
+  await expect.poll(calls).toContain('session/prompt');
+  abort.abort(new Error('test deadline'));
+  await failed;
+  expect(calls()).toEqual(['initialize', 'session/new', 'session/prompt', 'session/cancel']);
+});
+
+it('advances from an ACP plan limit to the next API model in the same list', async () => {
+  agent('limit');
+  vi.stubEnv('EXAMPLE_KEY', 'invented');
+  const config: Config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+    state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
+    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', models: [base.model, 'example-api'] },
+  };
+  const attempts: Array<Record<string, unknown>> = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: base.model, mode: 'claude-plan' }] });
+    attempts.push(JSON.parse(String(init.body)));
+    return Response.json({ model: 'example-api', choices: [{ message: { content: 'API answered.' } }] });
+  });
+  await expect(router(config, base.system)(base.turns, AbortSignal.timeout(5000), 'event', 'UREADER'))
+    .resolves.toMatchObject({ reply: 'API answered.', served: 'example-api' });
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0]).toHaveProperty('model', 'example-api');
+  expect(attempts[0]).not.toHaveProperty('fallbacks');
+});
