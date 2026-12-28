@@ -117,8 +117,8 @@ export class FixedError extends Error {
 // The one outcome of a model call that did not answer. Every failure maps to exactly one, in `classify`.
 export type ModelClass = 'model_limit' | 'model_credit' | 'model_down' | 'model_setup' | 'model_invalid'
   | 'model_requester_refused' | 'tool_step_limit';
-// One model the chain tried, the class of its failure, and whether it ran a tool before failing.
-export type Attempt = { model: string; error: ModelClass; ran_tools?: true };
+// One model the chain tried, the class of its failure, and the model requests it made (more than one: it had tool calls).
+export type Attempt = { model: string; error: ModelClass; requests: number };
 
 // How a chain ended without a reply. Its message is the last model's class; `chain` holds every model tried, in order.
 export class ModelError extends FixedError {
@@ -128,10 +128,10 @@ export class ModelError extends FixedError {
     super(code, cause);
   }
 
-  // Whether the whole turn may be tried again: only when every model it tried was down and none ran a tool, whose
+  // Whether the whole turn may be tried again: only when every model it tried was down and none had tool calls, whose
   // effects a rerun would repeat.
   get retry(): boolean {
-    return this.chain.length > 0 && this.chain.every(({ error, ran_tools }) => error === 'model_down' && !ran_tools);
+    return this.chain.length > 0 && this.chain.every(({ error, requests }) => error === 'model_down' && requests <= 1);
   }
 }
 

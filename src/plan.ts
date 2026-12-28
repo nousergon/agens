@@ -83,6 +83,8 @@ function prompt(turns: readonly Turn[]) {
 export async function planReply(options: {
   model: string; baseUrl: string; key: string; system: string; turns: readonly Turn[]; signal: AbortSignal;
   tools?: ToolSet; maxSteps?: number;
+  // Called once for each model request: the prompt, and the request after each run of tool calls.
+  requested?: () => void;
 }) {
   const { model, baseUrl, key, system, turns, signal } = options;
   signal.throwIfAborted();
@@ -94,7 +96,10 @@ export async function planReply(options: {
   const callIds = new Set<string>();
   const toolCalled = () => {
     chunks = [];
-    if (!inTools) toolRuns += 1;
+    if (!inTools) {
+      toolRuns += 1;
+      options.requested?.();
+    }
     inTools = true;
   };
   // Every failure before the connector is running (the key, the tool server, the start, its pipes) is a setup failure.
@@ -163,6 +168,7 @@ export async function planReply(options: {
       _meta: { krepis: { externalTools: true, systemPrompt: system,
         ...(options.maxSteps === undefined ? {} : { maxTurns: options.maxSteps }) } },
     }));
+    options.requested?.();
     const result = await agent.request<PromptResponse>('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt(turns) }] });
     signal.throwIfAborted();
     if (result.stopReason === 'max_turn_requests') throw new FixedError('tool_step_limit');

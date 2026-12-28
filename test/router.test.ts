@@ -684,7 +684,30 @@ it('fallback_after_tools_repeated_effects: a model that ran a tool ends the chai
     .catch((error: unknown) => error);
   expect(failed).toBeInstanceOf(ModelError);
   expect(failed).toMatchObject({ message: 'model_down', retry: false,
-    chain: [{ model: 'example-first', error: 'model_down', ran_tools: true }] });
+    chain: [{ model: 'example-first', error: 'model_down', requests: 2 }] });
   expect(requests).toEqual(['example-first', 'example-first']);
   expect(ran).toEqual(['x']);
+});
+
+// A failed model was charged one step although the SDK had made two requests (an unknown tool call, then a 503), so
+// the chain could spend more than max_steps.
+it('unknown_tool_then_503_overspent: every request counts where it is made, and a model with tool calls ends the chain', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    const model = String(JSON.parse(String(init.body)).model);
+    requests.push(model);
+    if (requests.length > 1) return Response.json({ error: { message: 'x' } }, { status: 503 });
+    return Response.json({ model, choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
+      tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'unknown', arguments: '{}' } }] } }] });
+  });
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const { toolbox, ran } = countingToolbox(2);
+  const failed = await router(config, 'Role', undefined, undefined, toolbox)(hello, new AbortController().signal)
+    .catch((error: unknown) => error);
+  expect(failed).toMatchObject({ message: 'model_down', retry: false,
+    chain: [{ model: 'example-first', error: 'model_down', requests: 2 }] });
+  expect(requests).toEqual(['example-first', 'example-first']);
+  expect(ran).toEqual([]);
 });

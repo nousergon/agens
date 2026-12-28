@@ -1,6 +1,5 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, isStepCount } from 'ai';
-import type { ToolSet } from 'ai';
 import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
@@ -56,17 +55,6 @@ export function models(config: Config, pick: string | null, pickable: readonly s
   return { chain: [pick, ...config.router.models.filter((model) => model !== pick)], source: 'pick' as const };
 }
 
-// The same tools, each counting its calls, so the chain knows whether a model's tools ran.
-function counted(tools: ToolSet, ran: () => void): ToolSet {
-  return Object.fromEntries(Object.entries(tools).map(([name, definition]) => {
-    const execute = definition.execute;
-    return [name, execute ? { ...definition, execute: (...args: Parameters<typeof execute>) => {
-      ran();
-      return execute(...args);
-    } } : definition];
-  }));
-}
-
 // Model selection is local. Both transports attempt one model and report the same failures.
 export function router(config: Config, role: string, pick: (listed: readonly string[] | null) => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
@@ -80,16 +68,19 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     const listed = pickable();
     const { chain } = models(config, pick(listed), listed);
     const shared = context();
-    // One reply has one step budget across the chain, and a model that ran a tool is never followed by another: its
-    // effects can be neither undone nor safely repeated.
-    let toolRuns = 0;
-    const tools = toolbox && counted(toolbox.tools(event_id), () => { toolRuns += 1; });
+    // One reply has one step budget across the chain: each model request counts once, where it is made (the AI SDK's
+    // per-call hook, or the plan connector's report). A model that made more than one request had tool calls, run
+    // or not, whose effects can be neither undone nor safely repeated, so no other model follows it.
+    const tools = toolbox?.tools(event_id);
     let used = 0;
+    let requests = 0;
+    const requested = () => { requests += 1; used += 1; };
     let fallback: Fallback | null = null;
     const tried: Attempt[] = [];
     for (const [index, model] of chain.entries()) {
       signal.throwIfAborted();
       const left = toolbox ? toolbox.max_steps - used : 0;
+      requests = 0;
       try {
         const kind = inventory.kind(model);
         // Only the listed users' own requests run on a plan, or on a model that may be one; anyone else's goes on.
@@ -97,7 +88,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           throw new ModelError('model_requester_refused');
         }
         if (kind === 'plan') {
-          return { ...await planReply({ model, baseUrl: routerUrl(config), key, turns, signal,
+          return { ...await planReply({ model, baseUrl: routerUrl(config), key, turns, signal, requested,
             system: shared ? role + '\n\n' + shared : role,
             ...(tools ? { tools, maxSteps: left } : {}) }), fallback };
         }
@@ -110,6 +101,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           maxRetries: 0,
           telemetry: { isEnabled: false },
           onWarning: () => {},
+          onLanguageModelCallStart: requested,
         });
         if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
         return {
@@ -122,11 +114,8 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       } catch (error) {
         signal.throwIfAborted();
         const failed = classify(error);
-        const ranTools = toolRuns > 0;
-        tried.push({ model, error: failed, ...(ranTools ? { ran_tools: true } : {}) });
-        // With no tool run, the failed call was one model request; a refused requester made none.
-        if (failed !== 'model_requester_refused') used += 1;
-        const next = index + 1 < chain.length && moved(failed) && !ranTools && (!toolbox || toolbox.max_steps > used);
+        tried.push({ model, error: failed, requests });
+        const next = index + 1 < chain.length && moved(failed) && requests <= 1 && (!toolbox || toolbox.max_steps > used);
         // A sign-in or setup failure needs the operator whether or not another model answers, so it logs at error.
         if (failed === 'model_setup') {
           log.error({ event: 'model_setup_failed', event_id, model, next });
