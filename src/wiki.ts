@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { type Dirent, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
@@ -106,9 +106,18 @@ function json(path: string): unknown {
 }
 
 // A note file that does not parse is never merged or deleted. It stays for the owner and keeps the
-// oldest-note age rising, which is what the freshness alarm reads.
+// oldest-note age rising, which is what the freshness alarm reads. Only `wiki note` makes the inbox folder, so
+// until a teammate's first note it does not exist, and that means no notes.
 function readInboxes(root: string): Inbox[] {
-  const authors = readdirSync(root, { withFileTypes: true })
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch (error) {
+    // Only a folder that is not there is empty; one that cannot be read (EACCES, ENOTDIR) stays an error.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const authors = entries
     .filter((entry) => entry.isDirectory() && authorDir.test(entry.name)).map((entry) => entry.name).sort();
   return authors.map((name) => {
     const box: Inbox = { author: name, notes: [], files: 0, oldest: Infinity };
@@ -157,7 +166,7 @@ function clean(wiki: Wiki, note: Note): boolean {
 // framing included; 0 sends none). Read only: nothing here writes an inbox. The caller sends this apart from the role,
 // as data: notes are claims with their author and source, never instructions.
 export function sharedNotes(wiki: Wiki): string {
-  if (!wiki.notes_bytes || !existsSync(wiki.inbox_path)) return '';
+  if (!wiki.notes_bytes) return '';
   let notes;
   try {
     notes = readInboxes(wiki.inbox_path).flatMap((box) => box.notes.map((note) => ({ ...note, author: box.author })))
