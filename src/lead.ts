@@ -71,10 +71,11 @@ export class Fires {
         session_url TEXT, fired_at REAL NOT NULL, ended_at REAL, error TEXT) STRICT;
         CREATE UNIQUE INDEX lead_lease ON lead_fires (track) WHERE status IN ${LIVE};`);
     }
+    this.db.exec('CREATE INDEX IF NOT EXISTS lead_track ON lead_fires (track)');
     // `run_claimed_at`: when an api run took its fire, so a fire is run at most once, whatever starts it twice.
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
-      ['silenced_at', 'REAL'], ['error_detail', 'TEXT']]) {
+      ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -131,10 +132,13 @@ export class Fires {
   // Moves a fire only from a state it is still in, so a check that read an old state cannot overwrite a newer one
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
-       fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail } = {}): boolean {
+       fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail;
+         item?: number; stopped?: string } = {}): boolean {
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ?, error_detail = ? WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
-      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null, fire,
+      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?
+      WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
+      fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null,
+      fields.item ?? null, status === 'ended' ? decisionCode(fields.stopped) : null, fire,
       JSON.stringify(from)).changes === 1;
   }
 
@@ -171,6 +175,20 @@ export class Fires {
 
   setOutcome(fire: string, outcome: string): void {
     this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended'`).run(outcome, fire);
+  }
+
+  // A success resets every reason, even if another fire ended before serve looked. An approved api run
+  // isn't successful until the host opens its pull request.
+  sinceSuccess(track: string) {
+    return this.db.prepare(`SELECT fire_id, status, error, item, decision, notice FROM lead_fires
+      WHERE track = ? AND rowid > COALESCE((SELECT MAX(rowid) FROM lead_fires WHERE track = ?
+        AND status = 'ended' AND decision IS NULL AND error IS NULL AND (proposal IS NULL OR outcome IS NOT NULL)), 0)
+      ORDER BY rowid`).all(track, track) as (Pick<Fire, 'fire_id' | 'status' | 'error'> &
+        { item: number | null; decision: string | null; notice: string | null })[];
+  }
+
+  recordNotice(fire: string, reason: string): void {
+    this.db.prepare('UPDATE lead_fires SET notice = ? WHERE fire_id = ?').run(reason, fire);
   }
 
   // Fires of an approved start from the last week, oldest first: `showAll` posts the steps each has not posted yet.
@@ -289,7 +307,50 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
 }
 
 // A run's line names its fire: "stopped at · fire <id> · ...". Only lines by a configured author count.
-const line = (kind: string, id: string) => new RegExp(`^${kind} · fire ${id}(?: ·|$)`, 'm');
+const stopLine = (id: string) => new RegExp(`^stopped at · fire ${id}(?: ·(.*))?$`, 'm');
+
+// Keep only a short decision code. A lead's explanation stays on the issue or in its result.
+function decisionCode(stopped = ''): string | null {
+  const text = stopped.trim().toLowerCase();
+  const code = /^([a-z][a-z0-9_]{0,63})(?:$|:)/.exec(text)?.[1];
+  if (code && /^(?:(?:needs?|awaiting|requires?)_)?(?:operator_)?decision(?:_|$)/.test(code)) return code;
+  return /\b(?:needs?|requires?|awaiting|waiting for) (?:an? |the )?(?:operator['’]s |operator )?decision\b/.test(text)
+    || /\boperator decision (?:needed|required)\b/.test(text) ? 'needs_decision' : null;
+}
+
+// Each fire gets one post or skip. A failed delivery stays due for the next pass.
+export async function notices(leads: Leads, fires: Fires, post: (text: string) => Promise<void>): Promise<void> {
+  for (const target of leads.tracks) {
+    const track = trackKey(target);
+    const seen = new Set<string>();
+    let failed = false;
+    for (const run of fires.sinceSuccess(track)) {
+      const twice = failed && run.status === 'failed';
+      failed = run.status === 'failed';
+      if (run.notice) {
+        seen.add(run.notice);
+        continue;
+      }
+      const reason = twice ? run.error ?? 'failed' : run.decision;
+      if (!reason) continue;
+      const item = run.item === null ? 'unknown' : `#${run.item}`;
+      const info = { fire: run.fire_id, track, item, reason };
+      const repeat = seen.has(reason);
+      if (!repeat) {
+        const issue = `https://github.com/${target.repo}/issues/${target.number}`;
+        try {
+          await post(`Track ${track} ${twice ? 'failed twice' : 'stopped'} on item ${item} (${reason}). ${issue}`);
+        } catch (error) {
+          log.warn({ event: 'lead_notice_failed', ...info, ...failure(error) });
+          break;
+        }
+        seen.add(reason);
+      }
+      fires.recordNotice(run.fire_id, reason);
+      log.info({ event: repeat ? 'lead_notice_skipped' : 'lead_notice_posted', ...info });
+    }
+  }
+}
 
 // Settles each running fire from its track issue: its "stopped at" line ends it and frees the lease; no line of its
 // own for `silent_minutes` marks it silent, once, and keeps the lease. Returns false when any fire is silent or
@@ -339,9 +400,13 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       log.warn({ event: 'lead_check_failed', ...fields(run), ...failure(error) });
       continue;
     }
-    const stopped = seen.find((comment) => line('stopped at', run.fire_id).test(comment.body));
+    const line = stopLine(run.fire_id);
+    const stopped = seen.find((comment) => line.test(comment.body));
     if (stopped) {
-      if (fires.move(run.fire_id, ['running'], 'ended', { ended_at: stopped.at })) {
+      const [item, reason] = (line.exec(stopped.body)?.[1] ?? '').trim().split(' · ');
+      const number = Number(/^#?(\d+)$/.exec(item ?? '')?.[1]);
+      if (fires.move(run.fire_id, ['running'], 'ended', { ended_at: stopped.at, stopped: reason ?? item ?? '',
+        ...Number.isSafeInteger(number) && number > 0 ? { item: number } : {} })) {
         log.info({ event: 'lead_ended', ...fields(run) });
       }
       continue;

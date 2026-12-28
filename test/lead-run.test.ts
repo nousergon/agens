@@ -8,7 +8,7 @@ import { showAll } from '../src/act.js';
 import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
-import { check, Fires, queue } from '../src/lead.js';
+import { check, Fires, notices, queue } from '../src/lead.js';
 import { CLONE, leadRun, leadRunCommand, MAX_BUNDLE } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
 import { State } from '../src/state.js';
@@ -71,6 +71,17 @@ it('an api start takes the lease and leaves a start file for the host; an unwrit
   writeFileSync(out(), '');
   const lost = queue(config.leads!, fires, track, 3);
   expect([lost.status, lost.error, fires.live()]).toEqual(['failed', 'start_unwritten', []]);
+});
+
+it('an api decision notice keeps the item and code without copying the explanation', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const box = sandbox((path) => writeFileSync(path, BUNDLE));
+  const model = answer(reply({ stopped: 'Needs an operator decision on private details.' }));
+  expect(await leadRun(config, fires, state, model, box, run.fire_id)).toBe(true);
+  const post = vi.fn(async () => {});
+  await notices(config.leads!, fires, post);
+  expect(post).toHaveBeenCalledExactlyOnceWith(
+    'Track example/strategy#7 stopped on item #12 (needs_decision). https://github.com/example/strategy/issues/7');
 });
 
 it('a run writes its branch bundle and result for the host, then ends its fire', async () => {
