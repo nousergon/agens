@@ -1,11 +1,11 @@
 import pino from 'pino';
 import type { Config } from './config.js';
-import { outside } from './config.js';
+import { outside, REPLY_DEADLINE_S } from './config.js';
 import { failure, ModelError } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
-import type { Fallback, MovedOn, Router, Skipped, Turn } from './router.js';
+import type { Fallback, MovedOn, Router, Turn } from './router.js';
 import type { Result, State } from './state.js';
 
 const stdout = pino.destination(1);
@@ -41,9 +41,7 @@ export type Work = {
   // A person is waiting on this reply: send a fixed notice if the model list cannot answer.
   // Scheduled work is retried by its own timer, so it posts nothing on failure.
   notify?: boolean;
-  // The person asking, for the requester check and the lead_model tool, and a lead run's stored model chain.
-  user?: string;
-  chain?: readonly string[];
+  requester?: string;
   // Tells the person at once, before any model call, that the request arrived and is being worked on.
   acknowledge?: () => Promise<void>;
   // A reply over max_words goes back to the model once with `shortenNote`. The second reply is sent
@@ -82,12 +80,6 @@ const FALLBACK_REASONS: Record<MovedOn, string> = {
 function fallbackLine(served: string, fallback: Fallback | null): string {
   return fallback ? `\n\n_Answered by ${served} because ${fallback.from} ${FALLBACK_REASONS[fallback.error]}._` : '';
 }
-
-// The models a failed chain moved past, before its last model; the last model's class is the error's own.
-function skippedFrom(error: ModelError): Skipped[] {
-  return error.chain.slice(0, -1).flatMap(({ model, error: reason }) =>
-    reason in FALLBACK_REASONS ? [{ model, reason: reason as MovedOn }] : []);
-}
 export const ACKNOWLEDGED = 'Got it. I am working on it and will reply here.';
 // The abort reason a stopping process gives the requests it is still working on.
 const SHUTDOWN = 'shutdown';
@@ -115,8 +107,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     state.save(result);
     state.done(result.event_id);
     log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, fallback, error,
-      cause, router_headers: headers, steps: result.steps ?? undefined,
-      ...(result.skipped?.length ? { skipped: result.skipped } : {}) });
+      cause, router_headers: headers, steps: result.steps ?? undefined });
     return result;
   };
 
@@ -152,35 +143,22 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     return finish('failed', work.refusal);
   }
   if (signal.aborted) return await ended();
-  const answerContext = {
-    ...(work.user !== undefined ? { user: work.user } : {}),
-    ...(work.chain !== undefined ? { chain: work.chain } : {}),
-  };
-  const context = work.chain !== undefined ? answerContext : work.user;
-  const call = (messages: readonly Turn[]) => work.user !== undefined || work.chain !== undefined
-    ? answer(messages, signal, work.record.event_id, context)
-    : answer(messages, signal, work.record.event_id);
   // A failed model call is tried once more only when every model was down. Otherwise the person is told plainly,
   // in a fixed notice, rather than hearing nothing.
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const reply = await call(turns);
+      const reply = await answer(turns, signal, work.record.event_id, work.requester);
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
       fallback = reply.fallback ?? null;
       result.steps = reply.steps ?? null;
-      if (reply.skipped?.length) result.skipped = reply.skipped; else delete result.skipped;
       break;
     } catch (error) {
       cause = failure(error);
       if (signal.aborted) return await ended();
       // The router's ModelError carries each model's class; nothing else about the failure decides the outcome.
       const code = error instanceof ModelError ? error.message : 'router_request_failed';
-      if (error instanceof ModelError) {
-        const skipped = skippedFrom(error);
-        if (skipped.length) result.skipped = skipped; else delete result.skipped;
-      }
       const notice = code === 'tool_step_limit' ? 'step_limit' : code === 'model_credit' ? 'budget' : 'model';
       if (!work.notify) return finish('failed', code);
       // Only a chain whose every model was down is tried once more; any other class would fail, and alarm, again.
@@ -198,14 +176,13 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   if (work.shorten && count > work.shorten.max_words) {
     log.info({ event: 'reply_over_limit', ...work.fields, words: count, max_words: work.shorten.max_words });
     try {
-      const second = await call([...turns, { role: 'assistant', content: result.reply },
-        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }]);
+      const second = await answer([...turns, { role: 'assistant', content: result.reply },
+        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }], signal, work.record.event_id, work.requester);
       if (second.reply && second.served) {
         result.reply = second.reply;
         result.served = second.served;
         headers = second.headers;
         fallback = second.fallback ?? null;
-        if (second.skipped?.length) result.skipped = second.skipped; else delete result.skipped;
         result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
         log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
       }
@@ -290,6 +267,25 @@ export class Runtime {
     }
   }
 
+  // Answers each promised follow-up that is due as a request of the person it was promised to: the same admission, so
+  // whoever may no longer ask gets none, the same lifecycle, and the same notices at a stop or a crash.
+  async followUp(now = Date.now()): Promise<void> {
+    if (this.stopping.signal.aborted) return;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const deadline = (this.config.reply_deadline_s ?? REPLY_DEADLINE_S) * 1000;
+    await Promise.all(this.state.dueReminders(now).map(async (row) => {
+      const outcome = await this.receive({ team_id: this.config.workspace, api_app_id: this.config.app, event_id: row.event_id,
+        event: { ...row.channel.startsWith('D') ? { type: 'message', channel_type: 'im' } : { type: 'app_mention' },
+          user: row.user, channel: row.channel, thread_ts: row.thread, ts: (now / 1000).toFixed(6),
+          text: `[Program note, not the person's words. At ${iso(row.set_at)} you promised a follow-up in this thread for `
+            + `${iso(row.due_at)}. It is now ${iso(now)}. Do what your note says and answer the person.]\n\n${row.note}` },
+      }, AbortSignal.timeout(deadline));
+      if (outcome) return;
+      log.warn({ event: 'reminder_dropped', event_id: row.event_id });
+      this.state.release(row.event_id);
+    }));
+  }
+
   private async handle(event: Event, signal: AbortSignal): Promise<Outcome> {
     let answered = false;
     const result = await run(this.state, this.answer, {
@@ -309,12 +305,12 @@ export class Runtime {
         answered = true;
       },
       notify: true,
-      ...(event.user ? { user: event.user } : {}),
+      ...(event.user ? { requester: event.user } : {}),
       ...this.config.reply_max_words
         ? { shorten: { max_words: this.config.reply_max_words, reports: this.config.reports !== undefined } } : {},
       ...this.acknowledge ? { acknowledge: async () => {
-        this.state.hold(event.event_id, event.channel, event.thread);
-        await this.send(event, ACKNOWLEDGED);
+        // One that was held before it came here is a promised follow-up, which nobody just asked for.
+        if (this.state.hold(event.event_id, event.channel, event.thread)) await this.send(event, ACKNOWLEDGED);
       } } : {},
     }, signal);
     // Released only once the reply or a notice reached the person; otherwise `recover` sends the notice later.

@@ -18,7 +18,6 @@ const RETRY_MS = 60_000;
 // and a stored pick waits until it can be checked.
 export class Catalog {
   private ids: readonly string[] | null = null;
-  private allIds: readonly string[] | null = null;
   private names = new Map<string, Model>();
   // Each listed model's mode, null for a listed model without one. A model missing here is unclassified.
   private modeOf = new Map<string, string | null>();
@@ -43,7 +42,6 @@ export class Catalog {
     this.names = new Map(named.map((row) => [row.id, row]));
     // A model the headerless list leaves out is unclassified, whatever the named list says about it.
     this.modeOf = new Map(rows.map(({ id, mode }) => [id, mode ?? null]));
-    this.allIds = [...new Set([...rows, ...namedRows].map(({ id }) => id))].sort();
     this.ids = [...new Set((named.length ? named : this.picker ? namedRows : rows).map(({ id }) => id))].sort();
     return this.ids;
   }
@@ -82,11 +80,6 @@ export class Catalog {
 
   get size() {
     return this.ids?.length ?? 0;
-  }
-
-  // Every model the router lists, whatever the picker's display filter or cap.
-  get listed(): readonly string[] | null {
-    return this.allIds;
   }
 
   // Only options that fit Slack's static_select can be picked or kept as a pick.

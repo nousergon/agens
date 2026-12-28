@@ -10,11 +10,11 @@ const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
   'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed',
   'bash_sandbox_unavailable', 'bash_proxy_set', 'bash_run_failed', 'github_token_failed', 'tool_step_limit', 'invalid_questions', 'unknown_job',
-  'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private', 'approvals_not_configured',
+  'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'slack_presence_failed', 'job_channel_not_private', 'approvals_not_configured',
   'write_token_readable', 'github_refused', 'github_unconfirmed', 'invalid_note',
   'wiki_not_configured', 'wiki_locked', 'wiki_invalid_reply', 'wiki_check_failed', 'wiki_secret_found', 'wiki_scan_failed', 'wiki_sync_failed',
   'wiki_commit_failed', 'wiki_push_failed', 'leads_not_configured', 'lead_running', 'lead_limit', 'routine_refused', 'routine_limited',
-  'routine_unconfirmed', 'routine_unreachable', 'unknown_fire', 'track_not_listed', 'lead_state_outdated', 'lead_reply_invalid', 'lead_result_unwritten', 'lead_fire_settled', 'lead_run_held', 'lead_model_unknown', 'lead_model_refused', 'expert_outline_failed', 'expert_path_refused', 'report_invalid', 'report_too_long', 'report_path_refused', 'lead_outcome_refused', 'lead_capped'] as const;
+  'routine_unconfirmed', 'routine_unreachable', 'unknown_fire', 'track_not_listed', 'lead_state_outdated', 'lead_reply_invalid', 'lead_result_unwritten', 'lead_fire_settled', 'lead_run_held', 'expert_outline_failed', 'expert_path_refused', 'report_invalid', 'report_too_long', 'report_path_refused', 'lead_outcome_refused', 'lead_capped'] as const;
 export type Code = typeof codes[number];
 
 // The diagnostic values a log line may carry. A value outside these lists logs as 'other'.
@@ -150,20 +150,17 @@ const planClasses = new Map<number, ModelClass>([
 
 // The one mapping from a failed model call to its class. A failure with no status, such as a refused connection, a
 // timeout or an error nothing here names, is the model being down for this call.
-// A router before its fixed statuses says a spent deployment budget as 422 with LiteLLM's budget_exceeded. Only a 422
-// counts, so a 400 still stops and a 401 or 403 still raises the setup alarm.
-function spentBudget(error: unknown): boolean {
-  return APICallError.isInstance(error) && error.statusCode === 422
-    && (error.data as { error?: { type?: unknown } } | undefined)?.error?.type === 'budget_exceeded';
-}
-
 export function classify(error: unknown): ModelClass {
   if (error instanceof ModelError) return error.message;
   if (error instanceof FixedError && error.message === 'tool_step_limit') return 'tool_step_limit';
   if (error instanceof RequestError) return planClasses.get(error.code) ?? 'model_setup';
   if (!APICallError.isInstance(error) || error.statusCode === undefined) return 'model_down';
   const status = error.statusCode;
-  if (spentBudget(error)) return 'model_credit';
+  // A router before its fixed statuses says a spent budget as 422 with LiteLLM's budget_exceeded. Only a 422 counts,
+  // so a 400 still stops and a 401 or 403 still raises the setup alarm.
+  if (status === 422 && (error.data as { error?: { type?: unknown } } | undefined)?.error?.type === 'budget_exceeded') {
+    return 'model_credit';
+  }
   return statusClasses.get(status) ?? (status >= 400 && status < 500 ? 'model_invalid' : 'model_down');
 }
 

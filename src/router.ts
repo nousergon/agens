@@ -14,27 +14,20 @@ type RouterHeaders = Record<string, string>;
 
 export type Turn = { role: 'user' | 'assistant'; content: string };
 
+export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string, requester?: string) => Promise<{
+  reply: string | null;
+  served: string | null;
+  headers?: RouterHeaders;
+  steps?: number;
+  // The first model in the chain that failed and its code, set only when a later model answered.
+  fallback?: Fallback | null;
+}>;
+
 // The failures that move on to the next model; a 400 (model_invalid) is not one of them.
 const movesOn = ['model_limit', 'model_credit', 'model_down', 'model_setup', 'model_requester_refused'] as const;
 export type MovedOn = typeof movesOn[number];
 export type Fallback = { from: string; error: MovedOn };
 const moved = (code: ModelClass): code is MovedOn => (movesOn as readonly string[]).includes(code);
-
-type RouterContext = { user?: string; chain?: readonly string[] };
-export type Skipped = { model: string; reason: MovedOn };
-export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string,
-  context?: string | RouterContext) => Promise<{
-  reply: string | null;
-  served: string | null;
-  headers?: RouterHeaders;
-  steps?: number;
-  // The models that failed before the answering one, in order, with each one's class.
-  skipped?: Skipped[];
-  // The first model in the chain that failed and its code, set only when a later model answered.
-  fallback?: Fallback | null;
-}>;
-
-export { Catalog } from './catalog.js';
 
 function routerHeaders(headers: Record<string, string> | undefined): RouterHeaders {
   const picked: RouterHeaders = {};
@@ -65,52 +58,40 @@ export function models(config: Config, pick: string | null, pickable: readonly s
 // Model selection is local. Both transports attempt one model and report the same failures.
 export function router(config: Config, role: string, pick: (listed: readonly string[] | null) => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
-                       sharedNotes: () => string = () => '', inventory = catalog(config)): Router {
+                       context: () => string = () => '', inventory = catalog(config)): Router {
   const key = secret(config.router.key_env);
   const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
-  return async (turns, signal, event_id, context) => {
+  return async (turns, signal, event_id, requester) => {
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
     await inventory.load(signal, event_id);
-    const request = typeof context === 'string' ? { user: context } : context;
-    const user = request?.user;
-    // A lead run names its track's chain and never reads a person's pick; a conversation takes the pick and config.
-    let chain: readonly string[];
-    if (request?.chain?.length) chain = [...request.chain];
-    else {
-      const listed = pickable();
-      chain = models(config, pick(listed), listed).chain;
-    }
-    const shared = sharedNotes();
+    const listed = pickable();
+    const { chain } = models(config, pick(listed), listed);
+    const shared = context();
     // One reply has one step budget across the chain: each model request counts once, where it is made (the AI SDK's
     // per-call hook, or the plan connector's report). A model that made more than one request had tool calls, run
     // or not, whose effects can be neither undone nor safely repeated, so no other model follows it.
-    const tools = toolbox?.tools(event_id, user !== undefined ? { user } : undefined);
-    // A lead run's step limit is `leads.run.max_steps`, whatever toolbox the caller built for the test.
-    const maxSteps = toolbox
-      ? (request?.chain?.length ? config.leads?.run?.max_steps ?? toolbox.max_steps : toolbox.max_steps)
-      : 0;
+    const tools = toolbox?.tools(event_id, requester);
     let used = 0;
     let requests = 0;
     const requested = () => { requests += 1; used += 1; };
     let fallback: Fallback | null = null;
-    const skipped: Skipped[] = [];
     const tried: Attempt[] = [];
     for (const [index, model] of chain.entries()) {
       signal.throwIfAborted();
-      const left = toolbox ? maxSteps - used : 0;
+      const left = toolbox ? toolbox.max_steps - used : 0;
       requests = 0;
       try {
         const kind = inventory.kind(model);
         // Only the listed users' own requests run on a plan, or on a model that may be one; anyone else's goes on.
-        if (kind !== 'api' && user !== undefined && !config.users.includes(user)) {
+        if (kind !== 'api' && requester !== undefined && !config.users.includes(requester)) {
           throw new ModelError('model_requester_refused');
         }
         if (kind === 'plan') {
           return { ...await planReply({ model, baseUrl: routerUrl(config), key, turns, signal, requested,
             statePath: config.state_path,
             system: shared ? role + '\n\n' + shared : role,
-            ...(tools ? { tools, maxSteps: left } : {}) }), skipped, fallback };
+            ...(tools ? { tools, maxSteps: left } : {}) }), fallback };
         }
         const result = await generateText({
           model: provider(model),
@@ -129,15 +110,13 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           served: result.response.modelId || null,
           headers: routerHeaders(result.response.headers),
           steps: result.steps.length,
-          skipped,
           fallback,
         };
       } catch (error) {
         signal.throwIfAborted();
         const failed = classify(error);
         tried.push({ model, error: failed, requests });
-        const next = index + 1 < chain.length && moved(failed) && requests <= 1
-          && (!toolbox || maxSteps > used);
+        const next = index + 1 < chain.length && moved(failed) && requests <= 1 && (!toolbox || toolbox.max_steps > used);
         // A sign-in or setup failure needs the operator whether or not another model answers, so it logs at error.
         if (failed === 'model_setup') {
           log.error({ event: 'model_setup_failed', event_id, model, next });
@@ -147,7 +126,6 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         // The chain ends here with every model's class, and the runtime decides the notice and any retry from them.
         if (!next || !moved(failed)) throw new ModelError(failed, error, tried);
         fallback ??= { from: model, error: failed };
-        skipped.push({ model, reason: failed });
       }
     }
     throw new ModelError('model_setup', undefined, tried);

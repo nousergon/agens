@@ -42,7 +42,7 @@ beforeEach(() => {
     bash: { workdir: join(folder, 'work') } as Config['bash'],
     leads: { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
       run: { brief_path: join(folder, 'brief.md'), brief_sha256: createHash('sha256').update(brief).digest('hex'),
-        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), models: ['example-flash'], max_steps: 50 } },
+        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), model: 'example-flash', max_steps: 50 } },
   };
   state = new State(config);
   fires = new Fires(config.state_path);
@@ -176,7 +176,7 @@ it('each lead run reads the model catalog before it asks its configured model', 
   vi.stubGlobal('fetch', async (url: string) => {
     requests.push(new URL(url).pathname);
     return url.endsWith('/models') ? Response.json({ data: [{ id: 'example-model', mode: 'chat' }] })
-      : Response.json({ models: ['example-model'], choices: [{ message: { content: plan() } }] });
+      : Response.json({ model: 'example-model', choices: [{ message: { content: plan() } }] });
   });
   for (const now of [0, 1]) {
     const run = queue(config.leads!, fires, track, now);
