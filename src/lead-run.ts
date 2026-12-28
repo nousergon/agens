@@ -65,7 +65,10 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
       toolbox = await connect(config, configPath);
       if (!toolbox) throw new FixedError('leads_not_configured');
       // The run's configured model alone, never the teammate's pick, and no shared notes.
-      return await leadRun(config, fires, state, router(config, role, () => null, () => null, toolbox), toolbox, fireId);
+      const settings = config.leads?.run;
+      if (!settings) throw new FixedError('leads_not_configured');
+      // The router reads the model list on its first call, inside the run's deadline.
+      return await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId);
     } catch (error) {
       const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
       const detail: { error_detail?: SandboxDetail } = error instanceof SandboxUnavailable

@@ -12,7 +12,7 @@ import type { Config } from '../src/config.js';
 import { failure } from '../src/errors.js';
 import type { Event } from '../src/events.js';
 import { check, fire, Fires } from '../src/lead.js';
-import { Catalog } from '../src/router.js';
+import { Catalog } from '../src/catalog.js';
 import { log, Runtime } from '../src/runtime.js';
 import { keepNotices, slack, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
