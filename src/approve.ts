@@ -219,7 +219,8 @@ export function keepCards(store: Proposals, client: CardClient, every = 60_000, 
 // A stand-in row, to check that a proposal's card fits before the proposal is stored.
 const draft = (content: string, expires: number): Row => ({ id: '0'.repeat(32), kind: parse(content).kind, repo: '',
   content, sha256: '0'.repeat(64), channel: '', thread: '', card_ts: null, created_at: 0, expires_at: expires, status: 'pending',
-  decided_by: null, decided_at: null, url: null, error: null, shown: null });
+  decided_by: null, decided_at: null, url: null, error: null, shown: null,
+  handoff: null, handoff_dir: null, outcome_shown: null, outcome_claim: null, outcome_claim_at: null });
 
 // One click on a card. Only an approver in this workspace and app, on the card the runtime posted,
 // can decide a pending proposal, once, before it expires. Returns the row when the card must change.
