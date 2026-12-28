@@ -7,7 +7,7 @@ import { z } from 'zod';
 import type { Config } from '../src/config.js';
 import { catalog } from '../src/catalog.js';
 import { router } from '../src/router.js';
-import { planReply } from '../src/plan.js';
+import { planReply, serveTools } from '../src/plan.js';
 
 // Every test spawns for real unless one sets `spawned` to return its own child.
 const spawned = vi.hoisted(() => ({ child: undefined as (() => unknown) | undefined }));
@@ -156,6 +156,43 @@ it('late_tool_update_dropped_reply: only a new tool call clears the text and cou
   agent('late-update');
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
     .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 2 });
+});
+
+// A tool call that reached the loopback server after the session's deadline still ran.
+it('tool_ran_after_abort: once the session aborts, the tool server takes no call and runs nothing', async () => {
+  const execute = vi.fn(async () => 'ran');
+  const abort = new AbortController();
+  const server = await serveTools({ bash: tool({ inputSchema: z.object({ value: z.string() }), execute }) }, abort.signal, () => {});
+  abort.abort(new Error('test deadline'));
+  const call = await fetch(server.descriptor.url, { method: 'POST',
+    headers: { Authorization: server.descriptor.headers[0]!.value, 'content-type': 'application/json',
+      accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bash', arguments: { value: 'late' } } }),
+  }).then(async (response) => response.text(), () => 'refused');
+  expect(call).toBe('refused');
+  expect(execute).not.toHaveBeenCalled();
+  server.close();
+});
+
+// A base URL ending in a slash once made router paths with a doubled slash.
+it('trailing_slash_doubled_path: every router URL has one slash before its path', async () => {
+  agent('reply');
+  await expect(planReply({ ...base, baseUrl: base.baseUrl + '//', signal: AbortSignal.timeout(5000) }))
+    .resolves.toMatchObject({ reply: 'Hi back' });
+  vi.stubEnv('EXAMPLE_KEY', 'invented');
+  const config: Config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+    state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
+    router: { base_url: 'https://router.example/v1//', key_env: 'EXAMPLE_KEY', models: ['example-api'] },
+  };
+  const urls: string[] = [];
+  vi.stubGlobal('fetch', async (url: string) => {
+    urls.push(String(url));
+    return String(url).endsWith('/models') ? Response.json({ data: [] })
+      : Response.json({ model: 'example-api', choices: [{ message: { content: 'Hi' } }] });
+  });
+  await router(config, 'Role')(base.turns, AbortSignal.timeout(5000));
+  expect(urls).toEqual(['https://router.example/v1/models', 'https://router.example/v1/chat/completions']);
 });
 
 it('refuses work a different model claims to have done', async () => {

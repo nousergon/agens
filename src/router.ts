@@ -1,7 +1,7 @@
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, isStepCount } from 'ai';
 import type { ToolSet } from 'ai';
-import { secret } from './config.js';
+import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
 import { catalog } from './catalog.js';
@@ -72,7 +72,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
                        context: () => string = () => '', inventory = catalog(config)): Router {
   const key = secret(config.router.key_env);
-  const provider = createOpenAICompatible({ name: 'router', baseURL: config.router.base_url, apiKey: key });
+  const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
   return async (turns, signal, event_id, requester) => {
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
@@ -97,7 +97,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           throw new ModelError('model_requester_refused');
         }
         if (kind === 'plan') {
-          return { ...await planReply({ model, baseUrl: config.router.base_url, key, turns, signal,
+          return { ...await planReply({ model, baseUrl: routerUrl(config), key, turns, signal,
             system: shared ? role + '\n\n' + shared : role,
             ...(tools ? { tools, maxSteps: left } : {}) }), fallback };
         }

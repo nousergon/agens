@@ -12,10 +12,12 @@ import type { AddressInfo } from 'node:net';
 import { Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { routerBase } from './config.js';
 import { classify, FixedError, ModelError } from './errors.js';
 import type { Turn } from './router.js';
 
-async function serveTools(tools: ToolSet, signal: AbortSignal, called: () => void) {
+// Exported for its test only.
+export async function serveTools(tools: ToolSet, signal: AbortSignal, called: () => void) {
   const token = randomBytes(32).toString('hex');
   const server = createServer(async (request, response) => {
     if (request.url !== '/mcp' || request.headers.authorization !== `Bearer ${token}`) {
@@ -33,6 +35,8 @@ async function serveTools(tools: ToolSet, signal: AbortSignal, called: () => voi
         if (!execute) continue;
         mcp.registerTool(name, { inputSchema: local.inputSchema as unknown as z.ZodObject,
           ...(typeof local.description === 'string' ? { description: local.description } : {}) }, async (args, request) => {
+          // A call that arrives after the session ended runs nothing.
+          if (signal.aborted) return { isError: true, content: [{ type: 'text', text: 'tool_refused' }] };
           called();
           try {
             const result = await execute(args, {
@@ -51,12 +55,21 @@ async function serveTools(tools: ToolSet, signal: AbortSignal, called: () => voi
       response.end();
     }
   });
+  const close = () => { server.close(); server.closeAllConnections(); };
+  // The server stops taking calls the moment the session's signal aborts, not when the connector has exited.
+  signal.addEventListener('abort', close, { once: true });
+  server.once('close', () => signal.removeEventListener('abort', close));
   server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  try {
+    await once(server, 'listening');
+  } catch (error) {
+    signal.removeEventListener('abort', close);
+    throw error;
+  }
   return {
     descriptor: { type: 'http' as const, name: 'agens', url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
       headers: [{ name: 'Authorization', value: `Bearer ${token}` }] },
-    close: () => { server.close(); server.closeAllConnections(); },
+    close,
   };
 }
 
@@ -113,7 +126,7 @@ export async function planReply(options: {
     throw new ModelError('model_setup', error);
   }
   settings.on('error', () => settings.destroy());
-  settings.end(baseUrl.replace(/\/v1\/?$/, '') + '\n' + key.replace(/^sk-/, '') + '\n');
+  settings.end(routerBase(baseUrl).replace(/\/v1$/, '') + '\n' + key.replace(/^sk-/, '') + '\n');
   child.stdin.on('error', () => child.stdin!.destroy());
   const closed = once(child, 'close').then(() => undefined, () => undefined);
   let sessionId: string | undefined;

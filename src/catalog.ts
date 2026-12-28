@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { secret } from './config.js';
+import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { log } from './runtime.js';
@@ -98,7 +98,7 @@ export function catalog(config: Config, picker = false): Catalog {
   const namedList = z.object({ data: z.array(namedModel) });
   // With the header the router adds names and versions; without it, the list carries each model's `mode`.
   const read = async (signal: AbortSignal, withNames: boolean): Promise<readonly Model[]> => {
-    const response = await fetch(`${config.router.base_url}/models`, { signal, redirect: 'error',
+    const response = await fetch(routerUrl(config, '/models'), { signal, redirect: 'error',
       headers: { authorization: `Bearer ${key}`, ...(withNames && { 'anthropic-version': '2023-06-01' }) } });
     if (!response.ok) throw new FixedError('router_models_failed', response);
     return (withNames ? namedList : modelList).parse(await response.json()).data;

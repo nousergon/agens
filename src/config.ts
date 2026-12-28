@@ -445,6 +445,16 @@ export function loadRole(config: Config): string {
 
 // NAME_FILE (the Docker/Compose secrets convention) names a file, such as one on a tmpfs, so the
 // value need not sit in the process environment or the container's runtime config.
+// A router base URL without trailing slashes, so a path joined to it has exactly one slash.
+export function routerBase(url: string): string {
+  return url.replace(/\/+$/, '');
+}
+
+// Every router URL this program calls: the base URL and a path such as `/models`.
+export function routerUrl(config: Config, path = ''): string {
+  return routerBase(config.router.base_url) + path;
+}
+
 export function secret(name: string): string {
   const file = process.env[`${name}_FILE`];
   let value: string | undefined;
