@@ -140,6 +140,11 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
 async function bundle(workdir: string, toolbox: Toolbox, fireId: string, branch: string,
                       signal: AbortSignal): Promise<Buffer> {
   const name = `${fireId}.bundle`;
+  // A reply that names a branch the model never made, or one with no commit since main, is the model's own stop, not a
+  // git failure: each gets its own code so the run explains itself.
+  const counted = await toolbox.exec(`git -C ${CLONE} rev-list --count origin/main..${branch}`, signal);
+  if (counted.exit !== 0) throw new FixedError('lead_branch_missing');
+  if (counted.stdout.trim() === '0') throw new FixedError('lead_no_commit');
   const made = await toolbox.exec(`git -C ${CLONE} bundle create ../${name} origin/main..${branch}`, signal);
   if (made.exit !== 0) throw new FixedError('lead_bundle_failed');
   let fd: number | undefined;
