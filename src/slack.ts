@@ -17,6 +17,46 @@ import type { JobSlack } from './job.js';
 import type { State } from './state.js';
 import type { Turn } from './router.js';
 
+// A YAML scalar for the app name: plain when safe, otherwise JSON quoting, which YAML also accepts.
+function scalar(value: string): string {
+  return /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(value) ? value : JSON.stringify(value);
+}
+
+// The Slack app manifest for this config: only the events, scopes and settings the config uses.
+export function slackManifest(config: Config, name: string): string {
+  const scopes = new Set(['app_mentions:read', 'chat:write', 'im:read', 'im:history']);
+  const events = ['app_mention', 'message.im'];
+  if (config.thread_history) {
+    for (const scope of ['channels:history', 'groups:history', 'im:history']) scopes.add(scope);
+  }
+  if (config.jobs) {
+    for (const scope of ['channels:read', 'groups:read']) scopes.add(scope);
+  }
+  const home = Boolean(config.model_picker || config.approvals);
+  if (home) events.push('app_home_opened');
+  const lines = [
+    'display_information:',
+    `  name: ${scalar(name)}`,
+    'features:',
+    '  bot_user:',
+    `    display_name: ${scalar(name)}`,
+    '    always_online: false',
+  ];
+  if (home) {
+    lines.push('  app_home:',
+      '    home_tab_enabled: true',
+      '    messages_tab_enabled: true',
+      '    messages_tab_read_only_enabled: false');
+  }
+  lines.push('oauth_config:', '  scopes:', '    bot:');
+  for (const scope of [...scopes].sort()) lines.push(`      - ${scope}`);
+  lines.push('settings:', '  event_subscriptions:', '    bot_events:');
+  for (const event of events) lines.push(`      - ${event}`);
+  if (home) lines.push('  interactivity:', '    is_enabled: true');
+  lines.push('  socket_mode_enabled: true');
+  return `${lines.join('\n')}\n`;
+}
+
 // Bolt and its receiver log only a fixed event name, never SDK text that may carry payloads.
 const logger = {
   getLevel: () => LogLevel.ERROR,
