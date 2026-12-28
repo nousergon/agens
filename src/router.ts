@@ -89,6 +89,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         }
         if (kind === 'plan') {
           return { ...await planReply({ model, baseUrl: routerUrl(config), key, turns, signal, requested,
+            statePath: config.state_path,
             system: shared ? role + '\n\n' + shared : role,
             ...(tools ? { tools, maxSteps: left } : {}) }), fallback };
         }
