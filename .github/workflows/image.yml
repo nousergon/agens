@@ -176,6 +176,6 @@ jobs:
   # The alarm for a release whose image was not published: every run of this workflow is a release.
   notify-failure:
     needs: publish
-    if: ${{ failure() }}
+    if: ${{ failure() || cancelled() }}
     uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
     secrets: inherit

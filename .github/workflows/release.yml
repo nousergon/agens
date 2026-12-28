@@ -81,7 +81,12 @@ jobs:
             < <(git tag --merged HEAD --list --sort=-version:refname 'v*'))"
           sha="$(git rev-parse "$tag^{commit}")"
           repaired=''
-          if ! published "$tag"; then dispatch "$tag"; repaired=",dispatched_$tag"; fi
+          # Only a tag whose own image.yml skips a published version and raises the alarm: an older one could publish
+          # a version twice. Every release before this workflow is published.
+          if grep -qF 'name: Skip a version already published' < <(git show "$tag:.github/workflows/image.yml" 2>/dev/null) &&
+              ! published "$tag"; then
+            dispatch "$tag"; repaired=",dispatched_$tag"
+          fi
 
           # The next version, when main changed what the image is built from (the Containerfile's COPY sources and
           # .dockerignore). A change elsewhere releases nothing.
