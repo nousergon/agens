@@ -63,3 +63,10 @@ for _ in $(seq 60); do
 done
 echo "image smoke: serve inference_available=${health:-missing}"
 [ "$health" = true ] || { docker logs "$name" >&2; exit 1; }
+# A stop ends serve cleanly as PID 1 (the container has no init): exit 0, well before docker's kill.
+started=$(date +%s)
+docker stop -t 30 "$name" >/dev/null
+took=$(( $(date +%s) - started ))
+code="$(docker inspect -f '{{.State.ExitCode}}' "$name")"
+echo "image smoke: serve stop exit=$code seconds=$took"
+[ "$code" = 0 ] && [ "$took" -lt 20 ] || { docker logs "$name" >&2; exit 1; }

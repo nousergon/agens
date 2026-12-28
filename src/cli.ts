@@ -106,12 +106,13 @@ async function main() {
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       health?.start(20);
       const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true);
-      // End each running request with a plain notice, stop the sandbox's proxy, then let the signal take its
-      // default course.
+      // End each running request with a plain notice, stop the sandbox's proxy, then exit 0. Re-raising the signal
+      // does nothing in a container, where this process is PID 1 and the kernel drops a signal's default action, so
+      // the stop would hang until the runtime killed it and recorded a failure.
       for (const signal of ['SIGTERM', 'SIGINT'] as const) {
         process.once(signal, () => {
           void runtime.stop().finally(() => (toolbox?.close() ?? Promise.resolve())
-            .finally(() => process.kill(process.pid, signal)));
+            .finally(() => process.exit(0)));
         });
       }
       await transport.start(runtime);
