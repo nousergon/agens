@@ -28,7 +28,7 @@ const envelope = z.object({
 export type Kind = 'dm' | 'mention' | 'reminder';
 // ts is the admitted message's own timestamp. threaded is true when it was posted inside a thread.
 export type Event = { event_id: string; kind: Kind; text: string; channel: string; thread: string; ts: string;
-  threaded: boolean };
+  threaded: boolean; user?: string };
 
 export function admit(config: Config, input: unknown): Event | undefined {
   const parsed = envelope.safeParse(input);
@@ -47,7 +47,7 @@ export function admit(config: Config, input: unknown): Event | undefined {
   if (text) {
     return { event_id: data.event_id, kind: dm ? 'dm' : 'mention', text,
       channel: event.channel, thread: event.thread_ts ?? event.ts, ts: event.ts,
-      threaded: event.thread_ts !== undefined };
+      threaded: event.thread_ts !== undefined, user: event.user };
   }
 }
 

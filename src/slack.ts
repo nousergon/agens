@@ -9,7 +9,7 @@ import { Fires, notices } from './lead.js';
 import { failure, FixedError } from './errors.js';
 import type { Code } from './errors.js';
 import { models } from './router.js';
-import type { Catalog } from './router.js';
+import type { Catalog } from './catalog.js';
 import { ACKNOWLEDGED, log } from './runtime.js';
 import type { History, Offer, Runtime, Send } from './runtime.js';
 import { Proposals } from './proposal.js';

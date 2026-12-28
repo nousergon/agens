@@ -3,7 +3,7 @@ import type { Toolbox } from './bash.js';
 import type { Config } from './config.js';
 import { failure } from './errors.js';
 import { models } from './router.js';
-import type { Catalog } from './router.js';
+import type { Catalog } from './catalog.js';
 import { log } from './runtime.js';
 import type { State } from './state.js';
 
