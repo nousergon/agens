@@ -95,7 +95,7 @@ it('Home shows versions and distinguishes a conversation pick from scheduled wor
     { id: 'example-primary-id', display_name: 'Example (API)', description: 'example-5.6' },
     { id: 'example-second-id', display_name: 'Example (subscription)', description: 'example-5.7' },
   ];
-  const catalog = new Catalog(async () => rows, true);
+  const catalog = new Catalog(async () => rows, async () => rows);
   await catalog.refresh(new AbortController().signal);
   const first = JSON.stringify(homeView(config, state, catalog));
   expect(first).toContain('Conversation model: Example (API) (example-5.6) (settings)');
@@ -121,7 +121,10 @@ it('only the described keyword is selectable and its grey version fits Slack', a
   const catalog = new Catalog(async () => [
     { id: 'example', display_name: 'Example (API)', description: 'v'.repeat(76) },
     { id: 'example-5.6' }, { id: 'group' },
-  ], true);
+  ], async () => [
+    { id: 'example', display_name: 'Example (API)', description: 'v'.repeat(76) },
+    { id: 'example-5.6' }, { id: 'group' },
+  ]);
   await catalog.refresh(new AbortController().signal);
   expect(homeView(config, state, catalog).blocks[0]).toMatchObject({ accessory: { options: [
     { text: { type: 'plain_text', text: 'Example (API)' }, value: 'example',
@@ -136,7 +139,7 @@ it('only the described keyword is selectable and its grey version fits Slack', a
 
 it('Home handles an unknown list and caps the legacy id list at Slack limits', async () => {
   const many = [...Array.from({ length: 103 }, (_, index) => `example-${String(index).padStart(3, '0')}`), 'x'.repeat(76)];
-  const catalog = new Catalog(async () => many.map((id) => ({ id })), true);
+  const catalog = new Catalog(async () => many.map((id) => ({ id })), async () => many.map((id) => ({ id })));
   const unknown = JSON.stringify(homeView(config, state, catalog));
   expect(unknown).not.toContain('static_select');
   expect(unknown).toContain('The router model list is unavailable');

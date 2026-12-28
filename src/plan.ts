@@ -15,9 +15,8 @@ import { z } from 'zod';
 import { classify, FixedError, ModelError } from './errors.js';
 import type { Turn } from './router.js';
 
-async function serveTools(tools: ToolSet, signal: AbortSignal) {
+async function serveTools(tools: ToolSet, signal: AbortSignal, called: () => void) {
   const token = randomBytes(32).toString('hex');
-  let calls = 0;
   const server = createServer(async (request, response) => {
     if (request.url !== '/mcp' || request.headers.authorization !== `Bearer ${token}`) {
       response.writeHead(401).end();
@@ -34,7 +33,7 @@ async function serveTools(tools: ToolSet, signal: AbortSignal) {
         if (!execute) continue;
         mcp.registerTool(name, { inputSchema: local.inputSchema as unknown as z.ZodObject,
           ...(typeof local.description === 'string' ? { description: local.description } : {}) }, async (args, request) => {
-          calls += 1;
+          called();
           try {
             const result = await execute(args, {
               toolCallId: String(request.requestId), messages: [], context: undefined, abortSignal: AbortSignal.any([signal, request.signal]),
@@ -57,7 +56,6 @@ async function serveTools(tools: ToolSet, signal: AbortSignal) {
   return {
     descriptor: { type: 'http' as const, name: 'agens', url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`,
       headers: [{ name: 'Authorization', value: `Bearer ${token}` }] },
-    calls: () => calls,
     close: () => { server.close(); server.closeAllConnections(); },
   };
 }
@@ -75,12 +73,26 @@ export async function planReply(options: {
 }) {
   const { model, baseUrl, key, system, turns, signal } = options;
   signal.throwIfAborted();
-  if (/[\r\n]/.test(key)) throw new ModelError('model_setup');
-  const server = options.tools && Object.keys(options.tools).length ? await serveTools(options.tools, signal) : undefined;
-  // The connector inherits the deployment's environment directly. Pass the two router settings over a
-  // private pipe, keeping the key out of the process arguments and leaving stdin to ACP.
+  // The reply is the text after the last tool call, as the API path's final text is. A run of tool calls with no
+  // text between them counts as one model step, and the reply as one more.
+  let chunks: string[] = [];
+  let toolRuns = 0;
+  let inTools = false;
+  const toolCalled = () => {
+    chunks = [];
+    if (!inTools) toolRuns += 1;
+    inTools = true;
+  };
+  // Every failure before the connector is running (the key, the tool server, the start, its pipes) is a setup failure.
+  let server: Awaited<ReturnType<typeof serveTools>> | undefined;
   let child: ChildProcess;
+  let settings: Writable;
   try {
+    if (/[\r\n]/.test(key)) throw new FixedError('model_setup');
+    server = options.tools && Object.keys(options.tools).length
+      ? await serveTools(options.tools, signal, toolCalled) : undefined;
+    // The connector inherits the deployment's environment directly. Pass the two router settings over a
+    // private pipe, keeping the key out of the process arguments and leaving stdin to ACP.
     child = spawn('/bin/sh', ['-ec', [
       'IFS= read -r KREPIS_ROUTER_URL <&3',
       'IFS= read -r KREPIS_ROUTER_KEY <&3',
@@ -88,28 +100,31 @@ export async function planReply(options: {
       'export KREPIS_ROUTER_URL KREPIS_ROUTER_KEY',
       'exec krepis-agent "$1"',
     ].join('\n'), 'krepis-agent', model], { stdio: ['pipe', 'pipe', 'ignore', 'pipe'] });
+    // A start that fails (no shell, no permission) surfaces as a closed transport below, never as an unhandled 'error'.
+    child.on('error', () => {});
+    // Out of file descriptors (EMFILE, ENFILE), Node returns a child with no pipes and reports the error a tick later.
+    const pipe = child.stdio?.[3] as Writable | null | undefined;
+    if (!pipe || !child.stdin || !child.stdout) throw new FixedError('model_setup');
+    settings = pipe;
   } catch (error) {
     server?.close();
+    signal.throwIfAborted();
     throw new ModelError('model_setup', error);
-  }
-  // A start that fails (no shell, no permission) surfaces as a closed transport below, never as an unhandled 'error'.
-  child.on('error', () => {});
-  // Out of file descriptors (EMFILE, ENFILE), Node returns a child with no pipes and reports the error a tick later.
-  const settings = child.stdio?.[3] as Writable | null | undefined;
-  if (!settings || !child.stdin || !child.stdout) {
-    server?.close();
-    throw new ModelError('model_setup');
   }
   settings.on('error', () => settings.destroy());
   settings.end(baseUrl.replace(/\/v1\/?$/, '') + '\n' + key.replace(/^sk-/, '') + '\n');
   child.stdin.on('error', () => child.stdin!.destroy());
   const closed = once(child, 'close').then(() => undefined, () => undefined);
-  const chunks: string[] = [];
   let sessionId: string | undefined;
   const connection = new ClientApp()
     .onNotification('session/update', ({ params }) => {
-      if (params.sessionId === sessionId && params.update.sessionUpdate === 'agent_message_chunk'
-          && params.update.content.type === 'text') chunks.push(params.update.content.text);
+      if (params.sessionId !== sessionId) return;
+      const { update } = params;
+      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') toolCalled();
+      if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+        chunks.push(update.content.text);
+        inTools = false;
+      }
     })
     .onRequest('session/request_permission', () => ({ outcome: { outcome: 'cancelled' } }))
     .connect(ndJsonStream(Writable.toWeb(child.stdin!), Readable.toWeb(child.stdout!) as unknown as ReadableStream<Uint8Array>));
@@ -138,7 +153,7 @@ export async function planReply(options: {
     if (!authors.success || authors.data.length !== 1 || authors.data[0]?.model !== model) {
       throw new ModelError('model_setup');
     }
-    return { reply: chunks.join('').trim() || null, served: authors.data[0].model, steps: (server?.calls() ?? 0) + 1 };
+    return { reply: chunks.join('').trim() || null, served: authors.data[0].model, steps: toolRuns + 1 };
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof FixedError) throw error;

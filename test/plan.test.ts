@@ -5,6 +5,7 @@ import { tool } from 'ai';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Config } from '../src/config.js';
+import { catalog } from '../src/catalog.js';
 import { router } from '../src/router.js';
 import { planReply } from '../src/plan.js';
 
@@ -70,7 +71,17 @@ createInterface({ input: process.stdin }).on('close', () => writeFileSync(record
       const server = session.mcpServers[0];
       const unauthenticated = await fetch(server.url);
       if (unauthenticated.status !== 401 || new URL(server.url).hostname !== '127.0.0.1') process.exit(4);
+      // Progress text before each tool call, which is not part of the reply.
+      send({ method: 'session/update', params: { sessionId: 'session',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Let me check. ' } } } });
+      send({ method: 'session/update', params: { sessionId: 'session',
+        update: { sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'bash' } } });
       for (const name of ['bash', 'report']) {
+        if (name === 'report') {
+          send({ method: 'session/update', params: { sessionId: 'session',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Now the report. ' } } } });
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
         const response = await fetch(server.url, { method: 'POST',
           headers: { [server.headers[0].name]: server.headers[0].value, 'content-type': 'application/json',
             accept: 'application/json, text/event-stream' },
@@ -117,18 +128,32 @@ it('spawn_without_pipes_crashed: a start with no file descriptors is a setup fai
   await expect.poll(servers).toBe(before);
 });
 
+// The tool server failing to start (out of file descriptors) was read as the model being down: no alarm, and a retry.
+it('tool_server_failure_read_as_down: every failure before the connector runs is a setup failure', async () => {
+  const { Server } = await import('node:http');
+  vi.spyOn(Server.prototype, 'listen').mockImplementationOnce(function (this: InstanceType<typeof Server>) {
+    process.nextTick(() => this.emit('error', Object.assign(new Error('listen EMFILE'), { code: 'EMFILE' })));
+    return this;
+  });
+  const make = tool({ inputSchema: z.object({ value: z.string() }), execute: async () => 'ran' });
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: { bash: make } })).rejects.toThrow('model_setup');
+  await expect(planReply({ ...base, key: 'bad\nkey', signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
+});
+
 it('refuses work a different model claims to have done', async () => {
   agent('wrong-model');
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
 });
 
-it('offers only its own tools through the bearer-authenticated MCP server', async () => {
+// Progress text before a tool call was prepended to the reply (a lead's JSON then failed), and the step count was the
+// tool calls plus one. The reply is the text after the last tool call; each run of tool calls is one model step.
+it('tool_progress_reached_reply: offers only its own tools through the bearer-authenticated MCP server', async () => {
   agent('tools');
   const make = (result: string) => tool({ inputSchema: z.object({ value: z.string() }),
     execute: async ({ value }) => result + ' ' + value });
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: {
     bash: make('ran'), report: make('saved'),
-  } })).resolves.toMatchObject({ reply: 'Hi back ran bash saved report', steps: 3 });
+  } })).resolves.toEqual({ reply: 'Hi back ran bash saved report', served: 'sample', steps: 3 });
 });
 
 it('returns the plan limits as a typed model failure', async () => {
@@ -166,4 +191,31 @@ it('advances from an ACP plan limit to the next API model in the same list', asy
   expect(attempts).toHaveLength(1);
   expect(attempts[0]).toHaveProperty('model', 'example-api');
   expect(attempts[0]).not.toHaveProperty('fallbacks');
+});
+
+// Modes were taken from the named list when every row there had one, so a plan model it left out went to the API.
+it('plan_mode_only_from_headerless: a plan model the named list omits still goes to ACP', async () => {
+  agent('reply');
+  vi.stubEnv('EXAMPLE_KEY', 'invented');
+  const config: Config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+    state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
+    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', models: [base.model, 'example-api'] },
+    model_picker: { choosers: ['UREADER'] },
+  };
+  const attempts: unknown[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (!url.endsWith('/models')) {
+      attempts.push(init.body);
+      return Response.json({ model: 'example-api', choices: [{ message: { content: 'API answered.' } }] });
+    }
+    return Response.json({ data: new Headers(init.headers).has('anthropic-version')
+      ? [{ id: 'example-api', mode: 'chat', display_name: 'Example (API)', description: 'v1' }]
+      : [{ id: base.model, mode: 'claude-plan' }, { id: 'example-api', mode: 'chat' }] });
+  });
+  const inventory = catalog(config, true);
+  await expect(router(config, base.system, undefined, undefined, undefined, undefined, inventory)(
+    base.turns, AbortSignal.timeout(5000), 'event', 'UREADER')).resolves.toMatchObject({ reply: 'Hi back', served: base.model });
+  expect(attempts).toEqual([]);
+  expect(inventory.kind(base.model)).toBe('plan');
 });

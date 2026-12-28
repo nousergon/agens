@@ -5,8 +5,8 @@ import { failure, FixedError } from './errors.js';
 import { log } from './runtime.js';
 
 const model = z.object({ id: z.string(), mode: z.string().nullish() });
-const namedModel = model.extend({ display_name: z.string().nullish(), description: z.string().nullish() });
-type Model = z.infer<typeof namedModel>;
+const namedModel = z.object({ id: z.string(), display_name: z.string().nullish(), description: z.string().nullish() });
+type Model = z.infer<typeof model> & z.infer<typeof namedModel>;
 
 // The longest one refresh may take. A caller's own deadline can only shorten it, never extend it.
 const READ_MS = 30_000;
@@ -23,26 +23,26 @@ export class Catalog {
   private modeOf = new Map<string, string | null>();
   private retryAt = 0;
 
-  // `modes` is the router's list without the anthropic-version header, which carries each model's `mode`. It is read
-  // when any row of the picker's named list lacks a mode, in the same refresh, so names and modes come from one moment.
-  constructor(private readonly list: (signal: AbortSignal) => Promise<readonly Model[]>,
-              private readonly picker = false,
-              private readonly modes?: (signal: AbortSignal) => Promise<readonly Model[]>,
+  // `modes` reads the router's list without the anthropic-version header: the one source of every model's `mode`.
+  // `named`, only for the App Home picker, reads it with the header for display names and versions, never modes.
+  constructor(private readonly modes: (signal: AbortSignal) => Promise<readonly Model[]>,
+              private readonly named?: (signal: AbortSignal) => Promise<readonly Model[]>,
               private readonly readMs = READ_MS) {}
+
+  private get picker(): boolean {
+    return this.named !== undefined;
+  }
 
   // Both reads finish before anything changes, so a failure of either keeps the last good state.
   async refresh(signal: AbortSignal): Promise<readonly string[]> {
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(this.readMs)]);
-    const rows = await this.list(bounded);
-    const modeRows = this.modes && rows.some(({ mode }) => mode == null) ? await this.modes(bounded) : [];
-    const named = this.picker ? rows.filter(({ description }) => description) : [];
+    const [rows, namedRows] = await Promise.all([this.modes(bounded), this.named?.(bounded) ?? []]);
+    const named = namedRows.filter(({ description }) => description);
     if (this.picker && !named.length) log.warn({ event: 'model_names_missing' });
     this.names = new Map(named.map((row) => [row.id, row]));
-    // A mode the named list leaves out is filled from the headerless list, model by model.
-    const modeOf = new Map<string, string | null>(modeRows.map(({ id, mode }) => [id, mode ?? null]));
-    for (const { id, mode } of rows) if (mode != null || !modeOf.has(id)) modeOf.set(id, mode ?? null);
-    this.modeOf = modeOf;
-    this.ids = [...new Set((named.length ? named : rows).map(({ id }) => id))].sort();
+    // A model the headerless list leaves out is unclassified, whatever the named list says about it.
+    this.modeOf = new Map(rows.map(({ id, mode }) => [id, mode ?? null]));
+    this.ids = [...new Set((named.length ? named : this.picker ? namedRows : rows).map(({ id }) => id))].sort();
     return this.ids;
   }
 
@@ -103,5 +103,5 @@ export function catalog(config: Config, picker = false): Catalog {
     if (!response.ok) throw new FixedError('router_models_failed', response);
     return (withNames ? namedList : modelList).parse(await response.json()).data;
   };
-  return new Catalog((signal) => read(signal, named), named, named ? (signal) => read(signal, false) : undefined);
+  return new Catalog((signal) => read(signal, false), named ? (signal) => read(signal, true) : undefined);
 }

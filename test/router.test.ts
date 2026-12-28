@@ -312,8 +312,9 @@ it('the picker requests names for this key and keeps the last good list', async 
   const signal = new AbortController().signal;
   expect(models.pickable).toBeNull();
   expect(await models.refresh(signal)).toEqual(['example']);
-  expect(headers[0]!.get('authorization')).toBe('Bearer test-key');
-  expect(headers[0]!.get('anthropic-version')).toBe('2023-06-01');
+  // The headerless read for modes, and the named read for the picker, both with this key.
+  expect(headers.map((sent) => [sent.get('authorization'), sent.get('anthropic-version')])).toEqual([
+    ['Bearer test-key', null], ['Bearer test-key', '2023-06-01']]);
   data = null;
   await expect(models.refresh(signal)).rejects.toThrow();
   expect(models.pickable).toEqual(['example']);
@@ -349,10 +350,6 @@ it('plan_mode_lost_with_picker: modes come from the headerless list in the same 
   named = [{ id: 'example-other', display_name: 'Other', description: 'v2' }];
   await expect(models.refresh(signal)).rejects.toThrow();
   expect(models.pickable).toEqual(['example-api', 'example-plan']);
-  expect(models.kind('example-plan')).toBe('plan');
-  // A named list that carries modes itself is enough.
-  named = [{ id: 'example-plan', mode: 'claude-plan', display_name: 'Example (plan)', description: 'example-5.6' }];
-  expect(await models.refresh(signal)).toEqual(['example-plan']);
   expect(models.kind('example-plan')).toBe('plan');
 });
 
@@ -526,12 +523,12 @@ it('catalog_stall_consumed_deadline: a stalled list read gives up at its own bou
     : Response.json({ model: 'example-first', choices: [{ message: { content: 'Hi' } }] }));
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const stalled = (signal: AbortSignal) => fetch('https://router.example/v1/models', { signal }) as Promise<never>;
-  await expect(router(config, 'Role', undefined, undefined, undefined, undefined, new Catalog(stalled, false, undefined, 50))(
+  await expect(router(config, 'Role', undefined, undefined, undefined, undefined, new Catalog(stalled, undefined, 50))(
     hello, new AbortController().signal, 'example-job')).resolves.toMatchObject({ served: 'example-first' });
   expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'model_list_failed', event_id: 'example-job', name: 'TimeoutError' }));
   // A caller deadline shorter than the bound still ends the call: the read adds no time to the run.
   const started = performance.now();
-  await expect(router(config, 'Role', undefined, undefined, undefined, undefined, new Catalog(stalled, false, undefined, 60_000))(
+  await expect(router(config, 'Role', undefined, undefined, undefined, undefined, new Catalog(stalled, undefined, 60_000))(
     hello, AbortSignal.timeout(50), 'example-job')).rejects.toThrow();
   expect(performance.now() - started).toBeLessThan(5_000);
 });
@@ -556,7 +553,7 @@ it('scheduled_work_read_picker_catalog: only serve reads the named list; other w
   expect(reads).toEqual([false]);
   expect(requests).toEqual(['example-api']);
   await catalog(config, true).refresh(new AbortController().signal);
-  expect(reads).toEqual([false, true]);
+  expect(reads).toEqual([false, false, true]);
 });
 
 // `eval --models` once stopped when /models was unavailable, although API models need no list.
