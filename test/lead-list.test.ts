@@ -72,7 +72,7 @@ it('prints a mix of statuses newest first with ISO times and no session link', a
   expect(result.stdout).not.toContain('secret.example');
 }, 60_000);
 
-it('prints only the pull request link from host outcomes', async () => {
+it('preserves applied outcomes and sanitizes legacy pull request links', async () => {
   new Fires(state).close();
   const db = new DatabaseSync(state);
   const insert = db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, outcome)
@@ -81,12 +81,13 @@ it('prints only the pull request link from host outcomes', async () => {
   insert.run('2222222222222222', 2, 'https://github.com/secret/pull/7');
   insert.run('3333333333333333', 3, 'https://secret.example/pull/7');
   insert.run('4444444444444444', 4, 'opened');
+  insert.run('5555555555555555', 5, 'applied');
   db.close();
   const result = await run();
   expect(result.code).toBe(0);
   expect(result.lines).toMatchObject([
-    { outcome: 'opened' }, { outcome: 'opened' }, { outcome: 'opened' },
-    { outcome: 'https://github.com/example/two/pull/7' }, { event: 'lead_list', fires: 4 },
+    { outcome: 'applied' }, { outcome: 'opened' }, { outcome: 'opened' }, { outcome: 'opened' },
+    { outcome: 'https://github.com/example/two/pull/7' }, { event: 'lead_list', fires: 5 },
   ]);
   expect(result.output).not.toContain('secret');
 }, 60_000);

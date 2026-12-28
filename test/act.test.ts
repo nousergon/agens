@@ -297,7 +297,9 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const row = await proposeLead('Ev-3', track, 3);
-  expect(JSON.stringify(card(row!).blocks)).toContain('Runs: up to 3');
+  const blocks = JSON.stringify(card(row!).blocks);
+  expect(blocks).toContain('Runs: up to 3. Each run returns a plan of issue changes.');
+  expect(blocks).toContain('The next run can start once the host confirms it applied the plan.');
   approve(row!);
   const fires = new Fires(config.state_path);
   const threadLines = () => (slack.chat.postMessage.mock.calls as unknown as [{ thread_ts?: string; text: string }][])
