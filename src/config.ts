@@ -101,7 +101,9 @@ const schema = z.object({
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   // A job may add hosts and credentials to the sandbox and raise its own step and time limits; the live agent never
   // gets them, because only `forJob` merges them in.
-  jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest,
+  // `teammates`: other agents' bots that may also be in the job's channel, and so may read its post.
+  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), prompt_path: nonempty,
+    prompt_sha256: digest,
     timeout_s: z.int().min(10).max(3600).default(120),
     bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
       max_steps: z.int().min(1).max(50).optional() }).optional() })).optional(),

@@ -102,6 +102,14 @@ describe('privacy gate', () => {
       cause: expect.objectContaining({ error: 'slack_members_failed', platform: 'missing_scope' }) }));
   });
 
+  it('lets in only the teammates that the job names, so another agent in the channel does not stop its post', async () => {
+    const { slack, postMessage } = client(['UBOT', 'UREADER', 'UMATE']);
+    expect(await job(config, state, model(), slack, spec(), signal)).toMatchObject({ error: 'job_channel_not_private' });
+    config.jobs!.weekly!.teammates = ['UMATE'];
+    expect(await job(config, state, model(), slack, spec('named'), signal)).toMatchObject({ status: 'delivered' });
+    expect(postMessage).toHaveBeenCalledTimes(1);
+  });
+
   it('refuses a stranger on any page, or a list without this bot, before any model call, so private text never reaches them', async () => {
     // The last case has more pages than are read, so the list is unreadable and refused.
     const cases = [[['UBOT', 'UREADER'], ['USTRANGER']], [['UBOT', 'UREADER', 'USTRANGER']], [['UREADER']],
