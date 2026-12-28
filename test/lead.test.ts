@@ -92,7 +92,7 @@ it('two consecutive failures on one track notify once, retrying an unsuccessful 
   expect(post).toHaveBeenCalledTimes(2);
 });
 
-it('only the run\'s own "stopped at" line, by a configured author, ends it and frees the lease', async () => {
+it('only the run\'s own "stopped at" line, by a configured author, ends it and frees the lease; a check never overwrites a settle that landed while it waited', async () => {
   const run = await fire(leads, fires, ok, t(7), 0, up);
   const said = (body: string, author = 'lead-bot', at = MIN): Comment => ({ body, author, at });
   const forged = [said(`stopped at · fire ${run.fire_id} · #3 · done`, 'someone'),
@@ -104,6 +104,12 @@ it('only the run\'s own "stopped at" line, by a configured author, ends it and f
   expect(await check(leads, fires, async () => [...forged, said(`stopped at · fire ${run.fire_id} · #3 · done`)], noItems, 4 * MIN))
     .toBe(true);
   expect(fires.get(run.fire_id)!.status).toBe('ended');
+
+  const raced = await fire(leads, fires, ok, t(7), 5 * MIN, up);
+  const slow = async () => { settle(fires, raced.fire_id, 6 * MIN); return []; };
+  expect(await check(leads, fires, slow, noItems, 10 * 60 * MIN)).toBe(true);
+  expect(fires.get(raced.fire_id)!.status).toBe('ended');
+  expect((await fire(leads, fires, ok, t(7), 7 * MIN, up)).status).toBe('running');
 });
 
 it('a run with no line of its own for silent_minutes alerts once and starts no replacement', async () => {
@@ -185,14 +191,6 @@ it('a process that calls the model refuses to start while it can read a lead tok
   expect(() => refuseReadableWriteToken(loadConfig(file))).toThrow('write_token_readable');
 });
 
-it('a check that read a running fire never overwrites a settle that landed while it waited', async () => {
-  const run = await fire(leads, fires, ok, t(7), 0, up);
-  const slow = async () => { settle(fires, run.fire_id, 1); return []; };
-  expect(await check(leads, fires, slow, noItems, 10 * 60 * MIN)).toBe(true);
-  expect(fires.get(run.fire_id)!.status).toBe('ended');
-  expect((await fire(leads, fires, ok, t(7), 2, up)).status).toBe('running');
-});
-
 it('a missing routine token is refused before any lease is taken', async () => {
   expect(() => routine(t(7))).toThrow('missing_credential');
   expect(fires.live()).toEqual([]);
@@ -214,22 +212,20 @@ it('an approved start past the live-lead limit, or for a track since unlisted, s
   proposals.close();
 });
 
-it('an older fire table gains the error detail column without losing its rows', () => {
+it('an older fire table gains the error detail column without losing its rows, and one from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
   fires.close();
-  const path = join(folder, 'older.db');
-  const db = new DatabaseSync(path);
-  db.exec(`CREATE TABLE lead_fires (fire_id TEXT PRIMARY KEY, track TEXT NOT NULL, status TEXT NOT NULL,
+  const older = join(folder, 'older.db');
+  const old = new DatabaseSync(older);
+  old.exec(`CREATE TABLE lead_fires (fire_id TEXT PRIMARY KEY, track TEXT NOT NULL, status TEXT NOT NULL,
     session_url TEXT, fired_at REAL NOT NULL, ended_at REAL, error TEXT) STRICT;
     INSERT INTO lead_fires (fire_id, track, status, fired_at, error)
       VALUES ('old', 'example/strategy#7', 'failed', 0, 'bash_sandbox_unavailable');`);
-  db.close();
-  fires = new Fires(path);
+  old.close();
+  fires = new Fires(older);
   expect(fires.get('old')).toMatchObject({ fire_id: 'old', track: 'example/strategy#7', status: 'failed',
     error: 'bash_sandbox_unavailable', error_detail: null });
-});
-
-it('a lead table from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
   fires.close();
+
   const path = join(folder, 'old.db');
   const make = (rows: boolean) => {
     const db = new DatabaseSync(path);
