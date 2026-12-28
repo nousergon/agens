@@ -13,8 +13,7 @@ import { failure } from '../src/errors.js';
 import type { Event } from '../src/events.js';
 import { Catalog } from '../src/router.js';
 import { log, Runtime } from '../src/runtime.js';
-import { keepNotices, leadSlack, noticeSlack, notifySlack, operatorChannel, operatorPost, operatorSlack, postChannel,
-  postNotice, slack, threadHistory } from '../src/slack.js';
+import { slack, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -214,22 +213,4 @@ describe('thread history reader', () => {
     expect(failure(error)).toStrictEqual({ error: 'slack_history_failed', name: 'Error', platform: 'missing_scope' });
     expect(inspect(error, { depth: Infinity, showHidden: true })).not.toMatch(/Stranger/);
   });
-});
-
-
-it('the operator notice sender posts plain escaped text to a channel and keeps failures fixed', async () => {
-  const postMessage = vi.fn(async (args: unknown) => args);
-  const client = { chat: { postMessage } };
-  await leadSlack(client, 'COPERATOR')('Track example/strategy#7 stopped on item #3 (needs_decision).');
-  expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ channel: 'COPERATOR',
-    text: 'Track example/strategy#7 stopped on item #3 (needs_decision).', mrkdwn: true }));
-  await leadSlack(client)('COPERATOR', 'A second notice');
-  await leadSlack(client, 'COOPERATOR', 'A third notice');
-  await postNotice(client, 'COPERATOR', 'A fourth notice');
-  expect(postMessage).toHaveBeenCalledTimes(4);
-  expect([operatorSlack, notifySlack, noticeSlack, operatorPost, postChannel, keepNotices]
-    .every((fn) => typeof fn === 'function')).toBe(true);
-  expect(operatorChannel({ channels: ['COPERATOR'] } as Config)).toBe('COPERATOR');
-  const down = { chat: { postMessage: vi.fn(async () => { throw Object.assign(new Error('no'), { data: { error: 'channel_not_found' } }); }) } };
-  await expect(leadSlack(down, 'C')('hello')).rejects.toThrow('slack_send_failed');
 });

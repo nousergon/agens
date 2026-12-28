@@ -4,10 +4,9 @@ import type { BlockAction, types } from '@slack/bolt';
 import { card, collect, decide, keepCards } from './approve.js';
 import { REPLY_DEADLINE_S, slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
-import { escape, slackPost, slackReply } from './events.js';
-import { FixedError, failure } from './errors.js';
+import { slackPost, slackReply } from './events.js';
+import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
-import { Fires, notices } from './lead.js';
 import { models } from './router.js';
 import type { Catalog } from './router.js';
 import { ACKNOWLEDGED, log } from './runtime.js';
@@ -181,77 +180,6 @@ export function jobSlack(client: JobClient): JobSlack {
   };
 }
 
-// A plain operator notice, not a reply: the text is escaped like any other post and never mentions or formats.
-// The returned sender accepts either (channel, text) or, with a fixed channel, just (text).
-export type NoticeClient = {
-  chat: { postMessage: (args: ReturnType<typeof slackPost>) => Promise<unknown> };
-};
-type NoticeSender = ((first: string, second?: string) => Promise<void>) & ((channel: string, text: string) => Promise<void>);
-export function leadSlack(client: NoticeClient, fixed?: string): NoticeSender;
-export function leadSlack(client: NoticeClient, channel: string, text: string): Promise<void>;
-export function leadSlack(client: NoticeClient, fixed?: string, direct?: string): NoticeSender | Promise<void> {
-  const sender: NoticeSender = async (first: string, second?: string): Promise<void> => {
-    const channel = second === undefined ? fixed ?? '' : first;
-    const text = second === undefined ? first : second;
-    await boundary('slack_send_failed', async () => {
-      await client.chat.postMessage({ channel, text: escape(text), mrkdwn: true,
-        unfurl_links: false, unfurl_media: false });
-    });
-  };
-  return direct === undefined ? sender : sender(fixed ?? '', direct);
-}
-export function operatorSlack(client: NoticeClient, fixed?: string): NoticeSender;
-export function operatorSlack(client: NoticeClient, channel: string, text: string): Promise<void>;
-export function operatorSlack(client: NoticeClient, fixed?: string, direct?: string): NoticeSender | Promise<void> {
-  return direct === undefined ? leadSlack(client, fixed) : leadSlack(client, fixed ?? '', direct);
-}
-export function notifySlack(client: NoticeClient, fixed?: string): NoticeSender;
-export function notifySlack(client: NoticeClient, channel: string, text: string): Promise<void>;
-export function notifySlack(client: NoticeClient, fixed?: string, direct?: string): NoticeSender | Promise<void> {
-  return direct === undefined ? leadSlack(client, fixed) : leadSlack(client, fixed ?? '', direct);
-}
-export function noticeSlack(client: NoticeClient, fixed?: string): NoticeSender;
-export function noticeSlack(client: NoticeClient, channel: string, text: string): Promise<void>;
-export function noticeSlack(client: NoticeClient, fixed?: string, direct?: string): NoticeSender | Promise<void> {
-  return direct === undefined ? leadSlack(client, fixed) : leadSlack(client, fixed ?? '', direct);
-}
-export function postNotice(client: NoticeClient, channel: string, text: string): Promise<void> {
-  return leadSlack(client)(channel, text);
-}
-export function operatorPost(client: NoticeClient, channel: string, text: string): Promise<void> {
-  return postNotice(client, channel, text);
-}
-export function postChannel(client: NoticeClient, channel: string, text: string): Promise<void> {
-  return postNotice(client, channel, text);
-}
-export function operatorChannel(config: Config): string | undefined {
-  return config.channels[0];
-}
-
-// Posts each track's stop notice on the same interval as the other serve loops, recording each post before the next
-// pass so a repeat is skipped. Returns a function that stops the loop.
-export function keepNotices(config: Config, client: NoticeClient, every = 60_000): () => Promise<void> {
-  const fires = new Fires(config.state_path);
-  let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let pass: Promise<void> = Promise.resolve();
-  const send = leadSlack(client);
-  const tick = () => {
-    pass = notices(config, fires, send, Date.now()).then(() => undefined, (error: unknown) => {
-      log.warn({ event: 'lead_notice_failed', ...failure(error) });
-    }).then(() => {
-      if (!stopped) timer = setTimeout(tick, every).unref();
-    });
-  };
-  tick();
-  return async () => {
-    stopped = true;
-    clearTimeout(timer);
-    await pass;
-    fires.close();
-  };
-}
-
 export function webClient(config: Config): WebClient {
   return new WebClient(slackBotToken(config), { logger, logLevel: LogLevel.ERROR, retryConfig: { retries: 0 },
     rejectRateLimitedCalls: true, timeout: 30_000 });
@@ -311,7 +239,6 @@ export function slack(config: Config, state: State, catalog: Catalog,
       log.info({ event: 'socket_mode_started' });
       // Cards whose post failed are posted at start and on an interval, with or without new events.
       if (proposals) keepCards(proposals, app.client);
-      if (config.leads && config.channels.length) keepNotices(config, app.client);
     },
   };
 }

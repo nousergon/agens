@@ -8,8 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { announce, check, checkNotices, fire, Fires, leadNotices, notice, notices, notify, notifyOperator,
-  operatorNotice, routine, settle, start } from '../src/lead.js';
+import { check, fire, Fires, openItems, routine, settle, start } from '../src/lead.js';
 import type { Comment, OpenItems, Reach, Routine, Track } from '../src/lead.js';
 import { Proposals } from '../src/proposal.js';
 import { log } from '../src/runtime.js';
@@ -229,21 +228,47 @@ it('a lead table from before tracks spanned repositories is replaced when empty 
   expect(fires.begin('g', 'example/strategy#7', 0, 1)).toBe('ok');
 });
 
-it('the check ends with each track: a track with open items and no lead is idle, an unread count fails', async () => {
+it('the check reports the newest open item per track across pages and null when none are open', async () => {
+  const lines: unknown[] = [];
+  vi.spyOn(log, 'info').mockImplementation(((line: unknown) => { lines.push(line); }) as never);
+  const first = '2026-01-01T01:00:00Z';
+  const second = '2026-01-02T01:00:00Z';
+  const closed = { state: 'closed', updated_at: '2026-01-03T01:00:00Z' };
+  const open = (updated_at: string) => ({ state: 'open', updated_at });
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([open(first), ...Array(99).fill(closed)]))
+    .mockResolvedValueOnce(Response.json([open(second), open(first)]))
+    .mockResolvedValueOnce(Response.json([open(first)]))
+    .mockResolvedValueOnce(Response.json([closed]));
+  try {
+    await fire(leads, fires, ok, t(7), 0, up);
+    expect(await check(leads, fires, async () => [], openItems(async () => 'token'), MIN)).toBe(true);
+    expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 1, tracks: [
+      { track: 'example/strategy#7', live: true, open_items: 3, newest_item_at: second },
+      { track: 'example/strategy#8', live: false, open_items: 1, newest_item_at: first },
+      { track: 'example/strategy#9', live: false, open_items: 0, newest_item_at: null }] });
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
+it('an unreadable item time or count fails the check and leaves the track unread', async () => {
   const lines: unknown[] = [];
   vi.spyOn(log, 'info').mockImplementation(((line: unknown) => { lines.push(line); }) as never);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await fire(leads, fires, ok, t(7), 0, up);
-  const counts: OpenItems = async (track) => {
-    if (track.number === 9) throw new FixedError('github_unconfirmed');
-    return track.number === 8 ? 2 : 1;
-  };
-  expect(await check(leads, fires, async () => [], counts, MIN)).toBe(false);
-  expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 1, tracks: [
-    { track: 'example/strategy#7', live: true, open_items: 1 },
-    { track: 'example/strategy#8', live: false, open_items: 2 },
-    { track: 'example/strategy#9', live: false, open_items: null }] });
-  vi.restoreAllMocks();
+  vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([{ state: 'open', updated_at: 'invalid' }]))
+    .mockResolvedValueOnce(Response.json([{ state: 'open' }]))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  try {
+    expect(await check(leads, fires, async () => [], openItems(async () => 'token'), MIN)).toBe(false);
+    expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 0, tracks: [
+      { track: 'example/strategy#7', live: false, open_items: null, newest_item_at: null },
+      { track: 'example/strategy#8', live: false, open_items: null, newest_item_at: null },
+      { track: 'example/strategy#9', live: false, open_items: null, newest_item_at: null }] });
+  } finally {
+    vi.restoreAllMocks();
+  }
 });
 
 it('a person cannot settle a fire that already ended or failed', async () => {
@@ -272,51 +297,4 @@ it('a running fire whose track was taken out of the config keeps its lease and i
   } finally {
     vi.restoreAllMocks();
   }
-});
-
-
-it('the serving agent tells the operator once for a stop, skips its repeat, and tells again after a success and a new stop', async () => {
-  const posts: { channel: string; text: string }[] = [];
-  const slack = async (channel: string, text: string) => { posts.push({ channel, text }); };
-  const said = (id: string, reason: string) => ({ body: `stopped at · fire ${id} · #3 · ${reason}`,
-    author: 'lead-bot', at: MIN });
-  const run = await fire(leads, fires, ok, t(7), 0, up);
-  expect(await check(leads, fires, async () => [said(run.fire_id, 'needs_decision')], noItems, 2 * MIN,
-    undefined, 'COPERATOR', slack)).toBe(true);
-  expect(posts).toHaveLength(1);
-  expect(posts[0]!.channel).toBe('COPERATOR');
-  expect(posts[0]!.text).toContain('example/strategy#7');
-  expect(posts[0]!.text).toContain('#3');
-  expect(posts[0]!.text).toContain('needs_decision');
-  expect(posts[0]!.text).toContain('https://github.com/example/strategy/issues/7');
-
-  expect(await check(leads, fires, async () => [], noItems, 3 * MIN, undefined, 'COPERATOR', slack)).toBe(true);
-  expect(posts).toHaveLength(1);
-
-  const moved = await fire(leads, fires, ok, t(7), 4 * MIN, up);
-  expect(await check(leads, fires, async () => [said(moved.fire_id, 'done')], noItems, 5 * MIN,
-    undefined, 'COPERATOR', slack)).toBe(true);
-  expect(posts).toHaveLength(1);
-
-  const again = await fire(leads, fires, ok, t(7), 6 * MIN, up);
-  expect(await check(leads, fires, async () => [said(again.fire_id, 'needs_decision')], noItems, 7 * MIN,
-    undefined, 'COPERATOR', slack)).toBe(true);
-  expect(posts).toHaveLength(2);
-  expect([notify, notifyOperator, leadNotices, announce, checkNotices, notice, operatorNotice]
-    .every((fn) => typeof fn === 'function')).toBe(true);
-});
-
-it('two failed fires on a track tell the operator once with the failure reason', async () => {
-  const posts: { channel: string; text: string }[] = [];
-  const client = { chat: { postMessage: async (args: { channel: string; text: string }) => { posts.push(args); } } };
-  const fail = async () => { throw new FixedError('routine_refused'); };
-  await fire(leads, fires, fail, t(7), 0, up);
-  await fire(leads, fires, fail, t(7), MIN, up);
-  expect(await notices(leads, fires, 'COPERATOR', client, 2 * MIN)).toBe(true);
-  expect(posts).toHaveLength(1);
-  expect(posts[0]!.text).toContain('example/strategy#7');
-  expect(posts[0]!.text).toContain('routine_refused');
-  expect(posts[0]!.text).toContain('https://github.com/example/strategy/issues/7');
-  expect(await notices(leads, fires, 'COPERATOR', client, 3 * MIN)).toBe(true);
-  expect(posts).toHaveLength(1);
 });
