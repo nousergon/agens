@@ -1,0 +1,276 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { tool } from 'ai';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import type { Config } from '../src/config.js';
+import { catalog } from '../src/catalog.js';
+import { router } from '../src/router.js';
+import { planReply, serveTools } from '../src/plan.js';
+
+// Every test spawns for real unless one sets `spawned` to return its own child.
+const spawned = vi.hoisted(() => ({ child: undefined as (() => unknown) | undefined }));
+vi.mock('node:child_process', async (actual) => {
+  const real = await actual<typeof import('node:child_process')>();
+  return { ...real, spawn: (...args: Parameters<typeof real.spawn>) => spawned.child?.() ?? real.spawn(...args) };
+});
+
+let folder: string;
+const base = { model: 'sample', baseUrl: 'http://127.0.0.1:7123/v1', key: 'invented', system: 'Answer plainly.',
+  turns: [{ role: 'user', content: 'Hi' }] as const };
+
+beforeEach(() => {
+  folder = mkdtempSync(join(tmpdir(), 'agens-acp-'));
+  vi.stubEnv('PATH', folder + delimiter + process.env.PATH);
+});
+
+afterEach(() => {
+  spawned.child = undefined;
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  rmSync(folder, { recursive: true, force: true });
+});
+
+function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update') {
+  const path = join(folder, 'krepis-agent');
+  const evidence = join(folder, 'record.json');
+  writeFileSync(path, `#!${process.execPath}
+const { createInterface } = require('node:readline');
+const { writeFileSync } = require('node:fs');
+const record = ${JSON.stringify(evidence)};
+const scenario = ${JSON.stringify(scenario)};
+const send = (body) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...body }) + '\\n');
+const methods = [];
+let session;
+createInterface({ input: process.stdin }).on('close', () => writeFileSync(record, JSON.stringify(methods)))
+  .on('line', async (line) => {
+    const { method, params, id } = JSON.parse(line);
+    methods.push(method);
+    if (method === 'initialize') {
+      if (process.argv[2] !== 'sample' || process.env.KREPIS_ROUTER_URL !== 'http://127.0.0.1:7123'
+          || process.env.KREPIS_ROUTER_KEY !== 'invented') process.exit(2);
+      send({ id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
+    }
+    if (method === 'session/new') {
+      session = params;
+      if (!session._meta.krepis.externalTools || session._meta.krepis.systemPrompt !== 'Answer plainly.') process.exit(3);
+      send({ id, result: { sessionId: 'session' } });
+    }
+    if (method !== 'session/prompt') return;
+    if (scenario === 'cancel') {
+      writeFileSync(record, JSON.stringify(methods));
+      return;
+    }
+    if (scenario === 'limit') {
+      send({ id, error: { code: -32003, message: 'Limit reached', data: { resetsAt: '2027-01-04T00:00:00Z' } } });
+      return;
+    }
+    let text = 'Hi back';
+    const update = (body) => send({ method: 'session/update', params: { sessionId: 'session', update: body } });
+    if (scenario === 'late-update') {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking. ' } });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'bash' });
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hi back' } });
+      // Late news about the call already made, and the same call announced again: neither is a new step.
+      update({ sessionUpdate: 'tool_call_update', toolCallId: 'call-1', status: 'completed' });
+      update({ sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'bash' });
+      send({ id, result: { stopReason: 'end_turn', _meta: { workedBy: [{ model: 'sample', family: 'example' }] } } });
+      return;
+    }
+    if (scenario === 'tools') {
+      const server = session.mcpServers[0];
+      const unauthenticated = await fetch(server.url);
+      if (unauthenticated.status !== 401 || new URL(server.url).hostname !== '127.0.0.1') process.exit(4);
+      // Progress text before each tool call, which is not part of the reply.
+      send({ method: 'session/update', params: { sessionId: 'session',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Let me check. ' } } } });
+      send({ method: 'session/update', params: { sessionId: 'session',
+        update: { sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'bash' } } });
+      for (const name of ['bash', 'report']) {
+        if (name === 'report') {
+          send({ method: 'session/update', params: { sessionId: 'session',
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Now the report. ' } } } });
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+        const response = await fetch(server.url, { method: 'POST',
+          headers: { [server.headers[0].name]: server.headers[0].value, 'content-type': 'application/json',
+            accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name, arguments: { value: name } } }),
+        });
+        const payload = await response.json();
+        text += ' ' + payload.result.content[0].text;
+      }
+    }
+    send({ method: 'session/update', params: { sessionId: 'session',
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    send({ id, result: { stopReason: 'end_turn',
+      _meta: { workedBy: [{ model: scenario === 'wrong-model' ? 'different' : 'sample', family: 'example' }] } } });
+  });
+`);
+  chmodSync(path, 0o755);
+  return () => JSON.parse(readFileSync(evidence, 'utf8')) as string[];
+}
+
+it('reads a streamed plan reply from the named ACP command', async () => {
+  agent('reply');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
+});
+
+it('a connector that is not installed is a setup failure, not a crash', async () => {
+  // No krepis-agent in the test folder: the shell exits 127 and the transport closes.
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
+});
+
+// Out of file descriptors, Node returns a child with no pipes and emits 'error' a tick later: reading its pipes crashed
+// the turn and left the tool server listening.
+it('spawn_without_pipes_crashed: a start with no file descriptors is a setup failure and closes the tool server', async () => {
+  const { ChildProcess } = await import('node:child_process');
+  spawned.child = () => {
+    const child = new ChildProcess();
+    process.nextTick(() => child.emit('error', Object.assign(new Error('spawn EMFILE'), { code: 'EMFILE' })));
+    return child;
+  };
+  const servers = () => process.getActiveResourcesInfo().filter((name) => name === 'TCPServerWrap').length;
+  const before = servers();
+  const make = tool({ inputSchema: z.object({ value: z.string() }), execute: async () => 'ran' });
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: { bash: make } })).rejects.toThrow('model_setup');
+  await expect.poll(servers).toBe(before);
+});
+
+// The tool server failing to start (out of file descriptors) was read as the model being down: no alarm, and a retry.
+it('tool_server_failure_read_as_down: every failure before the connector runs is a setup failure', async () => {
+  const { Server } = await import('node:http');
+  vi.spyOn(Server.prototype, 'listen').mockImplementationOnce(function (this: InstanceType<typeof Server>) {
+    process.nextTick(() => this.emit('error', Object.assign(new Error('listen EMFILE'), { code: 'EMFILE' })));
+    return this;
+  });
+  const make = tool({ inputSchema: z.object({ value: z.string() }), execute: async () => 'ran' });
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: { bash: make } })).rejects.toThrow('model_setup');
+  await expect(planReply({ ...base, key: 'bad\nkey', signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
+});
+
+// Every tool_call_update cleared the reply, so a late update to a finished call dropped the answer.
+it('late_tool_update_dropped_reply: only a new tool call clears the text and counts a step', async () => {
+  agent('late-update');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 2 });
+});
+
+// A tool call that reached the loopback server after the session's deadline still ran.
+it('tool_ran_after_abort: once the session aborts, the tool server takes no call and runs nothing', async () => {
+  const execute = vi.fn(async () => 'ran');
+  const abort = new AbortController();
+  const server = await serveTools({ bash: tool({ inputSchema: z.object({ value: z.string() }), execute }) }, abort.signal, () => {});
+  abort.abort(new Error('test deadline'));
+  const call = await fetch(server.descriptor.url, { method: 'POST',
+    headers: { Authorization: server.descriptor.headers[0]!.value, 'content-type': 'application/json',
+      accept: 'application/json, text/event-stream' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bash', arguments: { value: 'late' } } }),
+  }).then(async (response) => response.text(), () => 'refused');
+  expect(call).toBe('refused');
+  expect(execute).not.toHaveBeenCalled();
+  server.close();
+});
+
+// A base URL ending in a slash once made router paths with a doubled slash.
+it('trailing_slash_doubled_path: every router URL has one slash before its path', async () => {
+  agent('reply');
+  await expect(planReply({ ...base, baseUrl: base.baseUrl + '//', signal: AbortSignal.timeout(5000) }))
+    .resolves.toMatchObject({ reply: 'Hi back' });
+  vi.stubEnv('EXAMPLE_KEY', 'invented');
+  const config: Config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+    state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
+    router: { base_url: 'https://router.example/v1//', key_env: 'EXAMPLE_KEY', models: ['example-api'] },
+  };
+  const urls: string[] = [];
+  vi.stubGlobal('fetch', async (url: string) => {
+    urls.push(String(url));
+    return String(url).endsWith('/models') ? Response.json({ data: [] })
+      : Response.json({ model: 'example-api', choices: [{ message: { content: 'Hi' } }] });
+  });
+  await router(config, 'Role')(base.turns, AbortSignal.timeout(5000));
+  expect(urls).toEqual(['https://router.example/v1/models', 'https://router.example/v1/chat/completions']);
+});
+
+it('refuses work a different model claims to have done', async () => {
+  agent('wrong-model');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
+});
+
+// Progress text before a tool call was prepended to the reply (a lead's JSON then failed), and the step count was the
+// tool calls plus one. The reply is the text after the last tool call; each run of tool calls is one model step.
+it('tool_progress_reached_reply: offers only its own tools through the bearer-authenticated MCP server', async () => {
+  agent('tools');
+  const make = (result: string) => tool({ inputSchema: z.object({ value: z.string() }),
+    execute: async ({ value }) => result + ' ' + value });
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: {
+    bash: make('ran'), report: make('saved'),
+  } })).resolves.toEqual({ reply: 'Hi back ran bash saved report', served: 'sample', steps: 3 });
+});
+
+it('returns the plan limits as a typed model failure', async () => {
+  agent('limit');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_limit');
+});
+
+it('sends session/cancel before the child sees EOF', async () => {
+  const calls = agent('cancel');
+  const abort = new AbortController();
+  const pending = planReply({ ...base, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]) });
+  const failed = expect(pending).rejects.toThrow('test deadline');
+  await expect.poll(calls).toContain('session/prompt');
+  abort.abort(new Error('test deadline'));
+  await failed;
+  expect(calls()).toEqual(['initialize', 'session/new', 'session/prompt', 'session/cancel']);
+});
+
+it('advances from an ACP plan limit to the next API model in the same list', async () => {
+  agent('limit');
+  vi.stubEnv('EXAMPLE_KEY', 'invented');
+  const config: Config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+    state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
+    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', models: [base.model, 'example-api'] },
+  };
+  const attempts: Array<Record<string, unknown>> = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: base.model, mode: 'claude-plan' }] });
+    attempts.push(JSON.parse(String(init.body)));
+    return Response.json({ model: 'example-api', choices: [{ message: { content: 'API answered.' } }] });
+  });
+  await expect(router(config, base.system)(base.turns, AbortSignal.timeout(5000), 'event', 'UREADER'))
+    .resolves.toMatchObject({ reply: 'API answered.', served: 'example-api' });
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0]).toHaveProperty('model', 'example-api');
+  expect(attempts[0]).not.toHaveProperty('fallbacks');
+});
+
+// Modes were taken from the named list when every row there had one, so a plan model it left out went to the API.
+it('plan_mode_only_from_headerless: a plan model the named list omits still goes to ACP', async () => {
+  agent('reply');
+  vi.stubEnv('EXAMPLE_KEY', 'invented');
+  const config: Config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+    state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
+    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', models: [base.model, 'example-api'] },
+    model_picker: { choosers: ['UREADER'] },
+  };
+  const attempts: unknown[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (!url.endsWith('/models')) {
+      attempts.push(init.body);
+      return Response.json({ model: 'example-api', choices: [{ message: { content: 'API answered.' } }] });
+    }
+    return Response.json({ data: new Headers(init.headers).has('anthropic-version')
+      ? [{ id: 'example-api', mode: 'chat', display_name: 'Example (API)', description: 'v1' }]
+      : [{ id: base.model, mode: 'claude-plan' }, { id: 'example-api', mode: 'chat' }] });
+  });
+  const inventory = catalog(config, true);
+  await expect(router(config, base.system, undefined, undefined, undefined, undefined, inventory)(
+    base.turns, AbortSignal.timeout(5000), 'event', 'UREADER')).resolves.toMatchObject({ reply: 'Hi back', served: base.model });
+  expect(attempts).toEqual([]);
+  expect(inventory.kind(base.model)).toBe('plan');
+});

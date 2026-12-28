@@ -1,11 +1,11 @@
 import pino from 'pino';
 import type { Config } from './config.js';
 import { outside } from './config.js';
-import { failure } from './errors.js';
+import { failure, ModelError } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
-import type { Router, Turn } from './router.js';
+import type { Fallback, MovedOn, Router, Turn } from './router.js';
 import type { Result, State } from './state.js';
 
 const stdout = pino.destination(1);
@@ -38,9 +38,10 @@ export type Work = {
   prepare: (signal: AbortSignal) => Promise<Turn[]>;
   refusal: string;
   deliver: (reply: string) => Promise<void>;
-  // A person is waiting on this reply: a failed model call is retried once and then answered with a fixed notice.
+  // A person is waiting on this reply: send a fixed notice if the model list cannot answer.
   // Scheduled work is retried by its own timer, so it posts nothing on failure.
   notify?: boolean;
+  requester?: string;
   // Tells the person at once, before any model call, that the request arrived and is being worked on.
   acknowledge?: () => Promise<void>;
   // A reply over max_words goes back to the model once with `shortenNote`. The second reply is sent
@@ -66,6 +67,19 @@ export const NOTICES = {
   unfinished: 'I could not finish that or tell you why at the time. Please ask me again.',
   history: 'I could not read the earlier messages in this thread, so I did not answer. Please try again.',
 } as const;
+// Why the first model did not answer, in the line that names the model that did. One entry per failure that moves on.
+const FALLBACK_REASONS: Record<MovedOn, string> = {
+  model_limit: 'reached its limit',
+  model_credit: 'is out of credit',
+  model_down: 'is down',
+  model_setup: 'is not set up correctly',
+  model_requester_refused: 'is not available to you',
+};
+
+// The line a delivered reply ends with when a later model in the chain answered it.
+function fallbackLine(served: string, fallback: Fallback | null): string {
+  return fallback ? `\n\n_Answered by ${served} because ${fallback.from} ${FALLBACK_REASONS[fallback.error]}._` : '';
+}
 export const ACKNOWLEDGED = 'Got it. I am working on it and will reply here.';
 // The abort reason a stopping process gives the requests it is still working on.
 const SHUTDOWN = 'shutdown';
@@ -84,6 +98,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   const result: Outcome = { event_id: work.record.event_id, kind: work.record.kind, status: 'unfinished', reply: null, seconds: null, served: null, error: null, steps: null };
   const started = performance.now();
   let headers: Record<string, string> | undefined;
+  let fallback: Fallback | null = null;
   let cause: ReturnType<typeof failure> | undefined;
   const finish = (status: Result['status'], error: string | null) => {
     result.status = status;
@@ -91,7 +106,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     result.error = error;
     state.save(result);
     state.done(result.event_id);
-    log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, error,
+    log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, fallback, error,
       cause, router_headers: headers, steps: result.steps ?? undefined });
     return result;
   };
@@ -128,23 +143,26 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     return finish('failed', work.refusal);
   }
   if (signal.aborted) return await ended();
-  // A failed model call is tried once more, except when the loop hit its step limit or the router says the budget
-  // is spent. Then the person is told plainly, in a fixed notice, rather than hearing nothing.
+  // A failed model call is tried once more only when every model was down. Otherwise the person is told plainly,
+  // in a fixed notice, rather than hearing nothing.
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const reply = await answer(turns, signal, work.record.event_id);
+      const reply = await answer(turns, signal, work.record.event_id, work.requester);
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
+      fallback = reply.fallback ?? null;
       result.steps = reply.steps ?? null;
       break;
     } catch (error) {
       cause = failure(error);
       if (signal.aborted) return await ended();
-      const code = cause.error === 'tool_step_limit' ? cause.error : 'router_request_failed';
-      const notice = code === 'tool_step_limit' ? 'step_limit' : cause.platform === 'budget_exceeded' ? 'budget' : 'model';
+      // The router's ModelError carries each model's class; nothing else about the failure decides the outcome.
+      const code = error instanceof ModelError ? error.message : 'router_request_failed';
+      const notice = code === 'tool_step_limit' ? 'step_limit' : code === 'model_credit' ? 'budget' : 'model';
       if (!work.notify) return finish('failed', code);
-      if (notice === 'model' && attempt === 1) continue;
+      // Only a chain whose every model was down is tried once more; any other class would fail, and alarm, again.
+      if (error instanceof ModelError && error.retry && attempt === 1) continue;
       await tell(notice);
       return finish('failed', code);
     }
@@ -159,11 +177,12 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     log.info({ event: 'reply_over_limit', ...work.fields, words: count, max_words: work.shorten.max_words });
     try {
       const second = await answer([...turns, { role: 'assistant', content: result.reply },
-        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }], signal, work.record.event_id);
+        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }], signal, work.record.event_id, work.requester);
       if (second.reply && second.served) {
         result.reply = second.reply;
         result.served = second.served;
         headers = second.headers;
+        fallback = second.fallback ?? null;
         result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
         log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
       }
@@ -177,7 +196,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // processes or restarts. After a restart the row counts as failed.
   state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
   try {
-    await work.deliver(result.reply);
+    await work.deliver(result.reply + fallbackLine(result.served, fallback));
   } catch (error) {
     cause = failure(error);
     return finish('delivery_unknown', 'delivery_unconfirmed');
@@ -267,6 +286,7 @@ export class Runtime {
         answered = true;
       },
       notify: true,
+      ...(event.user ? { requester: event.user } : {}),
       ...this.config.reply_max_words
         ? { shorten: { max_words: this.config.reply_max_words, reports: this.config.reports !== undefined } } : {},
       ...this.acknowledge ? { acknowledge: async () => {
