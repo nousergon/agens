@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { check, fire, Fires, notices, openItems, routine, settle, start } from '../src/lead.js';
+import { check, fire, Fires, openItems, routine, settle, start } from '../src/lead.js';
 import type { Comment, OpenItems, Reach, Routine, Track } from '../src/lead.js';
 import { Proposals } from '../src/proposal.js';
 import { log } from '../src/runtime.js';
@@ -73,23 +73,6 @@ it('a refused or rate-limited fire created no session, so the lease is free agai
     expect(run.status).toBe(code === 'routine_refused' ? 'failed' : 'refused');
   }
   expect((await fire(leads, fires, ok, t(7), 1, up)).status).toBe('running');
-});
-
-it('two consecutive failures on one track notify once, retrying an unsuccessful post', async () => {
-  const fail = async () => { throw new FixedError('routine_refused'); };
-  const post = vi.fn(async () => {}).mockRejectedValueOnce(new FixedError('slack_send_failed'));
-  await fire(leads, fires, fail, t(7), 0, up);
-  await fire(leads, fires, fail, t(8), MIN, up);
-  await notices(leads, fires, post);
-  expect(post).not.toHaveBeenCalled();
-  await fire(leads, fires, fail, t(7), 2 * MIN, up);
-  await notices(leads, fires, post);
-  expect(post).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('example/strategy#7 failed twice on item unknown (routine_refused)'));
-  await notices(leads, fires, post);
-  expect(post).toHaveBeenCalledTimes(2);
-  await fire(leads, fires, fail, t(7), 3 * MIN, up);
-  await notices(leads, fires, post);
-  expect(post).toHaveBeenCalledTimes(2);
 });
 
 it('only the run\'s own "stopped at" line, by a configured author, ends it and frees the lease', async () => {

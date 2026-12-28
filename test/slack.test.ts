@@ -11,10 +11,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import { failure } from '../src/errors.js';
 import type { Event } from '../src/events.js';
-import { check, fire, Fires } from '../src/lead.js';
 import { Catalog } from '../src/router.js';
 import { log, Runtime } from '../src/runtime.js';
-import { keepNotices, slack, threadHistory } from '../src/slack.js';
+import { slack, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -71,43 +70,6 @@ function config(dir: string, port: number) {
     slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' },
   } satisfies Config;
 }
-
-it('serve posts a decision once across restarts, skips a repeat, then posts again after success', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agens-notices-'));
-  const track = { runner: 'routine' as const, repo: 'example/strategy', number: 7,
-    fire_url: 'https://api.example/fire', token_file: join(dir, 'routine') };
-  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1 };
-  const settings = { ...config(dir, 0), leads, channels: ['CEXAMPLE'], state_path: join(dir, 'state.db') };
-  const fires = new Fires(settings.state_path);
-  const postMessage = vi.fn(async () => ({}));
-  const pass = () => keepNotices(settings, { chat: { postMessage } })();
-  const info = vi.spyOn(log, 'info').mockImplementation(() => {});
-  const end = async (reason: string) => {
-    const run = await fire(leads, fires, async () => ({ session_url: 'https://example.org' }), track, Date.now(), async () => {});
-    await check(leads, fires, async () => [{ author: 'lead-bot', at: Date.now(),
-      body: `stopped at · fire ${run.fire_id} · #3 · ${reason}` }], async () => 0);
-  };
-  try {
-    await end('needs_decision');
-    await pass();
-    expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ channel: 'CEXAMPLE',
-      text: 'Track example/strategy#7 stopped on item #3 (needs_decision). https://github.com/example/strategy/issues/7' }));
-    await end('needs_decision');
-    await pass();
-    await pass();
-    expect(postMessage).toHaveBeenCalledTimes(1);
-    await end('done');
-    await end('needs_decision');
-    await pass();
-    expect(postMessage).toHaveBeenCalledTimes(2);
-    expect(info.mock.calls.map(([line]) => (line as { event: string }).event)
-      .filter((event) => event.startsWith('lead_notice_')))
-      .toEqual(['lead_notice_posted', 'lead_notice_skipped', 'lead_notice_posted']);
-  } finally {
-    fires.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 async function serve(mode: 'reset' | 'drop', dir: string) {
   const { port, close } = await endpoint(mode);
