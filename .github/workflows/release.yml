@@ -106,3 +106,10 @@ jobs:
           # A tag pushed by hand started its own build too; the later of the two finds the version published.
           dispatch "$tag"
           outcome="tagged$repaired"
+
+  # The alarm for a release that could not be tagged or dispatched (red on main).
+  notify-failure:
+    needs: release
+    if: ${{ failure() }}
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
+    secrets: inherit
