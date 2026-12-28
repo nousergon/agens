@@ -53,7 +53,7 @@ export function job(config: Config, state: State, answer: Router, slack: JobSlac
     // A held post is the serving process's from here on: it sends it once the operator is there (away.ts).
     deliver: async (reply) => {
       if (!spec.hold) return slack.post(spec.channel, reply);
-      for (const part of parts(reply)) state.holdPost(spec.name, spec.channel, part);
+      state.holdPost(spec.name, spec.channel, parts(reply));
       log.info({ event: 'post_held', job: spec.name, run_id: spec.runId });
     },
   }, signal);

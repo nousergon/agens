@@ -38,7 +38,7 @@ export function outside(path: string, root: string): boolean {
 }
 // A job or teammate name: also a folder name in the wiki and part of a git author name.
 export const namePattern = /^[a-z][a-z0-9-]*$/;
-const jobName = z.string().regex(namePattern);
+const jobName = z.string().max(100).regex(namePattern);
 // owner/name, never '.' or '..' as the name, so a repo can never step outside its API path.
 const login = z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/);
 export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);

@@ -137,8 +137,10 @@ export class State {
       { event_id: string; channel: string; thread: string; held_at: number; status: string | null }[];
   }
 
-  holdPost(job: string, channel: string, text: string, now = Date.now()): void {
-    this.db.prepare('INSERT INTO held_posts (job, channel, text, held_at) VALUES (?, ?, ?, ?)').run(job, channel, text, now);
+  // The parts of one post, all or none.
+  holdPost(job: string, channel: string, parts: readonly string[], now = Date.now()): void {
+    this.db.prepare('INSERT INTO held_posts (job, channel, text, held_at) SELECT ?, ?, value, ? FROM json_each(?) ORDER BY key')
+      .run(job, channel, now, JSON.stringify(parts));
   }
 
   heldPosts(): HeldPost[] {

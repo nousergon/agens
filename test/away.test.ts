@@ -189,6 +189,37 @@ it('a post that waited too long does not take a newer one in another channel wit
   expect(state.heldPosts().map((post) => post.job)).toEqual(['check']);
 });
 
+it('a message that Slack refuses for good does not take the later ones of its channel with it', async () => {
+  await run('sweep', 'a'.repeat(30_000));
+  await run('check', 'b'.repeat(30_000));
+  const client = slack(async (_channel, text) => {
+    if (text.startsWith('sweep')) throw new FixedError('slack_send_failed', { code: 'slack_webapi_platform_error', data: { error: 'is_archived' } });
+  });
+  await pass(client, false, now + 49 * HOUR);
+  expect(client.post).toHaveBeenCalledTimes(2);
+  expect(state.heldPosts()).toEqual([]);
+  expect(state.outcomes().failed).toBe(1);
+});
+
+it("a teammate that only one job allows does not hold back that job's post", async () => {
+  config.jobs!.sweep!.teammates = ['UMATE'];
+  const client = slack();
+  await run('sweep', 'Shared.');
+  await run('check', 'Private.');
+  client.members.mockResolvedValue(['UBOT', 'UREADER', 'UMATE']);
+  await pass(client, false);
+  expect(client.post.mock.calls).toEqual([['CREPORT', 'Shared.']]);
+  expect(state.heldPosts().map((post) => post.job)).toEqual(['check']);
+});
+
+it('posts still waiting when `away` is taken out of the config are sent', async () => {
+  const client = slack();
+  await run('sweep', 'Two reviews wait.');
+  delete config.away;
+  expect(await pass(client, true)).not.toHaveBeenCalled();
+  expect(client.post).toHaveBeenCalledTimes(1);
+});
+
 it('a post whose job moved to another channel meanwhile is dropped, counted as failed and logged', async () => {
   const client = slack();
   await run('sweep', 'Private.');
