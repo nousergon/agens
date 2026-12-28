@@ -6,6 +6,7 @@ import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
 import { FixedError } from './errors.js';
 import { log } from './runtime.js';
+import { isPlanModel, planReply } from './plan.js';
 
 type RouterHeaders = Record<string, string>;
 
@@ -97,28 +98,52 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     apiKey: secret(config.router.key_env) });
   return async (turns, signal, event_id) => {
     const listed = pickable();
-    const { chain: [model, ...fallbacks] } = models(config, pick(listed), listed);
+    const { chain } = models(config, pick(listed), listed);
     const shared = context();
-    const result = await generateText({
-      model: provider(model!),
-      // The shared notes are read for each request and sent as their own system message after the role, so the role's
-      // prefix still caches and this data stays apart from the role's instructions.
-      system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
-      messages: turns.map(({ role, content }) => ({ role, content })),
-      ...(toolbox ? { tools: toolbox.tools(event_id), stopWhen: isStepCount(toolbox.max_steps) } : {}),
-      providerOptions: { router: { fallbacks } },
-      abortSignal: signal,
-      maxRetries: 0,
-      telemetry: { isEnabled: false },
-      onWarning: () => {},
-    });
-    // The loop stopped at max_steps while the model still wanted a tool: there is no reply to send.
-    if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
-    return {
-      reply: result.text.trim() || null,
-      served: result.response.modelId || null,
-      headers: routerHeaders(result.response.headers),
-      steps: result.steps.length,
+    const callRouter = async (model: string, fallbacks: readonly string[]) => {
+      const result = await generateText({
+        model: provider(model),
+        // The shared notes are read for each request and sent as their own system message after the role, so the role's
+        // prefix still caches and this data stays apart from the role's instructions.
+        system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
+        messages: turns.map(({ role, content }) => ({ role, content })),
+        ...(toolbox ? { tools: toolbox.tools(event_id), stopWhen: isStepCount(toolbox.max_steps) } : {}),
+        providerOptions: { router: { fallbacks } },
+        abortSignal: signal,
+        maxRetries: 0,
+        telemetry: { isEnabled: false },
+        onWarning: () => {},
+      });
+      // The loop stopped at max_steps while the model still wanted a tool: there is no reply to send.
+      if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
+      return {
+        reply: result.text.trim() || null,
+        served: result.response.modelId || null,
+        headers: routerHeaders(result.response.headers),
+        steps: result.steps.length,
+      };
     };
+    if (!chain.some(isPlanModel)) {
+      const [model, ...fallbacks] = chain;
+      return callRouter(model!, fallbacks);
+    }
+    let lastError: unknown = new FixedError('model_setup');
+    for (const [index, model] of chain.entries()) {
+      if (isPlanModel(model)) {
+        try {
+          const result = await planReply(config, model, shared ? `${role}\n\n${shared}` : role, turns, signal);
+          return result;
+        } catch (error) {
+          if (error instanceof FixedError && error.message === 'model_setup') {
+            lastError = error;
+            continue;
+          }
+          throw error;
+        }
+      }
+      const fallbacks = chain.slice(index + 1).filter((id) => !isPlanModel(id));
+      return callRouter(model, fallbacks);
+    }
+    throw lastError;
   };
 }
