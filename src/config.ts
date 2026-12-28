@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { accessSync, constants, readFileSync, realpathSync } from 'node:fs';
-import { relative, resolve, sep } from 'node:path';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
@@ -460,6 +460,9 @@ export function routerBase(url: string): string {
 export function routerUrl(config: Config, path = ''): string {
   return routerBase(config.router.base_url) + path;
 }
+
+// Where Codex keeps and renews its own sign-in: one folder per agent, beside its database.
+export const codexFolder = (statePath: string): string => join(dirname(statePath), 'codex');
 
 export function secret(name: string): string {
   const file = process.env[`${name}_FILE`];

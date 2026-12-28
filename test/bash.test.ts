@@ -407,12 +407,13 @@ const isolation = Boolean(process.env.CI) || SandboxManager.checkDependencies().
 const settings = (workdir: string, extra: object = {}) => ({ ...loadConfig(writeConfig({ workdir })).bash!, timeout_s: 3,
   memory_mb: 256, ...extra });
 
-it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, role or credential files, write outside its workdir, or reach a host off the allowlist, a port other than 443 or a private address', async () => {
+it.skipIf(!isolation)('sandboxed bash cannot read the agent\'s config, prompts, role, Codex sign-in or credential files, write outside its workdir, or reach a host off the allowlist, a port other than 443 or a private address', async () => {
   const credential = join(dir, 'gh-token');
   writeFileSync(credential, 'gh-secret\n');
   vi.stubEnv('EXAMPLE_GH_FILE', credential);
   const files = { config: join(dir, 'agent', 'config.json'), role: join(dir, 'role', 'role.md'),
-    prompt: join(dir, 'prompts', 'weekly.md'), wiki: join(dir, 'wiki-prompt', 'consolidate.md') };
+    prompt: join(dir, 'prompts', 'weekly.md'), wiki: join(dir, 'wiki-prompt', 'consolidate.md'),
+    codex: join(dir, 'codex', 'auth.json') };
   for (const path of Object.values(files)) {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, 'private');

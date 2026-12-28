@@ -134,6 +134,13 @@ it('plan_signin_from_file: the sign-in comes from the mounted file, in the envir
   expect(args).not.toContain('file-signin');
 });
 
+it('codex_without_a_claude_signin: a model starts when the deployment has no Claude sign-in; the connector judges it', async () => {
+  agent('reply');
+  vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', '');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
+});
+
 it('codex_home_missing: the connector gets a kept codex folder beside state_path with mode 0700', async () => {
   agent('reply');
   const statePath = join(folder, 'state.db');
