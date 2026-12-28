@@ -59,6 +59,7 @@ it('lists an empty database and mixed statuses newest first without session link
   const before = readFileSync(state);
   const result = await run();
   expect(result).toMatchObject({ code: 0, stderr: '' });
+  expect(result.lines).toHaveLength(12);
   expect(result.lines.slice(0, 6)).toEqual([
     { fire_id: '6666666666666666', track: 'example/three#6', status: 'silent',
       fired_at: new Date(6_000).toISOString(), ended_at: null, error: 'silent_timeout', outcome: null, proposal: 'proposal-6' },
