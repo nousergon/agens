@@ -47,7 +47,7 @@ function serving(answer: Router = async () => ({ reply: 'As promised.', served: 
   const runtime = new Runtime(config, state, model, send, history, undefined, true);
   const pass = (ms: number) => keepPromises(config, reminders, runtime, start + ms);
   const remind = (event: string, input: object, now = 0) => {
-    const tools = withReminders(plain, reminders, () => start + now).tools(event);
+    const tools = withReminders(plain, reminders, () => start + now).tools(event, 'UREADER');
     return tools.remind!.execute!(input, {} as never) as Record<string, unknown>;
   };
   // A person's request being answered, whose thread the tool uses.
@@ -128,6 +128,35 @@ it('a send that started is never repeated, and health counts it as failed', asyn
   expect(next.model).not.toHaveBeenCalled();
   expect(next.send).not.toHaveBeenCalled();
   expect(next.state.outcomes()).toEqual({ delivered: 0, failed: 1 });
+  next.asked('Ev2');
+  expect(next.remind('Ev2', {})).toEqual({ open: [] });
+});
+
+it('a crash while a failure notice is sent never answers the same follow-up again', async () => {
+  const killed = serving(async () => { throw new Error('model down'); });
+  killed.asked('Ev1');
+  killed.remind('Ev1', { at: at(HOUR), note: 'Report.' });
+  let sending = () => {};
+  const started = new Promise<void>((done) => { sending = done; });
+  killed.send.mockImplementation(() => { sending(); return new Promise(() => {}); });
+  void killed.pass(HOUR);
+  await started;
+
+  const next = serving();
+  await next.pass(5 * HOUR);
+  expect(next.model).not.toHaveBeenCalled();
+  expect(next.send).not.toHaveBeenCalled();
+});
+
+it.each([['person', 'users'], ['channel', 'channels']] as const)('a follow-up whose %s is no longer allowed is dropped', async (_what, list) => {
+  const before = serving();
+  before.asked('Ev1');
+  before.remind('Ev1', { at: at(HOUR), note: 'Report.' });
+  config[list] = ['OTHER'];
+  const next = serving();
+  await next.pass(HOUR);
+  expect(next.model).not.toHaveBeenCalled();
+  expect(next.send).not.toHaveBeenCalled();
   next.asked('Ev2');
   expect(next.remind('Ev2', {})).toEqual({ open: [] });
 });
