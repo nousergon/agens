@@ -48,7 +48,7 @@ it('prints a mix of statuses newest first with ISO times and no session link', a
   insert.run('2222222222222222', 'example/one#2', 'running', null, 2_000, null, null, 'proposal-2', null);
   insert.run('3333333333333333', 'example/two#3', 'ended', null, 3_000, 4_000, null, 'proposal-3',
     'https://github.example/pull/3');
-  insert.run('4444444444444444', 'example/two#4', 'failed', null, 4_000, 5_000, 'lead_branch_refused', null, null);
+  insert.run('4444444444444444', 'example/two#4', 'failed', null, 4_000, 5_000, 'lead_reply_invalid', null, null);
   insert.run('5555555555555555', 'example/three#5', 'refused', null, 5_000, 5_000, 'lead_limit', null, null);
   insert.run('6666666666666666', 'example/three#6', 'silent', null, 6_000, null, 'silent_timeout', 'proposal-6', null);
   db.close();
@@ -60,7 +60,7 @@ it('prints a mix of statuses newest first with ISO times and no session link', a
     { fire_id: '5555555555555555', track: 'example/three#5', status: 'refused',
       fired_at: new Date(5_000).toISOString(), ended_at: new Date(5_000).toISOString(), error: 'lead_limit', outcome: null, proposal: null },
     { fire_id: '4444444444444444', track: 'example/two#4', status: 'failed',
-      fired_at: new Date(4_000).toISOString(), ended_at: new Date(5_000).toISOString(), error: 'lead_branch_refused', outcome: null, proposal: null },
+      fired_at: new Date(4_000).toISOString(), ended_at: new Date(5_000).toISOString(), error: 'lead_reply_invalid', outcome: null, proposal: null },
     { fire_id: '3333333333333333', track: 'example/two#3', status: 'ended',
       fired_at: new Date(3_000).toISOString(), ended_at: new Date(4_000).toISOString(), error: null, outcome: 'https://github.example/pull/3', proposal: 'proposal-3' },
     { fire_id: '2222222222222222', track: 'example/one#2', status: 'running',

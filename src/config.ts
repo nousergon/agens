@@ -153,7 +153,7 @@ const schema = z.object({
       z.strictObject({ runner: z.literal('api'), repo: repoName, number: z.int().min(1) }),
     ])).min(1).max(50),
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
-    // to for the host, which starts each run and pushes its branch through the operator's bot.
+    // to for the host, which starts each run and applies its plan through the operator's bot.
     // `model` is the one model every run uses, whatever the teammate's own pick; `max_steps` is the run's tool-call
     // limit in place of `bash.max_steps`.
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
@@ -332,7 +332,7 @@ const schema = z.object({
   }
 }, whenInvalid)
 // A lead run's sandbox folder and the folder the host reads its results from lie outside the teammate's sandbox
-// folder and each other, so no request of the teammate's can change a lead's clone or what the host pushes.
+// folder and each other, so no request of the teammate's can change a lead's run folder or what the host applies.
 .superRefine((config, ctx) => {
   if (!isRecord(config)) return;
   const leads = isRecord(config.leads) ? config.leads : undefined;

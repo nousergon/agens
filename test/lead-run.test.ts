@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -9,7 +9,7 @@ import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { check, Fires, queue } from '../src/lead.js';
-import { CLONE, leadRun, leadRunCommand, MAX_BUNDLE } from '../src/lead-run.js';
+import { leadRun, leadRunCommand } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
 import { State } from '../src/state.js';
 
@@ -18,25 +18,20 @@ let config: Config;
 let state: State;
 let fires: Fires;
 const track = { runner: 'api' as const, repo: 'example/strategy', number: 7 };
-const reply = (fields: Record<string, unknown> = {}) => JSON.stringify({ item: 12, branch: 'deepseek/lead-7/12',
-  title: 'Fix the example', body: 'Closes #12', stopped: 'Done after one item.', ...fields });
+const create = { kind: 'create_issue', title: 'Fix the example', body: 'Closes #12', labels: ['bug'] };
+const plan = (actions: unknown[] = [create], fields: Record<string, unknown> = {}) =>
+  JSON.stringify({ actions, stopped: 'Done after one item.', ...fields });
 const answer = (text: string) => vi.fn(async () => ({ reply: text, served: 'example-served' }));
-// A sandbox whose bundle command leaves `write(path)` behind in the working directory.
-const sandbox = (write: (path: string) => void, exit = 0, count = { exit: 0, stdout: '1\n' }) => {
-  const exec = vi.fn(async (command: string) => {
-    if (command.includes(' rev-list --count ')) return { ...count, stderr: '' };
-    write(join(config.bash!.workdir, `${fires.live()[0]!.fire_id}.bundle`));
-    return { exit, stdout: '', stderr: '' };
-  });
+const sandbox = () => {
+  const exec = vi.fn(async () => ({ exit: 0, stdout: '', stderr: '' }));
   return { exec, tools: () => ({}), max_steps: 1, close: async () => {},
     failures: () => ({ failed: 0, window_s: 0, last: '' }) } as unknown as Toolbox & { exec: typeof exec };
 };
 const out = () => config.leads!.run!.out_path;
-const BUNDLE = `# v2 git bundle\n${'a'.repeat(40)} refs/heads/deepseek/lead-7/12\n\nPACK`;
 
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-lead-run-'));
-  const brief = 'Work one item of your track, then reply with the JSON result.';
+  const brief = 'Plan the next issue changes for your track, then reply with the JSON plan.';
   writeFileSync(join(folder, 'brief.md'), brief);
   mkdirSync(join(folder, 'work'));
   config = {
@@ -73,60 +68,38 @@ it('an api start takes the lease and leaves a start file for the host; an unwrit
   expect([lost.status, lost.error, fires.live()]).toEqual(['failed', 'start_unwritten', []]);
 });
 
-it('a run writes its branch bundle and result for the host, then ends its fire', async () => {
+it('a run writes its plan for the host, runs no git command, then ends its fire', async () => {
   const run = queue(config.leads!, fires, track, 0);
-  const box = sandbox((path) => writeFileSync(path, BUNDLE));
-  expect(await leadRun(config, fires, state, answer('```json\n' + reply() + '\n```'), box, run.fire_id)).toBe(true);
-  expect(box.exec.mock.calls[1]![0]).toBe(`git -C ${CLONE} bundle create ../${run.fire_id}.bundle `
-    + 'origin/main..deepseek/lead-7/12');
-  expect(readFileSync(join(out(), `${run.fire_id}.bundle`), 'utf8')).toBe(BUNDLE);
+  const box = sandbox();
+  const actions = [
+    create,
+    { kind: 'edit_issue', number: 12, body: 'Updated body', labels_add: ['ready'], labels_remove: ['bug'] },
+    { kind: 'comment', number: 12, body: 'Looks good.' },
+    { kind: 'blocked_by', number: 12, by: 13 },
+  ];
+  expect(await leadRun(config, fires, state, answer('```json\n' + plan(actions) + '\n```'), box, run.fire_id)).toBe(true);
+  expect(box.exec).not.toHaveBeenCalled();
+  expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
   expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject(
-    { fire: run.fire_id, track: 'example/strategy#7', item: 12, branch: 'deepseek/lead-7/12' });
+    { fire: run.fire_id, track: 'example/strategy#7', actions, stopped: 'Done after one item.' });
   expect(fires.get(run.fire_id)!.status).toBe('ended');
 });
 
 it.each([
-  ['a branch of another track', reply({ branch: 'deepseek/lead-8/12' }), 'lead_branch_refused'],
-  ['a branch outside the lead prefix', reply({ branch: 'main' }), 'lead_branch_refused'],
-  ['a reply that is not the result', 'I could not finish.', 'lead_reply_invalid'],
-  ['a result with extra fields', reply({ repo: 'example/other' }), 'lead_reply_invalid'],
-])('a run whose reply names %s hands the host nothing and fails its fire', async (_, text, code) => {
+  ['an action on another repository', plan([{ ...create, repo: 'example/other' }])],
+  ['a plan naming another repository', plan([create], { repo: 'example/other' })],
+  ['an unknown action', plan([{ kind: 'delete_issue', number: 12 }])],
+  ['more than 20 actions', plan(Array.from({ length: 21 }, () => ({ kind: 'comment', number: 12, body: 'Hi' })))],
+  ['a reply that is not the plan', 'I could not finish.'],
+  ['a plan with extra fields', plan([create], { extra: true })],
+  ['an action with extra fields', plan([{ ...create, extra: true }])],
+])('a run whose reply has %s hands the host nothing and fails its fire', async (_, text) => {
   const run = queue(config.leads!, fires, track, 0);
-  const box = sandbox((path) => writeFileSync(path, BUNDLE));
+  const box = sandbox();
   expect(await leadRun(config, fires, state, answer(text), box, run.fire_id)).toBe(false);
   expect(box.exec).not.toHaveBeenCalled();
   expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
-  expect([fires.get(run.fire_id)!.status, fires.get(run.fire_id)!.error]).toEqual(['failed', code]);
-});
-
-it.each([
-  ['a link the model left in place of the bundle', (path: string) => symlinkSync(join(folder, 'brief.md'), path),
-    'lead_bundle_failed', 0],
-  ['a bundle over the size limit', (path: string) => writeFileSync(path, Buffer.alloc(MAX_BUNDLE + 1)),
-    'lead_bundle_refused', 0],
-  ['a file planted in place of the bundle', (path: string) => writeFileSync(path, 'not a bundle'), 'lead_bundle_refused', 0],
-  ['a bundle carrying another ref', (path: string) => writeFileSync(path,
-    BUNDLE.replace('\n\n', `\n${'b'.repeat(40)} refs/heads/main\n\n`)), 'lead_bundle_refused', 0],
-  ['a bundle whose only ref is another branch', (path: string) => writeFileSync(path,
-    BUNDLE.replace('refs/heads/deepseek/lead-7/12', 'refs/heads/main')), 'lead_bundle_refused', 0],
-  ['a bundle beside a failed git bundle command', (path: string) => writeFileSync(path, BUNDLE),
-    'lead_bundle_failed', 1],
-])('%s is never copied out', async (_, write, code, exit) => {
-  const run = queue(config.leads!, fires, track, 0);
-  expect(await leadRun(config, fires, state, answer(reply()), sandbox(write, exit), run.fire_id)).toBe(false);
-  expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
-  expect(fires.get(run.fire_id)!.error).toBe(code);
-});
-
-it.each([
-  ['names a branch the model never made', { exit: 128, stdout: '' }, 'lead_branch_missing'],
-  ['names a branch with no commit since main', { exit: 0, stdout: '0\n' }, 'lead_no_commit'],
-])('a run whose reply %s fails with its own code and bundles nothing', async (_, count, code) => {
-  const run = queue(config.leads!, fires, track, 0);
-  const box = sandbox((path) => writeFileSync(path, BUNDLE), 0, count);
-  expect(await leadRun(config, fires, state, answer(reply()), box, run.fire_id)).toBe(false);
-  expect(box.exec).toHaveBeenCalledTimes(1);
-  expect(fires.get(run.fire_id)!.error).toBe(code);
+  expect([fires.get(run.fire_id)!.status, fires.get(run.fire_id)!.error]).toEqual(['failed', 'lead_reply_invalid']);
 });
 
 it.each([
@@ -176,9 +149,9 @@ it.each([
 it('a run for a fire that is not running, or not an api track\'s, is refused before any model call', async () => {
   const run = queue(config.leads!, fires, track, 0);
   fires.move(run.fire_id, ['running'], 'ended', { ended_at: 1 });
-  const model = answer(reply());
-  await expect(leadRun(config, fires, state, model, sandbox(() => {}), run.fire_id)).rejects.toThrow('unknown_fire');
-  await expect(leadRun(config, fires, state, model, sandbox(() => {}), 'missing')).rejects.toThrow('unknown_fire');
+  const model = answer(plan());
+  await expect(leadRun(config, fires, state, model, sandbox(), run.fire_id)).rejects.toThrow('unknown_fire');
+  await expect(leadRun(config, fires, state, model, sandbox(), 'missing')).rejects.toThrow('unknown_fire');
   expect(model).not.toHaveBeenCalled();
 });
 
@@ -193,23 +166,29 @@ it('an api run still going past its deadline and margin is called stopped and ke
 it('a brief that is missing or changed fails the run closed and frees the track, before any model call', async () => {
   const run = queue(config.leads!, fires, track, 0);
   writeFileSync(config.leads!.run!.brief_path, 'changed');
-  const model = answer(reply());
-  expect(await leadRun(config, fires, state, model, sandbox(() => {}), run.fire_id)).toBe(false);
+  const model = answer(plan());
+  expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(false);
   expect(model).not.toHaveBeenCalled();
   expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['failed', []]);
 });
 
-it('a fire settled by a person while the model worked gets nothing to push', async () => {
+it('a fire settled by a person while the model worked gets nothing to apply', async () => {
   const run = queue(config.leads!, fires, track, 0);
-  const box = sandbox((path) => { writeFileSync(path, BUNDLE); fires.move(run.fire_id, ['running'], 'ended', { ended_at: 1 }); });
-  expect(await leadRun(config, fires, state, answer(reply()), box, run.fire_id)).toBe(false);
-  expect(existsSync(join(out(), `${run.fire_id}.bundle`)) || existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
+  const model = vi.fn(async () => {
+    fires.move(run.fire_id, ['running'], 'ended', { ended_at: 1 });
+    return { reply: plan(), served: 'example-served' };
+  });
+  expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(false);
+  expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
 });
 
 it('a run that finishes after the check called it stopped still settles and frees the track', async () => {
   const run = queue(config.leads!, fires, track, 0);
-  const box = sandbox((path) => { writeFileSync(path, BUNDLE); fires.move(run.fire_id, ['running'], 'silent', {}); });
-  expect(await leadRun(config, fires, state, answer(reply()), box, run.fire_id)).toBe(true);
+  const model = vi.fn(async () => {
+    fires.move(run.fire_id, ['running'], 'silent', {});
+    return { reply: plan(), served: 'example-served' };
+  });
+  expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(true);
   expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['ended', []]);
 });
 
