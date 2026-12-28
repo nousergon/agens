@@ -97,11 +97,12 @@ jobs:
         run: |
           # A tag is set only after its digest is signed, attested and verified (the last step), so a version that has
           # one is complete. Building it again could only replace a published version with another digest.
-          # Only the registry's answer that the manifest is unknown means not published; any other error stops here.
+          # Only the registry's answer that this very tag is not found means not published. Any other error, such as a
+          # missing child manifest or blob of a tag that exists, stops here.
           if err="$(docker buildx imagetools inspect "$TAG" 2>&1 >/dev/null)"; then
             echo "published=true" >> "$GITHUB_OUTPUT"
             echo "$TAG is already published; nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
-          elif ! grep -qE "^ERROR: .*: not found$|MANIFEST_UNKNOWN" <<<"$err"; then
+          elif ! grep -qFx "ERROR: $TAG: not found" <<<"$err"; then
             echo "::error::Cannot tell whether $TAG is published: $err"; exit 1
           fi
 

@@ -11,8 +11,8 @@ name: Release
 # recursive runs), but a `workflow_dispatch` it sends does, and that run's ref is the tag. So the signature's identity
 # stays image.yml@refs/tags/vX.Y.Z, the identity image.yml's RELEASE_IDENTITY and every consumer check.
 #
-# A run that stopped after tagging is repaired by the next run: a release tag with no image.yml run at all is
-# dispatched again. A second dispatch of a tag that is already built does nothing, because image.yml skips a version
+# A run that stopped after tagging is repaired by the next run: a release tag with no image.yml run at all and no image
+# in the registry is dispatched again. A second dispatch of a tag that is already built does nothing, because image.yml skips a version
 # that is already published.
 #
 # For a minor or major release, push a tag (vX.Y.0) on the newest main commit by hand. Its push starts image.yml, and
@@ -41,12 +41,19 @@ jobs:
     permissions:
       contents: write  # create the tag
       actions: write   # dispatch image.yml
+      packages: read   # ask the registry whether a release's image exists
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           ref: main  # the tip: runs can start out of order
           fetch-depth: 0
           persist-credentials: false
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
 
       - name: Tag and dispatch
         env:
@@ -59,14 +66,30 @@ jobs:
               '{step: "release", tag: $tag, commit: $commit, outcome: $outcome, run_id: $run}' | tee -a "$GITHUB_STEP_SUMMARY"
           }
           trap record EXIT
+          IMAGE="$(yq -e '.env.IMAGE' .github/workflows/image.yml)"  # its one home
           dispatch() { gh workflow run image.yml --repo "$GITHUB_REPOSITORY" --ref "$1"; }
-          started() { [ "$(gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --branch "$1" --limit 1 --json databaseId --jq length)" != 0 ]; }
+          # A failed lookup stops the run (red on main): it never reads as an answer.
+          started() {
+            local n
+            n="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow image.yml --branch "$1" --limit 1 --json databaseId --jq length)" ||
+              { outcome=run_list_failed; exit 1; }
+            [ "$n" != 0 ]
+          }
+          # Only the registry's answer that this very tag is not found means missing; any other error stops the run.
+          published() {
+            local err
+            err="$(docker buildx imagetools inspect "$IMAGE:${1#v}" 2>&1 >/dev/null)" && return 0
+            grep -qFx "ERROR: $IMAGE:${1#v}: not found" <<<"$err" || { outcome=registry_unreadable; exit 1; }
+            return 1
+          }
 
           tag="$(grep -m1 -xE 'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' < <(git tag --merged HEAD --list --sort=-version:refname 'v*'))"
           sha="$(git rev-parse "$tag^{commit}")"
           # A run that tagged and then stopped before its dispatch.
           repaired=''
-          if ! started "$tag"; then dispatch "$tag"; repaired=",dispatched_$tag"; fi
+          # Only an image that is missing, from a tag no build ever ran for: an older tag's image.yml may lack the guard
+          # against publishing a version twice.
+          if ! started "$tag" && ! published "$tag"; then dispatch "$tag"; repaired=",dispatched_$tag"; fi
 
           # The next version, when main changed what the image is built from (the Containerfile's COPY sources and
           # .dockerignore). A change elsewhere releases nothing.
