@@ -107,6 +107,8 @@ const schema = z.object({
     timeout_s: z.int().min(10).max(3600).default(120),
     bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
       max_steps: z.int().min(1).max(50).optional() }).optional() })).optional(),
+  // Follow-ups the serving agent may promise. The limit only stops a runaway loop.
+  reminders: z.strictObject({ max_open: z.int().min(1).max(1000).default(50) }).optional(),
   // Writes outside Slack. Only `agens act` reads github_token_file; a process that calls the model
   // refuses to start while it can read that file.
   approvals: z.strictObject({
@@ -291,6 +293,8 @@ const schema = z.object({
 }, whenInvalid)
 .superRefine((config, ctx) => {
   if (!isRecord(config) || config.bash !== undefined) return;
+  // Without `bash` the model has no tool loop.
+  if (config.reminders !== undefined) fail(ctx, [['bash'], ['reminders']]);
   const jobs = isRecord(config.jobs) ? config.jobs : undefined;
   if (!jobs) return;
   for (const [name, job] of Object.entries(jobs)) {

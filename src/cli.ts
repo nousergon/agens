@@ -12,6 +12,7 @@ import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
 import { catalog } from './catalog.js';
+import { withReminders } from './remind.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
@@ -98,7 +99,8 @@ async function main() {
     const shared = config.wiki;
     // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
     const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
-    const answer = router(config, role, pick, pickable, toolbox,
+    const answer = router(config, role, pick, pickable,
+      command === 'serve' && toolbox && config.reminders ? withReminders(toolbox, config.reminders, state) : toolbox,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
@@ -125,6 +127,11 @@ async function main() {
       // Answer what a stopped process left, then retry any notice that failed to send, every five minutes.
       await runtime.recover();
       setInterval(() => { void runtime.recover(); }, 300_000).unref();
+      const followUp = () => void runtime.followUp().catch((error: unknown) => {
+        log.error({ event: 'reminder_failed', ...failure(error) });
+      });
+      followUp();
+      setInterval(followUp, 60_000).unref();
       return;
     } else {
       // Script events are never threaded; there is no earlier thread to read.

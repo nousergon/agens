@@ -24,7 +24,7 @@ const OUTPUT_CAP = 16 * 1024;
 // A run killed by its timeout or by the event's deadline has no exit code.
 export type Run = { exit: number | null; stdout: string; stderr: string; truncated: boolean; timed_out: boolean };
 export type Executor = { run(command: string, signal: AbortSignal, event_id?: string): Promise<Run>; close(): Promise<void> };
-export type Toolbox = { tools(event_id?: string): ToolSet; max_steps: number; close(): Promise<void>;
+export type Toolbox = { tools(event_id?: string, requester?: string): ToolSet; max_steps: number; close(): Promise<void>;
   failures(now?: number): ToolFailures;
   // A command the program itself runs in the same sandbox, never one the model wrote.
   exec(command: string, signal: AbortSignal): Promise<Run> };
