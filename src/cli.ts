@@ -90,10 +90,12 @@ async function main() {
   }
   const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id'])) : undefined;
   const state = new State(config);
-  const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
+  // Only `serve` reads the picker's named list; a job or a script reads the headerless list for modes alone.
+  const models = catalog(config, command === 'serve');
+  const toolbox = await connect(config, configPath,
+    command === 'serve' ? { state, catalog: models } : undefined)
+    .catch((error: unknown) => { state.close(); throw error; });
   try {
-    // Only `serve` reads the picker's named list; a job or a script reads the headerless list for modes alone.
-    const models = catalog(config, command === 'serve');
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
     // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
@@ -156,10 +158,10 @@ await main().catch((error: unknown) => {
   process.exitCode = 1;
 });
 
-// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
+// A lead run's settings: the run's default model chain and step limit, and its own sandbox folder.
 function forLeadRun(loaded: Config, fireId: string): Config {
   const run = loaded.leads?.run;
   if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
-  return { ...loaded, router: { ...loaded.router, models: [run.model] },
+  return { ...loaded, router: { ...loaded.router, models: [run.models[0]!, ...run.models.slice(1)] },
     bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
 }
