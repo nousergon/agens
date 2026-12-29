@@ -356,6 +356,32 @@ it('an ended run whose host never reports fails after the wait, so a standing st
   fires.close();
 });
 
+it('a recorded plan with its actions settles the run as planned, and a bad outcome file fails its run once', async () => {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  for (const id of ['f1', 'f2']) {
+    expect(fires.begin(id, 'example/queue#12', 0, 1, `p-${id}`)).toBe('ok');
+    fires.move(id, ['delivery_unknown'], 'ended', { ended_at: 1 });
+  }
+  // The host's record mode hands back the whole plan, well past a few kilobytes.
+  const actions = Array.from({ length: 3 }, (_, n) => ({ action: 'issue-comment', number: n + 1, body: 'x'.repeat(5000), outcome: 'planned' }));
+  writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', actions, item: 1, track: 'example/queue#12' }));
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'unknown' }));
+  expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
+  expect([fires.get('f1')?.status, fires.get('f1')?.outcome]).toEqual(['ended', 'planned']);
+  expect([fires.get('f2')?.status, fires.get('f2')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
+  // The next check finds nothing left to settle: one bad file was one alert.
+  expect(await check(leads, fires, async () => [], async () => 0, 3)).toBe(true);
+  expect(warn.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_outcome_unread')).toHaveLength(1);
+  fires.close();
+});
+
 it('a run that outlived its deadline never continues a standing start, even when it later opens a pull request', async () => {
   const runs = join(folder, 'runs');
   mkdirSync(runs);
