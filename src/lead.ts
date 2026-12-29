@@ -170,10 +170,11 @@ export class Fires {
     return this.db.prepare('SELECT * FROM lead_fires WHERE proposal = ? ORDER BY fired_at, rowid').all(proposal) as Fire[];
   }
 
-  // Ended runs on api tracks whose host outcome has not been settled yet.
+  // A proposal identifies an api run even if its track has since changed or disappeared.
   awaitingOutcome(tracks: string[]): Fire[] {
     return this.db.prepare(`SELECT * FROM lead_fires WHERE status = 'ended' AND outcome IS NULL
-      AND track IN (SELECT value FROM json_each(?)) ORDER BY fired_at`).all(JSON.stringify(tracks)) as Fire[];
+      AND (proposal IS NOT NULL OR track IN (SELECT value FROM json_each(?))) ORDER BY fired_at`)
+      .all(JSON.stringify(tracks)) as Fire[];
   }
 
   // Each settlement of an ended run's host outcome changes the run only while it is unsettled, in one statement, so of

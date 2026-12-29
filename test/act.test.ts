@@ -338,7 +338,7 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   fires.close();
 });
 
-it('an ended run whose host never reports fails after the wait, so a standing start never hangs on it', async () => {
+it('approved runs still settle or time out after their track is removed', async () => {
   const runs = join(folder, 'runs');
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
@@ -349,8 +349,13 @@ it('an ended run whose host never reports fails after the wait, so a standing st
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   expect(fires.begin('f1', 'example/queue#12', 0, 1, 'p1')).toBe('ok');
   fires.move('f1', ['delivery_unknown'], 'ended', { ended_at: 0 });
+  expect(fires.begin('f2', 'example/queue#12', 0, 1, 'p2')).toBe('ok');
+  fires.move('f2', ['delivery_unknown'], 'ended', { ended_at: 0 });
   expect(await check(leads, fires, async () => [], async () => 0, 60 * 60_000)).toBe(true);
+  leads.tracks[0]!.number = 13;
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'planned' }));
   expect(await check(leads, fires, async () => [], async () => 0, 91 * 60_000)).toBe(false);
+  expect(fires.get('f2')).toMatchObject({ status: 'ended', outcome: 'planned' });
   expect([fires.get('f1')?.status, fires.get('f1')?.error]).toEqual(['failed', 'lead_outcome_missing']);
   expect(warn.mock.calls.map(([line]) => (line as { event: string }).event)).toContain('lead_outcome_missing');
   fires.close();
