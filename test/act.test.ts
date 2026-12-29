@@ -371,8 +371,8 @@ it('a recorded plan settles its run as planned and ends its start, and a bad out
   }
   writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', item: 1, track: 'example/queue#12' }));
   writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'unknown' }));
-  // A file past the reader's limit, as the host once wrote with a plan's texts in it.
-  writeFileSync(join(runs, 'outcome-f3.json'), JSON.stringify({ fire: 'f3', outcome: 'planned', actions: ['x'.repeat(5000)] }));
+  // A file past the reader's limit.
+  writeFileSync(join(runs, 'outcome-f3.json'), JSON.stringify({ fire: 'f3', outcome: 'planned', actions: ['x'.repeat(1 << 20)] }));
   expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
   expect([fires.get('f1')?.status, fires.get('f1')?.outcome]).toEqual(['ended', 'planned']);
   expect([fires.get('f2')?.status, fires.get('f2')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
@@ -385,6 +385,29 @@ it('a recorded plan settles its run as planned and ends its start, and a bad out
   expect(fires.setOutcome('f1', 'applied')).toBe(false);
   expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: 'planned' });
   expect(fires.begin('f4', 'example/queue#12', 5, 1, 'p-f1', { runs: 5, within_ms: 1e9 })).toBe('capped');
+  fires.close();
+});
+
+it('a host outcome that carries its whole plan settles its run, and its one URL keeps its old bound', async () => {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  for (const id of ['f1', 'f2']) {
+    expect(fires.begin(id, 'example/queue#12', 0, 1, `p-${id}`)).toBe('ok');
+    fires.move(id, ['delivery_unknown'], 'ended', { ended_at: 1 });
+  }
+  // The 12-29 run's outcome held its 3 issue texts, past the old 4 KB limit; a full plan is far larger.
+  const actions = Array.from({ length: 20 }, (_, n) => ({ action: 'issue-comment', number: n + 1, body: 'é'.repeat(20000), outcome: 'planned' }));
+  writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', actions, item: 1, track: 'example/queue#12' }));
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'opened', url: `https://github.com/${'a'.repeat(4096)}` }));
+  expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
+  expect(fires.get('f1')?.outcome).toBe('planned');
+  expect([fires.get('f2')?.status, fires.get('f2')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
   fires.close();
 });
 
