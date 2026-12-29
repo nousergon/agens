@@ -59,6 +59,12 @@ for await (const line of createInterface({ input: agent.stdout })) {
 }
 process.exit(1);"
 
+# Codex, which krepis-agent starts for a ChatGPT plan model, is in the image and runs read-only with only /tmp writable
+# (its CODEX_HOME is a mounted folder on the server; here a tmpfs path).
+docker run --rm --network none --read-only --tmpfs /tmp -e HOME=/tmp -e CODEX_HOME=/tmp/codex --entrypoint /bin/sh "$image" \
+  -c 'mkdir -p "$CODEX_HOME" && test -x /opt/krepis-agent/node_modules/.bin/codex && /opt/krepis-agent/node_modules/.bin/codex --version' \
+  | sed 's/^/image smoke: codex /'
+
 docker run -d --name "$net" --network none --add-host slack.com:127.0.0.1 -e EXAMPLE_ROUTER_KEY=smoke-ROUTER_KEY -v "$work/fake-router.mjs:/x/fake-router.mjs:ro" \
   --entrypoint node "$image" --input-type=module -e \
   "await import('/x/fake-router.mjs'); (await import('node:net')).createServer(() => {}).listen(443, '127.0.0.1');" >/dev/null
