@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BlockAction } from '@slack/bolt';
@@ -325,7 +325,7 @@ describe('unattended track inboxes', () => {
   });
 });
 
-it('a GitHub write proposed without a write token is refused at intake, so no tap can approve one', async () => {
+it('a GitHub write proposed without a write token or host path is refused at intake, so no tap can approve one', async () => {
   const { github_token_file: _file, ...rest } = config.approvals!;
   void _file;
   config.approvals = rest;
@@ -343,6 +343,196 @@ it('a GitHub write approved before its token was removed is refused unsent, neve
   expect(await act(config, store, undefined, slack.client)).toBe(false);
   expect(store.get(row.id)).toMatchObject({ status: 'failed', error: 'github_token_missing' });
   expect(await act(config, store, undefined, slack.client)).toBe(true);
+});
+
+describe('host writes', () => {
+  const issue = { kind: 'github_issue_create', repo: comment.repo, title: 'File an issue', body: 'Work to do' };
+  const edit = { kind: 'github_issue_edit', repo: comment.repo, number: comment.number, labels_add: ['ready'] };
+  const rules = (kinds: NonNullable<NonNullable<Config['approvals']>['unattended']>['kinds'] = ['github_issue_create']) =>
+    ({ enabled: true, kinds, inboxes: [], max_per_hour: 1, tag: 'agent-instruction', attribution: 'not a tap' });
+  const path = (id: string, prefix = 'write') => join(config.leads!.run!.out_path, `${prefix}-${id}.json`);
+
+  beforeEach(() => {
+    delete config.approvals!.github_token_file;
+    const workdir = join(folder, 'sandbox');
+    config.bash = { workdir } as Config['bash'];
+    config.approvals!.outbox_path = join(workdir, 'outbox');
+    config.approvals!.unattended = rules();
+    config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 2 }], authors: ['lead-bot'], silent_minutes: 60,
+      max_live: 1, run: { out_path: join(folder, 'host'), workdir: join(folder, 'runs'), brief_path: 'brief.md',
+        brief_sha256: '0'.repeat(64), timeout_s: 60, model: 'example-model', max_steps: 1 } };
+  });
+
+  it('unattended_issue_runs_without_tap', async () => {
+    const slack = await offered({ 'a.json': issue });
+    const row = pending();
+    expect(row).toMatchObject({ status: 'approved', decided_by: 'unattended' });
+    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('the unattended issue policy, without a tap');
+    expect(proposalNote(config, event.event_id)).toContain('can run without a tap: github_issue_create');
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(JSON.parse(readFileSync(path(row.id), 'utf8'))).toEqual({ write: row.id, repo: issue.repo,
+      action: { kind: 'create_issue', title: issue.title, body: issue.body, labels: [] },
+      attribution: `agent-instruction ${row.id} · hash ${row.sha256} · not a tap` });
+    expect(store.get(row.id)?.status).toBe('approved');
+  });
+
+  it('unattended_kind_backstop', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+    const slack = await offered({ 'a.json': issue, 'b.json': { ...issue, title: 'Later' } });
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(pending()).toMatchObject({ status: 'pending', decided_by: null });
+    expect(existsSync(path(pending().id))).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'backstop_hit', proposal: pending().id }));
+  });
+
+  it('rejects lead_start as an unattended kind even on a listed track', () => {
+    const file = join(folder, 'config.json');
+    writeFileSync(file, JSON.stringify({ ...config, approvals: { ...config.approvals,
+      unattended: { ...config.approvals!.unattended, kinds: ['lead_start'] } } }));
+    expect(() => loadConfig(file)).toThrow(expect.objectContaining({ fields: expect.arrayContaining(['approvals.unattended.kinds']) }));
+  });
+
+  it('unlisted_kind_waits', async () => {
+    const slack = await offered({ 'a.json': edit });
+    expect(pending()).toMatchObject({ status: 'pending', card_ts: '200.000001' });
+    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('Add label: ready');
+    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('proposal_approve');
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(existsSync(path(pending().id))).toBe(false);
+  });
+
+  it('write_outcome_marks_row', async () => {
+    const slack = await offered({ 'a.json': issue, 'b.json': edit });
+    const [created, edited] = rows() as [Row, Row];
+    decide(config, store, click(edited));
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(JSON.parse(readFileSync(path(edited.id), 'utf8'))).toMatchObject({ target_type: 'issue',
+      action: { kind: 'edit_issue', number: edit.number, labels_add: edit.labels_add } });
+    const url = 'https://github.example/issues/1';
+    writeFileSync(path(created.id, 'outcome'), JSON.stringify({ write: created.id, outcome: 'done', url }));
+    writeFileSync(path(edited.id, 'outcome'), JSON.stringify({ write: edited.id, outcome: 'failed', reason: 'plan_apply_failed' }));
+    slack.postMessage.mockClear();
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(created.id)).toMatchObject({ status: 'done', url });
+    expect(store.get(edited.id)).toMatchObject({ status: 'failed', error: 'host_write_failed' });
+    expect(slack.postMessage.mock.calls).toEqual([
+      [expect.objectContaining({ thread_ts: created.card_ts, text: expect.stringContaining(url) })],
+      [expect.objectContaining({ thread_ts: edited.card_ts, text: expect.stringContaining('host reported a failed write') })],
+    ]);
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(slack.postMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('never republishes a taken write or sends it directly after a policy or token change', async () => {
+    const slack = await offered({ 'a.json': issue });
+    const row = pending();
+    await act(config, store, undefined, slack.client);
+    rmSync(path(row.id));
+    await act(config, store, undefined, slack.client);
+    expect(existsSync(path(row.id))).toBe(false);
+    config.approvals!.repos = ['example/other'];
+    delete config.approvals!.unattended;
+    config.approvals!.github_token_file = join(folder, 'new-token');
+    const send = vi.fn(async () => 'https://github.example/unexpected');
+    writeFileSync(path(row.id, 'outcome'), JSON.stringify({ write: row.id, outcome: 'done' }));
+    await act(config, store, gh(send), slack.client);
+    expect(send).not.toHaveBeenCalled();
+    expect(store.get(row.id)?.status).toBe('done');
+  });
+
+  it.each(['issue', 'missing'] as const)('a direct target read returning %s cannot send or refuse a newly handed-off write', async (target) => {
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    decide(config, store, click(row));
+    const direct = { ...config, approvals: { ...config.approvals!, github_token_file: join(folder, 'token') } };
+    const send = vi.fn(async () => 'https://github.example/unexpected');
+    const taking = act(direct, store, { post: send, target: async () => target }, slack.client);
+    await act(config, store, undefined, slack.client);
+    await taking;
+    expect(send).not.toHaveBeenCalled();
+    expect(store.get(row.id)?.status).toBe('approved');
+    expect(existsSync(path(row.id))).toBe(true);
+  });
+
+  it('does not adopt a conflicting file or publish it again after the conflict is removed', async () => {
+    const slack = await offered({ 'a.json': issue });
+    const row = pending();
+    mkdirSync(config.leads!.run!.out_path);
+    writeFileSync(path(row.id), '{}');
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)).toMatchObject({ status: 'delivery_unknown', error: 'write_not_published' });
+    expect(readFileSync(path(row.id), 'utf8')).toBe('{}');
+    rmSync(path(row.id));
+    await act(config, store, undefined, slack.client);
+    expect(existsSync(path(row.id))).toBe(false);
+  });
+
+  it('rechecks unattended permission after a staging failure, before any file becomes executable', async () => {
+    const slack = await offered({ 'a.json': issue });
+    const row = pending();
+    const dir = config.leads!.run!.out_path;
+    writeFileSync(dir, 'not a directory');
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    rmSync(dir);
+    delete config.approvals!.unattended;
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)).toMatchObject({ status: 'failed', error: 'unattended_not_allowed' });
+    expect(existsSync(path(row.id))).toBe(false);
+  });
+
+  it('keeps distinct target types and full-length attributed bodies without a sandbox App read', async () => {
+    const body = 'x'.repeat(60_000);
+    config.approvals!.unattended = rules(['github_issue_comment']);
+    const slack = await offered({ 'a.json': { ...comment, body }, 'b.json': { ...comment, kind: 'github_pr_comment' } });
+    const [issueComment, prComment] = rows() as [Row, Row];
+    decide(config, store, click(prComment));
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(JSON.parse(readFileSync(path(issueComment.id), 'utf8'))).toMatchObject({ target_type: 'issue',
+      attribution: expect.any(String), action: { kind: 'comment', number: comment.number, body } });
+    expect(JSON.parse(readFileSync(path(prComment.id), 'utf8'))).toMatchObject({ target_type: 'pull_request' });
+  });
+
+  it('records invalid or missing host results as unknown and excludes raw failure text from notices', async () => {
+    const slack = await offered({ 'a.json': issue });
+    const row = pending();
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+    const now = Date.now();
+    await act(config, store, undefined, slack.client, now);
+    expect(await act(config, store, undefined, slack.client, now + 11 * 60_000)).toBe(false);
+    expect(store.get(row.id)).toMatchObject({ status: 'approved', error: 'write_overdue' });
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'write_overdue', proposal: row.id }));
+    writeFileSync(path(row.id, 'outcome'), JSON.stringify({ write: row.id, outcome: 'failed', reason: '<!channel> secret' }));
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)).toMatchObject({ status: 'approved', error: 'write_outcome_invalid' });
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('secret');
+  });
+
+  it('retries a missing card and failed Slack calls without posting an outcome twice across overlapping passes', async () => {
+    propose({ 'a.json': issue });
+    const slack = slackClient();
+    slack.postMessage.mockRejectedValueOnce(new Error('Slack refused card'));
+    await collect(config, store, slack.client, event);
+    const row = pending();
+    await act(config, store, undefined, slack.client);
+    writeFileSync(path(row.id, 'outcome'), JSON.stringify({ write: row.id, outcome: 'done' }));
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)).toMatchObject({ status: 'done', card_ts: null });
+    await collect(config, store, slack.client, event);
+    slack.postMessage.mockClear();
+    slack.update.mockRejectedValueOnce(new Error('Slack refused update'));
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(slack.postMessage).not.toHaveBeenCalled();
+    slack.postMessage.mockRejectedValueOnce(new Error('Slack refused outcome'));
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    slack.postMessage.mockClear();
+    const other = new Proposals(config.state_path);
+    try {
+      await Promise.all([act(config, store, undefined, slack.client), act(config, other, undefined, slack.client)]);
+    } finally {
+      other.close();
+    }
+    expect(slack.postMessage).toHaveBeenCalledTimes(1);
+  });
 });
 
 it('only a serving model is told its proposal folder, ahead of the person\'s words, and only kinds intake admits', async () => {

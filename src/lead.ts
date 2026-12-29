@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
@@ -10,6 +10,7 @@ import { failure, FixedError } from './errors.js';
 import { API, installationToken } from './github.js';
 import { z } from 'zod';
 import { commands } from './help.js';
+import { parseOutcome, readOutcome } from './lead-files.js';
 import { parse, Proposals, trackKey } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -467,44 +468,22 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
 
 // How long an ended api run of an approved start may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
-// The host's outcome may carry its run's plan (krepis lead_run: MAX_OUTCOME, about 575 KiB). The one free-text field
-// read from it, the URL, keeps the 4 KB bound the whole file used to have.
-const OUTCOME_MAX_BYTES = 1 << 20;
-const OutcomeFile = z.union([
-  z.object({ fire: z.string(), outcome: z.literal('applied') }),
-  z.object({ fire: z.string(), outcome: z.literal('planned') }),
-  z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().refine((url) => Buffer.byteLength(url) <= 4096).pipe(z.url()).nullish() }),
-  z.object({ fire: z.string(), outcome: z.literal('failed'), reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) }),
-]);
 
 // Settles ended api runs from the host's `outcome-<fire>.json`. False when a run's outcome is unreadable or overdue.
 function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now: number): boolean {
   let ok = true;
   for (const run of fires.awaitingOutcome(apiTracks)) {
-    const path = join(outPath, `outcome-${run.fire_id}.json`);
     let text: string | undefined;
-    let fd: number | undefined;
     try {
-      // A link or anything but a small regular file is never read: the checks and the read use one open descriptor.
-      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const seen = fstatSync(fd);
-      if (!seen.isFile() || seen.size > OUTCOME_MAX_BYTES) throw new FixedError('lead_outcome_refused');
-      const buffer = Buffer.alloc(OUTCOME_MAX_BYTES + 1);
-      const size = readSync(fd, buffer, 0, buffer.length, 0);
-      if (size > OUTCOME_MAX_BYTES) throw new FixedError('lead_outcome_refused');
-      text = buffer.subarray(0, size).toString('utf8');
+      text = readOutcome(outPath, run.fire_id);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        // Fails the run once, so one bad file is one alert, not one every five minutes.
-        const code = error instanceof FixedError ? error.message : 'lead_outcome_unread';
-        if (fires.failOutcome(run.fire_id, code, now)) {
-          ok = false;
-          log.warn({ event: 'lead_outcome_unread', ...fields(run), ...failure(error) });
-        }
-        continue;
+      // Fails the run once, so one bad file is one alert, not one every five minutes.
+      const code = error instanceof FixedError ? error.message : 'lead_outcome_unread';
+      if (fires.failOutcome(run.fire_id, code, now)) {
+        ok = false;
+        log.warn({ event: 'lead_outcome_unread', ...fields(run), ...failure(error) });
       }
-    } finally {
-      if (fd !== undefined) closeSync(fd);
+      continue;
     }
     if (text === undefined) {
       // A hand-fired run may predate host outcome files, so only approved starts time out waiting for one.
@@ -515,28 +494,22 @@ function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now:
       }
       continue;
     }
-    const parsed = (() => {
-      try {
-        return OutcomeFile.safeParse(JSON.parse(text));
-      } catch {
-        return undefined;
-      }
-    })();
-    if (!parsed?.success || parsed.data.fire !== run.fire_id) {
+    const outcome = parseOutcome(text, run.fire_id);
+    if (!outcome) {
       if (fires.failOutcome(run.fire_id, 'lead_outcome_invalid', now)) {
         ok = false;
         log.warn({ event: 'lead_outcome_unread', ...fields(run), error: 'lead_outcome_invalid' });
       }
       continue;
     }
-    if (parsed.data.outcome === 'applied' || parsed.data.outcome === 'planned') {
-      if (fires.setOutcome(run.fire_id, parsed.data.outcome)) log.info({ event: `lead_${parsed.data.outcome}`, ...fields(run) });
-    } else if (parsed.data.outcome === 'opened') {
-      if (fires.setOutcome(run.fire_id, parsed.data.url ?? 'opened')) {
-        log.info({ event: 'lead_opened', ...fields(run), url: parsed.data.url ?? null });
+    if (outcome.outcome === 'applied' || outcome.outcome === 'planned') {
+      if (fires.setOutcome(run.fire_id, outcome.outcome)) log.info({ event: `lead_${outcome.outcome}`, ...fields(run) });
+    } else if (outcome.outcome === 'opened') {
+      if (fires.setOutcome(run.fire_id, outcome.url ?? 'opened')) {
+        log.info({ event: 'lead_opened', ...fields(run), url: outcome.url ?? null });
       }
-    } else if (fires.failOutcome(run.fire_id, parsed.data.reason, now)) {
-      log.warn({ event: 'lead_host_failed', ...fields(run), error: parsed.data.reason });
+    } else if (fires.failOutcome(run.fire_id, outcome.reason, now)) {
+      log.warn({ event: 'lead_host_failed', ...fields(run), error: outcome.reason });
     }
   }
   return ok;

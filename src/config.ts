@@ -43,6 +43,8 @@ const jobName = z.string().regex(namePattern);
 // owner/name, never '.' or '..' as the name, so a repo can never step outside its API path.
 const login = z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/);
 export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);
+export const unattendedKinds = z.enum(['github_issue_create', 'github_issue_comment', 'github_issue_edit']);
+
 function fail(ctx: z.RefinementCtx, paths: readonly (readonly PropertyKey[])[]): void {
   for (const path of paths) ctx.addIssue({ code: 'custom', path: [...path], message: 'invalid_config' });
 }
@@ -118,13 +120,14 @@ const schema = z.object({
     repos: z.tuple([repoName], repoName),
     outbox_path: nonempty,
     expire_minutes: z.int().min(1).max(10_080),
-    // Without it, only lead starts can be proposed: no GitHub write is ever approved.
+    // Without it, GitHub writes require the host's leads.run.out_path.
     github_token_file: nonempty.optional(),
     github_api_url: endpoint.default('https://api.github.com'),
-    // Off unless enabled: PR comments to these track inboxes run without a tap, up to max_per_hour.
+    // Off unless enabled: listed issue write kinds and PR inbox comments share max_per_hour.
     unattended: z.strictObject({
       enabled: z.boolean(),
-      inboxes: z.array(z.strictObject({ repo: repoName, number: z.int().min(1) })),
+      kinds: z.array(unattendedKinds).optional(),
+      inboxes: z.array(z.strictObject({ repo: repoName, number: z.int().min(1) })).default([]),
       max_per_hour: z.int().min(1).max(1000).default(30),
       // The header's first word and last clause, around the proposal id and hash.
       tag: z.string().regex(/^[a-z][a-z0-9-]*$/).default('agent-instruction'),
