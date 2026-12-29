@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { leadModelChain } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import { log } from './runtime.js';
@@ -101,8 +102,19 @@ export class State {
 
   leadModels(track: string): LeadModels | null {
     const row = this.db.prepare('SELECT models, set_by, set_at, reason FROM lead_models WHERE track = ?').get(track);
-    return row ? { models: JSON.parse(String(row.models)), set_by: String(row.set_by),
-      set_at: String(row.set_at), reason: String(row.reason) } : null;
+    if (!row) return null;
+    let models: unknown;
+    try {
+      models = JSON.parse(String(row.models));
+    } catch (error) {
+      throw new FixedError('lead_models_invalid', error);
+    }
+    const parsed = leadModelChain.safeParse(models);
+    // Stored IDs were already normalized and checked against the catalog when set; do not repair them on read.
+    if (!parsed.success || !Array.isArray(models) || parsed.data.some((id, i) => id !== models[i])) {
+      throw new FixedError('lead_models_invalid');
+    }
+    return { models: parsed.data, set_by: String(row.set_by), set_at: String(row.set_at), reason: String(row.reason) };
   }
 
   setLeadModels(track: string, settings: LeadModels): void {

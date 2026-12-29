@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { showAll } from '../src/act.js';
@@ -12,7 +13,7 @@ import { withLeadModels } from '../src/tools/lead-model.js';
 import { homeView } from '../src/home.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
-import { check, Fires, notices, queue } from '../src/lead.js';
+import { check, Fires, notices, queue, settle } from '../src/lead.js';
 import { leadRun, leadRunCommand } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
 import { State } from '../src/state.js';
@@ -232,16 +233,6 @@ it('a brief that is missing or changed fails the run closed and frees the track,
   expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['failed', []]);
 });
 
-it('a fire settled by a person while the model worked gets nothing to apply', async () => {
-  const run = queue(config.leads!, fires, track, 0);
-  const model = vi.fn(async () => {
-    fires.move(run.fire_id, ['running'], 'ended', { ended_at: 1 });
-    return { reply: plan(), served: 'example-served' };
-  });
-  expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(false);
-  expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
-});
-
 it('a run that finishes after the check called it stopped still settles and frees the track', async () => {
   const run = queue(config.leads!, fires, track, 0);
   const model = vi.fn(async () => {
@@ -291,7 +282,7 @@ function conversation(catalog = new Catalog(async () => rows)) {
   return { box, call, tool };
 }
 
-function requests(failure?: 'limit' | 'deadline') {
+function requests(failure?: 'limit' | 'deadline', beforeAnswer?: () => void) {
   config.context_path = config.leads!.run!.brief_path;
   config.context_sha256 = config.leads!.run!.brief_sha256;
   vi.stubEnv('EXAMPLE_KEY', 'invented-key');
@@ -305,6 +296,7 @@ function requests(failure?: 'limit' | 'deadline') {
     if (failure === 'deadline') return new Promise((_resolve, reject) => {
       init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
     });
+    beforeAnswer?.();
     return Response.json({ model, choices: [{ message: { content: plan() } }] });
   });
   return asked;
@@ -382,6 +374,40 @@ it.each(['limit', 'deadline'] as const)('lead_run_falls_back (%s)', async (failu
   expect(saved.served).toBe(failure === 'limit' ? 'a' : null);
   expect(saved.error).toBe(failure === 'limit' ? null : 'deadline');
   expect(JSON.parse(saved.tried!)).toMatchObject([{ model: 'b', error: 'model_limit' }]);
+});
+
+it('a fire settled by a person during a fallback keeps the model audit and gets nothing to apply', async () => {
+  await conversation().call(set);
+  const run = queue(config.leads!, fires, track, 0);
+  const endedAt = 1;
+  const asked = requests('limit', () => { settle(fires, run.fire_id, endedAt); });
+  expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(false);
+  expect(asked).toEqual(['b', 'a']);
+  expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
+  expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', ended_at: endedAt, error: null,
+    served: 'a', tried: JSON.stringify([{ model: 'b', error: 'model_limit', requests: 1 }]) });
+});
+
+it.each([
+  'secret not JSON', 'null', '{}', '"a"', '[]', '["a",null]', '["a",42]', '["  "]', '[" a "]',
+])('a corrupt stored lead chain (%s) fails the fire without serving or displaying the default', async (models) => {
+  const asked = requests();
+  const db = new DatabaseSync(config.state_path);
+  try {
+    db.prepare('INSERT INTO lead_models VALUES (?, ?, ?, ?, ?)').run(key, models, 'UREADER', 'then', '');
+    const run = queue(config.leads!, fires, track, 0);
+    const failed: unknown = await leadRunCommand(config, 'config.json', run.fire_id).catch((error: unknown) => error);
+    expect(failed).toMatchObject({ message: 'lead_models_invalid' });
+    expect(failed).not.toHaveProperty('cause');
+    expect(String(failed)).not.toContain(models);
+    expect(fires.get(run.fire_id)).toMatchObject({ status: 'failed', error: 'lead_models_invalid', served: null });
+    expect(asked).toEqual([]);
+    expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
+    expect(() => homeView(config, state, new Catalog(async () => rows))).toThrow('lead_models_invalid');
+    expect(db.prepare('SELECT models FROM lead_models WHERE track = ?').get(key)?.models).toBe(models);
+  } finally {
+    db.close();
+  }
 });
 
 it('Home distinguishes identical names and shows all 50 tracks with long chains', async () => {

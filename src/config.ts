@@ -7,6 +7,7 @@ import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 
 const nonempty = z.string().trim().min(1);
+export const leadModelChain = z.array(nonempty).min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
@@ -153,7 +154,7 @@ const schema = z.object({
     // `models` is the default chain for tracks without an override. `max_steps` is the run's tool-call
     // limit in place of `bash.max_steps`.
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
-      out_path: absolute, workdir: absolute, models: z.array(nonempty).min(1), max_steps: z.int().min(1).max(50).default(50) }).optional(),
+      out_path: absolute, workdir: absolute, models: leadModelChain, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.

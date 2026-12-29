@@ -4,7 +4,7 @@ import type { BlockAction } from '@slack/bolt';
 import { card, collect, decide, keepCards } from './approve.js';
 import { REPLY_DEADLINE_S, slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
-import { slackPost, slackReply } from './events.js';
+import { listedSlackUser, slackPost, slackReply } from './events.js';
 import { Fires, notices } from './lead.js';
 import { failure, FixedError } from './errors.js';
 import type { Code } from './errors.js';
@@ -280,8 +280,8 @@ export function slack(config: Config, state: State, catalog: Catalog,
       app.event('message', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
       app.event('app_mention', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
       if (config.model_picker || config.leads?.run) {
-        app.event('app_home_opened', async ({ event, client }) => {
-          if (event.tab !== 'home') return;
+        app.event('app_home_opened', async ({ body, event, client }) => {
+          if (event.tab !== 'home' || !listedSlackUser(config, body.team_id, body.api_app_id, event.user)) return;
           if (config.model_picker) {
             await catalog.refresh(AbortSignal.timeout(5_000)).catch(() => { log.warn({ event: 'model_list_failed' }); });
           }
@@ -291,7 +291,8 @@ export function slack(config: Config, state: State, catalog: Catalog,
       if (config.model_picker) {
         app.action<BlockAction>('model_pick', async ({ ack, body, client }) => {
           await ack();
-          if (pickModel(config, state, body, catalog.pickable)) {
+          if (pickModel(config, state, body, catalog.pickable) &&
+              listedSlackUser(config, body.team?.id ?? '', body.api_app_id, body.user.id)) {
             await client.views.publish({ user_id: body.user.id, view: homeView(config, state, catalog) });
           }
         });

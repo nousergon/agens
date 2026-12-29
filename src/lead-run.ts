@@ -116,6 +116,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     // Parse the stored reply without the fallback notice added for Slack delivery.
     deliver: async () => {},
   }, signal);
+  fires.recordModels(fireId, outcome.served, tried);
   let error = outcome.status === 'delivered' ? undefined : outcome.error ?? 'lead_run_failed';
   let details: { item?: number; stopped: string } | undefined;
   const written: string[] = [];
@@ -141,7 +142,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     }
   }
   const moved = fires.move(fireId, ['running', 'silent'], error ? 'failed' : 'ended',
-    { ended_at: Date.now(), served: outcome.served, tried: JSON.stringify(tried), ...details, ...error ? { error } : {} });
+    { ended_at: Date.now(), ...details, ...error ? { error } : {} });
   if (!moved) {
     // Settled elsewhere meanwhile: the host must find nothing to apply for it.
     for (const name of written) rmSync(join(settings.out_path, name), { force: true });

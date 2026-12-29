@@ -7,6 +7,7 @@ import type { SandboxDetail } from './bash.js';
 import { loadConfig } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
+import type { Attempt } from './errors.js';
 import { API, installationToken } from './github.js';
 import { z } from 'zod';
 import { commands } from './help.js';
@@ -134,15 +135,19 @@ export class Fires {
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
        fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail;
-         item?: number; stopped?: string; served?: string | null; tried?: string } = {}): boolean {
+         item?: number; stopped?: string } = {}): boolean {
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?,
-      served = COALESCE(?, served), tried = COALESCE(?, tried)
+      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?
       WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
       fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null,
-      fields.item ?? null, status === 'ended' ? decisionCode(fields.stopped) : null,
-      fields.served ?? null, fields.tried ?? null, fire,
+      fields.item ?? null, status === 'ended' ? decisionCode(fields.stopped) : null, fire,
       JSON.stringify(from)).changes === 1;
+  }
+
+  // The model call belongs to this fire even if a person settled it while the call was in flight.
+  recordModels(fire: string, served: string | null, tried: readonly Attempt[]): void {
+    this.db.prepare('UPDATE lead_fires SET served = ?, tried = ? WHERE fire_id = ?')
+      .run(served, JSON.stringify(tried), fire);
   }
 
   // Fails an api fire whose run never took it, in one statement, so a run that takes it meanwhile keeps it.

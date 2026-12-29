@@ -2,6 +2,7 @@ import { tool } from 'ai';
 import { z } from 'zod';
 import type { Toolbox } from '../bash.js';
 import type { Catalog } from '../catalog.js';
+import { leadModelChain } from '../config.js';
 import type { Config } from '../config.js';
 import { trackKey } from '../proposal.js';
 import { log } from '../runtime.js';
@@ -10,7 +11,7 @@ import type { State } from '../state.js';
 const input = z.strictObject({
   action: z.enum(['set', 'clear', 'show']),
   track: z.string().min(1).optional(),
-  models: z.array(z.string().trim().min(1)).min(1).optional(),
+  models: leadModelChain.optional(),
   reason: z.string().trim().max(500).optional(),
 });
 
