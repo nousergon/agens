@@ -13,6 +13,10 @@ const eventsSchema = z.array(z.object({
 })).min(1).max(20).refine((events) => new Set(events.map((event) => event.event_id)).size === events.length);
 type ScriptEvent = z.infer<typeof eventsSchema>[number];
 
+// Events answered at the same time. People ask one or two things at once; a whole script at once is a burst that a
+// router's rate limit refuses, and the refusals would read as failed replies.
+const AT_ONCE = 2;
+
 function envelope(config: Config, event: ScriptEvent) {
   const [user] = config.users;
   const dm = event.kind === 'dm';
@@ -50,11 +54,15 @@ export async function script(runtime: Runtime, config: Config, eventsPath: strin
   if (!Number.isFinite(seconds) || seconds <= 0 || seconds > 1800) throw new FixedError('invalid_deadline');
 
   const signal = AbortSignal.timeout(Math.ceil(seconds * 1000));
-  const results = await Promise.all(events.map(async (event): Promise<Outcome> =>
-    await runtime.receive(envelope(config, event), signal) ?? {
-      event_id: event.event_id, kind: event.kind, status: signal.aborted ? 'unfinished' : 'failed',
-      reply: null, seconds: null, served: null, error: signal.aborted ? 'deadline' : 'not_admitted', steps: null,
-    },
-  ));
+  const results: Outcome[] = [];
+  const queue = events.entries();
+  await Promise.all(Array.from({ length: AT_ONCE }, async () => {
+    for (const [index, event] of queue) {
+      results[index] = await runtime.receive(envelope(config, event), signal) ?? {
+        event_id: event.event_id, kind: event.kind, status: signal.aborted ? 'unfinished' : 'failed',
+        reply: null, seconds: null, served: null, error: signal.aborted ? 'deadline' : 'not_admitted', steps: null,
+      };
+    }
+  }));
   writeFileSync(resultsPath, JSON.stringify(results) + '\n', { mode: 0o600 });
 }
