@@ -1,4 +1,5 @@
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BlockAction } from '@slack/bolt';
@@ -363,4 +364,174 @@ it('only a serving model is told its proposal folder, ahead of the person\'s wor
   void _file;
   expect(proposalNote({ ...config, approvals: rest }, 'Ev-1')).toBe('');
   expect(proposalNote({ ...config, bash: { workdir: join(folder, 'elsewhere') } as Config['bash'] }, 'Ev-1')).toBe('');
+});
+
+describe('host GitHub writes', () => {
+  const edit = { ...comment, kind: 'github_issue_edit', labels_add: ['ready'], labels_remove: ['old'] };
+  const request = (row: Row) => join(folder, `write-${row.id}.json`);
+  const result = (row: Row, fields: object) =>
+    writeFileSync(join(folder, `outcome-${row.id}.json`), JSON.stringify({ proposal: row.id, ...fields }));
+
+  beforeEach(() => {
+    delete config.approvals!.github_token_file;
+    config.approvals!.unattended = { enabled: true, inboxes: [], kinds: ['github_issue_create', 'github_issue_comment'],
+      max_per_hour: 1, tag: 'agent', attribution: 'agent text' };
+    config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 12 }], authors: ['lead-bot'],
+      silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+        out_path: folder, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+  });
+
+  it('unattended_issue_runs_without_tap', async () => {
+    const body = 'x'.repeat(60_000);
+    const slack = await offered({ 'a.json': { kind: 'github_issue_create', repo: comment.repo, title: 'T', body } });
+    const row = pending();
+    expect(row).toMatchObject({ status: 'approved', decided_by: 'unattended' });
+    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).not.toMatch(/inbox|proposal_approve/);
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(JSON.parse(readFileSync(request(row), 'utf8'))).toEqual({ proposal: row.id, repo: comment.repo, target: 'issue',
+      action: { kind: 'create_issue', title: 'T', body, labels: [] },
+      attribution: `agent ${row.id} · hash ${row.sha256} · agent text` });
+    expect(store.get(row.id)?.status).toBe('approved');
+  });
+
+  it('unattended_kind_backstop', async () => {
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+    await offered({ 'a.json': comment, 'b.json': { kind: 'github_issue_create', repo: comment.repo, title: 'T', body: '' } });
+    expect(rows().map((row) => row.status)).toEqual(['approved', 'pending']);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'backstop_hit' }));
+  });
+
+  it('unlisted_kind_waits', async () => {
+    const slack = await offered({ 'edit.json': edit });
+    const row = pending();
+    expect(row.status).toBe('pending');
+    const blocks = shown(slack.postMessage.mock.calls[0]![0].blocks!);
+    for (const text of ['proposal_approve', 'Add label: ready', 'Remove label: old']) expect(blocks).toContain(text);
+    await act(config, store, undefined, slack.client);
+    expect(existsSync(request(row))).toBe(false);
+    decide(config, store, click(row));
+    await act(config, store, undefined, slack.client);
+    expect(JSON.parse(readFileSync(request(row), 'utf8'))).toEqual({ proposal: row.id, repo: comment.repo, target: 'issue',
+      action: { kind: 'edit_issue', number: 7, body: edit.body, labels_add: ['ready'], labels_remove: ['old'] } });
+  });
+
+  it.each(['issue', 'pull_request'])('write_outcome_marks_row for %s comment links', async (target) => {
+    const pr = target === 'pull_request';
+    const slack = await offered({ 'a.json': { ...comment, kind: pr ? 'github_pr_comment' : comment.kind } });
+    const row = pending();
+    if (pr) decide(config, store, click(row));
+    await act(config, store, undefined, slack.client);
+    expect(JSON.parse(readFileSync(request(row), 'utf8'))).toMatchObject({ target, action: { kind: 'comment', number: 7 } });
+    rmSync(request(row));
+    delete config.approvals!.unattended;
+    config.approvals!.repos = ['example/other'];
+    await act(config, store, undefined, slack.client);
+    expect(existsSync(request(row))).toBe(false);
+    const url = `https://github.example/example/queue/${pr ? 'pull' : 'issues'}/7#issuecomment-123456789`;
+    result(row, { outcome: 'done', url });
+    const send = vi.fn<GitHub['post']>();
+    await Promise.all([act(config, store, gh(send), slack.client), act(config, store, undefined, slack.client)]);
+    expect(send).not.toHaveBeenCalled();
+    expect(store.get(row.id)).toMatchObject({ status: 'done', url });
+    expect(slack.update).toHaveBeenCalledTimes(1);
+    expect(slack.postMessage).toHaveBeenCalledTimes(2);
+    expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: row.card_ts, text: expect.stringContaining(url) }));
+  });
+
+  it('write_outcome_marks_row', async () => {
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    await act(config, store, undefined, slack.client);
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+    result(row, { outcome: 'failed', reason: '<!channel> secret' });
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('secret');
+    expect(store.get(row.id)?.status).toBe('approved');
+    result(row, { outcome: 'failed', reason: 'target_type_mismatch' });
+    slack.update.mockRejectedValueOnce(new Error('down'));
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)).toMatchObject({ status: 'failed', error: 'target_type_mismatch' });
+    slack.postMessage.mockRejectedValueOnce(new Error('down'));
+    expect(await showAll(config, store, slack.client)).toBe(false);
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    await showAll(config, store, slack.client);
+    expect(slack.postMessage).toHaveBeenCalledTimes(3);
+    expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: row.card_ts,
+      text: expect.stringContaining('target_type_mismatch') }));
+  });
+
+  it('a missing card and a malformed comment link cannot lose a later valid outcome', async () => {
+    propose({ 'a.json': comment });
+    const slack = slackClient();
+    slack.postMessage.mockRejectedValueOnce(new Error('down'));
+    vi.spyOn(log, 'warn').mockImplementation(() => log);
+    await collect(config, store, slack.client, event);
+    const row = pending();
+    expect(row.card_ts).toBeNull();
+    await act(config, store, undefined, slack.client);
+    const url = 'https://github.example/example/queue/issues/7';
+    result(row, { outcome: 'done', url: url + '#issuecomment-invalid' });
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)?.status).toBe('approved');
+    result(row, { outcome: 'done', url: url + '#issuecomment-123' });
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    await collect(config, store, slack.client, event);
+    expect(await showAll(config, store, slack.client)).toBe(true);
+    expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: store.get(row.id)!.card_ts,
+      text: expect.stringContaining('#issuecomment-123') }));
+  });
+
+  it('a conflicting file is never adopted and a revoked write cannot be retried', async () => {
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    writeFileSync(request(row), '{}');
+    vi.spyOn(log, 'warn').mockImplementation(() => log);
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.hostDirectory(row.id)).toBeUndefined();
+    rmSync(request(row));
+    delete config.approvals!.unattended;
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)?.error).toBe('unattended_not_allowed');
+    expect(existsSync(request(row))).toBe(false);
+  });
+
+  it('a crash before rename leaves an unsent write subject to the current policy', async () => {
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    const staged = join(folder, '.staged');
+    writeFileSync(staged, 'incomplete');
+    const db = new DatabaseSync(config.state_path);
+    db.prepare('INSERT INTO host_writes (id, directory, staged) VALUES (?, ?, ?)').run(row.id, folder, staged);
+    db.close();
+    config.approvals!.unattended!.kinds = [];
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)?.error).toBe('unattended_not_allowed');
+    expect(existsSync(staged)).toBe(false);
+    expect(existsSync(request(row))).toBe(false);
+  });
+
+  it('a host claim blocks a direct executor still checking the target', async () => {
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    const send = vi.fn<GitHub['post']>();
+    const direct: GitHub = { post: send, target: async () => {
+      await act(config, store, undefined, slack.client);
+      return 'issue';
+    } };
+    await act(config, store, direct, slack.client);
+    expect(send).not.toHaveBeenCalled();
+    expect(store.get(row.id)?.status).toBe('approved');
+    expect(existsSync(request(row))).toBe(true);
+  });
+
+  it('serve warns once when no executor takes a write', async () => {
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    const late = row.decided_at! + 11 * 60_000;
+    await showAll(config, store, slack.client, late);
+    await showAll(config, store, slack.client, late);
+    expect(slack.postMessage).toHaveBeenCalledTimes(2);
+    expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: row.card_ts,
+      text: expect.stringContaining('No GitHub outcome') }));
+  });
 });

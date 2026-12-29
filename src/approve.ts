@@ -9,12 +9,12 @@ import { log } from './runtime.js';
 
 // The two Web API methods a card needs, so a test can supply them without a network.
 export type CardClient = { chat: {
-  postMessage: (args: { channel: string; thread_ts?: string; text: string; blocks?: unknown[]; parse?: 'none' }) => Promise<{ ts?: string }>;
+  postMessage: (args: { channel: string; thread_ts?: string; text: string; blocks?: unknown[] }) => Promise<{ ts?: string }>;
   update: (args: { channel: string; ts: string; text: string; blocks: unknown[] }) => Promise<unknown>;
 } };
 
 const titles = { github_issue_comment: 'Comment on a GitHub issue', github_pr_comment: 'Comment on a GitHub pull request',
-  github_issue_create: 'Open a GitHub issue', lead_start: 'Start a run of a track lead' };
+  github_issue_edit: 'Edit a GitHub issue', github_issue_create: 'Open a GitHub issue', lead_start: 'Start a run of a track lead' };
 // Slack's "Escaping text" rule (docs.slack.dev/messaging/formatting-message-text) applies to every
 // text object, plain_text included: &, < and > are control characters, sent as &amp;, &lt; and &gt;,
 // and Slack decodes the entities for display. So the card displays exactly the raw text that will
@@ -47,8 +47,9 @@ export function header(config: Config, row: Row): string {
   return `${tag} ${row.id} · hash ${row.sha256} · ${attribution}`;
 }
 
-function outcome(row: Row): string {
-  const by = row.decided_by === UNATTENDED ? 'a track inbox, without a tap' : `<@${row.decided_by}>`;
+export function outcome(row: Row): string {
+  const by = row.decided_by !== UNATTENDED ? `<@${row.decided_by}>`
+    : row.kind === 'github_pr_comment' ? 'a track inbox, without a tap' : 'the unattended issue policy, without a tap';
   switch (row.status) {
     case 'approved': return `Approved by ${by}. Waiting for the ${row.kind === 'lead_start' ? 'lead unit' : 'executor'}.`;
     case 'rejected': return `Rejected by ${by}.`;
@@ -70,13 +71,18 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   } else {
     lines.push(`Number: ${action.number}`);
   }
+  if (action.kind === 'github_issue_edit') {
+    for (const label of action.labels_add ?? []) lines.push(`Add label: ${label}`);
+    for (const label of action.labels_remove ?? []) lines.push(`Remove label: ${label}`);
+  }
   // A lead start carries no text: the card names the track, and the run reads its own instructions.
   if (action.kind === 'lead_start' && (action.runs ?? 1) > 1) {
     lines.push(`Runs: up to ${action.runs}. Each run returns a plan of issue changes.`,
       'The next run can start once the host confirms it applied the plan. A failed run stops the sequence.');
   }
-  const body = action.kind === 'lead_start' ? [] : pieces(action.body);
-  if (action.kind !== 'lead_start') lines.push(body.length ? 'Body:' : 'Body: (empty)');
+  const content = action.kind === 'lead_start' ? undefined : action.body;
+  const body = pieces(content ?? '');
+  if (content !== undefined) lines.push(body.length ? 'Body:' : 'Body: (empty)');
   const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain),
     { type: 'context', elements: [{ type: 'plain_text', emoji: false,
       text: `Proposal ${row.id} · sha256 ${row.sha256} · expires ${new Date(row.expires_at).toISOString()}` }] }];
@@ -101,22 +107,20 @@ function fits(rendered: { text: string; blocks: unknown[] }): boolean {
 
 const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo });
 
-// A PR comment to a listed track inbox runs without a tap while unattended is on and the hour's
-// backstop is not reached. Every other proposal waits for an approver.
-export function inbox(config: Config, action: Action): boolean {
+// Intake and the executor apply the same unattended permissions.
+export function allowedUnattended(config: Config, action: Action): boolean {
   const rules = config.approvals!.unattended;
-  return !!rules && rules.enabled && action.kind === 'github_pr_comment' &&
-    rules.inboxes.some((listed) => listed.repo === action.repo && listed.number === action.number);
+  if (!rules?.enabled || action.kind === 'lead_start') return false;
+  return action.kind === 'github_pr_comment'
+    ? rules.inboxes.some((listed) => listed.repo === action.repo && listed.number === action.number)
+    : !!rules.kinds?.includes(action.kind);
 }
 
-function unattended(config: Config, store: Proposals, row: Row, now: number): boolean {
+function unattended(config: Config, store: Proposals, row: Row, now: number) {
   const rules = config.approvals!.unattended;
-  if (!rules || !inbox(config, parse(row.content))) return false;
-  if (store.unattendedSince(now - 3_600_000) >= rules.max_per_hour) {
+  if (rules && allowedUnattended(config, parse(row.content)) && !store.unattended(row.id, now, rules.max_per_hour)) {
     log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit: rules.max_per_hour, ...fields(row) });
-    return false;
   }
-  return store.decide(row.id, 'approved', UNATTENDED, now);
 }
 
 // Turns the conversation's proposal files into stored proposals, then posts every missing card.

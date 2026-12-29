@@ -171,7 +171,7 @@ it('a write token file the model process could read stops it from starting, and 
       seen.push({ url: `${request.method} ${request.url!}`, auth: request.headers.authorization });
       const github = request.url!.startsWith('/repos/');
       response.writeHead(github && request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' })
-        .end(JSON.stringify(!github ? { ok: true } : request.method === 'GET' ? { pull_request: {} }
+        .end(JSON.stringify(!github ? { ok: true } : request.method === 'GET' ? { number: 7, pull_request: {} }
           : { html_url: 'https://github.example/c/1' }));
     });
   });
@@ -312,7 +312,7 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   expect(fires.claimRun(first!.fire_id, T)).toBe(true);
   expect(await showAll(config, store, slack, T, fires)).toBe(true);
   // The run ended in Agens; until the host confirms the plan was applied no next run starts.
-  fires.move(first!.fire_id, ['running'], 'ended', { ended_at: T + 1, action_count: 1, stopped: 'Updated one issue.' });
+  fires.move(first!.fire_id, ['running'], 'ended', { ended_at: T + 1 });
   expect(await check(leads, fires, async () => [], items, T + 2, store)).toBe(true);
   expect(fires.ofProposal(row!.id)).toHaveLength(1);
   writeFileSync(join(runs, `outcome-${first!.fire_id}.json`),
@@ -331,8 +331,7 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   expect(await showAll(config, store, slack, T + 7, fires)).toBe(true);
   expect(threadLines()).toEqual([
     'Run 1 of 3 on example/queue#12 started.',
-    'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. '
-      + 'The next starts within five minutes while the track has open items. Updated one issue.',
+    'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. The next starts within five minutes while the track has open items.',
     'Run 2 of 3 on example/queue#12 started.',
     'Run 2 of 3 on example/queue#12 failed (plan_apply_failed). No further run starts until a new approval.',
   ]);
@@ -679,4 +678,41 @@ it('an approved start a lead check takes while an earlier late notice is posted 
   });
   expect(await showAll(config, store, { chat: { postMessage: lines, update } }, tapped + 11 * 60_000)).toBe(true);
   expect(lines).toHaveBeenCalledTimes(1);
+});
+
+it('issue edits change only the named labels and report a partial edit as unconfirmed', async () => {
+  const send = github('https://api.github.example', 'synthetic').post;
+  const edit = { kind: 'github_issue_edit' as const, repo: comment.repo, number: 7, body: 'Edited',
+    labels_add: ['new'], labels_remove: ['old / label'] };
+  const url = 'https://github.example/example/queue/issues/7';
+  const signal = AbortSignal.timeout(1000);
+  const request = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([{ name: 'new' }]))
+    .mockResolvedValueOnce(Response.json([{ name: 'new' }]))
+    .mockResolvedValueOnce(Response.json({ html_url: url }));
+  expect(await send(edit, signal)).toBe(url);
+  const path = 'https://api.github.example/repos/example/queue/issues/7';
+  expect(request.mock.calls.map(([url, init]) => [init?.method, url, init?.body])).toEqual([
+    ['POST', path + '/labels', '{"labels":["new"]}'],
+    ['DELETE', path + '/labels/old%20%2F%20label', undefined],
+    ['PATCH', path, '{"body":"Edited"}'],
+  ]);
+  request.mockClear();
+  for (const name of ['.', '..']) {
+    await expect(send({ ...edit, labels_remove: [name] }, signal)).rejects.toThrow('github_refused');
+  }
+  expect(request).not.toHaveBeenCalled();
+  request.mockResolvedValueOnce(Response.json([])).mockResolvedValueOnce(new Response(null, { status: 404 }));
+  await expect(send(edit, signal)).rejects.toThrow('github_unconfirmed');
+  request.mockResolvedValueOnce(new Response(null, { status: 404 }));
+  await expect(send({ ...edit, labels_add: [] }, signal)).rejects.toThrow('github_refused');
+});
+
+it('an incomplete issue read cannot authorize an issue edit', async () => {
+  const client = github('https://api.github.example', 'synthetic');
+  const request = vi.spyOn(globalThis, 'fetch');
+  for (const response of [{}, { number: 8 }, { number: 7, pull_request: null }]) {
+    request.mockResolvedValueOnce(Response.json(response));
+    await expect(client.target(comment.repo, 7, AbortSignal.timeout(1000))).rejects.toThrow('github_unconfirmed');
+  }
 });

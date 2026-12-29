@@ -1,20 +1,19 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { comment, createIssue, editIssue } from './lead-files.js';
 import { repoName } from './config.js';
 import type { Config } from './config.js';
 
 // The closed set of actions a model may propose. Anything else in a proposal file is refused.
-const text = (max: number) => z.string().max(max).regex(/\S/);
-const comment = (kind: 'github_issue_comment' | 'github_pr_comment') =>
-  z.strictObject({ kind: z.literal(kind), repo: repoName, number: z.int().min(1), body: text(60_000) });
 const schema = z.discriminatedUnion('kind', [
-  comment('github_issue_comment'),
-  comment('github_pr_comment'),
-  z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, title: text(256),
-    body: z.string().max(60_000), labels: z.array(text(50)).max(10).optional() }),
+  z.strictObject({ kind: z.literal('github_issue_comment'), repo: repoName, ...comment }),
+  z.strictObject({ kind: z.literal('github_pr_comment'), repo: repoName, ...comment }),
+  z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, ...createIssue, labels: createIssue.labels.optional() }),
+  z.strictObject({ kind: z.literal('github_issue_edit'), repo: repoName, ...editIssue })
+    .refine((edit) => edit.body !== undefined || edit.labels_add?.length || edit.labels_remove?.length),
   // Start one run of a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
   // `runs`: a standing start. After each successful run, `agens lead check` starts the next while the
   // track has open items, up to this many runs; a failed or silent run stops it.
@@ -32,6 +31,7 @@ function canonical(action: Action): string {
     return JSON.stringify({ kind: action.kind, repo: action.repo, title: action.title, body: action.body,
       labels: action.labels ?? [] });
   }
+  if (action.kind === 'github_issue_edit') return JSON.stringify(action);
   if (action.kind === 'lead_start') {
     return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number,
       ...action.runs && action.runs > 1 ? { runs: action.runs } : {} });
@@ -41,8 +41,8 @@ function canonical(action: Action): string {
 
 export const parse = (content: string): Action => schema.parse(JSON.parse(content));
 
-// Whether GitHub writes may be proposed: only with a write token for `agens act`. Without one, lead starts only.
-export const writesEnabled = (config: Config): boolean => !!config.approvals?.github_token_file;
+// Whether GitHub writes may be proposed: either act has a token or the host takes files.
+export const writesEnabled = (config: Config): boolean => !!config.approvals?.github_token_file || !!config.leads?.run;
 
 // The kinds intake admits under this config, each with its fields as the schema states them (`?` when optional).
 export function proposable(config: Config): string[] {
@@ -117,7 +117,7 @@ export type Row = {
 export const UNATTENDED = 'unattended';
 // Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
 const IN_FLIGHT_MS = 15 * 60_000;
-// What `shown` holds once an approved start's thread was told that no lead check has taken it.
+// What `shown` holds after a late notice.
 const LATE = 'approved:late';
 // How far back an expired card is still updated: cards that expired before `shown` recorded them are shown once.
 const RECENT_MS = 7 * 24 * 60 * 60_000;
@@ -136,6 +136,9 @@ export class Proposals {
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL,
         channel TEXT NOT NULL, thread TEXT NOT NULL, card_ts TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL,
         decided_by TEXT, decided_at INTEGER, url TEXT, error TEXT
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS host_writes (
+        id TEXT PRIMARY KEY REFERENCES proposals(id), directory TEXT NOT NULL, staged TEXT NOT NULL, posting_at INTEGER
       ) STRICT;
     `);
     // The status a lead start's card last showed: the lead unit finishes it, and `agens act` updates its card.
@@ -171,7 +174,7 @@ export class Proposals {
   // Stored proposals whose card was never posted, so a failed post is retried on the next pass.
   uncarded(now: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NULL
-      AND (status = 'approved' OR (status = 'pending' AND expires_at > ?)) ORDER BY rowid`).all(now) as Row[];
+      AND (status = 'approved' OR id IN (SELECT id FROM host_writes) OR (status = 'pending' AND expires_at > ?)) ORDER BY rowid`).all(now) as Row[];
   }
 
   setCard(id: string, ts: string): void {
@@ -184,10 +187,12 @@ export class Proposals {
       WHERE id = ? AND status = 'pending' AND expires_at > ?`).run(status, by, now, id, now).changes === 1;
   }
 
-  // Unattended approvals in the hour before now, for the hourly backstop.
-  unattendedSince(since: number): number {
-    return (this.db.prepare(`SELECT COUNT(*) AS n FROM proposals WHERE decided_by = ? AND decided_at > ?`)
-      .get(UNATTENDED, since) as { n: number }).n;
+  // Count and decide in one statement, so simultaneous intakes share the same hourly limit.
+  unattended(id: string, now: number, limit: number): boolean {
+    return this.db.prepare(`UPDATE proposals SET status = 'approved', decided_by = ?, decided_at = ?
+      WHERE id = ? AND status = 'pending' AND expires_at > ?
+      AND (SELECT COUNT(*) FROM proposals WHERE decided_by = ? AND decided_at > ?) < ?`)
+      .run(UNATTENDED, now, id, now, UNATTENDED, now - 3_600_000, limit).changes === 1;
   }
 
   expire(now: number): Row[] {
@@ -221,14 +226,13 @@ export class Proposals {
     });
   }
 
-  // Approved lead starts that no lead check has claimed since before `cutoff`, whose thread has not been told yet.
-  lateStarts(cutoff: number): Row[] {
-    return this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND status = 'approved'
+  // Approvals still waiting since before `cutoff`, whose thread has not been told yet.
+  lateApprovals(cutoff: number): Row[] {
+    return this.db.prepare(`SELECT * FROM proposals WHERE status = 'approved'
       AND card_ts IS NOT NULL AND decided_at < ? AND shown IS NULL ORDER BY rowid`).all(cutoff) as Row[];
   }
 
-  // Records that an approved start's thread was told no lead check has taken it. A later outcome still reaches the
-  // card: `shown` then differs from its status.
+  // A later outcome still reaches the card because its status differs from the late notice.
   markLate(id: string): void {
     this.db.prepare(`UPDATE proposals SET shown = ? WHERE id = ? AND shown IS NULL`).run(LATE, id);
   }
@@ -237,16 +241,77 @@ export class Proposals {
     this.db.prepare('UPDATE proposals SET shown = ? WHERE id = ?').run(`${row.status}:${row.error ?? ''}`, row.id);
   }
 
+  // Commit the unique staging name before publishing. Rename consumes that name atomically,
+  // so even if the host takes the request immediately, a crash cannot make it look unsent.
+  handoff(id: string, directory: string, staged: string, publish: () => void): void {
+    if (!this.db.prepare(`INSERT OR IGNORE INTO host_writes (id, directory, staged)
+      SELECT id, ?, ? FROM proposals WHERE id = ? AND status = 'approved'`).run(directory, staged, id).changes) return;
+    try {
+      this.db.exec('BEGIN IMMEDIATE');
+      if (this.db.prepare('SELECT 1 FROM host_writes WHERE id = ? AND staged = ?').get(id, staged)) publish();
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      this.hostDirectory(id);
+      throw error;
+    }
+  }
+
+  // Serialize recovery with the rename. If staging survived, release the unsent reservation
+  // and let intake permissions be checked again before any new attempt.
+  hostDirectory(id: string): string | undefined {
+    this.db.exec('BEGIN IMMEDIATE');
+    let unsent: string | undefined;
+    try {
+      const file = this.db.prepare('SELECT directory, staged FROM host_writes WHERE id = ?').get(id) as
+        { directory: string; staged: string } | undefined;
+      if (file && lstatSync(file.staged, { throwIfNoEntry: false })) {
+        this.db.prepare('DELETE FROM host_writes WHERE id = ?').run(id);
+        unsent = file.staged;
+      }
+      this.db.exec('COMMIT');
+      if (!unsent) return file?.directory;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    rmSync(unsent, { force: true });
+  }
+
+  settleWrite(id: string, url: string | null, error: string | null): boolean {
+    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ?
+      WHERE id = ? AND status = 'approved' AND id IN (SELECT id FROM host_writes)`)
+      .run(error ? 'failed' : 'done', url, error, id).changes === 1;
+  }
+
+  // Only host writes have thread outcomes. A crashed Slack sender's lease expires.
+  unpostedWrites(): Row[] {
+    return this.db.prepare(`SELECT * FROM proposals WHERE status IN ('done','failed')
+      AND id IN (SELECT id FROM host_writes) AND shown IS NOT (status || ':' || COALESCE(error, ''))`).all() as Row[];
+  }
+
+  takePost(id: string, now: number): boolean {
+    return this.db.prepare(`UPDATE host_writes SET posting_at = ? WHERE id = ?
+      AND (posting_at IS NULL OR posting_at < ?) AND id IN
+      (SELECT id FROM proposals WHERE shown IS NOT (status || ':' || COALESCE(error, '')))`)
+      .run(now, id, now - IN_FLIGHT_MS).changes === 1;
+  }
+
+  releasePost(id: string): void {
+    this.db.prepare('UPDATE host_writes SET posting_at = NULL WHERE id = ?').run(id);
+  }
+
   // Claim before send: the row says delivery_unknown until the outcome is written, so a crash
   // mid-send is never retried, by this process or another.
   claim(id: string): boolean {
     return this.db.prepare(`UPDATE proposals SET status = 'delivery_unknown', error = 'send_pending'
-      WHERE id = ? AND status = 'approved'`).run(id).changes === 1;
+      WHERE id = ? AND status = 'approved' AND id NOT IN (SELECT id FROM host_writes)`).run(id).changes === 1;
   }
 
   // Refused before any claim, so nothing was sent.
   refuse(id: string, error: string): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ? WHERE id = ? AND status = 'approved'`)
+    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?
+      WHERE id = ? AND status = 'approved' AND id NOT IN (SELECT id FROM host_writes)`)
       .run(error, id).changes === 1;
   }
 

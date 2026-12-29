@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
@@ -10,6 +10,7 @@ import { failure, FixedError } from './errors.js';
 import type { Attempt } from './errors.js';
 import { API, installationToken } from './github.js';
 import { z } from 'zod';
+import { readOutcome } from './lead-files.js';
 import { commands } from './help.js';
 import { parse, Proposals, trackKey } from './proposal.js';
 import { log } from './runtime.js';
@@ -26,8 +27,7 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 // a pull request URL (or `opened` without its address) for older runs. `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
-  outcome: string | null; posted: string | null; silenced_at: number | null;
-  stopped: string | null; action_count: number | null; run_claimed_at?: number | null;
+  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null;
   served?: string | null; tried?: string | null };
 export type Comment = { body: string; author: string; at: number };
 
@@ -79,8 +79,7 @@ export class Fires {
     // `run_claimed_at`: when an api run took its fire, so a fire is run at most once, whatever starts it twice.
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['served', 'TEXT'], ['tried', 'TEXT'], ['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
-      ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT'],
-      ['stopped', 'TEXT'], ['action_count', 'INTEGER']]) {
+      ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -140,14 +139,13 @@ export class Fires {
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
        fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail;
-         item?: number; stopped?: string; action_count?: number } = {}): boolean {
-    const stopped = status === 'ended' ? fields.stopped : undefined;
+         item?: number; stopped?: string } = {}): boolean {
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?, stopped = ?, action_count = ?
+      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?
       WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
       fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null,
-      fields.item ?? null, decisionCode(stopped), stopped ?? null, status === 'ended' ? fields.action_count ?? null : null,
-      fire, JSON.stringify(from)).changes === 1;
+      fields.item ?? null, status === 'ended' ? decisionCode(fields.stopped) : null, fire,
+      JSON.stringify(from)).changes === 1;
   }
 
   // The model call belongs to this fire even if a person settled it while the call was in flight.
@@ -334,7 +332,7 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
 // A run's line names its fire: "stopped at · fire <id> · ...". Only lines by a configured author count.
 const stopLine = (id: string) => new RegExp(`^stopped at · fire ${id}(?: ·(.*))?$`, 'm');
 
-// Keep the decision code separate from the explanation so notices need not include the explanation.
+// Keep only a short decision code. A lead's explanation stays on the issue or in its result.
 function decisionCode(stopped = ''): string | null {
   const text = stopped.trim().toLowerCase();
   const code = /^([a-z][a-z0-9_]{0,63})(?:$|:|\s+#\d+\b)/.exec(text)?.[1];
@@ -478,9 +476,6 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
 
 // How long an ended api run of an approved start may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
-// The host's outcome may carry its run's plan (krepis lead_run: MAX_OUTCOME, about 575 KiB). The one free-text field
-// read from it, the URL, keeps the 4 KB bound the whole file used to have.
-const OUTCOME_MAX_BYTES = 1 << 20;
 const OutcomeFile = z.union([
   z.object({ fire: z.string(), outcome: z.literal('applied') }),
   z.object({ fire: z.string(), outcome: z.literal('planned') }),
@@ -492,30 +487,17 @@ const OutcomeFile = z.union([
 function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now: number): boolean {
   let ok = true;
   for (const run of fires.awaitingOutcome(apiTracks)) {
-    const path = join(outPath, `outcome-${run.fire_id}.json`);
     let text: string | undefined;
-    let fd: number | undefined;
     try {
-      // A link or anything but a small regular file is never read: the checks and the read use one open descriptor.
-      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const seen = fstatSync(fd);
-      if (!seen.isFile() || seen.size > OUTCOME_MAX_BYTES) throw new FixedError('lead_outcome_refused');
-      const buffer = Buffer.alloc(OUTCOME_MAX_BYTES + 1);
-      const size = readSync(fd, buffer, 0, buffer.length, 0);
-      if (size > OUTCOME_MAX_BYTES) throw new FixedError('lead_outcome_refused');
-      text = buffer.subarray(0, size).toString('utf8');
+      text = readOutcome(outPath, run.fire_id);
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        // Fails the run once, so one bad file is one alert, not one every five minutes.
-        const code = error instanceof FixedError ? error.message : 'lead_outcome_unread';
-        if (fires.failOutcome(run.fire_id, code, now)) {
-          ok = false;
-          log.warn({ event: 'lead_outcome_unread', ...fields(run), ...failure(error) });
-        }
-        continue;
+      // Fails the run once, so one bad file is one alert, not one every five minutes.
+      const code = error instanceof FixedError ? error.message : 'lead_outcome_unread';
+      if (fires.failOutcome(run.fire_id, code, now)) {
+        ok = false;
+        log.warn({ event: 'lead_outcome_unread', ...fields(run), ...failure(error) });
       }
-    } finally {
-      if (fd !== undefined) closeSync(fd);
+      continue;
     }
     if (text === undefined) {
       // A hand-fired run may predate host outcome files, so only approved starts time out waiting for one.

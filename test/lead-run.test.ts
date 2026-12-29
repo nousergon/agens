@@ -14,7 +14,7 @@ import { withLeadModels } from '../src/tools/lead-model.js';
 import { homeView } from '../src/home.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
-import { check, Fires, notices, queue, settle, start } from '../src/lead.js';
+import { check, Fires, notices, queue, settle } from '../src/lead.js';
 import { leadRun, leadRunCommand, plan as planSchema } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
 import type { Router } from '../src/router.js';
@@ -92,32 +92,6 @@ it.each([
     `Track example/strategy#7 stopped on item #${item} (needs_decision). https://github.com/example/strategy/issues/7`);
 });
 
-it.each(['applied', 'planned'] as const)('an empty %s plan says why it changed nothing in its card thread', async (outcome) => {
-  const proposals = new Proposals(config.state_path);
-  try {
-    const now = Date.now();
-    const row = proposals.add('Ev-empty', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: track.number }),
-      { channel: 'C', thread: '1' }, now, now + 60_000)!;
-    proposals.setCard(row.id, '100.000001');
-    proposals.decide(row.id, 'approved', 'UAPPROVER', now);
-    expect(await start(config.leads!, fires, proposals, () => { throw new Error('api runs need no routine'); }, now)).toBe(true);
-    const [run] = fires.ofProposal(row.id);
-    expect(fires.claimRun(run!.fire_id, now)).toBe(true);
-    const stopped = 'Waiting for <!channel> & <https://example.test|review> or https://example.test.';
-    expect(await leadRun(config, fires, state, answer(plan([], { stopped })), sandbox(), run!.fire_id)).toBe(true);
-    writeFileSync(join(out(), `outcome-${run!.fire_id}.json`), JSON.stringify({ fire: run!.fire_id, outcome }));
-    expect(await check(config.leads!, fires, async () => [], async () => 3)).toBe(true);
-    const posted = vi.fn(async () => ({ ts: '2' }));
-    const update = vi.fn(async () => ({ ok: true }));
-    expect(await showAll(config, proposals, { chat: { postMessage: posted, update } }, Date.now(), fires)).toBe(true);
-    expect(posted).toHaveBeenLastCalledWith({ channel: 'C', thread_ts: '100.000001', parse: 'none',
-      text: 'Run 1 of 1 on example/strategy#7 finished and changed nothing. That was the last approved run. '
-        + 'Waiting for &lt;!channel&gt; &amp; &lt;https://example.test|review&gt; or https://example.test.' });
-  } finally {
-    proposals.close();
-  }
-});
-
 it('lead_prompt_carries_plan_schema: the model gets the same schema used to validate its reply', async () => {
   const run = queue(config.leads!, fires, track, 0);
   const model = answer(plan());
@@ -158,7 +132,7 @@ it('a run writes only its plan for the host, copies no planted bundle, runs no g
   expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
   expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject(
     { fire: run.fire_id, track: 'example/strategy#7', actions, stopped: 'Done after one item.' });
-  expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', action_count: actions.length, stopped: 'Done after one item.' });
+  expect(fires.get(run.fire_id)!.status).toBe('ended');
 });
 
 it('a run whose reply is not a valid plan for its track, or names another repository, hands the host nothing and fails its fire', async () => {
@@ -179,8 +153,7 @@ it('a run whose reply is not a valid plan for its track, or names another reposi
     expect(await leadRun(config, fires, state, answer(text), box, run.fire_id), name).toBe(false);
     expect(box.exec, name).not.toHaveBeenCalled();
     expect(existsSync(join(out(), `${run.fire_id}.json`)), name).toBe(false);
-    expect(fires.get(run.fire_id), name).toMatchObject({ status: 'failed', error: 'lead_reply_invalid',
-      stopped: null, action_count: null });
+    expect([fires.get(run.fire_id)!.status, fires.get(run.fire_id)!.error], name).toEqual(['failed', 'lead_reply_invalid']);
     expect(warn, name).toHaveBeenCalledWith(expect.objectContaining(
       { event: 'lead_reply_invalid', fire: run.fire_id, issues: expect.arrayContaining([issue]) }));
   }
