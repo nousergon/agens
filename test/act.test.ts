@@ -406,11 +406,12 @@ it('a host outcome that carries its plan settles, and an opened address keeps no
   writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', actions, item: 1, track: 'example/queue#12' }));
   writeFileSync(join(runs, 'outcome-f2.json'),
     JSON.stringify({ fire: 'f2', outcome: 'opened', url: 'https://user:secret@github.com/example/queue/pull/5?token=secret#secret' }));
-  writeFileSync(join(runs, 'outcome-f3.json'), JSON.stringify({ fire: 'f3', outcome: 'opened', url: `https://github.com/${'a'.repeat(2048)}` }));
-  expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
+  writeFileSync(join(runs, 'outcome-f3.json'),
+    JSON.stringify({ fire: 'f3', outcome: 'opened', url: 'blob:https://user:secret@github.com/example/queue/pull/5' }));
+  expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(true);
   expect(fires.get('f1')?.outcome).toBe('planned');
   expect(fires.get('f2')?.outcome).toBe('https://github.com/example/queue/pull/5');
-  expect([fires.get('f3')?.status, fires.get('f3')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
+  expect(fires.get('f3')?.outcome).toBe('opened');
   fires.close();
 });
 
@@ -433,7 +434,7 @@ it('a run that outlived its deadline never continues a standing start, even when
   expect(await check(leads, fires, async () => [], async () => 3, 56 * 60_000, store)).toBe(false);
   fires.move(first!.fire_id, ['silent'], 'ended', { ended_at: 57 * 60_000 });
   writeFileSync(join(runs, `outcome-${first!.fire_id}.json`),
-    JSON.stringify({ fire: first!.fire_id, outcome: 'opened', url: 'https://github.example/pull/42' }));
+    JSON.stringify({ fire: first!.fire_id, outcome: 'opened', url: 'https://github.com/example/queue/pull/42' }));
   await check(leads, fires, async () => [], async () => 3, 58 * 60_000, store);
   expect(fires.ofProposal(row!.id)).toHaveLength(1);
   // The thread still learns the run went silent, though it ended before act first ran.
@@ -442,7 +443,7 @@ it('a run that outlived its deadline never continues a standing start, even when
   expect(posted.mock.calls.map(([args]) => args.text)).toEqual([
     'Run 1 of 2 on example/queue#12 started.',
     'Run 1 of 2 on example/queue#12 stopped reporting (deadline passed). No further run starts until a new approval.',
-    'Run 1 of 2 on example/queue#12 opened <https://github.example/pull/42>. It ran past its deadline, so no further run starts until a new approval.',
+    'Run 1 of 2 on example/queue#12 opened <https://github.com/example/queue/pull/42>. It ran past its deadline, so no further run starts until a new approval.',
   ]);
   // A second run under the same approval past its cap is refused inside the lease's transaction.
   expect(fires.begin('f2', 'example/queue#12', 0, 1, row!.id, { runs: 1, within_ms: 1e9 })).toBe('capped');

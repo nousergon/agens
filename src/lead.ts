@@ -240,6 +240,16 @@ export function steps(run: Fire): string[] {
   return out;
 }
 
+// The host can supply any URL. Keep only an https pull request link on the track's repository, without credentials,
+// query or fragment; null for anything else.
+export function pullAddress(raw: string, track: string, githubOrigin: string): string | null {
+  const url = URL.parse(raw);
+  if (!url || url.protocol !== 'https:' || (url.origin !== 'https://github.com' && url.origin !== githubOrigin)) return null;
+  const pull = /^(.*)\/pull\/\d{1,10}$/.exec(url.pathname);
+  if (!pull || (pull[1] !== '' && pull[1] !== `/${track.split('#')[0]}`)) return null;
+  return url.origin + url.pathname;
+}
+
 // Whether an api run ended inside its deadline and margin, the same bound the check calls it silent by: a run that
 // outlived it never continues a standing start, even if it later ended well.
 export const inTime = (leads: Leads, run: Fire) =>
@@ -463,12 +473,12 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
 
 // How long an ended api run may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
-// The host's outcome may carry its run's plan (krepis lead_run: MAX_OUTCOME, about 575 KiB); its one URL is bounded above.
+// The host's outcome may carry its run's plan (krepis lead_run: MAX_OUTCOME, about 575 KiB).
 const OUTCOME_MAX_BYTES = 1 << 20;
 const OutcomeFile = z.union([
   z.object({ fire: z.string(), outcome: z.literal('applied') }),
   z.object({ fire: z.string(), outcome: z.literal('planned') }),
-  z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().max(2048).url().nullish() }),
+  z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().nullish() }),
   z.object({ fire: z.string(), outcome: z.literal('failed'), reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) }),
 ]);
 
@@ -526,9 +536,9 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
     if (parsed.data.outcome === 'applied' || parsed.data.outcome === 'planned') {
       if (fires.setOutcome(run.fire_id, parsed.data.outcome)) log.info({ event: `lead_${parsed.data.outcome}`, ...fields(run) });
     } else if (parsed.data.outcome === 'opened') {
-      // Only the address is kept: no credentials, query or fragment reach the database, the log or the card.
-      const url = parsed.data.url ? URL.parse(parsed.data.url) : null;
-      const kept = url ? url.origin + url.pathname : null;
+      // Only a pull request address on the track's repository is kept, so nothing else the host wrote reaches the
+      // database, the log or the card.
+      const kept = parsed.data.url ? pullAddress(parsed.data.url, run.track, 'https://github.com') : null;
       if (fires.setOutcome(run.fire_id, kept ?? 'opened')) {
         log.info({ event: 'lead_opened', ...fields(run), url: kept });
       }
