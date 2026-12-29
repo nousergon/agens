@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http, { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import https from 'node:https';
@@ -7,14 +7,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { inspect } from 'node:util';
+import { WebClient } from '@slack/web-api';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import { failure } from '../src/errors.js';
 import type { Event } from '../src/events.js';
+import { Health } from '../src/health.js';
 import { check, fire, Fires } from '../src/lead.js';
 import { Catalog } from '../src/catalog.js';
 import { log, Runtime } from '../src/runtime.js';
-import { keepNotices, slack, slackManifest, threadHistory } from '../src/slack.js';
+import { keepNotices, slack, slackManifest, slackScopeCheck, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -37,7 +39,10 @@ async function endpoint(mode: 'reset' | 'drop'): Promise<{ port: number; close: 
     const json = (body: object) => response.writeHead(200, { 'content-type': 'application/json' })
       .end(JSON.stringify(body));
     if (mode === 'reset') return request.socket.destroy();
-    if (request.url === '/api/auth.test') return json({ ok: true, user_id: 'UBOT', bot_id: 'BBOT' });
+    if (request.url === '/api/auth.test') {
+      response.setHeader('x-oauth-scopes', 'app_mentions:read,im:history,im:read');
+      return json({ ok: true, user_id: 'UBOT', bot_id: 'BBOT' });
+    }
     if (request.url === '/api/apps.connections.open' && !opened) {
       opened = true;
       return json({ ok: true, url: `ws://127.0.0.1:${port}/link` });
@@ -157,10 +162,14 @@ it('slack failures at start or after connecting never log a credential', async (
     for (const { output } of [start, drop]) expect(output).not.toMatch(/never-logged/);
     const lines = (output: string) => output.trim().split('\n').map((line) => JSON.parse(line) as unknown);
     expect(start.code).toBe(1);
-    expect(lines(start.output)).toEqual([expect.objectContaining({ event: 'command_failed',
-      error: 'slack_start_failed', name: 'Error', code: 'slack_webapi_request_error' })]);
+    expect(lines(start.output)).toEqual([
+      expect.objectContaining({ event: 'slack_scopes_unread', name: 'Error', code: 'slack_webapi_request_error' }),
+      expect.objectContaining({ event: 'command_failed', error: 'slack_start_failed',
+        name: 'Error', code: 'slack_webapi_request_error' }),
+    ]);
     expect(drop.code).toBe(1);
-    const [first, ...rest] = lines(drop.output);
+    const [scopes, first, ...rest] = lines(drop.output);
+    expect(scopes).toEqual(expect.objectContaining({ event: 'slack_scopes_missing', scopes: ['chat:write'] }));
     expect(first).toEqual(expect.objectContaining({ event: 'socket_mode_started' }));
     // The SDK's error line and the rejection are written in the same tick; either may come first.
     expect(rest).toHaveLength(2);
@@ -247,6 +256,74 @@ describe('slack app manifest', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+async function scopeHealth(run: (beat: () => Promise<unknown>, scopes: (header?: string) => void) => Promise<void>) {
+  let header: string | undefined;
+  // Fake HTTP, not auth.test: the SDK must turn the actual header into scope metadata.
+  const client = new WebClient(token, { retryConfig: { retries: 0 }, adapter: async (request) => {
+    expect(request.url).toBe('https://slack.com/api/auth.test');
+    return { config: request, request: { path: '/api/auth.test' }, status: 200, statusText: 'OK',
+      data: { ok: true, user_id: 'UBOT', bot_id: 'BBOT' },
+      headers: header === undefined ? {} : { 'x-oauth-scopes': header } };
+  } });
+  const dir = mkdtempSync(join(tmpdir(), 'agens-scopes-'));
+  const settings = { ...config(dir, 0), channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
+    prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } };
+  const state = new State(settings);
+  const path = join(dir, 'health.json');
+  const health = new Health(path, settings, state, new Catalog(async () => []), slackScopeCheck(settings, client));
+  try {
+    await run(async () => {
+      await health.beat();
+      return (JSON.parse(readFileSync(path, 'utf8')) as { slack_scopes_missing: unknown }).slack_scopes_missing;
+    }, (scopes) => { header = scopes; });
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const jobsGrant = 'app_mentions:read, channels:read, chat:write, im:history, im:read';
+
+it('slack_scope_missing_unseen_until_job', async () => {
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  await scopeHealth(async (beat, scopes) => {
+    scopes(jobsGrant);
+    expect(await beat()).toEqual(['groups:read']);
+    expect(await beat()).toEqual(['groups:read']);
+    expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'slack_scopes_missing', scopes: ['groups:read'] });
+
+    scopes('im:history,chat:write,im:read,app_mentions:read');
+    expect(await beat()).toEqual(['channels:read', 'groups:read']);
+    expect(error).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['channels:read', 'groups:read'] });
+
+    scopes(`${jobsGrant}, groups:read`);
+    expect(await beat()).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(2);
+
+    scopes(jobsGrant);
+    expect(await beat()).toEqual(['groups:read']);
+    expect(error).toHaveBeenCalledTimes(3);
+  });
+});
+
+it('a missing or malformed OAuth scope header never leaves an old healthy scope report', async () => {
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  await scopeHealth(async (beat, scopes) => {
+    scopes(`${jobsGrant}, groups:read`);
+    expect(await beat()).toEqual([]);
+    scopes();
+    expect(await beat()).toBeNull();
+    scopes(`${jobsGrant}, groups:read,,${token}`);
+    expect(await beat()).toBeNull();
+    expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'slack_scopes_unread', error: 'unexpected_error', name: 'TypeError' });
+
+    scopes(jobsGrant);
+    expect(await beat()).toEqual(['groups:read']);
+    expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['groups:read'] });
   });
 });
 

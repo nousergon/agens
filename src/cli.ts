@@ -16,7 +16,7 @@ import { withReminders } from './remind.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { isAway, jobSlack, slack, slackManifest, webClient } from './slack.js';
+import { isAway, jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -119,10 +119,10 @@ async function main() {
         if (result.status !== 'delivered') process.exitCode = 1;
       }
     } else if (command === 'serve') {
+      const checkScopes = slackScopeCheck(config, webClient(config, 10_000));
       const health = config.health_path
-        ? new Health(config.health_path, config, state, models, toolbox) : undefined;
+        ? new Health(config.health_path, config, state, models, checkScopes, toolbox) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
-      health?.start(20);
       const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true);
       // End each running request with a plain notice, stop the sandbox's proxy, then exit 0. Re-raising the signal
       // does nothing in a container, where this process is PID 1 and the kernel drops a signal's default action, so
@@ -133,6 +133,8 @@ async function main() {
             .finally(() => process.exit(0)));
         });
       }
+      if (health) health.start(20);
+      else await checkScopes();
       await transport.start(runtime);
       // Cards and lead threads are kept current by this process, with or without a scheduled `agens act`.
       if (config.approvals) keepShowing(config, webClient(config));
