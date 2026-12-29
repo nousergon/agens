@@ -14,8 +14,7 @@ type RouterHeaders = Record<string, string>;
 
 export type Turn = { role: 'user' | 'assistant'; content: string };
 
-export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string, requester?: string,
-                      lead?: { models: string[]; tried: Attempt[] }) => Promise<{
+export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string, requester?: string) => Promise<{
   reply: string | null;
   served: string | null;
   headers?: RouterHeaders;
@@ -62,12 +61,12 @@ export function router(config: Config, role: string, pick: (listed: readonly str
                        context: () => string = () => '', inventory = catalog(config)): Router {
   const key = secret(config.router.key_env);
   const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
-  return async (turns, signal, event_id, requester, lead) => {
+  return async (turns, signal, event_id, requester) => {
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
     await inventory.load(signal, event_id);
-    const listed = lead ? null : pickable();
-    const chain = lead?.models ?? models(config, pick(listed), listed).chain;
+    const listed = pickable();
+    const { chain } = models(config, pick(listed), listed);
     const shared = context();
     // One reply has one step budget across the chain: each model request counts once, where it is made (the AI SDK's
     // per-call hook, or the plan connector's report). A model that made more than one request had tool calls, run
@@ -77,8 +76,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     let requests = 0;
     const requested = () => { requests += 1; used += 1; };
     let fallback: Fallback | null = null;
-    // A lead retains earlier failures even if its deadline interrupts the next request.
-    const tried: Attempt[] = lead?.tried ?? [];
+    const tried: Attempt[] = [];
     for (const [index, model] of chain.entries()) {
       signal.throwIfAborted();
       const left = toolbox ? toolbox.max_steps - used : 0;

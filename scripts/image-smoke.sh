@@ -5,7 +5,8 @@
 # every credential and write a health file that finds the router. The fake router
 # refuses any other bearer token, and the image must run as uid 1000. Everything runs in one
 # network namespace with no outside network: the image itself serves the fake router, and
-# Slack resolves to a local listener that never answers. Usage: scripts/image-smoke.sh IMAGE
+# Slack resolves to a local listener that never answers. krepis-agent must answer an ACP initialize. Usage:
+# scripts/image-smoke.sh IMAGE
 set -euo pipefail
 image="${1:?usage: scripts/image-smoke.sh IMAGE}"
 uid="$(docker run --rm --network none --read-only --entrypoint id "$image" -u)"
@@ -37,6 +38,32 @@ JSON
 printf '%s\n' '[{"event_id":"smoke-1","kind":"dm","text":"Hello!"}]' > "$work/events.json"
 cp examples/fake-router.mjs "$work/"
 chmod -R a+rX "$work"
+
+# krepis-agent, which src/plan.ts starts through /bin/sh, is on the node user's PATH and answers an ACP initialize
+# with a result. No sign-in and no network: placeholder credentials, and the fake router names example-plan as its plan model.
+docker run --rm --network none --read-only --tmpfs /tmp -v "$work/fake-router.mjs:/x/fake-router.mjs:ro" \
+  -e KREPIS_ROUTER_URL=http://127.0.0.1:8787 -e KREPIS_ROUTER_KEY=smoke -e CLAUDE_CODE_OAUTH_TOKEN=smoke \
+  --entrypoint node "$image" --input-type=module -e "
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+await import('/x/fake-router.mjs');
+const agent = spawn('/bin/sh', ['-c', 'exec krepis-agent example-plan'], { stdio: ['pipe', 'pipe', 'inherit'] });
+agent.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize',
+  params: { protocolVersion: 1, clientCapabilities: {} } }) + '\\n');
+setTimeout(() => { console.log('image smoke: krepis-agent initialize timed out'); process.exit(1); }, 30000).unref();
+for await (const line of createInterface({ input: agent.stdout })) {
+  const answer = JSON.parse(line);
+  if (answer.id !== 1) continue;
+  console.log('image smoke: krepis-agent initialize protocolVersion=' + answer.result?.protocolVersion);
+  process.exit(answer.result ? 0 : 1);
+}
+process.exit(1);"
+
+# Codex, which krepis-agent starts for a ChatGPT plan model, is in the image and runs read-only with only /tmp writable
+# (its CODEX_HOME is a mounted folder on the server; here a tmpfs path).
+docker run --rm --network none --read-only --tmpfs /tmp -e HOME=/tmp -e CODEX_HOME=/tmp/codex --entrypoint /bin/sh "$image" \
+  -c 'mkdir -p "$CODEX_HOME" && test -x /opt/krepis-agent/node_modules/.bin/codex && /opt/krepis-agent/node_modules/.bin/codex --version' \
+  | sed 's/^/image smoke: codex /'
 
 docker run -d --name "$net" --network none --add-host slack.com:127.0.0.1 -e EXAMPLE_ROUTER_KEY=smoke-ROUTER_KEY -v "$work/fake-router.mjs:/x/fake-router.mjs:ro" \
   --entrypoint node "$image" --input-type=module -e \

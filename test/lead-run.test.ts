@@ -7,9 +7,6 @@ import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { showAll } from '../src/act.js';
 import * as bash from '../src/bash.js';
 import type { Toolbox } from '../src/bash.js';
-import { Catalog } from '../src/catalog.js';
-import { withLeadModels } from '../src/tools/lead-model.js';
-import { homeView } from '../src/home.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { check, Fires, notices, queue } from '../src/lead.js';
@@ -45,7 +42,7 @@ beforeEach(() => {
     bash: { workdir: join(folder, 'work') } as Config['bash'],
     leads: { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
       run: { brief_path: join(folder, 'brief.md'), brief_sha256: createHash('sha256').update(brief).digest('hex'),
-        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), models: ['example-flash'], max_steps: 50 } },
+        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), model: 'example-flash', max_steps: 50 } },
   };
   state = new State(config);
   fires = new Fires(config.state_path);
@@ -252,13 +249,12 @@ it('a run that finishes after the check called it stopped still settles and free
   expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['ended', []]);
 });
 
-it('lead settings require separate folders and a nonempty models list without the old model key', () => {
+it('a lead run folder or result folder inside the teammate\'s sandbox folder is refused', () => {
   const path = join(folder, 'config.json');
   const base = { ...config, context_sha256: '0'.repeat(64) };
   const bash = { workdir: join(folder, 'work'), github_app: { app_id_env: 'EXAMPLE_APP_ID', private_key_env: 'EXAMPLE_APP_KEY',
     owner: 'example-org', permissions: { issues: 'read' } } };
-  for (const run of [{ workdir: join(folder, 'work', 'leads') }, { out_path: join(folder, 'work', 'out') },
-    { models: [] }, { model: 'example-flash' }]) {
+  for (const run of [{ workdir: join(folder, 'work', 'leads') }, { out_path: join(folder, 'work', 'out') }]) {
     writeFileSync(path, JSON.stringify({ ...base, bash, leads: { ...config.leads, run: { ...config.leads!.run, ...run } } }));
     expect(() => loadConfig(path)).toThrow();
   }
@@ -275,127 +271,4 @@ it('a fire is run at most once: a second start is refused and settles nothing, a
   expect(fires.claimRun(next.fire_id, 2)).toBe(true);
   await expect(leadRunCommand(config, join(folder, 'config.json'), next.fire_id)).rejects.toThrow('lead_run_held');
   expect(fires.get(next.fire_id)!.status).toBe('running');
-});
-
-const key = 'example/strategy#7';
-const set = { action: 'set', track: key, models: ['b', 'a'], reason: 'Try b first' };
-const rows = [{ id: 'a' }, { id: 'b' }];
-
-function conversation(catalog = new Catalog(async () => rows)) {
-  state.claim({ event_id: 'Ev1', kind: 'dm' });
-  const box = withLeadModels(sandbox(), config, state, catalog);
-  const tool = box.tools('Ev1', 'UREADER').lead_model!;
-  const call = async (input: unknown, abortSignal = new AbortController().signal) =>
-    tool.execute!(input, { abortSignal } as never);
-  return { box, call, tool };
-}
-
-function requests(failure?: 'limit' | 'deadline') {
-  config.context_path = config.leads!.run!.brief_path;
-  config.context_sha256 = config.leads!.run!.brief_sha256;
-  vi.stubEnv('EXAMPLE_KEY', 'invented-key');
-  vi.spyOn(bash, 'connect').mockResolvedValue({ ...sandbox(), max_steps: 5 });
-  const asked: string[] = [];
-  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-    if (url.endsWith('/models')) return Response.json({ data: rows });
-    const { model } = JSON.parse(String(init.body));
-    asked.push(model);
-    if (failure && model === 'b') return new Response('limited', { status: 429 });
-    if (failure === 'deadline') return new Promise((_resolve, reject) => {
-      init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
-    });
-    return Response.json({ model, choices: [{ message: { content: plan() } }] });
-  });
-  return asked;
-}
-
-it('lead_model_set_reaches_next_run', async () => {
-  const other = { ...track, number: 8 };
-  config.leads!.tracks.push(other);
-  const { call } = conversation();
-  const asked = requests();
-  state.setPick('a', 'UREADER', 'then');
-  expect(await call(set)).toMatchObject({ source: 'set', models: ['b', 'a'], set_by: 'UREADER', reason: set.reason });
-  expect(await call({ action: 'show' })).toMatchObject({ tracks: [
-    { track: key, source: 'set' }, { track: 'example/strategy#8', source: 'default' },
-  ] });
-  for (const target of [track, other]) {
-    const run = queue(config.leads!, fires, target, 0);
-    expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(true);
-  }
-  expect(asked).toEqual(['b', 'example-flash']);
-});
-
-it('lead_model_unknown_refused', async () => {
-  const read = vi.fn(async () => rows);
-  const { call } = conversation(new Catalog(read));
-  expect(await call({ ...set, models: ['a', 'missing'] })).toEqual({ error: 'lead_model_unknown' });
-  read.mockRejectedValueOnce(new Error('unavailable'));
-  expect(await call(set)).toEqual({ error: 'lead_model_unknown' });
-  expect(state.leadModels(key)).toBeNull();
-});
-
-it('a cancelled catalog refresh cannot set lead models, even if the read completes', async () => {
-  const controller = new AbortController();
-  const { call } = conversation(new Catalog(async () => {
-    controller.abort();
-    return rows;
-  }));
-  await expect(call(set, controller.signal)).rejects.toThrow();
-  expect(state.leadModels(key)).toBeNull();
-});
-
-it('clear requires an explicit track and leaves every other setting alone', async () => {
-  config.leads!.tracks.push({ ...track, number: 8 });
-  const { call, tool } = conversation();
-  await call(set);
-  const other = 'example/strategy#8';
-  await call({ ...set, track: other });
-  expect((tool.inputSchema as import('zod').ZodObject).safeParse({ action: 'clear', trak: key }).success).toBe(false);
-  expect(await call({ action: 'clear' })).toEqual({ error: 'track_required' });
-  expect(state.leadModels(key)?.models).toEqual(set.models);
-  expect(await call({ action: 'clear', track: key })).toMatchObject({ source: 'default', models: ['example-flash'] });
-  expect(state.leadModels(key)).toBeNull();
-  expect(state.leadModels(other)?.models).toEqual(set.models);
-});
-
-it('lead_model_not_from_job', () => {
-  const { box } = conversation();
-  for (const event_id of ['job:sample:1', 'lead:sample']) {
-    state.claim({ event_id, kind: 'job' });
-    expect(box.tools(event_id, 'UREADER').lead_model).toBeUndefined();
-  }
-  state.claim({ event_id: 'reminder:1', kind: 'dm' });
-  expect(box.tools('reminder:1', 'UREADER').lead_model).toBeUndefined();
-  expect(box.tools('Ev1', 'UOTHER').lead_model).toBeUndefined();
-});
-
-it.each(['limit', 'deadline'] as const)('lead_run_falls_back (%s)', async (failure) => {
-  const asked = requests(failure);
-  if (failure === 'deadline') config.leads!.run!.timeout_s = 1;
-  await conversation().call(set);
-  const run = queue(config.leads!, fires, track, 0);
-  expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(failure === 'limit');
-  expect(asked).toEqual(['b', 'a']);
-  const saved = fires.get(run.fire_id)!;
-  expect(saved.served).toBe(failure === 'limit' ? 'a' : null);
-  expect(saved.error).toBe(failure === 'limit' ? null : 'deadline');
-  expect(JSON.parse(saved.tried!)).toMatchObject([{ model: 'b', error: 'model_limit' }]);
-});
-
-it('Home distinguishes identical names and shows all 50 tracks with long chains', async () => {
-  const named = rows.map(({ id }) => ({ id, display_name: 'Same', description: 'Same' }));
-  const catalog = new Catalog(async () => rows, async () => named);
-  config.leads!.tracks = Array.from({ length: 50 }, (_, i) => ({ ...track, number: i + 1 }));
-  config.leads!.run!.models = Array.from({ length: 20 }, (_, i) => String(i).padStart(75, 'x'));
-  await conversation(catalog).call(set);
-  for (const model_picker of [undefined, { choosers: ['UREADER'] as [string] }]) {
-    config.model_picker = model_picker;
-    const view = homeView(config, state, catalog);
-    expect(view.blocks.length).toBeLessThanOrEqual(100);
-    const text = JSON.stringify(view);
-    expect(text).toContain(key + ' (set): b → a');
-    expect(text).toContain(config.leads!.run!.models.join(' → '));
-    expect(text).toContain('example/strategy#50 (default)');
-  }
 });

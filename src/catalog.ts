@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import { z } from 'zod';
 import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
@@ -19,9 +20,11 @@ const RETRY_MS = 60_000;
 export class Catalog {
   private ids: readonly string[] | null = null;
   private names = new Map<string, Model>();
+  private namesMissing: boolean | undefined;
   // Each listed model's mode, null for a listed model without one. A model missing here is unclassified.
   private modeOf = new Map<string, string | null>();
   private retryAt = 0;
+  private loading: Promise<void> | undefined;
 
   // `modes` reads the router's list without the anthropic-version header: the one source of every model's `mode`.
   // `named`, only for the App Home picker, reads it with the header for display names and versions, never modes.
@@ -38,7 +41,14 @@ export class Catalog {
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(this.readMs)]);
     const [rows, namedRows] = await Promise.all([this.modes(bounded), this.named?.(bounded) ?? []]);
     const named = namedRows.filter(({ description }) => description);
-    if (this.picker && !named.length) log.warn({ event: 'model_names_missing' });
+    if (this.picker) {
+      const missing = !named.length;
+      if (missing !== this.namesMissing) {
+        if (missing) log.warn({ event: 'model_names_missing' });
+        else if (this.namesMissing) log.info({ event: 'model_names_present' });
+        this.namesMissing = missing;
+      }
+    }
     this.names = new Map(named.map((row) => [row.id, row]));
     // A model the headerless list leaves out is unclassified, whatever the named list says about it.
     this.modeOf = new Map(rows.map(({ id, mode }) => [id, mode ?? null]));
@@ -46,17 +56,24 @@ export class Catalog {
     return this.ids;
   }
 
-  // What a model call reads before its first model. It throws only when the caller's own signal aborts: a failed or
+  // What a model call reads before its first model. Calls that start together share one read: one each would spend the
+  // router's request limit before the first model call. It throws only when the caller's own signal aborts: a failed or
   // stalled read logs model_list_failed and leaves every model unclassified, so configured API models still run.
   async load(signal: AbortSignal, event_id?: string): Promise<void> {
+    signal.throwIfAborted();
     if (this.known || Date.now() < this.retryAt) return;
-    try {
-      await this.refresh(signal);
-    } catch (error) {
-      signal.throwIfAborted();
+    // The shared read has only its own deadline, so one caller's abort does not end it for the others.
+    const loading = this.loading ??= this.refresh(AbortSignal.timeout(this.readMs)).then(() => {}, (error: unknown) => {
       this.retryAt = Date.now() + RETRY_MS;
       log.warn({ event: 'model_list_failed', event_id, ...failure(error) });
+    }).finally(() => { this.loading = undefined; });
+    const done = new AbortController();
+    try {
+      await Promise.race([loading, once(signal, 'abort', { signal: done.signal }).catch(() => {})]);
+    } finally {
+      done.abort();
     }
+    signal.throwIfAborted();
   }
 
   // 'plan', 'api', or null when the router's list has not named the model, so its mode is unknown.
@@ -68,6 +85,11 @@ export class Catalog {
   // Whether a refresh has succeeded, so modes are known.
   get known(): boolean {
     return this.ids !== null;
+  }
+
+  // Whether display names are available; a catalog without a picker never needs them.
+  get namesPresent(): boolean {
+    return !this.picker || this.names.size > 0;
   }
 
   name(id: string) {

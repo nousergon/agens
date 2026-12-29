@@ -12,12 +12,11 @@ import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
 import { catalog } from './catalog.js';
-import { withLeadModels } from './tools/lead-model.js';
 import { withReminders } from './remind.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { isAway, jobSlack, slack, webClient } from './slack.js';
+import { isAway, jobSlack, slack, slackManifest, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -37,6 +36,11 @@ async function main() {
   // Refused before any flag is parsed, so an unknown command reports itself whatever follows it.
   if (!known(process.argv.slice(2))) throw new FixedError('invalid_command');
   process.umask(0o077);
+  if (process.argv[2] === 'slack' && process.argv[3] === 'manifest') {
+    const { values } = parseArgs({ args: process.argv.slice(4), options: commands['slack manifest'].flags });
+    process.stdout.write(slackManifest(loadConfig(required(values.config)), required(values.name)));
+    return;
+  }
   if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-expert') {
     if (!publishCommand(process.argv.slice(4))) process.exitCode = 1;
     return;
@@ -100,12 +104,8 @@ async function main() {
     const shared = config.wiki;
     // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
     const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
-    let tools = toolbox;
-    if (command === 'serve' && tools) {
-      if (config.reminders) tools = withReminders(tools, config.reminders, state);
-      if (config.leads?.run) tools = withLeadModels(tools, config, state, models);
-    }
-    const answer = router(config, role, pick, pickable, tools,
+    const answer = router(config, role, pick, pickable,
+      command === 'serve' && toolbox && config.reminders ? withReminders(toolbox, config.reminders, state) : toolbox,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       const client = webClient(config);
@@ -175,10 +175,10 @@ await main().catch((error: unknown) => {
   process.exitCode = 1;
 });
 
-// A lead run's settings: the run's step limit, and its own sandbox folder.
+// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
 function forLeadRun(loaded: Config, fireId: string): Config {
   const run = loaded.leads?.run;
   if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
-  return { ...loaded,
+  return { ...loaded, router: { ...loaded.router, models: [run.model] },
     bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
 }

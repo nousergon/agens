@@ -8,7 +8,7 @@ import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { tool } from 'ai';
 import type { ToolSet } from 'ai';
 import { z } from 'zod';
-import { secret } from './config.js';
+import { codexFolder, secret } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { installationToken } from './github.js';
@@ -94,7 +94,7 @@ export function capture(stream: Readable) {
 
 // What this process reads that holds credentials, configuration or private state. None is readable in the sandbox,
 // even under a read path: every `*_FILE` credential, the config file, the role, job and wiki prompt files and the
-// directories that hold them, the database and the health file. The files are not writable either.
+// directories that hold them, Codex's sign-in folder, the database and the health file. The files are not writable either.
 function runtimeFiles(config: Config, configPath: string) {
   const literal = (paths: (string | undefined)[]) => paths.filter((path) => path !== undefined && path !== '')
     .map((path) => ({ path: resolve(path!), literal: true as const }));
@@ -103,7 +103,7 @@ function runtimeFiles(config: Config, configPath: string) {
   const sources = [configPath, config.context_path, config.policy_context_path,
     ...Object.values(config.jobs ?? {}).map((job) => job.prompt_path), config.wiki?.prompt_path];
   const files = literal([...credentials, ...state, ...sources, config.health_path]);
-  const directories = literal(sources.map((path) => path && dirname(resolve(path))));
+  const directories = literal([codexFolder(config.state_path), ...sources.map((path) => path && dirname(resolve(path)))]);
   return { files, directories };
 }
 
