@@ -61,6 +61,10 @@ export function router(config: Config, role: string, pick: (listed: readonly str
                        context: () => string = () => '', inventory = catalog(config)): Router {
   const key = secret(config.router.key_env);
   const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
+  // Only a complete reply proves a model's setup works again; an empty or unattributed one leaves it listed.
+  const answered = (model: string, { reply, served }: { reply: string | null; served: string | null }) => {
+    if (reply !== null && served !== null) inventory.setup(model, true);
+  };
   return async (turns, signal, event_id, requester) => {
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
@@ -88,10 +92,12 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           throw new ModelError('model_requester_refused');
         }
         if (kind === 'plan') {
-          return { ...await planReply({ model, baseUrl: routerUrl(config), key, turns, signal, requested,
+          const planned = await planReply({ model, baseUrl: routerUrl(config), key, turns, signal, requested,
             statePath: config.state_path,
             system: shared ? role + '\n\n' + shared : role,
-            ...(tools ? { tools, maxSteps: left } : {}) }), fallback };
+            ...(tools ? { tools, maxSteps: left } : {}) });
+          answered(model, planned);
+          return { ...planned, fallback };
         }
         const result = await generateText({
           model: provider(model),
@@ -105,13 +111,9 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           onLanguageModelCallStart: requested,
         });
         if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
-        return {
-          reply: result.text.trim() || null,
-          served: result.response.modelId || null,
-          headers: routerHeaders(result.response.headers),
-          steps: result.steps.length,
-          fallback,
-        };
+        const reply = { reply: result.text.trim() || null, served: result.response.modelId || null };
+        answered(model, reply);
+        return { ...reply, headers: routerHeaders(result.response.headers), steps: result.steps.length, fallback };
       } catch (error) {
         signal.throwIfAborted();
         const failed = classify(error);
@@ -119,6 +121,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         const next = index + 1 < chain.length && moved(failed) && requests <= 1 && (!toolbox || toolbox.max_steps > used);
         // A sign-in or setup failure needs the operator whether or not another model answers, so it logs at error.
         if (failed === 'model_setup') {
+          inventory.setup(model, false);
           log.error({ event: 'model_setup_failed', event_id, model, next });
         } else if (next || failed === 'model_credit') {
           log.warn({ event: 'model_failed', event_id, model, error: failed, next });
