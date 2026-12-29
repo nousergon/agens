@@ -28,7 +28,8 @@ export class Health {
       this.inference = false;
     }
     const row = { updated: Date.now() / 1000, started, connected: this.connected, inference_available: this.inference,
-      jobs: this.state.outcomes(), model: this.model(), ...this.toolbox && { tools: this.toolbox.failures() } };
+      jobs: this.state.outcomes(), model: this.model(),
+      models_setup_failed: this.catalog.setupFailed, ...this.toolbox && { tools: this.toolbox.failures() } };
     const temp = `${this.path}.tmp`;
     writeFileSync(temp, JSON.stringify(row));
     renameSync(temp, this.path);

@@ -24,6 +24,9 @@ export class Catalog {
   // Each listed model's mode, null for a listed model without one. A model missing here is unclassified.
   private modeOf = new Map<string, string | null>();
   private retryAt = 0;
+  // Models whose last call failed for a sign-in or setup reason, until one of their calls answers (decision 0030:
+  // a broken setup alerts, even while the next model answers). The health file lists them.
+  private broken = new Set<string>();
   private loading: Promise<void> | undefined;
 
   // `modes` reads the router's list without the anthropic-version header: the one source of every model's `mode`.
@@ -85,6 +88,15 @@ export class Catalog {
   // Whether a refresh has succeeded, so modes are known.
   get known(): boolean {
     return this.ids !== null;
+  }
+
+  setup(model: string, works: boolean): void {
+    if (works) this.broken.delete(model);
+    else this.broken.add(model);
+  }
+
+  get setupFailed(): string[] {
+    return [...this.broken].sort();
   }
 
   // Whether display names are available; a catalog without a picker never needs them.
