@@ -16,7 +16,7 @@ import { withReminders } from './remind.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { isAway, jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
+import { jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -108,16 +108,9 @@ async function main() {
       command === 'serve' && toolbox && config.reminders ? withReminders(toolbox, config.reminders, state) : toolbox,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
-      const client = webClient(config);
-      const person = config.jobs?.[spec.name]?.wait_for;
-      if (person && await isAway(client, person)) {
-        // Nothing is recorded, so the same run id runs when the timer finds them back.
-        log.info({ event: 'job_waiting', job: spec.name, run_id: spec.runId });
-      } else {
-        // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
-        const result = await job(config, state, answer, jobSlack(client), spec, AbortSignal.timeout(spec.timeout_s * 1000));
-        if (result.status !== 'delivered') process.exitCode = 1;
-      }
+      // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
+      const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
+      if (result.status !== 'delivered') process.exitCode = 1;
     } else if (command === 'serve') {
       const checkScopes = slackScopeCheck(config, webClient(config, 10_000));
       const health = config.health_path
