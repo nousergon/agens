@@ -400,6 +400,56 @@ it('model_down_run_retries_under_same_start', async () => {
   fires.close();
 });
 
+it.each(['silent', 'overdue'])('a %s model_down run neither retries nor offers a retry in the thread', async (reason) => {
+  const { fires, history, poll } = await startLead(2);
+  const first = history()[0]!;
+  expect(fires.claimRun(first.fire_id, 0)).toBe(true);
+  const minute = 60_000;
+  // A silence already recorded still counts even if the configured timeout has since increased.
+  if (reason === 'silent') expect(fires.silence(first.fire_id, 'run_overdue', minute)).toBe(true);
+  const ended_at = reason === 'silent' ? 2 * minute : 56 * minute;
+  expect(fires.move(first.fire_id, ['running', 'silent'], 'failed', { ended_at, error: 'model_down' })).toBe(true);
+  const now = ended_at + 5 * minute;
+  await poll(now);
+  expect(history()).toHaveLength(1);
+  const posted = vi.fn(async (args: { text: string }) => ({ ts: args.text ? '1' : '0' }));
+  await showAll(config, store, { chat: { postMessage: posted, update } }, now, fires);
+  expect(posted.mock.calls.map(([args]) => args.text)).toContain(
+    'Run 1 of 2 on example/queue#12 failed (model_down). No further run starts until a new approval.');
+  fires.close();
+});
+
+it.each(['lead_retried', 'lead_retries_exhausted'])('a failed %s write is recovered once after restart', async (event) => {
+  const { fires, history, poll, fail, info, warn } = await startLead(1);
+  let now = 0;
+  if (event === 'lead_retries_exhausted') {
+    for (const minutes of [5, 15, 45]) {
+      fail('model_down', now);
+      now += minutes * 60_000;
+      await poll(now);
+    }
+  }
+  const last = fail('model_down', now);
+  now += 5 * 60_000;
+  const logger = event === 'lead_retried' ? info : warn;
+  logger.mockImplementation((line) => {
+    if ((line as { event: string }).event === event) throw new Error('write failed');
+    return log;
+  });
+  await expect(poll(now)).rejects.toThrow('write failed');
+  const ids = history().map((run) => run.fire_id);
+  fires.close();
+  logger.mockClear().mockImplementation(() => log);
+  const other = new Fires(config.state_path);
+  await poll(now, other, 0);
+  await poll(now, other);
+  expect(other.ofProposal(last.proposal!).map((run) => run.fire_id)).toEqual(ids);
+  expect(logger.mock.calls.filter(([line]) => (line as { event: string }).event === event)).toEqual([
+    [expect.objectContaining({ event, fire: ids.at(-1), proposal: last.proposal })],
+  ]);
+  other.close();
+});
+
 it('plan_failure_still_stops_start', async () => {
   const { fires, history, poll, fail } = await startLead(2);
   fail('lead_reply_invalid', 0);
