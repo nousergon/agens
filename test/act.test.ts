@@ -312,7 +312,7 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   expect(fires.claimRun(first!.fire_id, T)).toBe(true);
   expect(await showAll(config, store, slack, T, fires)).toBe(true);
   // The run ended in Agens; until the host confirms the plan was applied no next run starts.
-  fires.move(first!.fire_id, ['running'], 'ended', { ended_at: T + 1 });
+  fires.move(first!.fire_id, ['running'], 'ended', { ended_at: T + 1, action_count: 1, stopped: 'Updated one issue.' });
   expect(await check(leads, fires, async () => [], items, T + 2, store)).toBe(true);
   expect(fires.ofProposal(row!.id)).toHaveLength(1);
   writeFileSync(join(runs, `outcome-${first!.fire_id}.json`),
@@ -331,7 +331,8 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   expect(await showAll(config, store, slack, T + 7, fires)).toBe(true);
   expect(threadLines()).toEqual([
     'Run 1 of 3 on example/queue#12 started.',
-    'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. The next starts within five minutes while the track has open items.',
+    'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. '
+      + 'The next starts within five minutes while the track has open items. Updated one issue.',
     'Run 2 of 3 on example/queue#12 started.',
     'Run 2 of 3 on example/queue#12 failed (plan_apply_failed). No further run starts until a new approval.',
   ]);

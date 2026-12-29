@@ -3,6 +3,7 @@ import { allowedUnattended, card, header, outcome } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
+import { slackPost } from './events.js';
 import { parse, Proposals, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
@@ -214,9 +215,11 @@ async function showCard(client: CardClient, row: Row): Promise<boolean> {
 }
 
 // Posts one line in a card's thread. False, logged, when Slack refused it.
-async function post(client: CardClient, row: Row, text: string, extra: Record<string, unknown>): Promise<boolean> {
+async function post(client: CardClient, row: Row, text: string, extra: Record<string, unknown>, plain = false): Promise<boolean> {
   try {
-    await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts!, text });
+    // slackPost escapes explicit links; Slack's parse: 'none' also disables bare URL autolinking.
+    await client.chat.postMessage(plain ? { ...slackPost(row.channel, text, row.card_ts!), parse: 'none' }
+      : { channel: row.channel, thread_ts: row.card_ts!, text });
     return true;
   } catch (error) {
     log.warn({ event: row.kind === 'lead_start' ? 'lead_post_failed' : 'write_post_failed', ...fields(row), ...extra, ...failure(error) });
@@ -263,7 +266,7 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     for (const step of due.filter((each) => !posted.includes(each))) {
       if (step === 'late') log.warn({ event: 'lead_run_late', ...fields(row), fire: run.fire_id, reason: 'run_not_taken' });
       const text = runLine(row, run, step, fires!, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run));
-      if (!await post(client, row, text, { fire: run.fire_id, step })) {
+      if (!await post(client, row, text, { fire: run.fire_id, step }, step === 'applied' || step === 'planned')) {
         ok = false;
         break;
       }
@@ -276,8 +279,7 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
 const LATE_START = 'Approved more than 10 minutes ago, but no lead check has taken this start yet, so no run has begun. '
   + 'The host\'s lead check may not be running.';
 
-// One line on a run, in Slack's escaped text: the fixed codes and the bot's pull request address need no escaping
-// beyond the angle brackets of a link.
+// One line on a run. Plan completions are posted as plain text; older PR outcomes keep their explicit links.
 function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean): string {
   const action = parse(row.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
@@ -289,13 +291,16 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
     case 'applied':
     case 'planned':
     case 'opened': {
-      const result = kind === 'applied' ? 'finished. The host applied its issue plan'
-        : kind === 'planned' ? 'finished. The host recorded its issue plan and wrote nothing (record mode)'
-        : run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
-      return `${which} ${result}. ${kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
+      const result = kind === 'opened'
+        ? run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request'
+        : run.action_count === 0 ? 'finished and changed nothing'
+        : kind === 'applied' ? 'finished. The host applied its issue plan'
+          : 'finished. The host recorded its issue plan and wrote nothing (record mode)';
+      const next = kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
         : n >= runs ? 'That was the last approved run.'
         : !late ? 'The next starts within five minutes while the track has open items.'
-          : 'It ran past its deadline, so no further run starts until a new approval.'}`;
+          : 'It ran past its deadline, so no further run starts until a new approval.';
+      return `${which} ${result}. ${next}${kind !== 'opened' && run.stopped ? ` ${run.stopped}` : ''}`;
     }
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
