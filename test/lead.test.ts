@@ -212,7 +212,7 @@ it('an approved start past the live-lead limit, or for a track since unlisted, s
   proposals.close();
 });
 
-it('an older fire table gains the error detail column without losing its rows, and one from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
+it('an older fire table gains nullable columns without losing its rows, and one from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
   fires.close();
   const older = join(folder, 'older.db');
   const old = new DatabaseSync(older);
@@ -223,7 +223,7 @@ it('an older fire table gains the error detail column without losing its rows, a
   old.close();
   fires = new Fires(older);
   expect(fires.get('old')).toMatchObject({ fire_id: 'old', track: 'example/strategy#7', status: 'failed',
-    error: 'bash_sandbox_unavailable', error_detail: null });
+    error: 'bash_sandbox_unavailable', error_detail: null, stopped: null, action_count: null });
   fires.close();
 
   const path = join(folder, 'old.db');
