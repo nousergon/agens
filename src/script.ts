@@ -55,14 +55,18 @@ export async function script(runtime: Runtime, config: Config, eventsPath: strin
 
   const signal = AbortSignal.timeout(Math.ceil(seconds * 1000));
   const results: Outcome[] = [];
+  const receive = async ([index, event]: [number, ScriptEvent]) => {
+    results[index] = await runtime.receive(envelope(config, event), signal) ?? {
+      event_id: event.event_id, kind: event.kind, status: signal.aborted ? 'unfinished' : 'failed',
+      reply: null, seconds: null, served: null, error: signal.aborted ? 'deadline' : 'not_admitted', steps: null,
+    };
+  };
   const queue = events.entries();
+  // Let the first event prime the provider's prompt cache before starting the parallel workers.
+  const first = queue.next();
+  if (!first.done) await receive(first.value);
   await Promise.all(Array.from({ length: AT_ONCE }, async () => {
-    for (const [index, event] of queue) {
-      results[index] = await runtime.receive(envelope(config, event), signal) ?? {
-        event_id: event.event_id, kind: event.kind, status: signal.aborted ? 'unfinished' : 'failed',
-        reply: null, seconds: null, served: null, error: signal.aborted ? 'deadline' : 'not_admitted', steps: null,
-      };
-    }
+    for (const entry of queue) await receive(entry);
   }));
   writeFileSync(resultsPath, JSON.stringify(results) + '\n', { mode: 0o600 });
 }
