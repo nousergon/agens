@@ -46,19 +46,23 @@ function parseReply(text: string, repo: string): z.infer<typeof plan> {
     throw new ReplyInvalid(['.: json_unparsed']);
   }
   const result = plan.safeParse(parsed);
-  if (!result.success) throw new ReplyInvalid([...new Set(leaves(result.error.issues, []))].slice(0, 10));
+  if (!result.success) throw new ReplyInvalid(leaves(result.error.issues, []));
   const other = [
     ...result.data.repo !== undefined && result.data.repo !== repo ? ['repo: other_repo'] : [],
     ...result.data.actions.flatMap((action, index) =>
       action.repo !== undefined && action.repo !== repo ? [`actions.${index}.repo: other_repo`] : []),
   ];
-  if (other.length) throw new ReplyInvalid(other.slice(0, 10));
+  if (other.length) throw new ReplyInvalid(other);
   return result.data;
 }
 
-// Why a reply is not a plan, as `path: code` lines: never its text, so the log can name the cause.
+// Why a reply is not a plan, as up to 10 distinct `path: code` lines: never its text, so the log can name the cause.
 class ReplyInvalid extends FixedError {
-  constructor(readonly issues: string[]) { super('lead_reply_invalid'); }
+  readonly issues: string[];
+  constructor(issues: string[]) {
+    super('lead_reply_invalid');
+    this.issues = [...new Set(issues)].slice(0, 10);
+  }
 }
 
 // Each issue as `path: code`, a union's branches included, so a missing field is named rather than its union.
