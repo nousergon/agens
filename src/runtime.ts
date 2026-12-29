@@ -191,9 +191,10 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
       const second = await answer([...turns, { role: 'assistant', content: result.reply },
         { role: 'user', content: notes.join('\n') }], signal, work.record.event_id, work.requester);
       const sourced = second.reply !== null && cites(second.reply);
-      // A rewrite asked only for sources replaces the answer only when it brings them: one that gives up, or
-      // still cites nothing, would replace facts the model read with less.
-      if (second.reply && second.served && (shorten || sourced)) {
+      // A rewrite asked for sources replaces the answer only when it brings them, with or without a shortening: one
+      // that gives up, or still cites nothing, would replace facts the model read with less.
+      const kept = Boolean(second.reply && second.served) && (!needsCitation || sourced);
+      if (kept && second.reply && second.served) {
         passed = Boolean(needsCitation) && sourced;
         result.reply = second.reply;
         result.served = second.served;
@@ -202,7 +203,8 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
         result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
         if (shorten) log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
       } else if (shorten) {
-        log.warn({ event: 'reply_shorten_failed', ...work.fields, error: 'incomplete_router_response' });
+        log.warn({ event: 'reply_shorten_failed', ...work.fields,
+          error: second.reply && second.served ? 'rewrite_unsourced' : 'incomplete_router_response' });
       }
     } catch (error) {
       // Includes a deadline or stop during the second call: keep the first reply.
