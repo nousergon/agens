@@ -12,6 +12,7 @@ import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
 import { catalog } from './catalog.js';
+import { withLeadModels } from './tools/lead-model.js';
 import { withReminders } from './remind.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
@@ -104,8 +105,12 @@ async function main() {
     const shared = config.wiki;
     // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
     const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
-    const answer = router(config, role, pick, pickable,
-      command === 'serve' && toolbox && config.reminders ? withReminders(toolbox, config.reminders, state) : toolbox,
+    let tools = toolbox;
+    if (command === 'serve' && tools) {
+      if (config.reminders) tools = withReminders(tools, config.reminders, state);
+      if (config.leads?.run) tools = withLeadModels(tools, config, state, models);
+    }
+    const answer = router(config, role, pick, pickable, tools,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       const client = webClient(config);
@@ -175,10 +180,10 @@ await main().catch((error: unknown) => {
   process.exitCode = 1;
 });
 
-// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
+// A lead run's settings: the run's step limit, and its own sandbox folder.
 function forLeadRun(loaded: Config, fireId: string): Config {
   const run = loaded.leads?.run;
   if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
-  return { ...loaded, router: { ...loaded.router, models: [run.model] },
+  return { ...loaded,
     bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
 }

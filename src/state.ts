@@ -20,6 +20,8 @@ export type Result = {
 export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
   set_at: number; due_at: number };
 
+type LeadModels = { models: string[]; set_by: string; set_at: string; reason: string };
+
 export type Pick = { model: string; picked_by: string; picked_at: string };
 
 export class State {
@@ -44,6 +46,9 @@ export class State {
         CREATE TABLE IF NOT EXISTS reminders (
           id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread TEXT NOT NULL, user TEXT NOT NULL,
           note TEXT NOT NULL, set_at REAL NOT NULL, due_at REAL NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS lead_models (
+          track TEXT PRIMARY KEY, models TEXT NOT NULL, set_by TEXT NOT NULL, set_at TEXT NOT NULL, reason TEXT NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS model_pick (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -92,6 +97,21 @@ export class State {
       COUNT(*) FILTER (WHERE status = 'failed' OR (status IN ('delivery_unknown', 'unfinished')
         AND event_id NOT IN (SELECT value FROM json_each(?)))) AS failed
       FROM events WHERE kind != 'job'`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
+  }
+
+  leadModels(track: string): LeadModels | null {
+    const row = this.db.prepare('SELECT models, set_by, set_at, reason FROM lead_models WHERE track = ?').get(track);
+    return row ? { models: JSON.parse(String(row.models)), set_by: String(row.set_by),
+      set_at: String(row.set_at), reason: String(row.reason) } : null;
+  }
+
+  setLeadModels(track: string, settings: LeadModels): void {
+    this.db.prepare('INSERT OR REPLACE INTO lead_models VALUES (?, ?, ?, ?, ?)')
+      .run(track, JSON.stringify(settings.models), settings.set_by, settings.set_at, settings.reason);
+  }
+
+  clearLeadModels(track: string): void {
+    this.db.prepare('DELETE FROM lead_models WHERE track = ?').run(track);
   }
 
   getPick(listed: readonly string[] | null = null): Pick | null {
