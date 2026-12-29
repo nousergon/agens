@@ -20,6 +20,7 @@ const RETRY_MS = 60_000;
 export class Catalog {
   private ids: readonly string[] | null = null;
   private names = new Map<string, Model>();
+  private namesMissing: boolean | undefined;
   // Each listed model's mode, null for a listed model without one. A model missing here is unclassified.
   private modeOf = new Map<string, string | null>();
   private retryAt = 0;
@@ -40,7 +41,14 @@ export class Catalog {
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(this.readMs)]);
     const [rows, namedRows] = await Promise.all([this.modes(bounded), this.named?.(bounded) ?? []]);
     const named = namedRows.filter(({ description }) => description);
-    if (this.picker && !named.length) log.warn({ event: 'model_names_missing' });
+    if (this.picker) {
+      const missing = !named.length;
+      if (missing !== this.namesMissing) {
+        if (missing) log.warn({ event: 'model_names_missing' });
+        else if (this.namesMissing) log.info({ event: 'model_names_present' });
+        this.namesMissing = missing;
+      }
+    }
     this.names = new Map(named.map((row) => [row.id, row]));
     // A model the headerless list leaves out is unclassified, whatever the named list says about it.
     this.modeOf = new Map(rows.map(({ id, mode }) => [id, mode ?? null]));
@@ -77,6 +85,11 @@ export class Catalog {
   // Whether a refresh has succeeded, so modes are known.
   get known(): boolean {
     return this.ids !== null;
+  }
+
+  // Whether display names are available; a catalog without a picker never needs them.
+  get namesPresent(): boolean {
+    return !this.picker || this.names.size > 0;
   }
 
   name(id: string) {
