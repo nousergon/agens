@@ -45,7 +45,7 @@ export type Work = {
   requester?: string;
   // Tells the person at once, before any model call, that the request arrived and is being worked on.
   acknowledge?: () => Promise<void>;
-  // Ask for citations before considering length. Either rewrite gets one try; keep the first reply if it fails.
+  // Combine citation and length requests in one rewrite. Keep the first reply if it fails.
   repairCitations?: boolean;
   shorten?: { max_words: number; reports: boolean };
 };
@@ -178,16 +178,17 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   const count = wordCount(result.reply);
   // The router counts one reply step plus any tool-backed steps on both transports.
   const needsCitation = work.repairCitations && uncited(result.reply, (result.steps ?? 0) > 1);
-  let rewrite = needsCitation ? CITE_NOTE : undefined;
-  if (work.shorten && count > work.shorten.max_words) {
-    log.info({ event: 'reply_over_limit', ...work.fields, words: count, max_words: work.shorten.max_words });
-    rewrite ??= shortenNote(count, work.shorten.max_words, work.shorten.reports);
+  const shorten = work.shorten && count > work.shorten.max_words ? work.shorten : undefined;
+  const notes = needsCitation ? [CITE_NOTE] : [];
+  if (shorten) {
+    log.info({ event: 'reply_over_limit', ...work.fields, words: count, max_words: shorten.max_words });
+    notes.push(shortenNote(count, shorten.max_words, shorten.reports));
   }
-  if (rewrite) {
+  if (notes.length) {
     let passed = false;
     try {
       const second = await answer([...turns, { role: 'assistant', content: result.reply },
-        { role: 'user', content: rewrite }], signal, work.record.event_id, work.requester);
+        { role: 'user', content: notes.join('\n') }], signal, work.record.event_id, work.requester);
       if (second.reply && second.served) {
         result.reply = second.reply;
         result.served = second.served;
@@ -195,11 +196,13 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
         fallback = second.fallback ?? null;
         result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
         if (needsCitation) passed = !uncited(second.reply, true);
-        else log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
+        if (shorten) log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
+      } else if (shorten) {
+        log.warn({ event: 'reply_shorten_failed', ...work.fields, error: 'incomplete_router_response' });
       }
     } catch (error) {
       // Includes a deadline or stop during the second call: keep the first reply.
-      if (!needsCitation) log.warn({ event: 'reply_shorten_failed', ...work.fields, ...failure(error) });
+      if (shorten) log.warn({ event: 'reply_shorten_failed', ...work.fields, ...failure(error) });
     }
     if (needsCitation) {
       log.info({ event: 'reply_uncited_repaired', event_id: result.event_id, passed });

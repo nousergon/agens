@@ -358,10 +358,10 @@ it('no_tool_no_repair', async () => {
   expect(texts(send)).toEqual([reply]);
 });
 
-it('uncited_repair_runs_once, even when both replies also exceed the word limit', async () => {
+it('uncited_repair_runs_once and requests shortening in the same turn', async () => {
   config.reply_max_words = 50;
   const first = 'word '.repeat(60) + 'There were 12 merged.';
-  const second = 'word '.repeat(60) + 'There were 13 merged.';
+  const second = '12 merged.';
   const answer = vi.fn()
     .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
     .mockResolvedValueOnce({ reply: second, served: 'example-served', steps: 1 });
@@ -370,6 +370,10 @@ it('uncited_repair_runs_once, even when both replies also exceed the word limit'
   try {
     await new Runtime(config, state, answer, send, none).receive(envelope, signal);
     expect(answer).toHaveBeenCalledTimes(2);
+    const note = answer.mock.calls[1]![0].at(-1).content;
+    expect(note).toContain('Add a footnote ¹ for each fact you read and a Sources line');
+    expect(note).toContain('Your reply has 64 words; replies here are at most 50.');
+    expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened', words: 2 }));
     expect(texts(send)).toEqual([second]);
     expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
   } finally {
@@ -381,19 +385,23 @@ it.each([
   ['a router rejection', () => { throw new Error('private error detail'); }],
   ['an empty model response', () => ({ reply: null, served: 'example-served', steps: 1 })],
 ])('keeps the first answer after %s during citation repair', async (_reason, repair) => {
+  config.reply_max_words = 3;
   const reply = 'There were 12 merged.';
   const answer = vi.fn()
     .mockResolvedValueOnce({ reply, served: 'example-served', steps: 2 })
     .mockImplementationOnce(repair);
   const send = vi.fn();
   const info = vi.spyOn(log, 'info');
+  const warn = vi.spyOn(log, 'warn');
   try {
     await new Runtime(config, state, answer, send, none).receive(envelope, signal);
     expect(answer).toHaveBeenCalledTimes(2);
     expect(texts(send)).toEqual([reply]);
     expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
-    expect(JSON.stringify(info.mock.calls)).not.toContain('private error detail');
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shorten_failed' }));
+    expect(JSON.stringify([info.mock.calls, warn.mock.calls])).not.toContain('private error detail');
   } finally {
+    warn.mockRestore();
     info.mockRestore();
   }
 });
