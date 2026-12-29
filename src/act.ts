@@ -5,7 +5,7 @@ import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
-import { endedWithin, Fires, retryable, retryMinutes, runWindow, START_WAIT_MS, steps } from './lead.js';
+import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
 import { log } from './runtime.js';
 import { webClient } from './slack.js';
@@ -173,7 +173,7 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     if (run.status === 'running' && run.run_claimed_at == null && now - run.fired_at > LATE_MS) due.unshift('late');
     for (const step of due.filter((each) => !posted.includes(each))) {
       if (step === 'late') log.warn({ event: 'lead_run_late', ...fields(row), fire: run.fire_id, reason: 'run_not_taken' });
-      const text = runLine(row, run, step, fires!, config.leads?.run ? runWindow(config.leads) : undefined);
+      const text = runLine(row, run, step, fires!, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run));
       if (!await post(client, row, text, { fire: run.fire_id, step })) {
         ok = false;
         break;
@@ -189,13 +189,10 @@ const LATE_START = 'Approved more than 10 minutes ago, but no lead check has tak
 
 // One line on a run, in Slack's escaped text: the fixed codes and the bot's pull request address need no escaping
 // beyond the angle brackets of a link.
-function runLine(row: Row, run: Fire, step: string, fires: Fires, withinMs: number | undefined): string {
+function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean): string {
   const action = parse(row.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
-  const history = fires.ofProposal(row.id);
-  const prior = history.slice(0, history.findIndex((each) => each.fire_id === run.fire_id));
-  const failures = prior.filter((each) => withinMs !== undefined && retryable(each, withinMs)).length;
-  const n = prior.length - failures + 1;
+  const n = fires.ofProposal(row.id).findIndex((each) => each.fire_id === run.fire_id) + 1;
   const which = `Run ${n} of ${runs} on ${run.track}`;
   const [kind] = step.split(':', 1);
   switch (kind) {
@@ -208,17 +205,14 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, withinMs: numb
         : run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
       return `${which} ${result}. ${kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
         : n >= runs ? 'That was the last approved run.'
-        : withinMs === undefined || endedWithin(run, withinMs) ? 'The next starts within five minutes while the track has open items.'
+        : !late ? 'The next starts within five minutes while the track has open items.'
           : 'It ran past its deadline, so no further run starts until a new approval.'}`;
     }
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
     case 'failed': {
       const detail = run.error_detail ? `: ${run.error_detail}` : '';
-      const minutes = withinMs !== undefined && retryable(run, withinMs) ? retryMinutes(failures) : undefined;
-      const next = minutes === undefined ? 'No further run starts until a new approval.'
-        : `Eligible for a retry under this approval after ${minutes} minutes.`;
-      return `${which} failed (${run.error ?? 'unknown'}${detail}). ${next}`;
+      return `${which} failed (${run.error ?? 'unknown'}${detail}). No further run starts until a new approval.`;
     }
     default: return `${which} stopped reporting (deadline passed). No further run starts until a new approval.`;
   }
