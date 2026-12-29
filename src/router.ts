@@ -61,6 +61,10 @@ export function router(config: Config, role: string, pick: (listed: readonly str
                        context: () => string = () => '', inventory = catalog(config)): Router {
   const key = secret(config.router.key_env);
   const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
+  // Only a complete reply proves a model's setup works again; an empty or unattributed one leaves it listed.
+  const answered = (model: string, { reply, served }: { reply: string | null; served: string | null }) => {
+    if (reply !== null && served !== null) inventory.setup(model, true);
+  };
   return async (turns, signal, event_id, requester) => {
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
@@ -92,7 +96,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
             statePath: config.state_path,
             system: shared ? role + '\n\n' + shared : role,
             ...(tools ? { tools, maxSteps: left } : {}) });
-          inventory.setup(model, true);
+          answered(model, planned);
           return { ...planned, fallback };
         }
         const result = await generateText({
@@ -106,15 +110,10 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           onWarning: () => {},
           onLanguageModelCallStart: requested,
         });
-        inventory.setup(model, true);
         if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
-        return {
-          reply: result.text.trim() || null,
-          served: result.response.modelId || null,
-          headers: routerHeaders(result.response.headers),
-          steps: result.steps.length,
-          fallback,
-        };
+        const reply = { reply: result.text.trim() || null, served: result.response.modelId || null };
+        answered(model, reply);
+        return { ...reply, headers: routerHeaders(result.response.headers), steps: result.steps.length, fallback };
       } catch (error) {
         signal.throwIfAborted();
         const failed = classify(error);

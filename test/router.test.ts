@@ -488,7 +488,18 @@ it('setup_failure_unseen_while_next_model_answers: the catalog lists the model u
   first = 503;
   await ask(hello, new AbortController().signal);
   expect(inventory.setupFailed).toEqual(['example-first']);
+  // An empty reply from it is no proof that its setup works again.
   first = 200;
+  vi.stubGlobal('fetch', async (url: string) => url.endsWith('/models') ? Response.json({ data: [] })
+    : Response.json({ model: 'example-first', choices: [{ message: { content: '  ' } }] }));
+  await expect(ask(hello, new AbortController().signal)).resolves.toMatchObject({ reply: null });
+  expect(inventory.setupFailed).toEqual(['example-first']);
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    const model = String(JSON.parse(String(init.body)).model);
+    return model === 'example-first' && first !== 200 ? Response.json({ error: { message: 'x' } }, { status: first })
+      : Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
+  });
   await expect(ask(hello, new AbortController().signal)).resolves.toMatchObject({ served: 'example-first' });
   expect(inventory.setupFailed).toEqual([]);
   first = 503;
