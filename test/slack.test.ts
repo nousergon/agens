@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { inspect } from 'node:util';
 import { WebClient } from '@slack/web-api';
+import { SocketModeReceiver } from '@slack/bolt';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import { failure } from '../src/errors.js';
@@ -181,6 +182,49 @@ it('slack failures at start or after connecting never log a credential', async (
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+it('Home publishes lead tracks only for a listed user in the configured Slack workspace and app', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agens-home-'));
+  const settings = { ...config(dir, 0), leads: { tracks: [{ runner: 'api', repo: 'example/project', number: 7 }],
+    authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+    run: { brief_path: join(dir, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 600,
+      out_path: join(dir, 'out'), workdir: join(dir, 'work'), models: ['lead-model'], max_steps: 50 } } } satisfies Config;
+  const state = new State(settings);
+  vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
+  vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
+  const init = vi.spyOn(SocketModeReceiver.prototype, 'init');
+  vi.spyOn(SocketModeReceiver.prototype, 'start').mockResolvedValue({ ok: true });
+  const call = vi.spyOn(WebClient.prototype, 'apiCall').mockImplementation(async (method) => {
+    if (method === 'auth.test') return { ok: true, user_id: settings.bot_user, bot_id: 'BBOT' };
+    if (method === 'views.publish') return { ok: true };
+    throw new Error('unexpected Slack method');
+  });
+  try {
+    const transport = slack(settings, state, new Catalog(async () => []));
+    await transport.start(new Runtime(settings, state, vi.fn(), transport.send, transport.history));
+    const [app] = init.mock.calls[0]!;
+    const open = (team_id: string | undefined, api_app_id: string | undefined, user: string, tab = 'home') =>
+      app.processEvent({ ack: vi.fn(), body: { type: 'event_callback', team_id, api_app_id, event_id: 'EvHome',
+        event: { type: 'app_home_opened', user, tab } } });
+    await open(settings.workspace, settings.app, 'UOTHER');
+    await open('TOTHER', settings.app, 'UREADER');
+    await open(settings.workspace, 'AOTHER', 'UREADER');
+    await open(undefined, settings.app, 'UREADER');
+    await open(settings.workspace, undefined, 'UREADER');
+    await open(settings.workspace, settings.app, 'UREADER', 'messages');
+    expect(call.mock.calls.filter(([method]) => method === 'views.publish')).toEqual([]);
+    await open(settings.workspace, settings.app, 'UREADER');
+    expect(call.mock.calls.filter(([method]) => method === 'views.publish')).toEqual([
+      ['views.publish', expect.objectContaining({ user_id: 'UREADER', view: { type: 'home', blocks: [
+        expect.objectContaining({ text: { type: 'plain_text', text: 'Lead models (default): lead-model' } }),
+        expect.objectContaining({ text: { type: 'plain_text', text: 'example/project#7 (default)' } }),
+      ] } })],
+    ]);
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 describe('slack app manifest', () => {
   const base: Config = {
