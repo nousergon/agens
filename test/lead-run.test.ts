@@ -10,7 +10,7 @@ import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { check, Fires, notices, queue } from '../src/lead.js';
-import { leadRun, leadRunCommand, REPLY_REPAIRS } from '../src/lead-run.js';
+import { leadRun, leadRunCommand, REPLY_REPAIRS, withSubmitPlan } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
 import { State } from '../src/state.js';
 
@@ -133,6 +133,26 @@ it('invalid_reply_is_repaired: a reply the schema refuses goes back to the model
   expect(turns.map((turn) => turn.role)).toEqual(['user', 'assistant', 'user']);
   expect(turns[2]!.content).toContain('actions.0');
   expect(turns[2]!.content).not.toContain('create_issue: {');
+  expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject({ actions: [create] });
+});
+
+it('submit_plan_refuses_invalid_plan: the tool answers an invalid plan with its paths and keeps only a valid one', async () => {
+  const submitted: { text?: string } = {};
+  const tools = withSubmitPlan(sandbox(), 'example/strategy', submitted).tools('lead:x');
+  const call = (input: unknown) => (tools.submit_plan!.execute as (i: unknown, o: unknown) => Promise<unknown>)(input, {});
+  expect(await call({ actions: [{ ...create, repo: 'example/other' }], stopped: 'x' }))
+    .toEqual({ recorded: false, problems: ['repo: other_repo'] });
+  expect(submitted.text).toBeUndefined();
+  expect(await call({ actions: [create], stopped: 'Done.' })).toEqual({ recorded: true, next: 'Stop now.' });
+  expect(JSON.parse(submitted.text!)).toEqual({ actions: [create], stopped: 'Done.' });
+});
+
+it('submitted_plan_wins_over_reply_text: a plan handed to submit_plan is written even when the reply is prose', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const submitted = { text: plan() };
+  const ask = answer('All done, plan submitted.');
+  expect(await leadRun(config, fires, state, ask, sandbox(), run.fire_id, submitted)).toBe(true);
+  expect(ask).toHaveBeenCalledTimes(1);
   expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject({ actions: [create] });
 });
 
