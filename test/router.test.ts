@@ -781,7 +781,7 @@ it('unknown_tool_then_503_overspent: every request counts where it is made, and 
 });
 
 // OpenAI refuses tools with reasoning on chat completions; the router lists such a model with mode `responses`.
-it('responses_model_sent_to_chat_completions: a responses-mode model runs its tool steps over /responses and stores nothing', async () => {
+it('responses_model_sent_to_chat_completions: a responses-mode model runs its tool steps over /responses with store off', async () => {
   const config = loadConfig(configFile(['example-responses']));
   const bodies: Array<{ store: boolean; include: string[]; input: Array<Record<string, unknown>> }> = [];
   const response = (output: unknown) => Response.json({ id: 'resp_1', created_at: 0, model: 'example-responses',

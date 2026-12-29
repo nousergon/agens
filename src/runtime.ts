@@ -70,9 +70,10 @@ export const NOTICES = {
   // Sent later for a request whose own reply or notice never reached the person.
   unfinished: 'I could not finish that or tell you why at the time. Please ask me again.',
   history: 'I could not read the earlier messages in this thread, so I did not answer. Please try again.',
-  // A refused request (400) is refused again on every reply that sends the same thread, so the person is told to leave it.
-  refused: 'My model service refused this request. That usually means something in this thread looks like a password or key. '
-    + 'Please ask again in a new thread, without that text.',
+  // Every model_invalid failure: the same thread sent again would most likely fail again. The class does not say which
+  // cause it was, so the notice names none and lists what the person can change.
+  refused: 'My model service did not accept this request, and trying again in this thread will probably not help. '
+    + 'Please ask in a new thread, shorter if it was long, and without anything that looks like a password or key.',
 } as const;
 // Why the first model did not answer, in the line that names the model that did. One entry per failure that moves on.
 const FALLBACK_REASONS: Record<MovedOn, string> = {

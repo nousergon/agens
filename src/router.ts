@@ -107,7 +107,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         const viaResponses = inventory.responses(model);
         const result = await generateText({
           model: viaResponses ? responses.responses(model) : provider(model),
-          // `store: false` keeps no conversation at the model's provider, and `forceReasoning` (the SDK does not know the
+          // `store: false` asks for the response not to be stored for later retrieval, and `forceReasoning` (the SDK does not know the
           // router's model names) asks for the encrypted reasoning that each tool step must then send back.
           ...(viaResponses ? { providerOptions: { openai: { store: false, forceReasoning: true } } } : {}),
           system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
