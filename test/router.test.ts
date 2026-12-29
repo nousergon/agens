@@ -467,6 +467,50 @@ it('setup_failure_moves_to_next_model', async () => {
   await expect(router(config, 'Example role')(hello, new AbortController().signal)).resolves.toMatchObject({ fallback: null });
 });
 
+// A broken sign-in was only a log line while the next model answered, so no check turned red (decision 0030: alert).
+it('setup_failure_unseen_while_next_model_answers: the catalog lists the model until one of its calls answers', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const inventory = catalog(config);
+  let first = 401;
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    const model = String(JSON.parse(String(init.body)).model);
+    return model === 'example-first' && first !== 200 ? Response.json({ error: { message: 'x' } }, { status: first })
+      : Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
+  });
+  vi.spyOn(log, 'error').mockImplementation(() => log);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const ask = router(config, 'Role', undefined, undefined, undefined, undefined, inventory);
+  expect(inventory.setupFailed).toEqual([]);
+  await expect(ask(hello, new AbortController().signal)).resolves.toMatchObject({ served: 'example-second' });
+  expect(inventory.setupFailed).toEqual(['example-first']);
+  // Another class of failure neither lists nor clears it.
+  first = 503;
+  await ask(hello, new AbortController().signal);
+  expect(inventory.setupFailed).toEqual(['example-first']);
+  // An empty reply from it is no proof that its setup works again.
+  first = 200;
+  vi.stubGlobal('fetch', async (url: string) => url.endsWith('/models') ? Response.json({ data: [] })
+    : Response.json({ model: 'example-first', choices: [{ message: { content: '  ' } }] }));
+  await expect(ask(hello, new AbortController().signal)).resolves.toMatchObject({ reply: null });
+  expect(inventory.setupFailed).toEqual(['example-first']);
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    const model = String(JSON.parse(String(init.body)).model);
+    return model === 'example-first' && first !== 200 ? Response.json({ error: { message: 'x' } }, { status: first })
+      : Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
+  });
+  await expect(ask(hello, new AbortController().signal)).resolves.toMatchObject({ served: 'example-first' });
+  expect(inventory.setupFailed).toEqual([]);
+  first = 503;
+  await ask(hello, new AbortController().signal);
+  expect(inventory.setupFailed).toEqual([]);
+  // Several are listed in sorted order.
+  inventory.setup('example-second', false);
+  inventory.setup('example-first', false);
+  expect(inventory.setupFailed).toEqual(['example-first', 'example-second']);
+});
+
 // A malformed request is refused by every model alike, so trying the next one only spends usage.
 it('invalid_request_stops', async () => {
   const config = loadConfig(configFile(['example-first', 'example-second']));

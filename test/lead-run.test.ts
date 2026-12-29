@@ -4,14 +4,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
+import { z } from 'zod';
 import { showAll } from '../src/act.js';
 import * as bash from '../src/bash.js';
 import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { check, Fires, notices, queue } from '../src/lead.js';
-import { leadRun, leadRunCommand } from '../src/lead-run.js';
+import { leadRun, leadRunCommand, plan as planSchema } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
+import type { Router } from '../src/router.js';
 import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
@@ -23,7 +25,9 @@ const track = { runner: 'api' as const, repo: 'example/strategy', number: 7 };
 const create = { kind: 'create_issue', title: 'Fix the example', body: 'Closes #12', labels: ['bug'] };
 const plan = (actions: unknown[] = [create], fields: Record<string, unknown> = {}) =>
   JSON.stringify({ actions, stopped: 'Done after one item.', ...fields });
-const answer = (text: string) => vi.fn(async () => ({ reply: text, served: 'example-served' }));
+const answer = (text: string) => vi.fn<Router>(async () => ({ reply: text, served: 'example-served' }));
+const replyHeading = '\n\n## Reply format\n';
+const planJson = JSON.stringify(z.toJSONSchema(planSchema));
 const sandbox = () => {
   const exec = vi.fn(async () => ({ exit: 0, stdout: '', stderr: '' }));
   return { exec, tools: () => ({}), max_steps: 1, close: async () => {},
@@ -33,7 +37,7 @@ const out = () => config.leads!.run!.out_path;
 
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-lead-run-'));
-  const brief = 'Plan the next issue changes for your track, then reply with the JSON plan.';
+  const brief = 'Plan the next issue changes for your track.';
   writeFileSync(join(folder, 'brief.md'), brief);
   mkdirSync(join(folder, 'work'));
   config = {
@@ -83,6 +87,31 @@ it.each([
   expect(post).toHaveBeenCalledExactlyOnceWith(
     `Track example/strategy#7 stopped on item #${item} (needs_decision). https://github.com/example/strategy/issues/7`);
 });
+
+it('lead_prompt_carries_plan_schema: the model gets the same schema used to validate its reply', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const model = answer(plan());
+  expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(true);
+  const prompt = model.mock.calls[0]![0][0]!.content;
+  expect(prompt.split(planJson)).toHaveLength(2);
+  expect(prompt).toContain(replyHeading);
+  expect(prompt.indexOf(replyHeading)).toBeLessThan(prompt.indexOf(planJson));
+});
+
+it.each(['Plan the next issue changes.', 'Plan. '.repeat(1_667).slice(0, 10_000)])(
+  'schema_section_follows_the_brief: the reply format follows the full brief (case %#)', async (brief) => {
+    const settings = config.leads!.run!;
+    writeFileSync(settings.brief_path, brief);
+    settings.brief_sha256 = createHash('sha256').update(brief).digest('hex');
+    const run = queue(config.leads!, fires, track, 0);
+    const model = answer(plan());
+    expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(true);
+    const prompt = model.mock.calls[0]![0][0]!.content;
+    expect(prompt.split(replyHeading)).toHaveLength(2);
+    expect(prompt.startsWith(brief)).toBe(true);
+    expect(prompt.indexOf(replyHeading)).toBeGreaterThanOrEqual(brief.length);
+    expect(prompt.endsWith(planJson)).toBe(true);
+  });
 
 it('a run writes only its plan for the host, copies no planted bundle, runs no git command, then ends its fire', async () => {
   const run = queue(config.leads!, fires, track, 0);
