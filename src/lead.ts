@@ -170,10 +170,10 @@ export class Fires {
     return this.db.prepare('SELECT * FROM lead_fires WHERE proposal = ? ORDER BY fired_at, rowid').all(proposal) as Fire[];
   }
 
-  // Ended api runs of an approved start whose host step has not reported yet.
-  awaitingOutcome(): Fire[] {
-    return this.db.prepare(`SELECT * FROM lead_fires WHERE status = 'ended' AND proposal IS NOT NULL
-      AND outcome IS NULL ORDER BY fired_at`).all() as Fire[];
+  // Ended runs on api tracks whose host outcome has not been settled yet.
+  awaitingOutcome(tracks: string[]): Fire[] {
+    return this.db.prepare(`SELECT * FROM lead_fires WHERE status = 'ended' AND outcome IS NULL
+      AND track IN (SELECT value FROM json_each(?)) ORDER BY fired_at`).all(JSON.stringify(tracks)) as Fire[];
   }
 
   // Each settlement of an ended run's host outcome changes the run only while it is unsettled, in one statement, so of
@@ -371,7 +371,10 @@ export async function notices(leads: Leads, fires: Fires, post: (text: string) =
 export async function check(leads: Leads, fires: Fires, comments: Comments, openItems: OpenItems,
                             now = Date.now(), proposals?: Proposals): Promise<boolean> {
   let ok = true;
-  if (leads.run && !settleOutcomes(leads.run.out_path, fires, now)) ok = false;
+  if (leads.run) {
+    const apiTracks = leads.tracks.filter((track) => track.runner === 'api').map(trackKey);
+    if (!settleOutcomes(leads.run.out_path, fires, apiTracks, now)) ok = false;
+  }
   for (const run of fires.live()) {
     const listed = leads.tracks.find((each) => trackKey(each) === run.track);
     // An api start that no run took within the wait (the host dispatches every five minutes): it never began, so it
@@ -461,7 +464,7 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   return ok;
 }
 
-// How long an ended api run may wait for the host to report its outcome.
+// How long an ended api run of an approved start may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
 // The host's outcome may carry its run's plan (krepis lead_run: MAX_OUTCOME, about 575 KiB). The one free-text field
 // read from it, the URL, keeps the 4 KB bound the whole file used to have.
@@ -473,11 +476,10 @@ const OutcomeFile = z.union([
   z.object({ fire: z.string(), outcome: z.literal('failed'), reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) }),
 ]);
 
-// Settles each ended run of an approved start from the host's `outcome-<fire>.json`: the plan it applied, or
-// the host step that refused, which fails the fire. False when a run's outcome is unreadable or overdue.
-function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
+// Settles ended api runs from the host's `outcome-<fire>.json`. False when a run's outcome is unreadable or overdue.
+function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now: number): boolean {
   let ok = true;
-  for (const run of fires.awaitingOutcome()) {
+  for (const run of fires.awaitingOutcome(apiTracks)) {
     const path = join(outPath, `outcome-${run.fire_id}.json`);
     let text: string | undefined;
     let fd: number | undefined;
@@ -504,7 +506,9 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
       if (fd !== undefined) closeSync(fd);
     }
     if (text === undefined) {
-      if (now - (run.ended_at ?? run.fired_at) > OUTCOME_WAIT_MS && fires.failOutcome(run.fire_id, 'lead_outcome_missing', now)) {
+      // A hand-fired run may predate host outcome files, so only approved starts time out waiting for one.
+      if (run.proposal !== null && now - (run.ended_at ?? run.fired_at) > OUTCOME_WAIT_MS
+        && fires.failOutcome(run.fire_id, 'lead_outcome_missing', now)) {
         ok = false;
         log.warn({ event: 'lead_outcome_missing', ...fields(run) });
       }
