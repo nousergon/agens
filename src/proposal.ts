@@ -76,8 +76,9 @@ export function readProposals(dir: string, repos: readonly string[], tracks: rea
   let names: string[];
   try {
     names = readdirSync(dir).filter((name) => name.endsWith('.json')).sort();
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
   }
   return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), repos, tracks, writes) }));
 }
@@ -137,15 +138,19 @@ export class Proposals {
         channel TEXT NOT NULL, thread TEXT NOT NULL, card_ts TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL,
         decided_by TEXT, decided_at INTEGER, url TEXT, error TEXT
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS proposal_intakes (
+        event_id TEXT PRIMARY KEY, taken_at INTEGER NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS host_writes (
         id TEXT PRIMARY KEY REFERENCES proposals(id), directory TEXT NOT NULL, staged TEXT NOT NULL, posting_at INTEGER
       ) STRICT;
     `);
-    // The status a lead start's card last showed: the lead unit finishes it, and `agens act` updates its card.
+    // The last shown lead outcome, and the lease shared by serving and one-shot card posters.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
-    if (!columns.some((column) => column.name === 'shown')) {
+    for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER']]) {
+      if (columns.some((column) => column.name === name)) continue;
       try {
-        this.db.exec('ALTER TABLE proposals ADD COLUMN shown TEXT');
+        this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
       } catch (error) {
         // Another process opening the same database added it first.
         if (!String(error).includes('duplicate column')) throw error;
@@ -155,15 +160,32 @@ export class Proposals {
       ON proposals BEGIN SELECT RAISE(ABORT, 'proposal_frozen'); END;`);
   }
 
-  // The id is derived from the conversation and the content, so a file read twice is stored once.
-  add(eventId: string, content: string, where: { channel: string; thread: string }, now: number, expiresAt: number):
+  // Serialize reading and removing one event's files, including refusal replies, across processes.
+  takeIntake(eventId: string, now: number): boolean {
+    return this.db.prepare(`INSERT INTO proposal_intakes VALUES (?, ?)
+      ON CONFLICT (event_id) DO UPDATE SET taken_at = excluded.taken_at WHERE taken_at < ?`)
+      .run(eventId, now, now - IN_FLIGHT_MS).changes === 1;
+  }
+
+  releaseIntake(eventId: string, now: number): void {
+    this.db.prepare('DELETE FROM proposal_intakes WHERE event_id = ? AND taken_at = ?').run(eventId, now);
+  }
+
+  // The id is derived from the event and the content, so a file read twice is stored once.
+  add(eventId: string, content: string, where: { channel: string; thread: string }, now: number, expiresAt: number,
+      unattendedLimit?: number):
     Row | undefined {
     const action = parse(content);
     const hash = sha256(content);
     const id = sha256(`${eventId}\n${hash}`).slice(0, 32);
+    // Insert and decide together, before a failed or overlapping intake can leave a listed action pending.
     const inserted = this.db.prepare(`INSERT OR IGNORE INTO proposals (id, kind, repo, content, sha256, channel, thread,
-      created_at, expires_at, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`)
-      .run(id, action.kind, action.repo, content, hash, where.channel, where.thread, now, expiresAt);
+      created_at, expires_at, status, decided_by, decided_at)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
+        CASE WHEN unattended THEN ? END, CASE WHEN unattended THEN ? END
+      FROM (SELECT COUNT(*) < ? AND ? > ? AS unattended FROM proposals WHERE decided_by = ? AND decided_at > ?)`)
+      .run(id, action.kind, action.repo, content, hash, where.channel, where.thread, now, expiresAt, UNATTENDED, now,
+        unattendedLimit ?? 0, expiresAt, now, UNATTENDED, now - 3_600_000);
     return inserted.changes === 1 ? this.get(id) : undefined;
   }
 
@@ -177,22 +199,24 @@ export class Proposals {
       AND (status = 'approved' OR id IN (SELECT id FROM host_writes) OR (status = 'pending' AND expires_at > ?)) ORDER BY rowid`).all(now) as Row[];
   }
 
+  // A job and serve can both see the same missing card. Only one may post it; a crashed sender's lease expires.
+  takeCard(id: string, now: number): boolean {
+    return this.db.prepare(`UPDATE proposals SET card_posting_at = ? WHERE id = ? AND card_ts IS NULL
+      AND (card_posting_at IS NULL OR card_posting_at < ?)`).run(now, id, now - IN_FLIGHT_MS).changes === 1;
+  }
+
+  releaseCard(id: string, now: number): void {
+    this.db.prepare('UPDATE proposals SET card_posting_at = NULL WHERE id = ? AND card_posting_at = ?').run(id, now);
+  }
+
   setCard(id: string, ts: string): void {
-    this.db.prepare('UPDATE proposals SET card_ts = ? WHERE id = ?').run(ts, id);
+    this.db.prepare('UPDATE proposals SET card_ts = ?, card_posting_at = NULL WHERE id = ?').run(ts, id);
   }
 
   // One-shot: only a pending, unexpired proposal can be decided, so a second click changes nothing.
   decide(id: string, status: 'approved' | 'rejected', by: string, now: number): boolean {
     return this.db.prepare(`UPDATE proposals SET status = ?, decided_by = ?, decided_at = ?
       WHERE id = ? AND status = 'pending' AND expires_at > ?`).run(status, by, now, id, now).changes === 1;
-  }
-
-  // Count and decide in one statement, so simultaneous intakes share the same hourly limit.
-  unattended(id: string, now: number, limit: number): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = 'approved', decided_by = ?, decided_at = ?
-      WHERE id = ? AND status = 'pending' AND expires_at > ?
-      AND (SELECT COUNT(*) FROM proposals WHERE decided_by = ? AND decided_at > ?) < ?`)
-      .run(UNATTENDED, now, id, now, UNATTENDED, now - 3_600_000, limit).changes === 1;
   }
 
   expire(now: number): Row[] {

@@ -18,6 +18,8 @@ export type Result = {
   error: string | null;
 };
 
+export type Post = { channel: string; thread: string };
+
 export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
   set_at: number; due_at: number };
 
@@ -40,6 +42,9 @@ export class State {
         CREATE TABLE IF NOT EXISTS events (
           event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
           reply TEXT, seconds REAL, served TEXT, error TEXT
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS job_posts (
+          event_id TEXT PRIMARY KEY REFERENCES events(event_id), channel TEXT NOT NULL, thread TEXT NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS pending (
           event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
@@ -79,9 +84,27 @@ export class State {
     return true;
   }
 
-  save(result: Result): void {
-    this.db.prepare('UPDATE events SET status = ?, reply = ?, seconds = ?, served = ?, error = ? WHERE event_id = ?')
-      .run(result.status, result.reply, result.seconds, result.served, result.error, result.event_id);
+  // A delivered job and its thread are committed together, before intake can start.
+  save(result: Result, post?: Post): void {
+    const update = this.db.prepare('UPDATE events SET status = ?, reply = ?, seconds = ?, served = ?, error = ? WHERE event_id = ?');
+    const save = () => update.run(result.status, result.reply, result.seconds, result.served, result.error, result.event_id);
+    if (!post) {
+      save();
+      return;
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      save();
+      this.db.prepare('INSERT INTO job_posts VALUES (?, ?, ?)').run(result.event_id, post.channel, post.thread);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  jobPost(eventId: string): Post | undefined {
+    return this.db.prepare('SELECT channel, thread FROM job_posts WHERE event_id = ?').get(eventId) as Post | undefined;
   }
 
   result(eventId: string): Result | undefined {

@@ -7,7 +7,7 @@ import { admit } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
 import type { Fallback, MovedOn, Router, Turn } from './router.js';
-import type { Result, State } from './state.js';
+import type { Post, Result, State } from './state.js';
 
 const stdout = pino.destination(1);
 const stderr = pino.destination(2);
@@ -23,8 +23,8 @@ export const log = pino({ base: null }, destination);
 export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
 export type Send = (event: Event, reply: string) => Promise<void>;
-// Runs after each admitted event, to offer the conversation's proposal files as Approve cards.
-export type Offer = (event: Event) => Promise<void>;
+// Offers the work's proposal files as Approve cards in its Slack thread.
+export type Offer = (event: Post & { event_id: string }) => Promise<void>;
 // The thread's earlier turns, oldest first, starting with a user turn.
 export type History = (event: Event, signal: AbortSignal) => Promise<Turn[]>;
 
@@ -38,7 +38,7 @@ export type Work = {
   // Builds the turns. A throw fails the work closed with `refusal` before any model call.
   prepare: (signal: AbortSignal) => Promise<Turn[]>;
   refusal: string;
-  deliver: (reply: string) => Promise<void>;
+  deliver: (reply: string) => Promise<void | Post>;
   // A person is waiting on this reply: send a fixed notice if the model list cannot answer.
   // Scheduled work is retried by its own timer, so it posts nothing on failure.
   notify?: boolean;
@@ -108,11 +108,11 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   let headers: Record<string, string> | undefined;
   let fallback: Fallback | null = null;
   let cause: ReturnType<typeof failure> | undefined;
-  const finish = (status: Result['status'], error: string | null) => {
+  const finish = (status: Result['status'], error: string | null, post?: Post) => {
     result.status = status;
     result.seconds = Math.round(performance.now() - started) / 1000;
     result.error = error;
-    state.save(result);
+    state.save(result, post);
     state.done(result.event_id);
     log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, fallback, error,
       cause, router_headers: headers, steps: result.steps ?? undefined });
@@ -223,13 +223,14 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // A crash after this write leaves delivery unknown; a repeat cannot send again, even across
   // processes or restarts. After a restart the row counts as failed.
   state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
+  let post: Post | void;
   try {
-    await work.deliver(result.reply + fallbackLine(result.served, fallback));
+    post = await work.deliver(result.reply + fallbackLine(result.served, fallback));
   } catch (error) {
     cause = failure(error);
     return finish('delivery_unknown', 'delivery_unconfirmed');
   }
-  return finish('delivered', null);
+  return finish('delivered', null, post || undefined);
 }
 
 export class Runtime {
@@ -324,8 +325,7 @@ export class Runtime {
       // Fail closed: a thread that cannot be read is never answered as if it were empty.
       prepare: async (signal) => [
         ...this.config.thread_history && event.threaded ? await this.history(event, signal) : [],
-        // Only a serving process collects proposals (`offer`), so only its model is told where to write them.
-        { role: 'user', content: (this.offer ? proposalNote(this.config, event.event_id) : '') + event.text },
+        proposalTurn(this.config, this.offer, event.event_id, event.text),
       ],
       refusal: 'thread_history_failed',
       deliver: async (reply) => {
@@ -345,15 +345,27 @@ export class Runtime {
     // Released only once the reply or a notice reached the person; otherwise `recover` sends the notice later.
     if (answered) this.state.release(event.event_id);
     if (this.stopping.signal.aborted) return result;
-    await this.offer?.(event).catch((error: unknown) => {
-      log.error({ event: 'proposal_intake_failed', event_id: event.event_id, ...failure(error) });
-    });
+    const offer = this.offer;
+    if (offer) await offerProposals(event.event_id, () => offer(event));
     return result;
   }
 }
 
-// Where this conversation's sandbox may write proposals, and what intake admits, ahead of the person's words. Only
-// when the sandbox can write there and some kind is admitted; the serving process reads the folder after the reply.
+export async function offerProposals(eventId: string, offer: () => Promise<void>): Promise<void> {
+  try {
+    await offer();
+  } catch (error) {
+    log.error({ event: 'proposal_intake_failed', event_id: eventId, ...failure(error) });
+  }
+}
+
+// Only work with a collector tells the model where to write proposals.
+export function proposalTurn(config: Config, offer: Offer | undefined, eventId: string, text: string): Turn {
+  return { role: 'user', content: (offer ? proposalNote(config, eventId) : '') + text };
+}
+
+// Where this work's sandbox may write proposals, and what intake admits. Only when the sandbox can
+// write there and some kind is admitted.
 export function proposalNote(config: Config, eventId: string): string {
   const approvals = config.approvals;
   if (!approvals || !config.bash || outside(approvals.outbox_path, config.bash.workdir)) return '';
