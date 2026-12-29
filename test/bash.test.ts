@@ -163,7 +163,7 @@ it('a model that keeps calling bash stops at max_steps with tool_step_limit and 
   expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', NOTICES.step_limit]);
   // A scheduled job takes the same path: its bash calls run and are logged under the job's run, and the limit holds.
   const settings = config(fakeRouterServer.url);
-  const post = vi.fn(async () => {});
+  const post = vi.fn(async () => '100.000001');
   const ran = await job(settings, state!, router(settings, 'Example role', undefined, undefined, toolbox(fake().executor, 2)),
     { members: async () => ['UBOT', 'UREADER'], post }, { name: 'weekly', runId: 'r1', channel: 'CREPORT', prompt: 'Report', timeout_s: 120 },
     new AbortController().signal);

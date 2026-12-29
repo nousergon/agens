@@ -1,7 +1,7 @@
 import type { BlockAction } from '@slack/bolt';
 import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
-import { failure } from './errors.js';
+import { failure, FixedError } from './errors.js';
 import { escape, slackPost } from './events.js';
 import { parse, proposalDir, readProposals, trackKey, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
@@ -116,26 +116,31 @@ export function allowedUnattended(config: Config, action: Action): boolean {
     : !!rules.kinds?.includes(action.kind);
 }
 
-function unattended(config: Config, store: Proposals, row: Row, now: number) {
-  const rules = config.approvals!.unattended;
-  if (rules && allowedUnattended(config, parse(row.content)) && !store.unattended(row.id, now, rules.max_per_hour)) {
-    log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit: rules.max_per_hour, ...fields(row) });
-  }
-}
-
-// Turns the conversation's proposal files into stored proposals, then posts every missing card.
+// Turns the work's proposal files into stored proposals, then posts every missing card.
 // A file is removed only after its proposal is stored or its refusal is sent, and a card is posted
 // from the stored row, so a failed Slack call loses nothing: the next pass retries it. Only these
 // files can propose; nothing in a reply or a tool result is read as a proposal.
 export async function collect(config: Config, store: Proposals, client: CardClient,
                               event: { event_id: string; channel: string; thread: string }, now = Date.now()) {
+  const takenAt = Date.now();
+  if (store.takeIntake(event.event_id, takenAt)) {
+    try {
+      await intake(config, store, client, event, now);
+    } finally {
+      store.releaseIntake(event.event_id, takenAt);
+    }
+  }
+  await reconcile(store, client, now);
+}
+
+async function intake(config: Config, store: Proposals, client: CardClient,
+                      event: Parameters<typeof collect>[3], now: number) {
   const approvals = config.approvals!;
   const expires = now + approvals.expire_minutes * 60_000;
   for (const { path, intake } of readProposals(proposalDir(config, event.event_id), approvals.repos,
     (config.leads?.tracks ?? []).map(trackKey), writesEnabled(config))) {
-    const refused = 'refused' in intake ? intake.refused
-      : fits(card(draft(intake.content, expires))) ? undefined : 'proposal_too_large_for_card';
-    if (refused) {
+    if ('refused' in intake || !fits(card(draft(intake.content, expires)))) {
+      const refused = 'refused' in intake ? intake.refused : 'proposal_too_large_for_card';
       log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
       try {
         await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${refused}`, event.thread));
@@ -145,15 +150,15 @@ export async function collect(config: Config, store: Proposals, client: CardClie
       }
       continue;
     }
-    const added = store.add(event.event_id, (intake as { content: string }).content, event, now, expires);
+    const limit = allowedUnattended(config, intake.action) ? approvals.unattended!.max_per_hour : undefined;
+    const added = store.add(event.event_id, intake.content, event, now, expires, limit);
+    if (added?.status === 'pending' && limit !== undefined) {
+      log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit, ...fields(added) });
+    }
     rmSync(path, { force: true });
-    if (added) unattended(config, store, added, now);
   }
-  await reconcile(store, client, now);
 }
 
-// Rows whose card is being posted by this process, so concurrent passes post each card once.
-const posting = new Set<string>();
 // A stored proposal still without a card after this long is logged as an error on each failed try.
 const CARD_LATE = 10 * 60_000;
 
@@ -161,11 +166,12 @@ const CARD_LATE = 10 * 60_000;
 async function reconcile(store: Proposals, client: CardClient, now: number): Promise<boolean> {
   let ok = true;
   for (const row of store.uncarded(now)) {
-    if (posting.has(row.id)) continue;
-    posting.add(row.id);
+    const claimedAt = Date.now();
+    if (!store.takeCard(row.id, claimedAt)) continue;
     try {
       const posted = await client.chat.postMessage({ channel: row.channel, thread_ts: row.thread, ...card(row) });
-      if (posted.ts) store.setCard(row.id, posted.ts);
+      if (!posted.ts) throw new FixedError('slack_send_failed');
+      store.setCard(row.id, posted.ts);
       log.info({ event: 'proposal_offered', ...fields(row), outcome: row.status === 'approved' ? 'unattended' : 'awaiting_tap' });
     } catch (error) {
       ok = false;
@@ -174,8 +180,7 @@ async function reconcile(store: Proposals, client: CardClient, now: number): Pro
         log.error({ event: 'card_missing', reason: 'card_not_posted', ...fields(row),
           age_seconds: Math.round((now - row.created_at) / 1000) });
       }
-    } finally {
-      posting.delete(row.id);
+      store.releaseCard(row.id, claimedAt);
     }
   }
   return ok;

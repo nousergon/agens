@@ -2,6 +2,7 @@ import process from 'node:process';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 import { actCommand, keepShowing } from './act.js';
+import { collect } from './approve.js';
 import { connect } from './bash.js';
 import { forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
@@ -14,6 +15,7 @@ import { job, loadJob } from './job.js';
 import { catalog } from './catalog.js';
 import { withLeadModels } from './tools/lead-model.js';
 import { withReminders } from './remind.js';
+import { Proposals } from './proposal.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
@@ -114,7 +116,16 @@ async function main() {
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
-      const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
+      const client = webClient(config);
+      const offer = config.approvals ? async (event: Parameters<typeof collect>[3]) => {
+        const proposals = new Proposals(config.state_path);
+        try {
+          await collect(config, proposals, client, event);
+        } finally {
+          proposals.close();
+        }
+      } : undefined;
+      const result = await job(config, state, answer, jobSlack(client), spec, AbortSignal.timeout(spec.timeout_s * 1000), offer);
       if (result.status !== 'delivered') process.exitCode = 1;
     } else if (command === 'serve') {
       const checkScopes = slackScopeCheck(config, webClient(config, 10_000));

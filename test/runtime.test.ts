@@ -481,7 +481,7 @@ it('fallback_reply_says_which_model_answered', async () => {
   const posted: string[] = [];
   await job(config, state, vi.fn(async () => ({ reply: 'Report.', served: 'example-second',
     fallback: { from: 'example-first', error: 'model_down' as const } })),
-  { members: async () => ['UBOT', 'UREADER'], post: async (_channel, reply) => { posted.push(reply); } },
+  { members: async () => ['UBOT', 'UREADER'], post: async (_channel, reply) => { posted.push(reply); return '100.000001'; } },
   { name: 'weekly', runId: 'run-1', channel: 'CREPORT', prompt: 'Report', timeout_s: 60 }, signal);
   expect(posted).toEqual(['Report.\n\n_Answered by example-second because example-first is down._']);
   info.mockRestore();

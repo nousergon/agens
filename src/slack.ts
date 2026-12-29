@@ -174,7 +174,7 @@ type MembersPage = { members?: string[]; response_metadata?: { next_cursor?: str
 // The Web API methods a job calls, so a test can supply them without a network.
 export type JobClient = {
   conversations: { members: (args: { channel: string; limit: number; cursor?: string }) => Promise<MembersPage> };
-  chat: { postMessage: (args: ReturnType<typeof slackPost>) => Promise<unknown> };
+  chat: { postMessage: (args: ReturnType<typeof slackPost>) => Promise<{ ts?: string }> };
 };
 
 // A channel with more members than these pages is refused as unreadable.
@@ -195,8 +195,11 @@ export function jobSlack(client: JobClient): JobSlack {
       }
       throw new FixedError('slack_members_failed');
     },
-    post: (channel, reply) =>
-      boundary('slack_send_failed', async () => { await client.chat.postMessage(slackPost(channel, reply)); }),
+    post: (channel, reply) => boundary('slack_send_failed', async () => {
+      const { ts } = await client.chat.postMessage(slackPost(channel, reply));
+      if (typeof ts !== 'string' || instant(ts) === undefined) throw new FixedError('slack_send_failed');
+      return ts;
+    }),
   };
 }
 
