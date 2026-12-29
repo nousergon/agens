@@ -10,7 +10,7 @@ import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { check, Fires, notices, queue } from '../src/lead.js';
-import { leadRun, leadRunCommand, REPLY_REPAIRS, withSubmitPlan } from '../src/lead-run.js';
+import { leadRun, leadRunCommand, withSubmitPlan } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
 import { State } from '../src/state.js';
 
@@ -121,47 +121,32 @@ it('a run whose reply is not a valid plan for its track, or names another reposi
   }
 });
 
-it('invalid_reply_is_repaired: a reply the schema refuses goes back to the model with its paths, and the corrected plan is written', async () => {
-  const run = queue(config.leads!, fires, track, 0);
-  const replies = [JSON.stringify({ actions: [{ create_issue: { title: 'Fix', body: 'b', labels: [] } }], stopped: 'Done.' }),
-    'Here is the corrected plan:\n' + plan()];
-  const ask = vi.fn<(turns: readonly { role: string; content: string }[]) => Promise<{ reply: string; served: string }>>(
-    async () => ({ reply: replies.shift()!, served: 'example-served' }));
-  expect(await leadRun(config, fires, state, ask as never, sandbox(), run.fire_id)).toBe(true);
-  expect(ask).toHaveBeenCalledTimes(2);
-  const turns = ask.mock.calls[1]![0];
-  expect(turns.map((turn) => turn.role)).toEqual(['user', 'assistant', 'user']);
-  expect(turns[2]!.content).toContain('actions.0');
-  expect(turns[2]!.content).not.toContain('create_issue: {');
-  expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject({ actions: [create] });
-});
-
-it('submit_plan_refuses_invalid_plan: the tool answers an invalid plan with its paths and keeps only a valid one', async () => {
-  const submitted: { text?: string } = {};
-  const tools = withSubmitPlan(sandbox(), 'example/strategy', submitted).tools('lead:x');
+it('submit_plan_keeps_first_valid_plan: another repository is refused with a code, and only the first valid plan is kept', async () => {
+  const submitted: { plan?: unknown } = {};
+  const tools = withSubmitPlan(sandbox(), 'example/strategy', submitted as never).tools('lead:x');
   const call = (input: unknown) => (tools.submit_plan!.execute as (i: unknown, o: unknown) => Promise<unknown>)(input, {});
   expect(await call({ actions: [{ ...create, repo: 'example/other' }], stopped: 'x' }))
     .toEqual({ recorded: false, problems: ['repo: other_repo'] });
-  expect(submitted.text).toBeUndefined();
-  expect(await call({ actions: [create], stopped: 'Done.' })).toEqual({ recorded: true, next: 'Stop now.' });
-  expect(JSON.parse(submitted.text!)).toEqual({ actions: [create], stopped: 'Done.' });
+  expect(submitted.plan).toBeUndefined();
+  expect(await call({ actions: [create], stopped: 'Done.' })).toEqual({ recorded: true });
+  expect(await call({ actions: [], stopped: 'Changed my mind.' })).toEqual({ recorded: false, problems: ['already_submitted'] });
+  expect(submitted.plan).toEqual({ actions: [create], stopped: 'Done.' });
 });
 
-it('submitted_plan_wins_over_reply_text: a plan handed to submit_plan is written even when the reply is prose', async () => {
+it('submitted_plan_survives_an_empty_close: an accepted plan is written although the model ended with no text', async () => {
   const run = queue(config.leads!, fires, track, 0);
-  const submitted = { text: plan() };
-  const ask = answer('All done, plan submitted.');
-  expect(await leadRun(config, fires, state, ask, sandbox(), run.fire_id, submitted)).toBe(true);
-  expect(ask).toHaveBeenCalledTimes(1);
+  const submitted = { plan: { actions: [create], stopped: 'Planned #12.' } };
+  expect(await leadRun(config, fires, state, answer(''), sandbox(), run.fire_id, submitted as never)).toBe(true);
   expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject({ actions: [create] });
+  expect(fires.get(run.fire_id)!.status).toBe('ended');
 });
 
-it('reply_repairs_are_capped: a model that never replies with a plan fails the run after REPLY_REPAIRS repairs', async () => {
+it('submitted_plan_wins_over_reply_text: the accepted plan is written, not a different plan in the reply', async () => {
   const run = queue(config.leads!, fires, track, 0);
-  const ask = answer('I could not finish.');
-  expect(await leadRun(config, fires, state, ask, sandbox(), run.fire_id)).toBe(false);
-  expect(ask).toHaveBeenCalledTimes(1 + REPLY_REPAIRS);
-  expect(fires.get(run.fire_id)!.error).toBe('lead_reply_invalid');
+  const submitted = { plan: { actions: [create], stopped: 'Planned #12.' } };
+  const other = plan([{ kind: 'comment', number: 12, body: 'Other.' }]);
+  expect(await leadRun(config, fires, state, answer(other), sandbox(), run.fire_id, submitted as never)).toBe(true);
+  expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8')).actions).toEqual([create]);
 });
 
 it('dependency, initialization, probe and proxy failures reach the fire and its card thread without diagnostic paths', async () => {
