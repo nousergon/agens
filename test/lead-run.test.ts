@@ -282,12 +282,14 @@ it('submit_plan refuses an invalid or second plan with its paths and keeps the f
   const submit = (input: unknown) => (box.tools('lead:x', 'lead') as Record<string, { execute: (input: unknown, options: unknown) => unknown }>)
     .submit_plan!.execute(input, { toolCallId: 'call', messages: [] });
   const warn = vi.spyOn(log, 'warn');
-  expect(await submit({ actions: [{ kind: 'delete_issue', number: 12 }], stopped: 'x' }))
-    .toEqual({ accepted: false, problems: ['actions.0: invalid_union'] });
+  expect(await submit({ actions: [{ kind: 'comment', number: 12 }], stopped: 'x' }))
+    .toEqual({ accepted: false, problems: expect.arrayContaining(['actions.0.body: invalid_type']) });
+  expect(await submit([])).toEqual({ accepted: false, problems: ['.: invalid_type'] });
   expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'lead_plan_refused' }));
   expect(await submit(JSON.parse(plan([{ ...create, repo: 'example/other' }])))).toEqual({ accepted: false, problems: ['repo: other_repo'] });
   expect(await submit(JSON.parse(plan()))).toEqual({ accepted: true });
   expect(await submit(JSON.parse(plan([{ kind: 'comment', number: 12, body: 'Later' }])))).toEqual({ accepted: false, problems: ['already_submitted'] });
+  expect(warn).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'lead_plan_refused', problems: ['already_submitted'] }));
   expect(await leadRun(config, fires, state, answer('Plan submitted.'), box, run.fire_id, submitted)).toBe(true);
   expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8')).actions).toEqual([create]);
 });

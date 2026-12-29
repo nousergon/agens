@@ -1,6 +1,6 @@
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tool } from 'ai';
+import { jsonSchema, tool } from 'ai';
 import { z } from 'zod';
 import { connect, SandboxUnavailable } from './bash.js';
 import type { SandboxDetail, Toolbox } from './bash.js';
@@ -42,11 +42,21 @@ class PlanInvalid extends FixedError {
   constructor(readonly issues: string[]) { super('lead_reply_invalid'); }
 }
 
+// Each issue as `path: code`, a union's own branches included, so a missing field is named rather than its union.
+function leaves(issues: readonly z.core.$ZodIssue[], base: PropertyKey[]): string[] {
+  return issues.flatMap((issue) => {
+    const path = [...base, ...issue.path];
+    return issue.code === 'invalid_union' && issue.errors.length
+      ? issue.errors.flatMap((branch) => leaves(branch, path))
+      : [`${path.map(String).join('.') || '.'}: ${issue.code}`];
+  });
+}
+
 // A plan, from submit_plan or a reply: the schema, then the run's own repository.
 function checked(input: unknown, repo: string): z.infer<typeof plan> {
   const result = plan.safeParse(input);
   if (!result.success) {
-    throw new PlanInvalid(result.error.issues.slice(0, 10).map((issue) => `${issue.path.join('.') || '.'}: ${issue.code}`));
+    throw new PlanInvalid([...new Set(leaves(result.error.issues, []))].slice(0, 10));
   }
   if ([result.data.repo, ...result.data.actions.map((action) => action.repo)]
     .some((named) => named !== undefined && named !== repo)) throw new PlanInvalid(['repo: other_repo']);
@@ -77,23 +87,25 @@ export type Submitted = { plan?: z.infer<typeof plan> };
 
 // The run's toolbox with `submit_plan`: the model hands over its plan as a tool call, and every check runs here, so
 // each refusal is logged with its paths and goes back to the model as the tool's result, inside the run's own step
-// budget and deadline. Its input schema is open, so no check happens where it can't be logged.
+// budget and deadline.
 export function withSubmitPlan(toolbox: Toolbox, repo: string, submitted: Submitted): Toolbox {
   return { ...toolbox, tools: (event_id, requester) => ({ ...toolbox.tools(event_id, requester),
     submit_plan: tool({
       description: 'Hand over your plan of issue changes for this track, the JSON object the brief describes. The '
         + 'first plan accepted is applied after you stop. Then reply with one short line.',
-      inputSchema: z.looseObject({}),
+      // No `validate`: the SDK passes any input through, so every refusal is made, and logged, in execute.
+      inputSchema: jsonSchema<unknown>({ type: 'object' }),
       execute: async (input) => {
-        if (submitted.plan) return { accepted: false, problems: ['already_submitted'] };
+        let problems: string[];
         try {
+          if (submitted.plan) throw new PlanInvalid(['already_submitted']);
           submitted.plan = checked(input, repo);
           return { accepted: true };
         } catch (refused) {
-          const problems = refused instanceof PlanInvalid ? refused.issues : ['unchecked'];
-          log.warn({ event: 'lead_plan_refused', event_id, problems });
-          return { accepted: false, problems };
+          problems = refused instanceof PlanInvalid ? refused.issues : ['unchecked'];
         }
+        log.warn({ event: 'lead_plan_refused', event_id, problems });
+        return { accepted: false, problems };
       },
     }) }) };
 }
