@@ -371,6 +371,14 @@ it('plan_mode_lost_per_model: a mode the named list leaves out is read from the 
   expect([models.kind('example-plan'), models.kind('example-api'), models.kind('example-unlisted')]).toEqual(['plan', 'api', null]);
 });
 
+// Only claude-plan counted as a plan, so a ChatGPT plan model went to the API path, which the router refuses.
+it.each(['claude-plan', 'chatgpt-plan'])('plan_mode_sent_as_api: mode %s starts the plan connector', async (mode) => {
+  vi.stubGlobal('fetch', async () => Response.json({ data: [{ id: 'example-plan', mode }, { id: 'example-api', mode: 'chat' }] }));
+  const models = catalog(loadConfig(configFile(pickable, { choosers: ['UREADER'] })), true);
+  await models.refresh(new AbortController().signal);
+  expect([models.kind('example-plan'), models.kind('example-api')]).toEqual(['plan', 'api']);
+});
+
 // A failed model list once ended every job and script turn, although their configured models need no list.
 it('catalog_failure_blocked_scheduled_work: API models still answer, and an unclassified model is refused to outsiders', async () => {
   const config = loadConfig(configFile(['example-first']));

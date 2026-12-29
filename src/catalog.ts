@@ -79,10 +79,11 @@ export class Catalog {
     signal.throwIfAborted();
   }
 
-  // 'plan', 'api', or null when the router's list has not named the model, so its mode is unknown.
+  // 'plan', 'api', or null when the router's list has not named the model, so its mode is unknown. The router names
+  // every subscription mode `<plan>-plan` (claude-plan, chatgpt-plan), so a new plan needs no change here.
   kind(model: string): 'plan' | 'api' | null {
     if (!this.modeOf.has(model)) return null;
-    return this.modeOf.get(model) === 'claude-plan' ? 'plan' : 'api';
+    return this.modeOf.get(model)?.endsWith('-plan') ? 'plan' : 'api';
   }
 
   // Whether a refresh has succeeded, so modes are known.
