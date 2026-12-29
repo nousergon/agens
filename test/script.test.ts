@@ -1,26 +1,29 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, expect, it, vi } from 'vitest';
+import { setTimeout } from 'node:timers/promises';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import type { Turn } from '../src/router.js';
 import { Runtime } from '../src/runtime.js';
+import type { Send } from '../src/runtime.js';
 import { outbox, script } from '../src/script.js';
 import { State } from '../src/state.js';
 
 afterEach(() => vi.unstubAllEnvs());
+
+const config: Config = {
+  workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
+  state_path: ':memory:', context_path: 'role.md', context_sha256: 'unused',
+  router: { base_url: 'https://router.example/v1', models: ['example-model'], key_env: 'EXAMPLE_KEY' },
+  slack: { bot_token_env: 'MISSING_BOT_TOKEN', app_token_env: 'MISSING_APP_TOKEN' },
+};
 
 it('runs the script contract through the same runtime without reading Slack credentials, counting each reply\'s model steps', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agens-script-'));
   const events = join(dir, 'events.json');
   const output = join(dir, 'outbox.jsonl');
   const results = join(dir, 'results.json');
-  const config: Config = {
-    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
-    state_path: ':memory:', context_path: 'role.md', context_sha256: 'unused',
-    router: { base_url: 'https://router.example/v1', models: ['example-model'], key_env: 'EXAMPLE_KEY' },
-    slack: { bot_token_env: 'MISSING_BOT_TOKEN', app_token_env: 'MISSING_APP_TOKEN' },
-  };
   vi.stubEnv('MISSING_BOT_TOKEN', undefined);
   vi.stubEnv('MISSING_APP_TOKEN', undefined);
   const state = new State(config);
@@ -31,13 +34,22 @@ it('runs the script contract through the same runtime without reading Slack cred
       { event_id: 'example-command', kind: 'dm', text: 'settle unknown' },
     ]));
     // A reply that used a tool took more than one model step, so a bench can see it; one without steps records null.
-    const answer = vi.fn(async (turns: readonly Turn[]) => ({ reply: turns[0]!.content, served: 'example-model',
-      ...(turns[0]!.content === 'Hello in channel' ? { steps: 2 } : {}) }));
+    // All events at once would be a burst that a router's rate limit refuses: the bench then fails by its own pace.
+    let open = 0;
+    let most = 0;
+    const answer = vi.fn(async (turns: readonly Turn[]) => {
+      most = Math.max(most, open += 1);
+      await setTimeout(5);
+      open -= 1;
+      return { reply: turns[0]!.content, served: 'example-model',
+        ...(turns[0]!.content === 'Hello in channel' ? { steps: 2 } : {}) };
+    });
     await script(new Runtime(config, state, answer, outbox(output), async () => []), config, events, results, 1);
+    expect(most).toBe(2);
     expect(answer.mock.calls).toEqual([
-      [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-dm'],
-      [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal), 'example-mention'],
-      [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal), 'example-command'],
+      [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-dm', 'UREADER'],
+      [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal), 'example-mention', 'UREADER'],
+      [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal), 'example-command', 'UREADER'],
     ]);
     expect(JSON.parse(readFileSync(results, 'utf8'))).toMatchObject([
       { event_id: 'example-dm', kind: 'dm', status: 'delivered', reply: 'Hello', served: 'example-model', error: null, steps: null },
@@ -60,4 +72,64 @@ it('runs the script contract through the same runtime without reading Slack cred
     state.close();
     rmSync(dir, { recursive: true });
   }
+});
+
+function scriptFixture(count: number, send: Send = async () => {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'agens-script-'));
+  const events = join(dir, 'events.json');
+  const results = join(dir, 'results.json');
+  const state = new State(config);
+  onTestFinished(() => {
+    state.close();
+    rmSync(dir, { recursive: true });
+  });
+  const eventIds = Array.from({ length: count }, (_, index) => `event-${index + 1}`);
+  writeFileSync(events, JSON.stringify(eventIds.map((event_id) => ({ event_id, kind: 'dm', text: 'Hello' }))));
+  const answer = async () => ({ reply: 'Hello', served: config.router.models[0]! });
+  const runtime = new Runtime(config, state, answer, send, async () => []);
+  const receive = vi.spyOn(runtime, 'receive');
+  return { eventIds, state, receive, run: () => script(runtime, config, events, results, 1),
+    results: () => JSON.parse(readFileSync(results, 'utf8')) };
+}
+
+it('later_events_wait_for_the_first', async () => {
+  const gates = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
+  const send = vi.fn<Send>(async (event) => gates[eventIds.indexOf(event.event_id)]!.promise);
+  const { eventIds, state, receive, run, results } = scriptFixture(gates.length, send);
+  const running = run();
+  try {
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(receive).toHaveBeenCalledTimes(1);
+    gates[0]!.resolve();
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    expect(state.result(eventIds[0]!)).toMatchObject({ status: 'delivered' });
+    expect(receive.mock.calls.map(([envelope]) => envelope)).toEqual(eventIds.map((event_id) => expect.objectContaining({ event_id })));
+    expect(new Set(receive.mock.calls.map(([, signal]) => signal)).size).toBe(1);
+    // Finish the third event before the second; the file must still follow input order.
+    gates[2]!.resolve();
+    await vi.waitFor(() => expect(state.result(eventIds[2]!)).toMatchObject({ status: 'delivered' }));
+  } finally {
+    for (const gate of gates) gate.resolve();
+    await running;
+  }
+  expect(results()).toMatchObject(eventIds.map((event_id) => ({ event_id, status: 'delivered' })));
+});
+
+it('first_event_failing_does_not_stop_the_rest', async () => {
+  const { eventIds, receive, run, results } = scriptFixture(3);
+  receive.mockResolvedValueOnce(undefined);
+  await run();
+  expect(receive).toHaveBeenCalledTimes(3);
+  expect(results()).toMatchObject([
+    { event_id: eventIds[0], status: 'failed', error: 'not_admitted' },
+    { event_id: eventIds[1], status: 'delivered' },
+    { event_id: eventIds[2], status: 'delivered' },
+  ]);
+});
+
+it('single_event_script', async () => {
+  const { eventIds, receive, run, results } = scriptFixture(1);
+  await run();
+  expect(receive).toHaveBeenCalledTimes(1);
+  expect(results()).toMatchObject([{ event_id: eventIds[0], status: 'delivered' }]);
 });

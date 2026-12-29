@@ -11,10 +11,13 @@ import { publishCommand } from './expert.js';
 import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
-import { catalog, router } from './router.js';
+import { catalog } from './catalog.js';
+import { withLeadModels } from './tools/lead-model.js';
+import { withReminders } from './remind.js';
+import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { jobSlack, slack, webClient } from './slack.js';
+import { jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -39,6 +42,11 @@ async function main() {
     return;
   }
   process.umask(0o077);
+  if (process.argv[2] === 'slack' && process.argv[3] === 'manifest') {
+    const { values } = parseArgs({ args: process.argv.slice(4), options: commands['slack manifest'].flags });
+    process.stdout.write(slackManifest(loadConfig(required(values.config)), required(values.name)));
+    return;
+  }
   if (process.argv[2] === 'wiki' && process.argv[3] === 'publish-expert') {
     if (!publishCommand(process.argv.slice(4))) process.exitCode = 1;
     return;
@@ -96,35 +104,51 @@ async function main() {
   const state = new State(config);
   const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
   try {
-    const models = catalog(config);
+    // Only `serve` reads the picker's named list; a job or a script reads the headerless list for modes alone.
+    const models = catalog(config, command === 'serve');
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    const answer = router(config, role, () => state.getPick()?.model ?? null, () => models.pickable, toolbox,
-      shared ? () => sharedNotes(shared) : undefined);
+    // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
+    const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
+    let tools = toolbox;
+    if (command === 'serve' && tools) {
+      if (config.reminders) tools = withReminders(tools, config.reminders, state);
+      if (config.leads?.run) tools = withLeadModels(tools, config, state, models);
+    }
+    const answer = router(config, role, pick, pickable, tools,
+      shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
       const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
       if (result.status !== 'delivered') process.exitCode = 1;
     } else if (command === 'serve') {
+      const checkScopes = slackScopeCheck(config, webClient(config, 10_000));
       const health = config.health_path
-        ? new Health(config.health_path, config, state, models, toolbox) : undefined;
+        ? new Health(config.health_path, config, state, models, checkScopes, toolbox) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
-      health?.start(20);
       const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true);
-      // End each running request with a plain notice, stop the sandbox's proxy, then let the signal take its
-      // default course.
+      // End each running request with a plain notice, stop the sandbox's proxy, then exit 0. Re-raising the signal
+      // does nothing in a container, where this process is PID 1 and the kernel drops a signal's default action, so
+      // the stop would hang until the runtime killed it and recorded a failure.
       for (const signal of ['SIGTERM', 'SIGINT'] as const) {
         process.once(signal, () => {
           void runtime.stop().finally(() => (toolbox?.close() ?? Promise.resolve())
-            .finally(() => process.kill(process.pid, signal)));
+            .finally(() => process.exit(0)));
         });
       }
+      if (health) health.start(20);
+      else await checkScopes();
       await transport.start(runtime);
       // Cards and lead threads are kept current by this process, with or without a scheduled `agens act`.
       if (config.approvals) keepShowing(config, webClient(config));
       // Answer what a stopped process left, then retry any notice that failed to send, every five minutes.
       await runtime.recover();
       setInterval(() => { void runtime.recover(); }, 300_000).unref();
+      const followUp = () => void runtime.followUp().catch((error: unknown) => {
+        log.error({ event: 'reminder_failed', ...failure(error) });
+      });
+      followUp();
+      setInterval(followUp, 60_000).unref();
       return;
     } else {
       // Script events are never threaded; there is no earlier thread to read.
@@ -156,10 +180,10 @@ await main().catch((error: unknown) => {
   process.exitCode = 1;
 });
 
-// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
+// A lead run's settings: the run's step limit, and its own sandbox folder.
 function forLeadRun(loaded: Config, fireId: string): Config {
   const run = loaded.leads?.run;
   if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
-  return { ...loaded, router: { ...loaded.router, models: [run.model] },
+  return { ...loaded,
     bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
 }

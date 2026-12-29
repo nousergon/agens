@@ -23,7 +23,7 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           git fetch --no-tags --depth=1 origin "$BASE"
-          image=$(git diff --name-only "$BASE" HEAD -- Containerfile .dockerignore src/ package.json package-lock.json 'tsconfig*.json' examples/fake-router.mjs scripts/image-smoke.sh tools/ .github/workflows/image.yml .github/workflows/ci.yml)
+          image=$(git diff --name-only "$BASE" HEAD -- Containerfile .dockerignore src/ package.json package-lock.json 'tsconfig*.json' connector/ examples/fake-router.mjs scripts/image-smoke.sh tools/ .github/workflows/image.yml .github/workflows/ci.yml)
           if [[ -n "$image" ]]; then
             echo "image=true" >> "$GITHUB_OUTPUT"
           fi
@@ -41,7 +41,7 @@ jobs:
           printf 'abi <abi/4.0>,\ninclude <tunables/global>\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo tee /etc/apparmor.d/bwrap
           sudo apparmor_parser -r /etc/apparmor.d/bwrap
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run lint
       - run: npm test

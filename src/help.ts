@@ -4,6 +4,8 @@ const text = { type: 'string' } as const;
 export const commands = {
   serve: { flags: { config: text },
     does: 'Answer Slack messages until stopped.' },
+  'slack manifest': { flags: { config: text, name: text },
+    does: 'Print a Slack app manifest for this config.' },
   script: { flags: { config: text, events: text, outbox: text, results: text, 'deadline-seconds': text },
     does: 'Run events from a file and write replies to a local outbox.' },
   job: { flags: { config: text, job: text, 'run-id': text },
@@ -16,6 +18,8 @@ export const commands = {
     does: "Check the wiki's rules without a model." },
   'wiki note': { flags: { config: text, fact: text, source: text, date: text },
     optional: ['date'], does: "Add a note to this teammate's inbox." },
+  'wiki sync': { flags: { config: text },
+    does: 'Refresh the wiki clone from its upstream branch.' },
   'wiki consolidate': { flags: { config: text, 'run-id': text },
     does: 'Merge the inbox notes into the shared wiki.' },
   'wiki publish-reports': { flags: { config: text, 'run-id': text },

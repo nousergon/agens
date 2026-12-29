@@ -5,6 +5,7 @@ import type { BlockAction } from '@slack/bolt';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
+import { Catalog } from '../src/catalog.js';
 import { log } from '../src/runtime.js';
 import { homeView, pickModel } from '../src/slack.js';
 import { State } from '../src/state.js';
@@ -21,7 +22,7 @@ beforeEach(() => {
     state_path: join(folder, 'state.db'), health_path: join(folder, 'health.json'), context_path: 'role.md', context_sha256: '0'.repeat(64),
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY',
       models: ['example-primary-id', 'example-second-id', 'example-third-id'] },
-    model_picker: { choosers: ['UCHOOSER'], hide: [] },
+    model_picker: { choosers: ['UCHOOSER'] },
   };
   state = new State(config);
 });
@@ -88,28 +89,65 @@ it('a pick persists across a state reopen', () => {
   expect(stored!.picked_at >= before && stored!.picked_at <= new Date().toISOString()).toBe(true);
 });
 
-it('the home view lists the router models and the active one', () => {
+it('Home shows versions and distinguishes a conversation pick from scheduled work', async () => {
   vi.spyOn(log, 'info').mockImplementation(() => log);
-  const options = listed.map((model) => ({ text: { type: 'plain_text', text: model }, value: model }));
-  const view = (active: string, source: string) => expect.objectContaining({ type: 'home', blocks: [
-    expect.objectContaining({ text: { type: 'mrkdwn', text: `Active model: \`${active}\` (${source})` },
-      accessory: expect.objectContaining({ type: 'static_select', action_id: 'model_pick', options }) }),
-    expect.anything(),
-  ] });
-  const first = homeView(config, state, listed);
-  expect(first).toEqual(view('example-primary-id', 'config'));
-  expect(JSON.stringify(first)).toContain('No pick yet');
-  pickModel(config, state, pick('example-second-id'), listed);
-  const second = homeView(config, state, listed);
-  expect(second).toEqual(view('example-second-id', 'pick'));
-  expect(JSON.stringify(second)).toContain('"initial_option":{"text":{"type":"plain_text","text":"example-second-id"}');
+  const rows = [
+    { id: 'example-primary-id', display_name: 'Example (API)', description: 'example-5.6' },
+    { id: 'example-second-id', display_name: 'Example (subscription)', description: 'example-5.7' },
+  ];
+  const catalog = new Catalog(async () => rows, async () => rows);
+  await catalog.refresh(new AbortController().signal);
+  const first = JSON.stringify(homeView(config, state, catalog));
+  expect(first).toContain('Conversation model: Example (API) (example-5.6) (settings)');
+  expect(first).not.toContain('different model');
+  expect(first).toContain('No pick yet');
+  pickModel(config, state, pick('example-second-id'), catalog.pickable);
+  const second = homeView(config, state, catalog);
+  const options = rows.map(({ id, display_name, description }) => ({
+    text: { type: 'plain_text', text: display_name }, value: id, description: { type: 'plain_text', text: description },
+  }));
+  expect(second.blocks[0]).toMatchObject({
+    text: { type: 'mrkdwn', text: [
+      'Conversation model: Example (subscription) (example-5.7) (pick)',
+      'Scheduled work: Example (API) (example-5.6)',
+      'Scheduled work uses a different model.',
+    ].join('\n') },
+    accessory: { type: 'static_select', action_id: 'model_pick', options, initial_option: options[1] },
+  });
   expect(JSON.stringify(second)).toContain(`Last pick: <@UCHOOSER> at ${state.getPick()!.picked_at}`);
-  // An unknown list shows no dropdown and says so; a list past Slack's 100-option cap names the rest.
-  const unknown = JSON.stringify(homeView(config, state, null));
+});
+
+it('only the described keyword is selectable and its grey version fits Slack', async () => {
+  const catalog = new Catalog(async () => [
+    { id: 'example', display_name: 'Example (API)', description: 'v'.repeat(76) },
+    { id: 'example-5.6' }, { id: 'group' },
+  ], async () => [
+    { id: 'example', display_name: 'Example (API)', description: 'v'.repeat(76) },
+    { id: 'example-5.6' }, { id: 'group' },
+  ]);
+  await catalog.refresh(new AbortController().signal);
+  expect(homeView(config, state, catalog).blocks[0]).toMatchObject({ accessory: { options: [
+    { text: { type: 'plain_text', text: 'Example (API)' }, value: 'example',
+      description: { type: 'plain_text', text: 'v'.repeat(75) } },
+  ] } });
+  const warn = refusals();
+  state.setPick('example-5.6', 'UCHOOSER', 'then');
+  expect(JSON.stringify(homeView(config, state, catalog))).toContain('No pick yet');
+  expect(state.getPick()).toBeNull();
+  expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_cleared', model: 'example-5.6' });
+});
+
+it('Home handles an unknown list and caps the legacy id list at Slack limits', async () => {
+  const many = [...Array.from({ length: 103 }, (_, index) => `example-${String(index).padStart(3, '0')}`), 'x'.repeat(76)];
+  const catalog = new Catalog(async () => many.map((id) => ({ id })), async () => many.map((id) => ({ id })));
+  const unknown = JSON.stringify(homeView(config, state, catalog));
   expect(unknown).not.toContain('static_select');
   expect(unknown).toContain('The router model list is unavailable');
-  const many = [...Array.from({ length: 103 }, (_, index) => `example-${String(index).padStart(3, '0')}`), 'x'.repeat(76)];
-  const capped = homeView(config, state, many);
+  const warn = refusals();
+  await catalog.refresh(new AbortController().signal);
+  expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_names_missing' });
+  const capped = homeView(config, state, catalog);
   expect(JSON.stringify(capped)).toContain('4 more models not shown');
-  expect((capped.blocks[0] as { accessory: { options: unknown[] } }).accessory.options).toHaveLength(100);
+  expect((capped.blocks[0] as { accessory: { options: unknown[] } }).accessory.options).toEqual(
+    many.slice(0, 100).map((id) => ({ text: { type: 'plain_text', text: id }, value: id })));
 });

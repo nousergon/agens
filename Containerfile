@@ -14,6 +14,24 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY src ./src
 RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 
+# krepis-agent, the ACP connector src/plan.ts runs as `krepis-agent <model>`. connector/package-lock.json pins it and
+# every dependency; KREPIS_AGENT_SHA256 is the release tarball's sha256. The check ties that sha256 to the lockfile's
+# sha512, which npm ci then enforces on the bytes it installs. Bump the tag, the sha256 and the lockfile together
+# (README.md "Run the image").
+FROM node AS connector
+ARG KREPIS_AGENT_SHA256=5647941cd97e41d5776c820a824c50b00413415dfcc7f82f84b84469d46d4f43
+WORKDIR /opt/krepis-agent
+COPY connector/package.json connector/package-lock.json ./
+RUN node -e "const {createHash} = require('node:crypto'); \
+      const pin = require('./package-lock.json').packages['node_modules/krepis-agent']; \
+      fetch(pin.resolved).then(async (r) => { if (!r.ok) throw new Error('krepis-agent download: HTTP ' + r.status); \
+        const b = Buffer.from(await r.arrayBuffer()); \
+        const sha256 = createHash('sha256').update(b).digest('hex'); \
+        const sha512 = 'sha512-' + createHash('sha512').update(b).digest('base64'); \
+        if (sha256 !== process.env.KREPIS_AGENT_SHA256 || sha512 !== pin.integrity) \
+          throw new Error('krepis-agent tarball does not match its pins: sha256 ' + sha256); })" \
+    && npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
 FROM node
 # The bash tool's sandbox (bubblewrap, socat, ripgrep: README.md "Bash tool") and the tools a script in it uses.
 # openssh-client: `wiki consolidate` and `wiki publish-expert` push over SSH when the wiki's remote takes only a
@@ -30,6 +48,9 @@ RUN curl -fsSL -o /tmp/gitleaks.tar.gz \
     && tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks && rm /tmp/gitleaks.tar.gz
 # Fixed commands for counts an agent reports, so each count is made the same way every time (README.md "Bash tool").
 COPY --chmod=0755 tools/merged-prs /usr/local/bin/merged-prs
+# The connector before the Agens layers, so a rebuild of Agens alone reuses it.
+COPY --from=connector /opt/krepis-agent /opt/krepis-agent
+RUN ln -s /opt/krepis-agent/node_modules/.bin/krepis-agent /usr/local/bin/krepis-agent
 ENV NODE_ENV=production
 WORKDIR /opt/agens
 COPY --from=build /opt/agens/package.json ./

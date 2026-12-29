@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http, { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import https from 'node:https';
@@ -7,13 +7,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { inspect } from 'node:util';
+import { WebClient } from '@slack/web-api';
+import { SocketModeReceiver } from '@slack/bolt';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import { failure } from '../src/errors.js';
 import type { Event } from '../src/events.js';
-import { Catalog } from '../src/router.js';
+import { Health } from '../src/health.js';
+import { check, fire, Fires } from '../src/lead.js';
+import { Catalog } from '../src/catalog.js';
 import { log, Runtime } from '../src/runtime.js';
-import { slack, threadHistory } from '../src/slack.js';
+import { keepNotices, slack, slackManifest, slackScopeCheck, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -36,7 +40,10 @@ async function endpoint(mode: 'reset' | 'drop'): Promise<{ port: number; close: 
     const json = (body: object) => response.writeHead(200, { 'content-type': 'application/json' })
       .end(JSON.stringify(body));
     if (mode === 'reset') return request.socket.destroy();
-    if (request.url === '/api/auth.test') return json({ ok: true, user_id: 'UBOT', bot_id: 'BBOT' });
+    if (request.url === '/api/auth.test') {
+      response.setHeader('x-oauth-scopes', 'app_mentions:read,im:history,im:read');
+      return json({ ok: true, user_id: 'UBOT', bot_id: 'BBOT' });
+    }
     if (request.url === '/api/apps.connections.open' && !opened) {
       opened = true;
       return json({ ok: true, url: `ws://127.0.0.1:${port}/link` });
@@ -70,6 +77,43 @@ function config(dir: string, port: number) {
     slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' },
   } satisfies Config;
 }
+
+it('serve posts a decision once across restarts, skips a repeat, then posts again after success', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agens-notices-'));
+  const track = { runner: 'routine' as const, repo: 'example/strategy', number: 7,
+    fire_url: 'https://api.example/fire', token_file: join(dir, 'routine') };
+  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1 };
+  const settings = { ...config(dir, 0), leads, channels: ['CEXAMPLE'], state_path: join(dir, 'state.db') };
+  const fires = new Fires(settings.state_path);
+  const postMessage = vi.fn(async () => ({}));
+  const pass = () => keepNotices(settings, { chat: { postMessage } })();
+  const info = vi.spyOn(log, 'info').mockImplementation(() => {});
+  const end = async (reason: string) => {
+    const run = await fire(leads, fires, async () => ({ session_url: 'https://example.org' }), track, Date.now(), async () => {});
+    await check(leads, fires, async () => [{ author: 'lead-bot', at: Date.now(),
+      body: `stopped at · fire ${run.fire_id} · #3 · ${reason}` }], async () => 0);
+  };
+  try {
+    await end('needs_decision');
+    await pass();
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ channel: 'CEXAMPLE',
+      text: 'Track example/strategy#7 stopped on item #3 (needs_decision). https://github.com/example/strategy/issues/7' }));
+    await end('needs_decision');
+    await pass();
+    await pass();
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    await end('done');
+    await end('needs_decision');
+    await pass();
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(info.mock.calls.map(([line]) => (line as { event: string }).event)
+      .filter((event) => event.startsWith('lead_notice_')))
+      .toEqual(['lead_notice_posted', 'lead_notice_skipped', 'lead_notice_posted']);
+  } finally {
+    fires.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 async function serve(mode: 'reset' | 'drop', dir: string) {
   const { port, close } = await endpoint(mode);
@@ -119,10 +163,14 @@ it('slack failures at start or after connecting never log a credential', async (
     for (const { output } of [start, drop]) expect(output).not.toMatch(/never-logged/);
     const lines = (output: string) => output.trim().split('\n').map((line) => JSON.parse(line) as unknown);
     expect(start.code).toBe(1);
-    expect(lines(start.output)).toEqual([expect.objectContaining({ event: 'command_failed',
-      error: 'slack_start_failed', name: 'Error', code: 'slack_webapi_request_error' })]);
+    expect(lines(start.output)).toEqual([
+      expect.objectContaining({ event: 'slack_scopes_unread', name: 'Error', code: 'slack_webapi_request_error' }),
+      expect.objectContaining({ event: 'command_failed', error: 'slack_start_failed',
+        name: 'Error', code: 'slack_webapi_request_error' }),
+    ]);
     expect(drop.code).toBe(1);
-    const [first, ...rest] = lines(drop.output);
+    const [scopes, first, ...rest] = lines(drop.output);
+    expect(scopes).toEqual(expect.objectContaining({ event: 'slack_scopes_missing', scopes: ['chat:write'] }));
     expect(first).toEqual(expect.objectContaining({ event: 'socket_mode_started' }));
     // The SDK's error line and the rejection are written in the same tick; either may come first.
     expect(rest).toHaveLength(2);
@@ -134,6 +182,194 @@ it('slack failures at start or after connecting never log a credential', async (
     rmSync(dir, { recursive: true, force: true });
   }
 }, 60_000);
+
+it('Home publishes lead tracks only for a listed user in the configured Slack workspace and app', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agens-home-'));
+  const settings = { ...config(dir, 0), leads: { tracks: [{ runner: 'api', repo: 'example/project', number: 7 }],
+    authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+    run: { brief_path: join(dir, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 600,
+      out_path: join(dir, 'out'), workdir: join(dir, 'work'), models: ['lead-model'], max_steps: 50 } } } satisfies Config;
+  const state = new State(settings);
+  vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
+  vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
+  const init = vi.spyOn(SocketModeReceiver.prototype, 'init');
+  vi.spyOn(SocketModeReceiver.prototype, 'start').mockResolvedValue({ ok: true });
+  const call = vi.spyOn(WebClient.prototype, 'apiCall').mockImplementation(async (method) => {
+    if (method === 'auth.test') return { ok: true, user_id: settings.bot_user, bot_id: 'BBOT' };
+    if (method === 'views.publish') return { ok: true };
+    throw new Error('unexpected Slack method');
+  });
+  try {
+    const transport = slack(settings, state, new Catalog(async () => []));
+    await transport.start(new Runtime(settings, state, vi.fn(), transport.send, transport.history));
+    const [app] = init.mock.calls[0]!;
+    const open = (team_id: string | undefined, api_app_id: string | undefined, user: string, tab = 'home') =>
+      app.processEvent({ ack: vi.fn(), body: { type: 'event_callback', team_id, api_app_id, event_id: 'EvHome',
+        event: { type: 'app_home_opened', user, tab } } });
+    await open(settings.workspace, settings.app, 'UOTHER');
+    await open('TOTHER', settings.app, 'UREADER');
+    await open(settings.workspace, 'AOTHER', 'UREADER');
+    await open(undefined, settings.app, 'UREADER');
+    await open(settings.workspace, undefined, 'UREADER');
+    await open(settings.workspace, settings.app, 'UREADER', 'messages');
+    expect(call.mock.calls.filter(([method]) => method === 'views.publish')).toEqual([]);
+    await open(settings.workspace, settings.app, 'UREADER');
+    expect(call.mock.calls.filter(([method]) => method === 'views.publish')).toEqual([
+      ['views.publish', expect.objectContaining({ user_id: 'UREADER', view: { type: 'home', blocks: [
+        expect.objectContaining({ text: { type: 'plain_text', text: 'Lead models (default): lead-model' } }),
+        expect.objectContaining({ text: { type: 'plain_text', text: 'example/project#7 (default)' } }),
+      ] } })],
+    ]);
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('slack app manifest', () => {
+  const base: Config = {
+    workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
+    context_path: 'role.md', context_sha256: '0'.repeat(64), state_path: ':memory:',
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+  };
+  const scopes = (output: string) => output.split('\n')
+    .filter((line) => line.startsWith('      - ') && line.includes(':'))
+    .map((line) => line.slice('      - '.length));
+  const events = (output: string) => output.split('\n')
+    .filter((line) => line.startsWith('      - ') && !line.includes(':'))
+    .map((line) => line.slice('      - '.length));
+
+  it('a minimal config gives only the base Socket Mode manifest', () => {
+    const output = slackManifest(base, 'Example Agent');
+    expect(output).toContain('display_information:\n  name: Example Agent\n');
+    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
+    expect(events(output)).toEqual(['app_mention', 'message.im']);
+    expect(output).toContain('socket_mode_enabled: true');
+    expect(output).not.toContain('app_home');
+    expect(output).not.toContain('interactivity');
+    expect(output).not.toContain('TEXAMPLE');
+    expect(output).not.toContain('AEXAMPLE');
+    expect(output).not.toContain('UBOT');
+  });
+
+  it('model_picker adds the Home tab, app_home_opened and interactivity', () => {
+    const output = slackManifest({ ...base, health_path: '/tmp/health', model_picker: { choosers: ['UREADER'] } }, 'Example');
+    expect(output).toContain('home_tab_enabled: true');
+    expect(events(output)).toContain('app_home_opened');
+    expect(output).toContain('interactivity:\n    is_enabled: true');
+    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
+  });
+
+  it('approvals adds the Home tab, app_home_opened and interactivity', () => {
+    const output = slackManifest({ ...base, approvals: { approvers: ['UREADER'], repos: ['example/repo'],
+      outbox_path: '/tmp/outbox', expire_minutes: 60, github_api_url: 'https://api.github.example' } }, 'Example');
+    expect(output).toContain('home_tab_enabled: true');
+    expect(events(output)).toContain('app_home_opened');
+    expect(output).toContain('interactivity:\n    is_enabled: true');
+    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
+  });
+
+  it('thread_history adds the history scopes once each and keeps them sorted', () => {
+    const output = slackManifest({ ...base, thread_history: { max_messages: 20, max_chars: 4000 } }, 'Example');
+    expect(scopes(output)).toEqual(['app_mentions:read', 'channels:history', 'chat:write',
+      'groups:history', 'im:history', 'im:read']);
+  });
+
+  it('jobs add the channel read scopes', () => {
+    const output = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
+      prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
+    expect(scopes(output)).toEqual(['app_mentions:read', 'channels:read', 'chat:write',
+      'groups:read', 'im:history', 'im:read']);
+  });
+
+  it('prints the manifest from the command without ids or tokens', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agens-manifest-'));
+    try {
+      const settings = { ...config(dir, 0), slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN',
+        app_token_env: 'EXAMPLE_APP_TOKEN' } };
+      writeFileSync(join(dir, 'config.json'), JSON.stringify(settings));
+      const run = await cli(dir, 0, ['slack', 'manifest', '--config', join(dir, 'config.json'),
+        '--name', 'Example Agent'], { EXAMPLE_BOT_TOKEN: token, EXAMPLE_APP_TOKEN: appToken });
+      expect(run).toMatchObject({ code: 0, stderr: '' });
+      expect(run.stdout).toContain('name: Example Agent');
+      expect(run.stdout).not.toContain('TEXAMPLE');
+      expect(run.stdout).not.toContain('AEXAMPLE');
+      expect(run.stdout).not.toContain('UBOT');
+      expect(run.stdout).not.toContain(token);
+      expect(run.stdout).not.toContain(appToken);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+async function scopeHealth(run: (beat: () => Promise<unknown>, scopes: (header?: string) => void) => Promise<void>) {
+  let header: string | undefined;
+  // Fake HTTP, not auth.test: the SDK must turn the actual header into scope metadata.
+  const client = new WebClient(token, { retryConfig: { retries: 0 }, adapter: async (request) => {
+    expect(request.url).toBe('https://slack.com/api/auth.test');
+    return { config: request, request: { path: '/api/auth.test' }, status: 200, statusText: 'OK',
+      data: { ok: true, user_id: 'UBOT', bot_id: 'BBOT' },
+      headers: header === undefined ? {} : { 'x-oauth-scopes': header } };
+  } });
+  const dir = mkdtempSync(join(tmpdir(), 'agens-scopes-'));
+  const settings = { ...config(dir, 0), channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
+    prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } };
+  const state = new State(settings);
+  const path = join(dir, 'health.json');
+  const health = new Health(path, settings, state, new Catalog(async () => []), slackScopeCheck(settings, client));
+  try {
+    await run(async () => {
+      await health.beat();
+      return (JSON.parse(readFileSync(path, 'utf8')) as { slack_scopes_missing: unknown }).slack_scopes_missing;
+    }, (scopes) => { header = scopes; });
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const jobsGrant = 'app_mentions:read, channels:read, chat:write, im:history, im:read';
+
+it('slack_scope_missing_unseen_until_job', async () => {
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  await scopeHealth(async (beat, scopes) => {
+    scopes(jobsGrant);
+    expect(await beat()).toEqual(['groups:read']);
+    expect(await beat()).toEqual(['groups:read']);
+    expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'slack_scopes_missing', scopes: ['groups:read'] });
+
+    scopes('im:history,chat:write,im:read,app_mentions:read');
+    expect(await beat()).toEqual(['channels:read', 'groups:read']);
+    expect(error).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['channels:read', 'groups:read'] });
+
+    scopes(`${jobsGrant}, groups:read`);
+    expect(await beat()).toEqual([]);
+    expect(error).toHaveBeenCalledTimes(2);
+
+    scopes(jobsGrant);
+    expect(await beat()).toEqual(['groups:read']);
+    expect(error).toHaveBeenCalledTimes(3);
+  });
+});
+
+it('a missing or malformed OAuth scope header never leaves an old healthy scope report', async () => {
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  await scopeHealth(async (beat, scopes) => {
+    scopes(`${jobsGrant}, groups:read`);
+    expect(await beat()).toEqual([]);
+    scopes();
+    expect(await beat()).toBeNull();
+    scopes(`${jobsGrant}, groups:read,,${token}`);
+    expect(await beat()).toBeNull();
+    expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'slack_scopes_unread', error: 'unexpected_error', name: 'TypeError' });
+
+    scopes(jobsGrant);
+    expect(await beat()).toEqual(['groups:read']);
+    expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['groups:read'] });
+  });
+});
 
 describe('thread history reader', () => {
   const event: Event = { event_id: 'example-event', kind: 'mention', text: 'Current question', channel: 'CEXAMPLE',

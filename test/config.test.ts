@@ -39,17 +39,14 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
-it('names a wrong value and a missing field', () => {
-  const wrong = base();
-  wrong.router.models = [];
-  expect(failed(wrong)).toStrictEqual({ error: 'invalid_config', fields: ['router.models'] });
+it('checks each key separately, names an unknown key by its place and an unsafe key as other without its value, and collapses repeated unsafe paths', () => {
+  const key = 'a'.repeat(30);
+  const token = 'sk-'.padEnd(40, 'x');
+  const bash = { workdir: '/w', [key]: 1, [key + 'b']: 2, '': 3, env: { [token]: 'X' } };
+  expect(failed({ ...base(), bash })).toStrictEqual({
+    error: 'invalid_config', fields: ['bash.env.other', `bash.${key}`, 'bash.other'],
+  });
 
-  const missing: Partial<ReturnType<typeof base>> = base();
-  delete missing.context_path;
-  expect(failed(missing)).toStrictEqual({ error: 'invalid_config', fields: ['context_path'] });
-});
-
-it('names an unknown key by its place, and an unsafe key as other', () => {
   const unknown = { ...base(), bash: { workdir: '/w', workdirs: '/x' } };
   expect(failed(unknown)).toStrictEqual({ error: 'invalid_config', fields: ['bash.workdirs'] });
 
@@ -59,16 +56,15 @@ it('names an unknown key by its place, and an unsafe key as other', () => {
   expect(JSON.stringify(line)).not.toContain('sk-secret-value');
 });
 
-it('checks each key separately and collapses repeated unsafe paths', () => {
-  const key = 'a'.repeat(30);
-  const token = 'sk-'.padEnd(40, 'x');
-  const bash = { workdir: '/w', [key]: 1, [key + 'b']: 2, '': 3, env: { [token]: 'X' } };
-  expect(failed({ ...base(), bash })).toStrictEqual({
-    error: 'invalid_config', fields: ['bash.env.other', `bash.${key}`, 'bash.other'],
-  });
-});
+it('names a wrong value and a missing field, and the fields of a rule across fields', () => {
+  const wrong = base();
+  wrong.router.models = [];
+  expect(failed(wrong)).toStrictEqual({ error: 'invalid_config', fields: ['router.models'] });
 
-it('names the fields of a rule across fields', () => {
+  const missing: Partial<ReturnType<typeof base>> = base();
+  delete missing.context_path;
+  expect(failed(missing)).toStrictEqual({ error: 'invalid_config', fields: ['context_path'] });
+
   const pair = { ...base(), policy_context_path: 'policy.md' };
   expect(failed(pair)).toStrictEqual({
     error: 'invalid_config', fields: ['policy_context_path', 'policy_context_sha256'],
@@ -165,3 +161,7 @@ it('rejects flags on config schema', async () => {
   const run = await cli(folder, 0, ['config', 'schema', '--config', path], {});
   expect(run.code).toBe(1);
 }, 60_000);
+
+it('refuses reminders without bash, because the model would have no tool loop to use them in', () => {
+  expect(failed({ ...base(), reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });
+});

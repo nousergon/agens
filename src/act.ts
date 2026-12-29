@@ -142,7 +142,7 @@ const LATE_MS = 10 * 60_000;
 
 // Everything a card and its thread must show that needs no write token: expired cards, lead start outcomes, a start
 // or run still not begun after LATE_MS, and each step of each run of an approved start, in order, so the person
-// learns of every start, pull request, failure and stop without asking. Only `serve` runs it, in one loop, so one
+// learns of every start, success, failure and stop without asking. Only `serve` runs it, in one loop, so one
 // process posts every line in order. A line is recorded after Slack accepted it, so a failed post, or a process
 // stopped before Slack answered, is posted on a later pass. Returns false when any update or post failed.
 export async function showAll(config: Config, store: Proposals, client: CardClient, now = Date.now(),
@@ -197,15 +197,23 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
   const [kind] = step.split(':', 1);
   switch (kind) {
     case 'started': return `${which} started.`;
+    case 'applied':
+    case 'planned':
     case 'opened': {
-      const opened = run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
-      return `${which} ${opened}. ${n >= runs ? 'That was the last approved run.'
+      const result = kind === 'applied' ? 'finished. The host applied its issue plan'
+        : kind === 'planned' ? 'finished. The host recorded its issue plan and wrote nothing (record mode)'
+        : run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
+      return `${which} ${result}. ${kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
+        : n >= runs ? 'That was the last approved run.'
         : !late ? 'The next starts within five minutes while the track has open items.'
           : 'It ran past its deadline, so no further run starts until a new approval.'}`;
     }
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
-    case 'failed': return `${which} failed (${run.error ?? 'unknown'}). No further run starts until a new approval.`;
+    case 'failed': {
+      const detail = run.error_detail ? `: ${run.error_detail}` : '';
+      return `${which} failed (${run.error ?? 'unknown'}${detail}). No further run starts until a new approval.`;
+    }
     default: return `${which} stopped reporting (deadline passed). No further run starts until a new approval.`;
   }
 }

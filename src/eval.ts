@@ -6,7 +6,8 @@ import type { Toolbox } from './bash.js';
 import { readJson } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
-import { catalog, router } from './router.js';
+import { catalog } from './catalog.js';
+import { router } from './router.js';
 import { log, setLogToStderr } from './runtime.js';
 
 // A runaway backstop for one question, tool calls included.
@@ -53,7 +54,10 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
   const toStdout = resultsPath === '/dev/stdout';
   if (toStdout) setLogToStderr(true);
   try {
-    const models = only ?? await catalog(config).refresh(AbortSignal.timeout(30_000));
+    // The headerless list: every id for this key, with each model's mode. Named models need no list: the router
+    // reads it for their modes and goes on without it, as any model call does.
+    const inventory = catalog(config);
+    const models = only ?? await inventory.refresh(new AbortController().signal);
     const results = [];
     const summary = [];
     for (const model of models) {
@@ -61,8 +65,8 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
       let passed = 0;
       let errors = 0;
       let totalSeconds = 0;
-      const answer = router({ ...config, model_picker: undefined, router: { ...config.router, models: [model] } }, role,
-        undefined, undefined, toolbox);
+      const answer = router({ ...config, router: { ...config.router, models: [model] } }, role,
+        undefined, undefined, toolbox, undefined, inventory);
       for (const { id, question, check: expected } of parsed.data) {
         const started = performance.now();
         const row = { model, id, pass: false, steps: null as number | null, seconds: 0, error: null as string | null };

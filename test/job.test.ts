@@ -57,7 +57,7 @@ afterEach(() => {
 
 const spec = (runId = '2026-12-23T09:00:00Z'): JobSpec => loadJob(config, 'weekly', runId);
 
-it('a timer rerun with the same run id posts once, so a retried trigger never duplicates a report', async () => {
+it('a timer rerun with the same run id posts once, and the job command exits 1 without posting or leaking the prompt or credentials until a same-id retry posts once', async () => {
   const { slack, postMessage } = client();
   const answer = model();
   expect(await job(config, state, answer, slack, spec(), signal)).toMatchObject({ status: 'delivered' });
@@ -78,13 +78,60 @@ it('a timer rerun with the same run id posts once, so a retried trigger never du
   expect(postMessage).toHaveBeenCalledTimes(1);
   expect(await job(config, state, answer, slack, spec('next-run'), signal)).toMatchObject({ status: 'delivered' });
   expect(postMessage).toHaveBeenCalledTimes(2);
-});
+
+  // The command's exit status is what the timer's OnFailure acts on.
+  let routerUp = false;
+  const posts: string[] = [];
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => {
+      const json = (status: number, value: object) =>
+        response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
+      if (request.url === '/api/conversations.members') return json(200, { ok: true, members: ['UBOT', 'UREADER'] });
+      if (request.url === '/api/chat.postMessage') {
+        posts.push(body);
+        return json(200, { ok: true, ts: '1.000001' });
+      }
+      if (request.url === '/v1/chat/completions' && routerUp) {
+        return json(200, { model: 'example-served', choices: [{ message: { role: 'assistant', content: reply } }] });
+      }
+      return json(500, { error: 'down' });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as { port: number }).port;
+  try {
+    const role = 'Example role\n';
+    writeFileSync(join(folder, 'role.md'), role);
+    writeFileSync(join(folder, 'config.json'), JSON.stringify({ ...config,
+      context_sha256: createHash('sha256').update(role).digest('hex'),
+      router: { ...config.router, base_url: `http://127.0.0.1:${port}/v1` },
+      slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' } }));
+    const run = (id: string) => cli(folder, port, ['job', '--config', join(folder, 'config.json'), '--job', 'weekly',
+      '--run-id', id], { EXAMPLE_KEY: 'synthetic-router-key', EXAMPLE_BOT_TOKEN: 'synthetic-bot-token' });
+    const failed = await run('first');
+    expect(failed.code).toBe(1);
+    expect(posts).toEqual([]);
+    routerUp = true;
+    // A retry with the same run id after a failure before any send still posts, once.
+    expect((await run('first')).code).toBe(0);
+    const repeat = await run('first');
+    expect(repeat.code).toBe(0);
+    expect(repeat.output).toMatch(/"event":"claim_held"/);
+    expect(posts).toHaveLength(1);
+    expect([failed.output, repeat.output].join('')).not.toMatch(/weekly numbers|synthetic-/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}, 60_000);
 
 it('posts the reply top-level, escaped, to the job channel, so a report never lands in a thread or pings anyone', async () => {
   const { slack, postMessage } = client();
   const answer = model();
   await job(config, state, answer, slack, spec(), signal);
-  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, 'job:weekly:2026-12-23T09:00:00Z');
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, 'job:weekly:2026-12-23T09:00:00Z', undefined);
   expect(postMessage).toHaveBeenCalledWith({ channel: 'CREPORT', text: 'Weekly &lt;report&gt; &amp; notes.',
     mrkdwn: false, unfurl_links: false, unfurl_media: false });
 });
@@ -100,6 +147,14 @@ describe('privacy gate', () => {
     expect(postMessage).not.toHaveBeenCalled();
     expect(info).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'job_finished',
       cause: expect.objectContaining({ error: 'slack_members_failed', platform: 'missing_scope' }) }));
+  });
+
+  it('lets in only the teammates that the job names, so another agent in the channel does not stop its post', async () => {
+    const { slack, postMessage } = client(['UBOT', 'UREADER', 'UMATE']);
+    expect(await job(config, state, model(), slack, spec(), signal)).toMatchObject({ error: 'job_channel_not_private' });
+    config.jobs!.weekly!.teammates = ['UMATE'];
+    expect(await job(config, state, model(), slack, spec('named'), signal)).toMatchObject({ status: 'delivered' });
+    expect(postMessage).toHaveBeenCalledTimes(1);
   });
 
   it('refuses a stranger on any page, or a list without this bot, before any model call, so private text never reaches them', async () => {
@@ -150,55 +205,6 @@ it('logs job steps without the prompt or reply text, so a report never leaks int
   ]);
   expect(JSON.stringify(lines)).not.toMatch(/weekly numbers|Weekly|report>/);
 });
-
-// The command's exit status is what the timer's OnFailure acts on.
-it('the job command exits 1 and posts nothing when the router fails, then a same-id retry posts once and exits 0', async () => {
-  let routerUp = false;
-  const posts: string[] = [];
-  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
-    let body = '';
-    request.on('data', (chunk) => { body += chunk; });
-    request.on('end', () => {
-      const json = (status: number, value: object) =>
-        response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
-      if (request.url === '/api/conversations.members') return json(200, { ok: true, members: ['UBOT', 'UREADER'] });
-      if (request.url === '/api/chat.postMessage') {
-        posts.push(body);
-        return json(200, { ok: true, ts: '1.000001' });
-      }
-      if (request.url === '/v1/chat/completions' && routerUp) {
-        return json(200, { model: 'example-served', choices: [{ message: { role: 'assistant', content: reply } }] });
-      }
-      return json(500, { error: 'down' });
-    });
-  });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const port = (server.address() as { port: number }).port;
-  try {
-    const role = 'Example role\n';
-    writeFileSync(join(folder, 'role.md'), role);
-    writeFileSync(join(folder, 'config.json'), JSON.stringify({ ...config,
-      context_sha256: createHash('sha256').update(role).digest('hex'),
-      router: { ...config.router, base_url: `http://127.0.0.1:${port}/v1` },
-      slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' } }));
-    const run = (id: string) => cli(folder, port, ['job', '--config', join(folder, 'config.json'), '--job', 'weekly',
-      '--run-id', id], { EXAMPLE_KEY: 'synthetic-router-key', EXAMPLE_BOT_TOKEN: 'synthetic-bot-token' });
-    const failed = await run('first');
-    expect(failed.code).toBe(1);
-    expect(posts).toEqual([]);
-    routerUp = true;
-    // A retry with the same run id after a failure before any send still posts, once.
-    expect((await run('first')).code).toBe(0);
-    const repeat = await run('first');
-    expect(repeat.code).toBe(0);
-    expect(repeat.output).toMatch(/"event":"claim_held"/);
-    expect(posts).toHaveLength(1);
-    expect([failed.output, repeat.output].join('')).not.toMatch(/weekly numbers|synthetic-/);
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-}, 60_000);
 
 it('a job\'s extra host and credential reach only that job, never the live agent, and meet the agent\'s own rules', () => {
   const path = join(folder, 'config.json');

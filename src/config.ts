@@ -1,22 +1,16 @@
 import { createHash } from 'node:crypto';
 import { accessSync, constants, readFileSync, realpathSync } from 'node:fs';
-import { relative, resolve, sep } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 
 const nonempty = z.string().trim().min(1);
+export const leadModelChain = z.array(nonempty).min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
-function compiles(pattern: string): boolean {
-  try {
-    new RegExp(pattern);
-    return true;
-  } catch {
-    return false;
-  }
-}
 const text = (max: number) => z.string().max(max).regex(/\S/);
 // A local or HTTPS endpoint, with no credentials, query or fragment in the URL.
 const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
@@ -77,9 +71,7 @@ const schema = z.object({
     key_env: envName,
     models: z.tuple([nonempty], nonempty),
   }),
-  // hide: patterns, each matched against a whole model id, that keep router models off the picker.
-  model_picker: z.strictObject({ choosers: z.tuple([id], id), hide: z.array(nonempty.refine(compiles)).default([]) })
-    .optional(),
+  model_picker: z.strictObject({ choosers: z.tuple([id], id) }).optional(),
   // Opt-in: reading a thread needs the bot's history scopes, which an existing install may lack.
   thread_history: z.strictObject({
     max_messages: z.int().min(1).max(200),
@@ -111,10 +103,14 @@ const schema = z.object({
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   // A job may add hosts and credentials to the sandbox and raise its own step and time limits; the live agent never
   // gets them, because only `forJob` merges them in.
-  jobs: z.record(jobName, z.strictObject({ channel: id, prompt_path: nonempty, prompt_sha256: digest,
+  // `teammates`: other agents' bots that may also be in the job's channel, and so may read its post.
+  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), prompt_path: nonempty,
+    prompt_sha256: digest,
     timeout_s: z.int().min(10).max(3600).default(120),
     bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
       max_steps: z.int().min(1).max(50).optional() }).optional() })).optional(),
+  // Follow-ups the serving agent may promise. The limit only stops a runaway loop.
+  reminders: z.strictObject({ max_open: z.int().min(1).max(1000).default(50) }).optional(),
   // Writes outside Slack. Only `agens act` reads github_token_file; a process that calls the model
   // refuses to start while it can read that file.
   approvals: z.strictObject({
@@ -153,11 +149,11 @@ const schema = z.object({
       z.strictObject({ runner: z.literal('api'), repo: repoName, number: z.int().min(1) }),
     ])).min(1).max(50),
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
-    // to for the host, which starts each run and pushes its branch through the operator's bot.
-    // `model` is the one model every run uses, whatever the teammate's own pick; `max_steps` is the run's tool-call
+    // to for the host, which starts each run and applies its plan through the operator's bot.
+    // `models` is the default chain for tracks without an override. `max_steps` is the run's tool-call
     // limit in place of `bash.max_steps`.
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
-      out_path: absolute, workdir: absolute, model: nonempty, max_steps: z.int().min(1).max(50).default(50) }).optional(),
+      out_path: absolute, workdir: absolute, models: leadModelChain, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
@@ -299,6 +295,8 @@ const schema = z.object({
 }, whenInvalid)
 .superRefine((config, ctx) => {
   if (!isRecord(config) || config.bash !== undefined) return;
+  // Without `bash` the model has no tool loop.
+  if (config.reminders !== undefined) fail(ctx, [['bash'], ['reminders']]);
   const jobs = isRecord(config.jobs) ? config.jobs : undefined;
   if (!jobs) return;
   for (const [name, job] of Object.entries(jobs)) {
@@ -332,7 +330,7 @@ const schema = z.object({
   }
 }, whenInvalid)
 // A lead run's sandbox folder and the folder the host reads its results from lie outside the teammate's sandbox
-// folder and each other, so no request of the teammate's can change a lead's clone or what the host pushes.
+// folder and each other, so no request of the teammate's can change a lead's run folder or what the host applies.
 .superRefine((config, ctx) => {
   if (!isRecord(config)) return;
   const leads = isRecord(config.leads) ? config.leads : undefined;
@@ -458,6 +456,23 @@ export function loadRole(config: Config): string {
 
 // NAME_FILE (the Docker/Compose secrets convention) names a file, such as one on a tmpfs, so the
 // value need not sit in the process environment or the container's runtime config.
+// A router base URL without trailing slashes, so a path joined to it has exactly one slash.
+export function routerBase(url: string): string {
+  return url.replace(/\/+$/, '');
+}
+
+// Every router URL this program calls: the base URL and a path such as `/models`.
+export function routerUrl(config: Config, path = ''): string {
+  return routerBase(config.router.base_url) + path;
+}
+
+export const kept = (statePath?: string): statePath is string => statePath !== undefined && statePath !== ':memory:';
+
+// Where Codex keeps and renews its own sign-in: one folder per agent, beside its database. An agent that keeps
+// nothing uses the folder of whoever runs it, as Codex itself would.
+export const codexFolder = (statePath?: string): string =>
+  kept(statePath) ? join(dirname(statePath), 'codex') : process.env.CODEX_HOME || join(homedir(), '.codex');
+
 export function secret(name: string): string {
   const file = process.env[`${name}_FILE`];
   let value: string | undefined;

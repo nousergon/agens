@@ -10,7 +10,7 @@ import type { GitHub } from '../src/act.js';
 import { card, collect, decide } from '../src/approve.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { proposalDir, Proposals } from '../src/proposal.js';
+import { proposalDir, Proposals, trackKey } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
 import { check, Fires, settle, start } from '../src/lead.js';
 import type { OpenItems } from '../src/lead.js';
@@ -47,6 +47,31 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+function db() {
+  return (store as unknown as { db: { prepare: (sql: string) => {
+    all: () => Row[]; run: (...a: unknown[]) => void;
+  } } }).db;
+}
+
+function pendingRows(): Row[] {
+  return db().prepare("SELECT * FROM proposals WHERE status = 'pending' ORDER BY rowid").all();
+}
+
+async function proposeLead(event: string, track: { repo: string; number: number }, runs?: number): Promise<Row> {
+  const dir = proposalDir(config, event);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: track.repo, number: track.number,
+    ...(runs === undefined ? {} : { runs }) }));
+  await collect(config, store, slack, { event_id: event, channel: 'CWORK', thread: '100.000001' });
+  return pendingRows()[0]!;
+}
+
+function approve(row: Row, now?: number): Row {
+  return decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
+    channel: { id: 'CWORK' }, message: { ts: row.card_ts },
+    actions: [{ type: 'button', action_id: 'proposal_approve', value: row.id }] } as never, now)!;
+}
+
 // Stores one proposal per body and approves it, as a tap on its card would.
 async function approved(...bodies: string[]): Promise<Row[]> {
   const dir = proposalDir(config, 'Ev-1');
@@ -55,10 +80,7 @@ async function approved(...bodies: string[]): Promise<Row[]> {
   vi.spyOn(log, 'info').mockImplementation(() => log);
   await collect(config, store, slack, { event_id: 'Ev-1', channel: 'CWORK', thread: '100.000001' });
   vi.restoreAllMocks();
-  return (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
-    .prepare("SELECT * FROM proposals WHERE status = 'pending' ORDER BY rowid").all().map((row) => decide(config, store, {
-      team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' }, channel: { id: 'CWORK' },
-      message: { ts: row.card_ts }, actions: [{ type: 'button', action_id: 'proposal_approve', value: row.id }] } as never)!);
+  return pendingRows().map((row) => approve(row));
 }
 
 it('an executor crash mid-send leaves delivery unknown, and no later run sends it again', async () => {
@@ -226,19 +248,14 @@ it('a lead start for a listed track is tapped, started by the lead unit alone, a
   config.leads = leads;
   const dir = proposalDir(config, 'Ev-2');
   mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12 }));
   writeFileSync(join(dir, 'b.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 13 }));
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   vi.spyOn(log, 'info').mockImplementation(() => log);
-  await collect(config, store, slack, { event_id: 'Ev-2', channel: 'CWORK', thread: '100.000001' });
+  const row = await proposeLead('Ev-2', track);
   // Only a listed track can be proposed.
   expect(warn.mock.calls.map(([line]) => (line as { reason: string }).reason)).toEqual(['track_not_listed']);
-  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
-    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
   expect(card(row!).blocks.some((block) => JSON.stringify(block).includes('Body'))).toBe(false);
-  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
-    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
-    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never);
+  approve(row!);
   // The executor never performs it: it holds no start key.
   const send = vi.fn(async () => 'https://github.example/never');
   update.mockClear();
@@ -247,8 +264,7 @@ it('a lead start for a listed track is tapped, started by the lead unit alone, a
   // A claimed start still in flight is not shown as an outcome.
   expect(store.claim(row!.id)).toBe(true);
   expect(store.unshown(Date.now())).toEqual([]);
-  (store as unknown as { db: { prepare: (sql: string) => { run: (...a: unknown[]) => void } } }).db
-    .prepare("UPDATE proposals SET status = 'approved', error = NULL WHERE id = ?").run(row!.id);
+  db().prepare("UPDATE proposals SET status = 'approved', error = NULL WHERE id = ?").run(row!.id);
   const fires = new Fires(config.state_path);
   const sent: string[] = [];
   const runner = () => ({ reach: async () => {},
@@ -271,25 +287,20 @@ it('a lead start for a listed track is tapped, started by the lead unit alone, a
   expect(update).toHaveBeenCalledTimes(1);
 });
 
-it('a standing lead start runs item after item while each opens a pull request, stops at a failure, and posts each step once in its card thread', async () => {
+it('a standing lead start continues after the host applies a plan, stops at a failure, and posts each step once in its card thread', async () => {
   const track = { runner: 'api' as const, repo: 'example/queue', number: 12 };
   const runs = join(folder, 'runs');
   const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1,
     run: { brief_path: join(folder, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: runs,
-      workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
-  const dir = proposalDir(config, 'Ev-3');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12, runs: 3 }));
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await collect(config, store, slack, { event_id: 'Ev-3', channel: 'CWORK', thread: '100.000001' });
-  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
-    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
-  expect(JSON.stringify(card(row!).blocks)).toContain('Runs: up to 3');
-  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
-    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
-    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never);
+  const row = await proposeLead('Ev-3', track, 3);
+  const blocks = JSON.stringify(card(row!).blocks);
+  expect(blocks).toContain('Runs: up to 3. Each run returns a plan of issue changes.');
+  expect(blocks).toContain('The next run can start once the host confirms it applied the plan.');
+  approve(row!);
   const fires = new Fires(config.state_path);
   const threadLines = () => (slack.chat.postMessage.mock.calls as unknown as [{ thread_ts?: string; text: string }][])
     .map(([args]) => args)
@@ -300,19 +311,19 @@ it('a standing lead start runs item after item while each opens a pull request, 
   const [first] = fires.ofProposal(row!.id);
   expect(fires.claimRun(first!.fire_id, T)).toBe(true);
   expect(await showAll(config, store, slack, T, fires)).toBe(true);
-  // The run ended in Agens; until the host reports its pull request no next run starts.
+  // The run ended in Agens; until the host confirms the plan was applied no next run starts.
   fires.move(first!.fire_id, ['running'], 'ended', { ended_at: T + 1 });
   expect(await check(leads, fires, async () => [], items, T + 2, store)).toBe(true);
   expect(fires.ofProposal(row!.id)).toHaveLength(1);
   writeFileSync(join(runs, `outcome-${first!.fire_id}.json`),
-    JSON.stringify({ fire: first!.fire_id, outcome: 'opened', pull: 41, url: 'https://github.example/pull/41' }));
+    JSON.stringify({ fire: first!.fire_id, outcome: 'applied' }));
   expect(await check(leads, fires, async () => [], items, T + 3, store)).toBe(true);
   const [, second] = fires.ofProposal(row!.id);
   expect(second).toMatchObject({ status: 'running', proposal: row!.id });
   expect(fires.claimRun(second!.fire_id, T + 3)).toBe(true);
   fires.move(second!.fire_id, ['running'], 'ended', { ended_at: T + 4 });
   writeFileSync(join(runs, `outcome-${second!.fire_id}.json`),
-    JSON.stringify({ fire: second!.fire_id, outcome: 'failed', reason: 'bot_push_failed' }));
+    JSON.stringify({ fire: second!.fire_id, outcome: 'failed', reason: 'plan_apply_failed' }));
   // A host refusal fails the run and stops the standing start, though runs and open items remain.
   expect(await check(leads, fires, async () => [], items, T + 5, store)).toBe(true);
   expect(fires.ofProposal(row!.id).map((run) => run.status)).toEqual(['ended', 'failed']);
@@ -320,28 +331,150 @@ it('a standing lead start runs item after item while each opens a pull request, 
   expect(await showAll(config, store, slack, T + 7, fires)).toBe(true);
   expect(threadLines()).toEqual([
     'Run 1 of 3 on example/queue#12 started.',
-    'Run 1 of 3 on example/queue#12 opened <https://github.example/pull/41>. The next starts within five minutes while the track has open items.',
+    'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. The next starts within five minutes while the track has open items.',
     'Run 2 of 3 on example/queue#12 started.',
-    'Run 2 of 3 on example/queue#12 failed (bot_push_failed). No further run starts until a new approval.',
+    'Run 2 of 3 on example/queue#12 failed (plan_apply_failed). No further run starts until a new approval.',
   ]);
   fires.close();
 });
 
-it('an ended run whose host never reports fails after the wait, so a standing start never hangs on it', async () => {
+it('approved runs still settle or time out after their track is removed', async () => {
   const runs = join(folder, 'runs');
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   expect(fires.begin('f1', 'example/queue#12', 0, 1, 'p1')).toBe('ok');
   fires.move('f1', ['delivery_unknown'], 'ended', { ended_at: 0 });
+  expect(fires.begin('f2', 'example/queue#12', 0, 1, 'p2')).toBe('ok');
+  fires.move('f2', ['delivery_unknown'], 'ended', { ended_at: 0 });
   expect(await check(leads, fires, async () => [], async () => 0, 60 * 60_000)).toBe(true);
+  leads.tracks[0]!.number = 13;
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'planned' }));
   expect(await check(leads, fires, async () => [], async () => 0, 91 * 60_000)).toBe(false);
+  expect(fires.get('f2')).toMatchObject({ status: 'ended', outcome: 'planned' });
   expect([fires.get('f1')?.status, fires.get('f1')?.error]).toEqual(['failed', 'lead_outcome_missing']);
   expect(warn.mock.calls.map(([line]) => (line as { event: string }).event)).toContain('lead_outcome_missing');
+  fires.close();
+});
+
+function handFiredRun(runner: 'api' | 'routine' = 'api') {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const track = { repo: 'example/queue', number: 12 };
+  const api = { ...track, runner: 'api' as const };
+  const routine = { ...track, runner: 'routine' as const, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
+  const leads = { tracks: runner === 'api' ? [api] : [routine, { ...api, number: 13 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  expect(fires.begin('f1', trackKey(track), 0, 1)).toBe('ok');
+  expect(fires.move('f1', ['delivery_unknown'], 'ended', { ended_at: 0 })).toBe(true);
+  return { fires, info, warn, track: trackKey(track), path: join(runs, 'outcome-f1.json'),
+    pass: (now: number) => check(leads, fires, async () => [], async () => 0, now, store) };
+}
+
+it.each([
+  [{ outcome: 'planned' }, { status: 'ended', outcome: 'planned', error: null }],
+  [{ outcome: 'failed', reason: 'bot_refused' }, { status: 'failed', outcome: null, error: 'bot_refused' }],
+])('hand_fired_api_run_settles_its_outcome: %j', async (outcome, expected) => {
+  const { fires, track, path, pass } = handFiredRun();
+  writeFileSync(path, JSON.stringify({ fire: 'f1', ...outcome }));
+  expect(await pass(1)).toBe(true);
+  expect(fires.get('f1')).toMatchObject({ proposal: null, ...expected });
+  expect(fires.sinceSuccess(track).map((run) => run.fire_id)).toEqual(expected.status === 'failed' ? ['f1'] : []);
+  fires.close();
+});
+
+it('hand_fired_run_without_file_is_left_alone', async () => {
+  const { fires, info, warn, pass } = handFiredRun();
+  expect(await pass(1)).toBe(true);
+  expect(await pass(1 + 91 * 60_000)).toBe(true);
+  expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: null, error: null });
+  expect(warn).not.toHaveBeenCalled();
+  expect(info.mock.calls.map(([line]) => (line as { event: string }).event)).toEqual(['lead_tracks', 'lead_tracks']);
+  fires.close();
+});
+
+it('routine_track_never_waits', async () => {
+  const { fires, warn, path, pass } = handFiredRun('routine');
+  // This would fail the run if the file were read, even though another track is api.
+  writeFileSync(path, '[]');
+  expect(await pass(91 * 60_000)).toBe(true);
+  expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: null, error: null });
+  expect(warn).not.toHaveBeenCalled();
+  fires.close();
+});
+
+it.each(['', '[]'])('empty_or_odd_file: %j fails a hand-fired run only once', async (text) => {
+  const { fires, warn, path, pass } = handFiredRun();
+  writeFileSync(path, text);
+  expect(await pass(1)).toBe(false);
+  expect(fires.get('f1')).toMatchObject({ status: 'failed', outcome: null, error: 'lead_outcome_invalid' });
+  expect(await pass(2)).toBe(true);
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ event: 'lead_outcome_unread',
+    error: 'lead_outcome_invalid' }));
+  fires.close();
+});
+
+it('a recorded plan settles its run as planned and ends its start, and a bad outcome file fails its run once', async () => {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  for (const id of ['f1', 'f2', 'f3']) {
+    expect(fires.begin(id, 'example/queue#12', 0, 1, `p-${id}`)).toBe('ok');
+    fires.move(id, ['delivery_unknown'], 'ended', { ended_at: 1 });
+  }
+  writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', item: 1, track: 'example/queue#12' }));
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'unknown' }));
+  // A file past the reader's limit.
+  writeFileSync(join(runs, 'outcome-f3.json'), JSON.stringify({ fire: 'f3', outcome: 'planned', actions: ['x'.repeat(1 << 20)] }));
+  expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
+  expect([fires.get('f1')?.status, fires.get('f1')?.outcome]).toEqual(['ended', 'planned']);
+  expect([fires.get('f2')?.status, fires.get('f2')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
+  expect([fires.get('f3')?.status, fires.get('f3')?.error]).toEqual(['failed', 'lead_outcome_refused']);
+  // The next check finds nothing left to settle: each bad file was one alert.
+  expect(await check(leads, fires, async () => [], async () => 0, 3)).toBe(true);
+  expect(warn.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_outcome_unread')).toHaveLength(2);
+  // A settled run is never failed afterwards by a check that read late, and a recorded plan ends its start.
+  expect(fires.failOutcome('f1', 'lead_outcome_missing', 4)).toBe(false);
+  expect(fires.setOutcome('f1', 'applied')).toBe(false);
+  expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: 'planned' });
+  expect(fires.begin('f4', 'example/queue#12', 5, 1, 'p-f1', { runs: 5, within_ms: 1e9 })).toBe('capped');
+  fires.close();
+});
+
+it('a host outcome that carries its whole plan settles its run, and its one URL keeps its old bound', async () => {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  for (const id of ['f1', 'f2']) {
+    expect(fires.begin(id, 'example/queue#12', 0, 1, `p-${id}`)).toBe('ok');
+    fires.move(id, ['delivery_unknown'], 'ended', { ended_at: 1 });
+  }
+  // The 12-29 run's outcome held its 3 issue texts, past the old 4 KB limit; a full plan is far larger.
+  const actions = Array.from({ length: 20 }, (_, n) => ({ action: 'issue-comment', number: n + 1, body: 'é'.repeat(20000), outcome: 'planned' }));
+  writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', actions, item: 1, track: 'example/queue#12' }));
+  // 3,000 characters, over 4 KB in UTF-8.
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'opened', url: `https://github.com/${'é'.repeat(3000)}` }));
+  expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
+  expect(fires.get('f1')?.outcome).toBe('planned');
+  expect([fires.get('f2')?.status, fires.get('f2')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
   fires.close();
 });
 
@@ -350,19 +483,12 @@ it('a run that outlived its deadline never continues a standing start, even when
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
-  const dir = proposalDir(config, 'Ev-4');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12, runs: 2 }));
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await collect(config, store, slack, { event_id: 'Ev-4', channel: 'CWORK', thread: '100.000001' });
-  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
-    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
-  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
-    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
-    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never);
+  const row = await proposeLead('Ev-4', { repo: 'example/queue', number: 12 }, 2);
+  approve(row!);
   const fires = new Fires(config.state_path);
   expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, 0)).toBe(true);
   const [first] = fires.ofProposal(row!.id);
@@ -393,19 +519,12 @@ it('a continuation whose start file cannot be written fails the check and says w
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
-  const dir = proposalDir(config, 'Ev-5');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12, runs: 2 }));
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await collect(config, store, slack, { event_id: 'Ev-5', channel: 'CWORK', thread: '100.000001' });
-  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
-    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
-  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
-    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
-    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never);
+  const row = await proposeLead('Ev-5', { repo: 'example/queue', number: 12 }, 2);
+  approve(row!);
   const fires = new Fires(config.state_path);
   expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, 0)).toBe(true);
   const [first] = fires.ofProposal(row!.id);
@@ -427,19 +546,12 @@ it('an api start that no run takes within the wait fails, frees its lease and it
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
-  const dir = proposalDir(config, 'Ev-6');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12 }));
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await collect(config, store, slack, { event_id: 'Ev-6', channel: 'CWORK', thread: '100.000001' });
-  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
-    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
-  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
-    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
-    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never);
+  const row = await proposeLead('Ev-6', { repo: 'example/queue', number: 12 });
+  approve(row!);
   const fires = new Fires(config.state_path);
   expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, 0)).toBe(true);
   const [run] = fires.ofProposal(row!.id);
@@ -475,18 +587,11 @@ it('an api start that no run takes within the wait fails, frees its lease and it
 it('an approved start that no lead check takes is told in its thread after ten minutes, once, and only serve shows it', async () => {
   config.leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1 };
-  const dir = proposalDir(config, 'Ev-7');
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number: 12 }));
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await collect(config, store, slack, { event_id: 'Ev-7', channel: 'CWORK', thread: '100.000001' });
-  const [row] = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
-    .prepare("SELECT * FROM proposals WHERE status = 'pending'").all();
+  const row = await proposeLead('Ev-7', { repo: 'example/queue', number: 12 });
   const tapped = Date.now() - 11 * 60_000;
-  decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
-    channel: { id: 'CWORK' }, message: { ts: row!.card_ts },
-    actions: [{ type: 'button', action_id: 'proposal_approve', value: row!.id }] } as never, tapped);
+  approve(row!, tapped);
   const lines = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
   const client = { chat: { postMessage: lines, update } };
   // Nine minutes after the tap nothing is said yet.
@@ -514,8 +619,7 @@ it('an approved start that no lead check takes is told in its thread after ten m
 
 it('an expired card whose update failed is updated on a later pass, so it never keeps live buttons', async () => {
   const [row] = await approved('Never tapped');
-  (store as unknown as { db: { prepare: (sql: string) => { run: (...a: unknown[]) => void } } }).db
-    .prepare("UPDATE proposals SET status = 'pending', decided_by = NULL, decided_at = NULL WHERE id = ?").run(row!.id);
+  db().prepare("UPDATE proposals SET status = 'pending', decided_by = NULL, decided_at = NULL WHERE id = ?").run(row!.id);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   update.mockRejectedValueOnce(new Error('slack down'));
@@ -564,14 +668,9 @@ it('an approved start a lead check takes while an earlier late notice is posted 
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   await collect(config, store, slack, { event_id: 'Ev-8', channel: 'CWORK', thread: '100.000001' });
-  const rows = (store as unknown as { db: { prepare: (sql: string) => { all: () => Row[] } } }).db
-    .prepare("SELECT * FROM proposals WHERE status = 'pending' ORDER BY rowid").all();
+  const rows = pendingRows();
   const tapped = Date.now() - 11 * 60_000;
-  for (const row of rows) {
-    decide(config, store, { team: { id: 'TEXAMPLE' }, api_app_id: 'AEXAMPLE', user: { id: 'UAPPROVER' },
-      channel: { id: 'CWORK' }, message: { ts: row.card_ts },
-      actions: [{ type: 'button', action_id: 'proposal_approve', value: row.id }] } as never, tapped);
-  }
+  for (const row of rows) approve(row, tapped);
   // The lead check claims the second start while Slack takes the first notice.
   const lines = vi.fn(async (args: { thread_ts?: string; text: string }) => {
     store.claim(rows[1]!.id);

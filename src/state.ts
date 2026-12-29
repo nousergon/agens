@@ -1,8 +1,10 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { leadModelChain } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
+import { log } from './runtime.js';
 import type { Kind } from './events.js';
 
 type Status = 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
@@ -15,6 +17,11 @@ export type Result = {
   served: string | null;
   error: string | null;
 };
+
+export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
+  set_at: number; due_at: number };
+
+type LeadModels = { models: string[]; set_by: string; set_at: string; reason: string };
 
 export type Pick = { model: string; picked_by: string; picked_at: string };
 
@@ -36,6 +43,13 @@ export class State {
         ) STRICT;
         CREATE TABLE IF NOT EXISTS pending (
           event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS reminders (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread TEXT NOT NULL, user TEXT NOT NULL,
+          note TEXT NOT NULL, set_at REAL NOT NULL, due_at REAL NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS lead_models (
+          track TEXT PRIMARY KEY, models TEXT NOT NULL, set_by TEXT NOT NULL, set_at TEXT NOT NULL, reason TEXT NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS model_pick (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -86,8 +100,39 @@ export class State {
       FROM events WHERE kind != 'job'`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
   }
 
-  getPick(): Pick | null {
-    return (this.db.prepare('SELECT model, picked_by, picked_at FROM model_pick').get() as Pick | undefined) ?? null;
+  leadModels(track: string): LeadModels | null {
+    const row = this.db.prepare('SELECT models, set_by, set_at, reason FROM lead_models WHERE track = ?').get(track);
+    if (!row) return null;
+    let models: unknown;
+    try {
+      models = JSON.parse(String(row.models));
+    } catch (error) {
+      throw new FixedError('lead_models_invalid', error);
+    }
+    const parsed = leadModelChain.safeParse(models);
+    // Stored IDs were already normalized and checked against the catalog when set; do not repair them on read.
+    if (!parsed.success || !Array.isArray(models) || parsed.data.some((id, i) => id !== models[i])) {
+      throw new FixedError('lead_models_invalid');
+    }
+    return { models: parsed.data, set_by: String(row.set_by), set_at: String(row.set_at), reason: String(row.reason) };
+  }
+
+  setLeadModels(track: string, settings: LeadModels): void {
+    this.db.prepare('INSERT OR REPLACE INTO lead_models VALUES (?, ?, ?, ?, ?)')
+      .run(track, JSON.stringify(settings.models), settings.set_by, settings.set_at, settings.reason);
+  }
+
+  clearLeadModels(track: string): void {
+    this.db.prepare('DELETE FROM lead_models WHERE track = ?').run(track);
+  }
+
+  getPick(listed: readonly string[] | null = null): Pick | null {
+    const pick = this.db.prepare('SELECT model, picked_by, picked_at FROM model_pick').get() as Pick | undefined;
+    if (!pick || listed === null || listed.includes(pick.model)) return pick ?? null;
+    if (this.db.prepare('DELETE FROM model_pick WHERE model = ?').run(pick.model).changes) {
+      log.warn({ event: 'model_pick_cleared', model: pick.model });
+    }
+    return null;
   }
 
   setPick(model: string, by: string, at: string): void {
@@ -96,8 +141,9 @@ export class State {
 
   // A request a person was told is being worked on, until its result or a plain failure notice reaches them. A row
   // left by a process that stopped without sending either is answered by the next process at its start.
-  hold(eventId: string, channel: string, thread: string, now = Date.now()): void {
-    this.db.prepare('INSERT OR IGNORE INTO pending VALUES (?, ?, ?, ?)').run(eventId, channel, thread, now);
+  // False when it is held already.
+  hold(eventId: string, channel: string, thread: string, now = Date.now()): boolean {
+    return this.db.prepare('INSERT OR IGNORE INTO pending VALUES (?, ?, ?, ?)').run(eventId, channel, thread, now).changes === 1;
   }
 
   release(eventId: string): void {
@@ -111,6 +157,29 @@ export class State {
       WHERE p.event_id NOT IN (SELECT value FROM json_each(?)) ORDER BY p.held_at`)
       .all(JSON.stringify([...this.active])) as
       { event_id: string; channel: string; thread: string; held_at: number; status: string | null }[];
+  }
+
+  // A follow-up in the thread of the held request that makes the promise. False when `max` are open already.
+  promise(eventId: string, user: string, due: number, note: string, now: number, max: number): boolean {
+    return this.db.prepare(`INSERT INTO reminders (channel, thread, user, note, set_at, due_at)
+      SELECT channel, thread, ?, ?, ?, ? FROM pending WHERE event_id = ? AND (SELECT COUNT(*) FROM reminders) < ?`)
+      .run(user, note, now, due, eventId, max).changes === 1;
+  }
+
+  // Turns every follow-up that is due into a held request, in one transaction: from here on it is a request like a
+  // person's, and `orphans` finds it if this process dies.
+  dueReminders(now: number): Reminder[] {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const due = this.db.prepare('DELETE FROM reminders WHERE due_at <= ? RETURNING *').all(now) as Omit<Reminder, 'event_id'>[];
+      const rows = due.map((row) => ({ ...row, event_id: `reminder:${row.id}` }));
+      for (const row of rows) this.hold(row.event_id, row.channel, row.thread, now);
+      this.db.exec('COMMIT');
+      return rows;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   done(eventId: string): void {

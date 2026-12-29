@@ -1,17 +1,14 @@
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { outline, publishExpert } from '../src/expert.js';
 import { lock } from '../src/wiki.js';
+import { git, wikiRepo } from './wiki-repo.js';
 
-const identity = { GIT_AUTHOR_NAME: 'seed', GIT_AUTHOR_EMAIL: 'seed@example.invalid', GIT_COMMITTER_NAME: 'seed',
-  GIT_COMMITTER_EMAIL: 'seed@example.invalid' };
 let folder: string;
 let repo: string;
-const git = (cwd: string, ...args: string[]) =>
-  execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...identity } }).trim();
 const bare = () => join(folder, 'agens-wiki.git');
 
 const good = (checked = '2026-12-29', view = 'Dashboards should show the few numbers that move a decision.') => [
@@ -50,19 +47,7 @@ function write(text: string) {
 
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-expert-'));
-  repo = join(folder, 'wiki');
-  git(folder, 'init', '-q', '--bare', '-b', 'main', bare());
-  git(folder, 'clone', '-q', bare(), 'wiki');
-  writeFileSync(join(repo, 'index.md'), 'seed\n');
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', 'Seed');
-  git(repo, 'push', '-q', 'origin', 'HEAD:main');
-  git(repo, 'branch', '-q', '--set-upstream-to', 'origin/main');
-  // A stand-in for gitleaks: a finding when the text contains LEAK, a failure to run when it contains BROKEN.
-  mkdirSync(join(folder, 'bin'));
-  writeFileSync(join(folder, 'bin', 'gitleaks'), '#!/bin/sh\ncode=1; prev=\nfor a; do [ "$prev" = --exit-code ] && code=$a; prev=$a; done\n'
-    + 'text=$(cat)\ncase "$text" in *BROKEN*) exit 1;; *LEAK*) exit "$code";; esac\nexit 0\n');
-  chmodSync(join(folder, 'bin', 'gitleaks'), 0o755);
+  repo = wikiRepo(folder, bare());
   vi.stubEnv('PATH', `${join(folder, 'bin')}:${process.env.PATH ?? ''}`);
 });
 
@@ -149,12 +134,12 @@ it('a page with a secret, a broken outline or a bad agent name is refused and le
   expect(git(bare(), 'rev-parse', 'main')).toBe(head);
 });
 
-it('a run refuses to write through a link committed in the wiki, and waits for no other writer of the clone', () => {
+it('a run refuses to write through a link committed in the wiki or at the page itself, never creating its target, and waits for no other writer of the clone', () => {
   publishExpert(paths(write(good())));
   rmSync(join(repo, 'experts', 'neo'), { recursive: true });
   symlinkSync(folder, join(repo, 'experts', 'neo'));
   git(repo, 'add', '-A');
-  execFileSync('git', ['commit', '-q', '-m', 'link'], { cwd: repo, env: { ...process.env, ...identity } });
+  git(repo, 'commit', '-q', '-m', 'link');
   git(repo, 'push', '-q', 'origin', 'HEAD:main');
   expect(() => publishExpert(paths(write(good('2027-01-05')), 'run-2'))).toThrow('expert_path_refused');
   const held = lock(repo);
@@ -163,15 +148,15 @@ it('a run refuses to write through a link committed in the wiki, and waits for n
   } finally {
     held.close();
   }
-});
 
-it('a run refuses a link at the page itself, even one whose target does not exist yet', () => {
+  // A fresh clone for a dangling link at the page itself: its target must still not be created.
+  repo = wikiRepo(mkdtempSync(join(folder, 'page-')), join(folder, 'page.git'));
   publishExpert(paths(write(good())));
   const outside = join(folder, 'outside.md');
   rmSync(join(repo, 'experts', 'neo', 'index.md'));
   symlinkSync(outside, join(repo, 'experts', 'neo', 'index.md'));
   git(repo, 'add', '-A');
-  execFileSync('git', ['commit', '-q', '-m', 'link'], { cwd: repo, env: { ...process.env, ...identity } });
+  git(repo, 'commit', '-q', '-m', 'link');
   git(repo, 'push', '-q', 'origin', 'HEAD:main');
   expect(() => publishExpert(paths(write(good('2027-01-05')), 'run-2'))).toThrow('expert_path_refused');
   expect(existsSync(outside)).toBe(false);
@@ -181,8 +166,9 @@ it('a run refuses to publish when an earlier expert commit wrote outside its own
   publishExpert(paths(write(good())));
   writeFileSync(join(repo, 'index.md'), 'changed\n');
   git(repo, 'add', '-A');
-  execFileSync('git', ['commit', '-q', '-m', 'stray'], { cwd: repo, env: { ...process.env, ...identity,
-    GIT_AUTHOR_NAME: 'neo-expert', GIT_COMMITTER_NAME: 'neo-expert' } });
+  execFileSync('git', ['commit', '-q', '-m', 'stray'], { cwd: repo, env: { ...process.env,
+    GIT_AUTHOR_NAME: 'neo-expert', GIT_AUTHOR_EMAIL: 'seed@example.invalid',
+    GIT_COMMITTER_NAME: 'neo-expert', GIT_COMMITTER_EMAIL: 'seed@example.invalid' } });
   git(repo, 'push', '-q', 'origin', 'HEAD:main');
   expect(() => publishExpert(paths(write(good('2027-01-05')), 'run-2'))).toThrow('expert_path_refused');
 });

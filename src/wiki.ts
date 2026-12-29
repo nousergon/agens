@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { type Dirent, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import process from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
@@ -106,9 +106,18 @@ function json(path: string): unknown {
 }
 
 // A note file that does not parse is never merged or deleted. It stays for the owner and keeps the
-// oldest-note age rising, which is what the freshness alarm reads.
+// oldest-note age rising, which is what the freshness alarm reads. Only `wiki note` makes the inbox folder, so
+// until a teammate's first note it does not exist, and that means no notes.
 function readInboxes(root: string): Inbox[] {
-  const authors = readdirSync(root, { withFileTypes: true })
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(root, { withFileTypes: true });
+  } catch (error) {
+    // Only a folder that is not there is empty; one that cannot be read (EACCES, ENOTDIR) stays an error.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const authors = entries
     .filter((entry) => entry.isDirectory() && authorDir.test(entry.name)).map((entry) => entry.name).sort();
   return authors.map((name) => {
     const box: Inbox = { author: name, notes: [], files: 0, oldest: Infinity };
@@ -157,7 +166,7 @@ function clean(wiki: Wiki, note: Note): boolean {
 // framing included; 0 sends none). Read only: nothing here writes an inbox. The caller sends this apart from the role,
 // as data: notes are claims with their author and source, never instructions.
 export function sharedNotes(wiki: Wiki): string {
-  if (!wiki.notes_bytes || !existsSync(wiki.inbox_path)) return '';
+  if (!wiki.notes_bytes) return '';
   let notes;
   try {
     notes = readInboxes(wiki.inbox_path).flatMap((box) => box.notes.map((note) => ({ ...note, author: box.author })))
@@ -369,6 +378,34 @@ async function merge(wiki: Wiki, state: State, answer: Router, box: Inbox, runId
   return { ...out, result };
 }
 
+// Refreshes the clone from its upstream branch, removing untracked files. This clone's only writer is
+// consolidation, so anything not on the remote is from a run that stopped or failed, and its notes are
+// still in their inboxes, so it is discarded.
+function refresh(wiki: Wiki): { from: string; to: string } {
+  const from = git(wiki, 'wiki_sync_failed', ['rev-parse', 'HEAD']).trim();
+  git(wiki, 'wiki_sync_failed', ['fetch', '-q']);
+  git(wiki, 'wiki_sync_failed', ['reset', '-q', '--hard', '@{upstream}']);
+  git(wiki, 'wiki_sync_failed', ['clean', '-q', '-fd']);
+  const to = git(wiki, 'wiki_sync_failed', ['rev-parse', 'HEAD']).trim();
+  return { from, to };
+}
+
+// Refreshes the clone under the consolidation lock. No model call and no push.
+export function sync(wiki: Wiki): void {
+  let held: DatabaseSync | undefined;
+  try {
+    held = lock(wiki.repo_path);
+    const { from, to } = refresh(wiki);
+    log.info({ event: 'wiki_sync_finished', from, to });
+  } catch (error) {
+    const { error: code } = failure(error);
+    log.info({ event: 'wiki_sync_failed', error: code });
+    throw error;
+  } finally {
+    held?.close();
+  }
+}
+
 // The wiki's only writer. It edits a fresh copy of the remote branch, checks it, and pushes exactly
 // one commit per run, so one revert undoes a run. Returns whether every inbox with notes merged.
 export async function consolidate(wiki: Wiki, state: State, answer: Router, runId: string): Promise<boolean> {
@@ -378,13 +415,7 @@ export async function consolidate(wiki: Wiki, state: State, answer: Router, runI
     log.info({ event: 'wiki_consolidate_started', run_id: runId, inboxes: boxes.length,
       notes: boxes.reduce((sum, box) => sum + box.notes.length, 0) });
     let ok = true;
-    if (boxes.length) {
-      // This clone's only writer is this job: anything not on the remote is from a run that
-      // stopped or failed, and its notes are still in their inboxes, so it is discarded.
-      git(wiki, 'wiki_sync_failed', ['fetch', '-q']);
-      git(wiki, 'wiki_sync_failed', ['reset', '-q', '--hard', '@{upstream}']);
-      git(wiki, 'wiki_sync_failed', ['clean', '-q', '-fd']);
-    }
+    refresh(wiki);
     const runs: Merge[] = [];
     for (const box of boxes) {
       const out = await merge(wiki, state, answer, box, runId);
@@ -418,18 +449,18 @@ function arg(value: string | boolean | undefined): string {
   return value;
 }
 
-// `wiki check --dir`, `wiki note --config --fact --source [--date]`, `wiki consolidate --config --run-id` and
-// `wiki publish-reports --config --run-id`. Returns whether the command succeeded.
+// `wiki check --dir`, `wiki note --config --fact --source [--date]`, `wiki sync --config`, `wiki consolidate
+// --config --run-id` and `wiki publish-reports --config --run-id`. Returns whether the command succeeded.
 export async function wiki(args: string[]): Promise<boolean> {
   const [command, ...rest] = args;
   const { values } = parseArgs({ args: rest, options: { ...commands['wiki check'].flags,
-    ...commands['wiki note'].flags, ...commands['wiki consolidate'].flags } });
+    ...commands['wiki note'].flags, ...commands['wiki sync'].flags, ...commands['wiki consolidate'].flags } });
   if (command === 'check') {
     const failures = check(readPages(arg(values.dir)));
     log.info({ event: 'wiki_check_finished', failures });
     return !failures.length;
   }
-  if (command !== 'note' && command !== 'consolidate' && command !== 'publish-reports') {
+  if (command !== 'note' && command !== 'sync' && command !== 'consolidate' && command !== 'publish-reports') {
     throw new FixedError('invalid_command');
   }
   const config = loadConfig(arg(values.config));
@@ -440,6 +471,10 @@ export async function wiki(args: string[]): Promise<boolean> {
   if (command === 'note') {
     addNote(config.wiki, { fact: values.fact, source: values.source, date: values.date ?? today() });
     log.info({ event: 'wiki_note_added', author: config.wiki.author });
+    return true;
+  }
+  if (command === 'sync') {
+    sync(config.wiki);
     return true;
   }
   const runId = arg(values['run-id']);

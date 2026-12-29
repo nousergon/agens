@@ -1,0 +1,6 @@
+{
+  "private": true,
+  "dependencies": {
+    "krepis-agent": "https://github.com/nousergon/krepis/releases/download/v0.59.402/krepis-agent.tgz"
+  }
+}

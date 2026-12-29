@@ -8,7 +8,8 @@ import { admit } from '../src/events.js';
 import type { Config } from '../src/config.js';
 import { Health } from '../src/health.js';
 import { FixedError } from '../src/errors.js';
-import { Catalog } from '../src/router.js';
+import { job } from '../src/job.js';
+import { Catalog } from '../src/catalog.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
@@ -70,26 +71,28 @@ describe('thread history', () => {
   const caps = { max_messages: 20, max_chars: 10_000 };
   const earlier = [{ role: 'user', content: 'Earlier' }, { role: 'assistant', content: 'Earlier reply' }] as const;
 
-  it('a top-level mention starts a thread, so no history read is spent on it', async () => {
+  it('a top-level mention starts a thread without a history read, while a threaded reply reaches the model after the earlier turns', async () => {
     config.thread_history = caps;
     const answer = model();
     const history = vi.fn(async () => [...earlier]);
     const result = await new Runtime(config, state, answer, vi.fn(), history, undefined, true)
       .receive({ ...envelope, event: { ...envelope.event, thread_ts: undefined, type: 'app_mention', channel: 'CEXAMPLE', text: '<@UBOT> Hello' } }, signal);
     expect(history).not.toHaveBeenCalled();
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-event');
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-event', 'UREADER');
     expect(result).toMatchObject({ status: 'delivered' });
-  });
 
-  it('a threaded reply reaches the model after the earlier turns, so it is not answered out of context', async () => {
-    config.thread_history = caps;
-    const answer = model();
-    const history = vi.fn(async () => [...earlier]);
-    await new Runtime(config, state, answer, vi.fn(), history, undefined, true).receive(envelope, signal);
-    expect(history).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
-      threaded: true }), expect.any(AbortSignal));
-    expect(answer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], expect.any(AbortSignal),
-      'example-event');
+    const threadState = new State({ ...config, state_path: join(folder, 'thread.db') });
+    try {
+      const threadAnswer = model();
+      const threadHistory = vi.fn(async () => [...earlier]);
+      await new Runtime(config, threadState, threadAnswer, vi.fn(), threadHistory, undefined, true).receive(envelope, signal);
+      expect(threadHistory).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
+        threaded: true }), expect.any(AbortSignal));
+      expect(threadAnswer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], expect.any(AbortSignal),
+        'example-event', 'UREADER');
+    } finally {
+      threadState.close();
+    }
   });
 
   it('an unreadable thread fails closed, and the person is told so instead of hearing nothing', async () => {
@@ -223,13 +226,13 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   await vi.waitFor(() => expect(state.result('sending')?.error).toBe('send_pending'));
   const path = join(folder, 'health.json');
   const probe = vi.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('down'));
-  const health = new Health(path, config, state, new Catalog(probe));
+  const health = new Health(path, config, state, new Catalog(probe), async () => []);
   health.connected = true;
   const before = Date.now() / 1000;
   await health.beat();
   const row = JSON.parse(readFileSync(path, 'utf8'));
   expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 3 },
-    model: { active: 'example-model', source: 'config' } });
+    model: { active: 'example-model', source: 'config' }, models_setup_failed: [] });
   expect(row.updated).toBeGreaterThanOrEqual(before);
   // The process start time stays put across beats; a supervisor reads a restart from it.
   expect(row.started).toBeLessThanOrEqual(before);
@@ -249,7 +252,7 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   const failures = { failed: 2, window_s: 3600, last: 'github_token_failed' };
   const tools = { tools: () => ({}), max_steps: 1, close: async () => {}, failures: () => failures,
     exec: () => Promise.reject(new Error('unused')) };
-  await new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])), tools).beat();
+  await new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])), async () => [], tools).beat();
   expect(JSON.parse(readFileSync(path, 'utf8')).tools).toEqual(failures);
 });
 
@@ -257,7 +260,7 @@ it('a failing health beat logs once until a beat works again, and the beat keeps
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
   const directory = join(folder, 'missing');
   const path = join(directory, 'health.json');
-  const health = new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])));
+  const health = new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])), async () => []);
   const beat = vi.spyOn(health, 'beat');
   health.start(0.01);
   // The health folder is gone: every beat fails with ENOENT and is logged once.
@@ -308,4 +311,178 @@ it('an overlong reply goes back to the model once and the second is sent; a fail
   const third = vi.fn();
   await new Runtime(config, state, slow, third, none).receive({ ...envelope, event_id: 'third-event' }, stop.signal);
   expect(texts(third)).toEqual([long]);
+});
+
+it('uncited_fact_is_sent_back_once', async () => {
+  const first = 'There were 12 merged.';
+  const second = 'There were 12 merged.¹\nSources: ¹ GitHub search';
+  const answer = vi.fn()
+    .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
+    .mockResolvedValueOnce({ reply: second, served: 'example-served', steps: 1 });
+  const send = vi.fn();
+  const info = vi.spyOn(log, 'info');
+  try {
+    const runtime = new Runtime(config, state, answer, send, none);
+    expect(await runtime.receive(envelope, signal)).toMatchObject({ status: 'delivered', reply: second, steps: 3 });
+    await runtime.receive(envelope, signal);
+    expect(answer).toHaveBeenCalledTimes(2);
+    expect(answer).toHaveBeenNthCalledWith(2, [
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: first },
+      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add a footnote ¹ to each fact you read, with a Sources line naming where you read it.' },
+    ], expect.any(AbortSignal), envelope.event_id, envelope.event.user);
+    expect(texts(send)).toEqual([second]);
+    expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'reply_uncited_repaired'))
+      .toEqual([[{ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: true }]]);
+  } finally {
+    info.mockRestore();
+  }
+});
+
+it.each([
+  '12 merged.¹\nSources: ¹ x', "I can't read that repository.", 'Done, see above.',
+])('cited_or_unknown_reply_is_posted_as_is: %s', async (reply) => {
+  const answer = vi.fn().mockResolvedValueOnce({ reply, served: 'example-served', steps: 2 });
+  const send = vi.fn();
+  await new Runtime(config, state, answer, send, none).receive(envelope, signal);
+  expect(answer).toHaveBeenCalledTimes(1);
+  expect(texts(send)).toEqual([reply]);
+});
+
+it('no_tool_no_repair', async () => {
+  const reply = 'There were 12 merged.';
+  const answer = vi.fn().mockResolvedValueOnce({ reply, served: 'example-served', steps: 1 });
+  const send = vi.fn();
+  await new Runtime(config, state, answer, send, none).receive(envelope, signal);
+  expect(answer).toHaveBeenCalledTimes(1);
+  expect(texts(send)).toEqual([reply]);
+});
+
+// The repair note once invited the model to "say what you could not read": it gave up on facts it had read, and
+// the bench's lookup cases failed because the posted reply said it could not look them up.
+it.each([
+  ["I could not read the repository's dashboards."],
+  ['There are 12 dashboards: Code size, Costs and Runs.'],
+])('repair_dropped_read_facts: a rewrite without sources keeps the first answer (%s)', async (second) => {
+  const first = 'There are 12 dashboards: Code size, Costs and Runs.';
+  const answer = vi.fn()
+    .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 3 })
+    .mockResolvedValueOnce({ reply: second, served: 'example-served', steps: 1 });
+  const send = vi.fn();
+  const info = vi.spyOn(log, 'info');
+  try {
+    expect(await new Runtime(config, state, answer, send, none).receive(envelope, signal))
+      .toMatchObject({ status: 'delivered', reply: first, steps: 3 });
+    expect(answer).toHaveBeenCalledTimes(2);
+    expect(texts(send)).toEqual([first]);
+    expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
+  } finally {
+    info.mockRestore();
+  }
+});
+
+it('uncited_repair_runs_once and requests shortening in the same turn', async () => {
+  config.reply_max_words = 50;
+  const first = 'word '.repeat(60) + 'There were 12 merged.';
+  const info = vi.spyOn(log, 'info');
+  const warn = vi.spyOn(log, 'warn');
+  try {
+    // A shorter rewrite without a source would drop what the model read: the first answer is posted.
+    let answer = vi.fn()
+      .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
+      .mockResolvedValueOnce({ reply: '12 merged.', served: 'example-served', steps: 1 });
+    let send = vi.fn();
+    await new Runtime(config, state, answer, send, none).receive(envelope, signal);
+    expect(answer).toHaveBeenCalledTimes(2);
+    const note = answer.mock.calls[1]![0].at(-1).content;
+    expect(note).toContain('add a footnote ¹ to each fact you read, with a Sources line');
+    expect(note).toContain('Your reply has 64 words; replies here are at most 50.');
+    expect(info).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened' }));
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shorten_failed', error: 'rewrite_unsourced' }));
+    expect(texts(send)).toEqual([first]);
+    expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
+    // A shorter rewrite with its source replaces it.
+    const cited = '12 merged.¹\nSources: ¹ x';
+    answer = vi.fn()
+      .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
+      .mockResolvedValueOnce({ reply: cited, served: 'example-served', steps: 1 });
+    send = vi.fn();
+    const next = { ...envelope, event_id: 'Ev-shortened-cited' };
+    await new Runtime(config, state, answer, send, none).receive(next, signal);
+    expect(texts(send)).toEqual([cited]);
+    expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened', words: 5 }));
+    expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: 'Ev-shortened-cited', passed: true });
+  } finally {
+    warn.mockRestore();
+    info.mockRestore();
+  }
+});
+
+it.each([
+  ['a router rejection', () => { throw new Error('private error detail'); }],
+  ['an empty model response', () => ({ reply: null, served: 'example-served', steps: 1 })],
+])('keeps the first answer after %s during citation repair', async (_reason, repair) => {
+  config.reply_max_words = 3;
+  const reply = 'There were 12 merged.';
+  const answer = vi.fn()
+    .mockResolvedValueOnce({ reply, served: 'example-served', steps: 2 })
+    .mockImplementationOnce(repair);
+  const send = vi.fn();
+  const info = vi.spyOn(log, 'info');
+  const warn = vi.spyOn(log, 'warn');
+  try {
+    await new Runtime(config, state, answer, send, none).receive(envelope, signal);
+    expect(answer).toHaveBeenCalledTimes(2);
+    expect(texts(send)).toEqual([reply]);
+    expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shorten_failed' }));
+    expect(JSON.stringify([info.mock.calls, warn.mock.calls])).not.toContain('private error detail');
+  } finally {
+    warn.mockRestore();
+    info.mockRestore();
+  }
+});
+
+// A person once could not tell that a reply came from a fallback model rather than the one they picked.
+it('fallback_reply_says_which_model_answered', async () => {
+  const line = '\n\n_Answered by example-second because example-first is not set up correctly._';
+  const fallback = { from: 'example-first', error: 'model_setup' as const };
+  const info = vi.spyOn(log, 'info');
+  const send = vi.fn();
+  await new Runtime(config, state, vi.fn(async () => ({ reply: 'Hello back.', served: 'example-second', fallback })), send, none)
+    .receive(envelope, signal);
+  expect(texts(send)).toEqual(['Hello back.' + line]);
+  expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_finished', served: 'example-second', fallback }));
+
+  // The first model answered: no line.
+  const plain = vi.fn();
+  await new Runtime(config, state, vi.fn(async () => ({ reply: 'Hello back.', served: 'example-first', fallback: null })), plain, none)
+    .receive({ ...envelope, event_id: 'plain-event' }, signal);
+  expect(texts(plain)).toEqual(['Hello back.']);
+
+  // After the shorten pass the second answer's fallback wins, whichever way it goes.
+  config.reply_max_words = 5;
+  const long = 'word '.repeat(10).trim();
+  const shortened = vi.fn();
+  await new Runtime(config, state, vi.fn()
+    .mockResolvedValueOnce({ reply: long, served: 'example-first', fallback: null })
+    .mockResolvedValueOnce({ reply: 'Short.', served: 'example-third', fallback: { from: 'example-first', error: 'model_limit' } }),
+  shortened, none).receive({ ...envelope, event_id: 'shortened-event' }, signal);
+  expect(texts(shortened)).toEqual(['Short.\n\n_Answered by example-third because example-first reached its limit._']);
+  const cleared = vi.fn();
+  await new Runtime(config, state, vi.fn()
+    .mockResolvedValueOnce({ reply: long, served: 'example-second', fallback })
+    .mockResolvedValueOnce({ reply: 'Short.', served: 'example-first', fallback: null }),
+  cleared, none).receive({ ...envelope, event_id: 'cleared-event' }, signal);
+  expect(texts(cleared)).toEqual(['Short.']);
+  delete config.reply_max_words;
+
+  // A scheduled job's post carries the same line.
+  const posted: string[] = [];
+  await job(config, state, vi.fn(async () => ({ reply: 'Report.', served: 'example-second',
+    fallback: { from: 'example-first', error: 'model_down' as const } })),
+  { members: async () => ['UBOT', 'UREADER'], post: async (_channel, reply) => { posted.push(reply); } },
+  { name: 'weekly', runId: 'run-1', channel: 'CREPORT', prompt: 'Report', timeout_s: 60 }, signal);
+  expect(posted).toEqual(['Report.\n\n_Answered by example-second because example-first is down._']);
+  info.mockRestore();
 });

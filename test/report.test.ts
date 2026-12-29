@@ -1,40 +1,24 @@
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import { publishReports, reportTool, saveReport } from '../src/report.js';
+import { git, wikiRepo } from './wiki-repo.js';
 
-const identity = { GIT_AUTHOR_NAME: 'seed', GIT_AUTHOR_EMAIL: 'seed@example.invalid', GIT_COMMITTER_NAME: 'seed',
-  GIT_COMMITTER_EMAIL: 'seed@example.invalid' };
 let folder: string;
 let repo: string;
 let outbox: string;
-const git = (cwd: string, ...args: string[]) =>
-  execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...identity } }).trim();
 const reports = () => ({ rules_path: join(folder, 'rules.md'), rules_sha256: createHash('sha256').update('Rules.\n').digest('hex'),
   outbox_path: outbox, link_base: 'https://wiki.example/reports', max_words: 100 });
 const scan = () => join(folder, 'gitleaks.toml');
 
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-report-'));
-  repo = join(folder, 'wiki');
+  repo = wikiRepo(folder, join(folder, 'wiki.git'));
   outbox = join(folder, 'outbox');
   writeFileSync(join(folder, 'rules.md'), 'Rules.\n');
-  git(folder, 'init', '-q', '--bare', '-b', 'main', join(folder, 'wiki.git'));
-  git(folder, 'clone', '-q', join(folder, 'wiki.git'), 'wiki');
-  writeFileSync(join(repo, 'index.md'), 'seed\n');
-  git(repo, 'add', '-A');
-  git(repo, 'commit', '-q', '-m', 'Seed');
-  git(repo, 'push', '-q', 'origin', 'HEAD:main');
-  git(repo, 'branch', '-q', '--set-upstream-to', 'origin/main');
-  // A stand-in for gitleaks: a finding when the text contains LEAK.
-  mkdirSync(join(folder, 'bin'));
-  writeFileSync(join(folder, 'bin', 'gitleaks'), '#!/bin/sh\ncode=1; prev=\nfor a; do [ "$prev" = --exit-code ] && code=$a; prev=$a; done\n'
-    + 'text=$(cat)\ncase "$text" in *LEAK*) exit "$code";; esac\nexit 0\n');
-  chmodSync(join(folder, 'bin', 'gitleaks'), 0o755);
   vi.stubEnv('PATH', `${join(folder, 'bin')}:${process.env.PATH ?? ''}`);
 });
 
