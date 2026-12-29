@@ -7,7 +7,6 @@ import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 
 const nonempty = z.string().trim().min(1);
-export const leadModelChain = z.array(nonempty).min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
@@ -151,10 +150,10 @@ const schema = z.object({
     ])).min(1).max(50),
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
     // to for the host, which starts each run and applies its plan through the operator's bot.
-    // `models` is the default chain for tracks without an override. `max_steps` is the run's tool-call
+    // `model` is the one model every run uses, whatever the teammate's own pick; `max_steps` is the run's tool-call
     // limit in place of `bash.max_steps`.
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
-      out_path: absolute, workdir: absolute, models: leadModelChain, max_steps: z.int().min(1).max(50).default(50) }).optional(),
+      out_path: absolute, workdir: absolute, model: nonempty, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.

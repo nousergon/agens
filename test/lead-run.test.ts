@@ -2,20 +2,19 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
+import { z } from 'zod';
 import { showAll } from '../src/act.js';
 import * as bash from '../src/bash.js';
 import type { Toolbox } from '../src/bash.js';
-import { Catalog } from '../src/catalog.js';
-import { withLeadModels } from '../src/tools/lead-model.js';
-import { homeView } from '../src/home.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
-import { check, Fires, notices, queue, settle } from '../src/lead.js';
-import { leadRun, leadRunCommand } from '../src/lead-run.js';
+import { check, Fires, notices, queue } from '../src/lead.js';
+import { leadRun, leadRunCommand, plan as planSchema } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
+import type { Router } from '../src/router.js';
+import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -26,7 +25,9 @@ const track = { runner: 'api' as const, repo: 'example/strategy', number: 7 };
 const create = { kind: 'create_issue', title: 'Fix the example', body: 'Closes #12', labels: ['bug'] };
 const plan = (actions: unknown[] = [create], fields: Record<string, unknown> = {}) =>
   JSON.stringify({ actions, stopped: 'Done after one item.', ...fields });
-const answer = (text: string) => vi.fn(async () => ({ reply: text, served: 'example-served' }));
+const answer = (text: string) => vi.fn<Router>(async () => ({ reply: text, served: 'example-served' }));
+const replyHeading = '\n\n## Reply format\n';
+const planJson = JSON.stringify(z.toJSONSchema(planSchema));
 const sandbox = () => {
   const exec = vi.fn(async () => ({ exit: 0, stdout: '', stderr: '' }));
   return { exec, tools: () => ({}), max_steps: 1, close: async () => {},
@@ -36,7 +37,7 @@ const out = () => config.leads!.run!.out_path;
 
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-lead-run-'));
-  const brief = 'Plan the next issue changes for your track, then reply with the JSON plan.';
+  const brief = 'Plan the next issue changes for your track.';
   writeFileSync(join(folder, 'brief.md'), brief);
   mkdirSync(join(folder, 'work'));
   config = {
@@ -46,7 +47,7 @@ beforeEach(() => {
     bash: { workdir: join(folder, 'work') } as Config['bash'],
     leads: { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
       run: { brief_path: join(folder, 'brief.md'), brief_sha256: createHash('sha256').update(brief).digest('hex'),
-        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), models: ['example-flash'], max_steps: 50 } },
+        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), model: 'example-flash', max_steps: 50 } },
   };
   state = new State(config);
   fires = new Fires(config.state_path);
@@ -87,6 +88,31 @@ it.each([
     `Track example/strategy#7 stopped on item #${item} (needs_decision). https://github.com/example/strategy/issues/7`);
 });
 
+it('lead_prompt_carries_plan_schema: the model gets the same schema used to validate its reply', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const model = answer(plan());
+  expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(true);
+  const prompt = model.mock.calls[0]![0][0]!.content;
+  expect(prompt.split(planJson)).toHaveLength(2);
+  expect(prompt).toContain(replyHeading);
+  expect(prompt.indexOf(replyHeading)).toBeLessThan(prompt.indexOf(planJson));
+});
+
+it.each(['Plan the next issue changes.', 'Plan. '.repeat(1_667).slice(0, 10_000)])(
+  'schema_section_follows_the_brief: the reply format follows the full brief (case %#)', async (brief) => {
+    const settings = config.leads!.run!;
+    writeFileSync(settings.brief_path, brief);
+    settings.brief_sha256 = createHash('sha256').update(brief).digest('hex');
+    const run = queue(config.leads!, fires, track, 0);
+    const model = answer(plan());
+    expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(true);
+    const prompt = model.mock.calls[0]![0][0]!.content;
+    expect(prompt.split(replyHeading)).toHaveLength(2);
+    expect(prompt.startsWith(brief)).toBe(true);
+    expect(prompt.indexOf(replyHeading)).toBeGreaterThanOrEqual(brief.length);
+    expect(prompt.endsWith(planJson)).toBe(true);
+  });
+
 it('a run writes only its plan for the host, copies no planted bundle, runs no git command, then ends its fire', async () => {
   const run = queue(config.leads!, fires, track, 0);
   writeFileSync(join(config.bash!.workdir, `${run.fire_id}.bundle`), 'not a bundle');
@@ -106,22 +132,26 @@ it('a run writes only its plan for the host, copies no planted bundle, runs no g
 });
 
 it('a run whose reply is not a valid plan for its track, or names another repository, hands the host nothing and fails its fire', async () => {
-  const cases: [string, string][] = [
-    ['an action on another repository', plan([{ ...create, repo: 'example/other' }])],
-    ['a plan naming another repository', plan([create], { repo: 'example/other' })],
-    ['an unknown action', plan([{ kind: 'delete_issue', number: 12 }])],
-    ['more than 20 actions', plan(Array.from({ length: 21 }, () => ({ kind: 'comment', number: 12, body: 'Hi' })))],
-    ['a reply that is not the plan', 'I could not finish.'],
-    ['a plan with extra fields', plan([create], { extra: true })],
-    ['an action with extra fields', plan([{ ...create, extra: true }])],
+  const cases: [string, string, string][] = [
+    ['an action on another repository', plan([create, { ...create, repo: 'example/other' }]), 'actions.1.repo: other_repo'],
+    ['a plan naming another repository', plan([create], { repo: 'example/other' }), 'repo: other_repo'],
+    ['an unknown action', plan([{ kind: 'delete_issue', number: 12 }]), 'actions.0.kind: invalid_union'],
+    ['a comment with no body', plan([{ kind: 'comment', number: 12 }]), 'actions.0.body: invalid_type'],
+    ['more than 20 actions', plan(Array.from({ length: 21 }, () => ({ kind: 'comment', number: 12, body: 'Hi' }))), 'actions: too_big'],
+    ['a reply that is not the plan', 'I could not finish.', '.: json_unparsed'],
+    ['a plan with extra fields', plan([create], { extra: true }), '.: unrecognized_keys'],
+    ['an action with extra fields', plan([{ ...create, extra: true }]), 'actions.0: unrecognized_keys'],
   ];
-  for (const [name, text] of cases) {
+  const warn = vi.spyOn(log, 'warn');
+  for (const [name, text, issue] of cases) {
     const run = queue(config.leads!, fires, track, 0);
     const box = sandbox();
     expect(await leadRun(config, fires, state, answer(text), box, run.fire_id), name).toBe(false);
     expect(box.exec, name).not.toHaveBeenCalled();
     expect(existsSync(join(out(), `${run.fire_id}.json`)), name).toBe(false);
     expect([fires.get(run.fire_id)!.status, fires.get(run.fire_id)!.error], name).toEqual(['failed', 'lead_reply_invalid']);
+    expect(warn, name).toHaveBeenCalledWith(expect.objectContaining(
+      { event: 'lead_reply_invalid', fire: run.fire_id, issues: expect.arrayContaining([issue]) }));
   }
 });
 
@@ -233,6 +263,16 @@ it('a brief that is missing or changed fails the run closed and frees the track,
   expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['failed', []]);
 });
 
+it('a fire settled by a person while the model worked gets nothing to apply', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const model = vi.fn(async () => {
+    fires.move(run.fire_id, ['running'], 'ended', { ended_at: 1 });
+    return { reply: plan(), served: 'example-served' };
+  });
+  expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(false);
+  expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
+});
+
 it('a run that finishes after the check called it stopped still settles and frees the track', async () => {
   const run = queue(config.leads!, fires, track, 0);
   const model = vi.fn(async () => {
@@ -243,13 +283,12 @@ it('a run that finishes after the check called it stopped still settles and free
   expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['ended', []]);
 });
 
-it('lead settings require separate folders and a nonempty models list without the old model key', () => {
+it('a lead run folder or result folder inside the teammate\'s sandbox folder is refused', () => {
   const path = join(folder, 'config.json');
   const base = { ...config, context_sha256: '0'.repeat(64) };
   const bash = { workdir: join(folder, 'work'), github_app: { app_id_env: 'EXAMPLE_APP_ID', private_key_env: 'EXAMPLE_APP_KEY',
     owner: 'example-org', permissions: { issues: 'read' } } };
-  for (const run of [{ workdir: join(folder, 'work', 'leads') }, { out_path: join(folder, 'work', 'out') },
-    { models: [] }, { model: 'example-flash' }]) {
+  for (const run of [{ workdir: join(folder, 'work', 'leads') }, { out_path: join(folder, 'work', 'out') }]) {
     writeFileSync(path, JSON.stringify({ ...base, bash, leads: { ...config.leads, run: { ...config.leads!.run, ...run } } }));
     expect(() => loadConfig(path)).toThrow();
   }
@@ -266,163 +305,4 @@ it('a fire is run at most once: a second start is refused and settles nothing, a
   expect(fires.claimRun(next.fire_id, 2)).toBe(true);
   await expect(leadRunCommand(config, join(folder, 'config.json'), next.fire_id)).rejects.toThrow('lead_run_held');
   expect(fires.get(next.fire_id)!.status).toBe('running');
-});
-
-
-const key = 'example/strategy#7';
-const set = { action: 'set', track: key, models: ['b', 'a'], reason: 'Try b first' };
-const rows = [{ id: 'a' }, { id: 'b' }];
-
-function conversation(catalog = new Catalog(async () => rows)) {
-  state.claim({ event_id: 'Ev1', kind: 'dm' });
-  const box = withLeadModels(sandbox(), config, state, catalog);
-  const tool = box.tools('Ev1', 'UREADER').lead_model!;
-  const call = async (input: unknown, abortSignal = new AbortController().signal) =>
-    tool.execute!(input, { abortSignal } as never);
-  return { box, call, tool };
-}
-
-function requests(failure?: 'limit' | 'deadline', beforeAnswer?: () => void) {
-  config.context_path = config.leads!.run!.brief_path;
-  config.context_sha256 = config.leads!.run!.brief_sha256;
-  vi.stubEnv('EXAMPLE_KEY', 'invented-key');
-  vi.spyOn(bash, 'connect').mockResolvedValue({ ...sandbox(), max_steps: 5 });
-  const asked: string[] = [];
-  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-    if (url.endsWith('/models')) return Response.json({ data: rows });
-    const { model } = JSON.parse(String(init.body));
-    asked.push(model);
-    if (failure && model === 'b') return new Response('limited', { status: 429 });
-    if (failure === 'deadline') return new Promise((_resolve, reject) => {
-      init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
-    });
-    beforeAnswer?.();
-    return Response.json({ model, choices: [{ message: { content: plan() } }] });
-  });
-  return asked;
-}
-
-it('lead_model_set_reaches_next_run', async () => {
-  const other = { ...track, number: 8 };
-  config.leads!.tracks.push(other);
-  const { call } = conversation();
-  const asked = requests();
-  state.setPick('a', 'UREADER', 'then');
-  expect(await call(set)).toMatchObject({ source: 'set', models: ['b', 'a'], set_by: 'UREADER', reason: set.reason });
-  expect(await call({ action: 'show' })).toMatchObject({ tracks: [
-    { track: key, source: 'set' }, { track: 'example/strategy#8', source: 'default' },
-  ] });
-  for (const target of [track, other]) {
-    const run = queue(config.leads!, fires, target, 0);
-    expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(true);
-  }
-  expect(asked).toEqual(['b', 'example-flash']);
-});
-
-it('lead_model_unknown_refused', async () => {
-  const read = vi.fn(async () => rows);
-  const { call } = conversation(new Catalog(read));
-  expect(await call({ ...set, models: ['a', 'missing'] })).toEqual({ error: 'lead_model_unknown' });
-  read.mockRejectedValueOnce(new Error('unavailable'));
-  expect(await call(set)).toEqual({ error: 'lead_model_unknown' });
-  expect(state.leadModels(key)).toBeNull();
-});
-
-it('a cancelled catalog refresh cannot set lead models, even if the read completes', async () => {
-  const controller = new AbortController();
-  const { call } = conversation(new Catalog(async () => {
-    controller.abort();
-    return rows;
-  }));
-  await expect(call(set, controller.signal)).rejects.toThrow();
-  expect(state.leadModels(key)).toBeNull();
-});
-
-it('clear requires an explicit track and leaves every other setting alone', async () => {
-  config.leads!.tracks.push({ ...track, number: 8 });
-  const { call, tool } = conversation();
-  await call(set);
-  const other = 'example/strategy#8';
-  await call({ ...set, track: other });
-  expect((tool.inputSchema as import('zod').ZodObject).safeParse({ action: 'clear', trak: key }).success).toBe(false);
-  expect(await call({ action: 'clear' })).toEqual({ error: 'track_required' });
-  expect(state.leadModels(key)?.models).toEqual(set.models);
-  expect(await call({ action: 'clear', track: key })).toMatchObject({ source: 'default', models: ['example-flash'] });
-  expect(state.leadModels(key)).toBeNull();
-  expect(state.leadModels(other)?.models).toEqual(set.models);
-});
-
-it('lead_model_not_from_job', () => {
-  const { box } = conversation();
-  for (const event_id of ['job:sample:1', 'lead:sample']) {
-    state.claim({ event_id, kind: 'job' });
-    expect(box.tools(event_id, 'UREADER').lead_model).toBeUndefined();
-  }
-  state.claim({ event_id: 'reminder:1', kind: 'dm' });
-  expect(box.tools('reminder:1', 'UREADER').lead_model).toBeUndefined();
-  expect(box.tools('Ev1', 'UOTHER').lead_model).toBeUndefined();
-});
-
-it.each(['limit', 'deadline'] as const)('lead_run_falls_back (%s)', async (failure) => {
-  const asked = requests(failure);
-  if (failure === 'deadline') config.leads!.run!.timeout_s = 1;
-  await conversation().call(set);
-  const run = queue(config.leads!, fires, track, 0);
-  expect(await leadRunCommand(config, join(folder, 'config.json'), run.fire_id)).toBe(failure === 'limit');
-  expect(asked).toEqual(['b', 'a']);
-  const saved = fires.get(run.fire_id)!;
-  expect(saved.served).toBe(failure === 'limit' ? 'a' : null);
-  expect(saved.error).toBe(failure === 'limit' ? null : 'deadline');
-  expect(JSON.parse(saved.tried!)).toMatchObject([{ model: 'b', error: 'model_limit' }]);
-});
-
-it('a fire settled by a person during a fallback keeps the model audit and gets nothing to apply', async () => {
-  await conversation().call(set);
-  const run = queue(config.leads!, fires, track, 0);
-  const endedAt = 1;
-  const asked = requests('limit', () => { settle(fires, run.fire_id, endedAt); });
-  expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(false);
-  expect(asked).toEqual(['b', 'a']);
-  expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
-  expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', ended_at: endedAt, error: null,
-    served: 'a', tried: JSON.stringify([{ model: 'b', error: 'model_limit', requests: 1 }]) });
-});
-
-it.each([
-  'secret not JSON', 'null', '{}', '"a"', '[]', '["a",null]', '["a",42]', '["  "]', '[" a "]',
-])('a corrupt stored lead chain (%s) fails the fire without serving or displaying the default', async (models) => {
-  const asked = requests();
-  const db = new DatabaseSync(config.state_path);
-  try {
-    db.prepare('INSERT INTO lead_models VALUES (?, ?, ?, ?, ?)').run(key, models, 'UREADER', 'then', '');
-    const run = queue(config.leads!, fires, track, 0);
-    const failed: unknown = await leadRunCommand(config, 'config.json', run.fire_id).catch((error: unknown) => error);
-    expect(failed).toMatchObject({ message: 'lead_models_invalid' });
-    expect(failed).not.toHaveProperty('cause');
-    expect(String(failed)).not.toContain(models);
-    expect(fires.get(run.fire_id)).toMatchObject({ status: 'failed', error: 'lead_models_invalid', served: null });
-    expect(asked).toEqual([]);
-    expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
-    expect(() => homeView(config, state, new Catalog(async () => rows))).toThrow('lead_models_invalid');
-    expect(db.prepare('SELECT models FROM lead_models WHERE track = ?').get(key)?.models).toBe(models);
-  } finally {
-    db.close();
-  }
-});
-
-it('Home distinguishes identical names and shows all 50 tracks with long chains', async () => {
-  const named = rows.map(({ id }) => ({ id, display_name: 'Same', description: 'Same' }));
-  const catalog = new Catalog(async () => rows, async () => named);
-  config.leads!.tracks = Array.from({ length: 50 }, (_, i) => ({ ...track, number: i + 1 }));
-  config.leads!.run!.models = Array.from({ length: 20 }, (_, i) => String(i).padStart(75, 'x'));
-  await conversation(catalog).call(set);
-  for (const model_picker of [undefined, { choosers: ['UREADER'] as [string] }]) {
-    config.model_picker = model_picker;
-    const view = homeView(config, state, catalog);
-    expect(view.blocks.length).toBeLessThanOrEqual(100);
-    const text = JSON.stringify(view);
-    expect(text).toContain(key + ' (set): b → a');
-    expect(text).toContain(config.leads!.run!.models.join(' → '));
-    expect(text).toContain('example/strategy#50 (default)');
-  }
 });

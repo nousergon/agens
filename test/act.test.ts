@@ -10,7 +10,7 @@ import type { GitHub } from '../src/act.js';
 import { card, collect, decide } from '../src/approve.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { proposalDir, Proposals } from '../src/proposal.js';
+import { proposalDir, Proposals, trackKey } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
 import { check, Fires, settle, start } from '../src/lead.js';
 import type { OpenItems } from '../src/lead.js';
@@ -292,7 +292,7 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   const runs = join(folder, 'runs');
   const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1,
     run: { brief_path: join(folder, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: runs,
-      workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+      workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -338,21 +338,143 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   fires.close();
 });
 
-it('an ended run whose host never reports fails after the wait, so a standing start never hangs on it', async () => {
+it('approved runs still settle or time out after their track is removed', async () => {
   const runs = join(folder, 'runs');
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   expect(fires.begin('f1', 'example/queue#12', 0, 1, 'p1')).toBe('ok');
   fires.move('f1', ['delivery_unknown'], 'ended', { ended_at: 0 });
+  expect(fires.begin('f2', 'example/queue#12', 0, 1, 'p2')).toBe('ok');
+  fires.move('f2', ['delivery_unknown'], 'ended', { ended_at: 0 });
   expect(await check(leads, fires, async () => [], async () => 0, 60 * 60_000)).toBe(true);
+  leads.tracks[0]!.number = 13;
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'planned' }));
   expect(await check(leads, fires, async () => [], async () => 0, 91 * 60_000)).toBe(false);
+  expect(fires.get('f2')).toMatchObject({ status: 'ended', outcome: 'planned' });
   expect([fires.get('f1')?.status, fires.get('f1')?.error]).toEqual(['failed', 'lead_outcome_missing']);
   expect(warn.mock.calls.map(([line]) => (line as { event: string }).event)).toContain('lead_outcome_missing');
+  fires.close();
+});
+
+function handFiredRun(runner: 'api' | 'routine' = 'api') {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const track = { repo: 'example/queue', number: 12 };
+  const api = { ...track, runner: 'api' as const };
+  const routine = { ...track, runner: 'routine' as const, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
+  const leads = { tracks: runner === 'api' ? [api] : [routine, { ...api, number: 13 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  expect(fires.begin('f1', trackKey(track), 0, 1)).toBe('ok');
+  expect(fires.move('f1', ['delivery_unknown'], 'ended', { ended_at: 0 })).toBe(true);
+  return { fires, info, warn, track: trackKey(track), path: join(runs, 'outcome-f1.json'),
+    pass: (now: number) => check(leads, fires, async () => [], async () => 0, now, store) };
+}
+
+it.each([
+  [{ outcome: 'planned' }, { status: 'ended', outcome: 'planned', error: null }],
+  [{ outcome: 'failed', reason: 'bot_refused' }, { status: 'failed', outcome: null, error: 'bot_refused' }],
+])('hand_fired_api_run_settles_its_outcome: %j', async (outcome, expected) => {
+  const { fires, track, path, pass } = handFiredRun();
+  writeFileSync(path, JSON.stringify({ fire: 'f1', ...outcome }));
+  expect(await pass(1)).toBe(true);
+  expect(fires.get('f1')).toMatchObject({ proposal: null, ...expected });
+  expect(fires.sinceSuccess(track).map((run) => run.fire_id)).toEqual(expected.status === 'failed' ? ['f1'] : []);
+  fires.close();
+});
+
+it('hand_fired_run_without_file_is_left_alone', async () => {
+  const { fires, info, warn, pass } = handFiredRun();
+  expect(await pass(1)).toBe(true);
+  expect(await pass(1 + 91 * 60_000)).toBe(true);
+  expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: null, error: null });
+  expect(warn).not.toHaveBeenCalled();
+  expect(info.mock.calls.map(([line]) => (line as { event: string }).event)).toEqual(['lead_tracks', 'lead_tracks']);
+  fires.close();
+});
+
+it('routine_track_never_waits', async () => {
+  const { fires, warn, path, pass } = handFiredRun('routine');
+  // This would fail the run if the file were read, even though another track is api.
+  writeFileSync(path, '[]');
+  expect(await pass(91 * 60_000)).toBe(true);
+  expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: null, error: null });
+  expect(warn).not.toHaveBeenCalled();
+  fires.close();
+});
+
+it.each(['', '[]'])('empty_or_odd_file: %j fails a hand-fired run only once', async (text) => {
+  const { fires, warn, path, pass } = handFiredRun();
+  writeFileSync(path, text);
+  expect(await pass(1)).toBe(false);
+  expect(fires.get('f1')).toMatchObject({ status: 'failed', outcome: null, error: 'lead_outcome_invalid' });
+  expect(await pass(2)).toBe(true);
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ event: 'lead_outcome_unread',
+    error: 'lead_outcome_invalid' }));
+  fires.close();
+});
+
+it('a recorded plan settles its run as planned and ends its start, and a bad outcome file fails its run once', async () => {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  for (const id of ['f1', 'f2', 'f3']) {
+    expect(fires.begin(id, 'example/queue#12', 0, 1, `p-${id}`)).toBe('ok');
+    fires.move(id, ['delivery_unknown'], 'ended', { ended_at: 1 });
+  }
+  writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', item: 1, track: 'example/queue#12' }));
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'unknown' }));
+  // A file past the reader's limit.
+  writeFileSync(join(runs, 'outcome-f3.json'), JSON.stringify({ fire: 'f3', outcome: 'planned', actions: ['x'.repeat(1 << 20)] }));
+  expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
+  expect([fires.get('f1')?.status, fires.get('f1')?.outcome]).toEqual(['ended', 'planned']);
+  expect([fires.get('f2')?.status, fires.get('f2')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
+  expect([fires.get('f3')?.status, fires.get('f3')?.error]).toEqual(['failed', 'lead_outcome_refused']);
+  // The next check finds nothing left to settle: each bad file was one alert.
+  expect(await check(leads, fires, async () => [], async () => 0, 3)).toBe(true);
+  expect(warn.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_outcome_unread')).toHaveLength(2);
+  // A settled run is never failed afterwards by a check that read late, and a recorded plan ends its start.
+  expect(fires.failOutcome('f1', 'lead_outcome_missing', 4)).toBe(false);
+  expect(fires.setOutcome('f1', 'applied')).toBe(false);
+  expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: 'planned' });
+  expect(fires.begin('f4', 'example/queue#12', 5, 1, 'p-f1', { runs: 5, within_ms: 1e9 })).toBe('capped');
+  fires.close();
+});
+
+it('a host outcome that carries its whole plan settles its run, and its one URL keeps its old bound', async () => {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  for (const id of ['f1', 'f2']) {
+    expect(fires.begin(id, 'example/queue#12', 0, 1, `p-${id}`)).toBe('ok');
+    fires.move(id, ['delivery_unknown'], 'ended', { ended_at: 1 });
+  }
+  // The 12-29 run's outcome held its 3 issue texts, past the old 4 KB limit; a full plan is far larger.
+  const actions = Array.from({ length: 20 }, (_, n) => ({ action: 'issue-comment', number: n + 1, body: 'é'.repeat(20000), outcome: 'planned' }));
+  writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', actions, item: 1, track: 'example/queue#12' }));
+  // 3,000 characters, over 4 KB in UTF-8.
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'opened', url: `https://github.com/${'é'.repeat(3000)}` }));
+  expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
+  expect(fires.get('f1')?.outcome).toBe('planned');
+  expect([fires.get('f2')?.status, fires.get('f2')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
   fires.close();
 });
 
@@ -361,7 +483,7 @@ it('a run that outlived its deadline never continues a standing start, even when
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -397,7 +519,7 @@ it('a continuation whose start file cannot be written fails the check and says w
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -424,7 +546,7 @@ it('an api start that no run takes within the wait fails, frees its lease and it
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);

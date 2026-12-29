@@ -1,14 +1,14 @@
 import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
 import { WebClient } from '@slack/web-api';
-import type { BlockAction } from '@slack/bolt';
+import type { BlockAction, types } from '@slack/bolt';
 import { card, collect, decide, keepCards } from './approve.js';
 import { REPLY_DEADLINE_S, slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
-import { listedSlackUser, slackPost, slackReply } from './events.js';
+import { slackPost, slackReply } from './events.js';
 import { Fires, notices } from './lead.js';
 import { failure, FixedError } from './errors.js';
 import type { Code } from './errors.js';
-import { homeView } from './home.js';
+import { models } from './router.js';
 import type { Catalog } from './catalog.js';
 import { ACKNOWLEDGED, log } from './runtime.js';
 import type { History, Offer, Runtime, Send } from './runtime.js';
@@ -17,24 +17,22 @@ import type { JobSlack } from './job.js';
 import type { State } from './state.js';
 import type { Turn } from './router.js';
 
-export { homeView };
-
 // A YAML scalar for the app name: plain when safe, otherwise JSON quoting, which YAML also accepts.
 function scalar(value: string): string {
   return /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(value) ? value : JSON.stringify(value);
 }
 
+function botScopes(config: Config): string[] {
+  const scopes = ['app_mentions:read', 'chat:write', 'im:read', 'im:history'];
+  if (config.thread_history) scopes.push('channels:history', 'groups:history');
+  if (config.jobs) scopes.push('channels:read', 'groups:read');
+  return scopes.sort();
+}
+
 // The Slack app manifest for this config: only the events, scopes and settings the config uses.
 export function slackManifest(config: Config, name: string): string {
-  const scopes = new Set(['app_mentions:read', 'chat:write', 'im:read', 'im:history']);
   const events = ['app_mention', 'message.im'];
-  if (config.thread_history) {
-    for (const scope of ['channels:history', 'groups:history', 'im:history']) scopes.add(scope);
-  }
-  if (config.jobs) {
-    for (const scope of ['channels:read', 'groups:read']) scopes.add(scope);
-  }
-  const home = Boolean(config.model_picker || config.approvals || config.leads?.run);
+  const home = Boolean(config.model_picker || config.approvals);
   if (home) events.push('app_home_opened');
   const lines = [
     'display_information:',
@@ -51,7 +49,7 @@ export function slackManifest(config: Config, name: string): string {
       '    messages_tab_read_only_enabled: false');
   }
   lines.push('oauth_config:', '  scopes:', '    bot:');
-  for (const scope of [...scopes].sort()) lines.push(`      - ${scope}`);
+  for (const scope of botScopes(config)) lines.push(`      - ${scope}`);
   lines.push('settings:', '  event_subscriptions:', '    bot_events:');
   for (const event of events) lines.push(`      - ${event}`);
   if (home) lines.push('  interactivity:', '    is_enabled: true');
@@ -69,6 +67,36 @@ const logger = {
   warn: () => {},
   error: () => log.error({ event: 'slack_sdk_error' }),
 };
+
+export function homeView(config: Config, state: State, catalog: Catalog): types.HomeView {
+  const listed = catalog.pickable;
+  const pick = state.getPick(listed);
+  const { chain: [active], source } = models(config, pick?.model ?? null, listed);
+  const scheduled = config.router.models[0];
+  const describe = (id: string) => {
+    const version = catalog.version(id);
+    return version ? `${catalog.name(id)} (${version})` : `\`${id}\``;
+  };
+  const lines = [`Conversation model: ${describe(active)} (${source === 'pick' ? 'pick' : 'settings'})`,
+    `Scheduled work: ${describe(scheduled)}`];
+  if (active !== scheduled) lines.push('Scheduled work uses a different model.');
+  const options = (listed ?? []).map((value) => {
+    const version = catalog.version(value);
+    return { text: { type: 'plain_text' as const, text: catalog.name(value) }, value,
+      ...(version && { description: { type: 'plain_text' as const, text: [...version].slice(0, 75).join('') } }) };
+  });
+  const initial = options.find(({ value }) => value === active);
+  const notes = [pick ? `Last pick: <@${pick.picked_by}> at ${pick.picked_at}` : 'No pick yet'];
+  if (listed === null) notes.push('The router model list is unavailable');
+  if (catalog.size > options.length) notes.push(`${catalog.size - options.length} more models not shown`);
+  const section = { type: 'section' as const, text: { type: 'mrkdwn' as const, text: lines.join('\n') } };
+  return { type: 'home', blocks: [
+    options.length ? { ...section, accessory: { type: 'static_select', action_id: 'model_pick', options,
+      placeholder: { type: 'plain_text', text: 'Pick a model' },
+      ...(initial ? { initial_option: initial } : {}) } } : section,
+    { type: 'context', elements: [{ type: 'mrkdwn', text: notes.join(' · ') }] },
+  ] };
+}
 
 // Only a listed chooser in this workspace and app may pick, and only a model the router lists.
 export function pickModel(config: Config, state: State, body: BlockAction, pickable: readonly string[] | null): boolean {
@@ -246,9 +274,42 @@ export function keepNotices(config: Config, client: Pick<JobClient, 'chat'>, eve
   };
 }
 
-export function webClient(config: Config): WebClient {
+export function webClient(config: Config, timeout = 30_000): WebClient {
   return new WebClient(slackBotToken(config), { logger, logLevel: LogLevel.ERROR, retryConfig: { retries: 0 },
-    rejectRateLimitedCalls: true, timeout: 30_000 });
+    rejectRateLimitedCalls: true, timeout });
+}
+
+// The SDK splits the x-oauth-scopes header into response_metadata.scopes. A token is
+// an OAuth 2.0 scope-token (RFC 6749), excluding Slack's comma separator.
+const invalidScopeChar = /[^\x21\x23-\x2b\x2d-\x5b\x5d-\x7e]/;
+
+export function slackScopeCheck(config: Config, client: Pick<WebClient, 'auth'>): () => Promise<string[] | null> {
+  const required = botScopes(config);
+  let previous: string[] = [];
+  let unread = false;
+  return async () => {
+    let granted: Set<string>;
+    try {
+      const response = await client.auth.test();
+      const scopes = response.response_metadata?.scopes;
+      if (response.ok !== true || !Array.isArray(scopes) ||
+        !scopes.every((scope: unknown) => typeof scope === 'string' && scope.length > 0 && !invalidScopeChar.test(scope))) {
+        throw new TypeError();
+      }
+      granted = new Set(scopes);
+    } catch (error) {
+      if (!unread) log.error({ event: 'slack_scopes_unread', ...failure(error) });
+      unread = true;
+      return null;
+    }
+    unread = false;
+    const missing = required.filter((scope) => !granted.has(scope));
+    if (missing.length && (missing.length !== previous.length || missing.some((scope, i) => scope !== previous[i]))) {
+      log.error({ event: 'slack_scopes_missing', scopes: missing });
+    }
+    previous = missing;
+    return missing;
+  };
 }
 
 export function slack(config: Config, state: State, catalog: Catalog,
@@ -279,20 +340,15 @@ export function slack(config: Config, state: State, catalog: Catalog,
       const deadline = (config.reply_deadline_s ?? REPLY_DEADLINE_S) * 1000;
       app.event('message', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
       app.event('app_mention', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
-      if (config.model_picker || config.leads?.run) {
-        app.event('app_home_opened', async ({ body, event, client }) => {
-          if (event.tab !== 'home' || !listedSlackUser(config, body.team_id, body.api_app_id, event.user)) return;
-          if (config.model_picker) {
-            await catalog.refresh(AbortSignal.timeout(5_000)).catch(() => { log.warn({ event: 'model_list_failed' }); });
-          }
+      if (config.model_picker) {
+        app.event('app_home_opened', async ({ event, client }) => {
+          if (event.tab !== 'home') return;
+          await catalog.refresh(AbortSignal.timeout(5_000)).catch(() => { log.warn({ event: 'model_list_failed' }); });
           await client.views.publish({ user_id: event.user, view: homeView(config, state, catalog) });
         });
-      }
-      if (config.model_picker) {
         app.action<BlockAction>('model_pick', async ({ ack, body, client }) => {
           await ack();
-          if (pickModel(config, state, body, catalog.pickable) &&
-              listedSlackUser(config, body.team?.id ?? '', body.api_app_id, body.user.id)) {
+          if (pickModel(config, state, body, catalog.pickable)) {
             await client.views.publish({ user_id: body.user.id, view: homeView(config, state, catalog) });
           }
         });
