@@ -226,7 +226,7 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   await vi.waitFor(() => expect(state.result('sending')?.error).toBe('send_pending'));
   const path = join(folder, 'health.json');
   const probe = vi.fn().mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('down'));
-  const health = new Health(path, config, state, new Catalog(probe));
+  const health = new Health(path, config, state, new Catalog(probe), async () => []);
   health.connected = true;
   const before = Date.now() / 1000;
   await health.beat();
@@ -252,7 +252,7 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   const failures = { failed: 2, window_s: 3600, last: 'github_token_failed' };
   const tools = { tools: () => ({}), max_steps: 1, close: async () => {}, failures: () => failures,
     exec: () => Promise.reject(new Error('unused')) };
-  await new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])), tools).beat();
+  await new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])), async () => [], tools).beat();
   expect(JSON.parse(readFileSync(path, 'utf8')).tools).toEqual(failures);
 });
 
@@ -260,7 +260,7 @@ it('a failing health beat logs once until a beat works again, and the beat keeps
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
   const directory = join(folder, 'missing');
   const path = join(directory, 'health.json');
-  const health = new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])));
+  const health = new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])), async () => []);
   const beat = vi.spyOn(health, 'beat');
   health.start(0.01);
   // The health folder is gone: every beat fails with ENOENT and is logged once.

@@ -22,16 +22,16 @@ function scalar(value: string): string {
   return /^[A-Za-z0-9][A-Za-z0-9 ._-]*$/.test(value) ? value : JSON.stringify(value);
 }
 
+function botScopes(config: Config): string[] {
+  const scopes = ['app_mentions:read', 'chat:write', 'im:read', 'im:history'];
+  if (config.thread_history) scopes.push('channels:history', 'groups:history');
+  if (config.jobs) scopes.push('channels:read', 'groups:read');
+  return scopes.sort();
+}
+
 // The Slack app manifest for this config: only the events, scopes and settings the config uses.
 export function slackManifest(config: Config, name: string): string {
-  const scopes = new Set(['app_mentions:read', 'chat:write', 'im:read', 'im:history']);
   const events = ['app_mention', 'message.im'];
-  if (config.thread_history) {
-    for (const scope of ['channels:history', 'groups:history', 'im:history']) scopes.add(scope);
-  }
-  if (config.jobs) {
-    for (const scope of ['channels:read', 'groups:read']) scopes.add(scope);
-  }
   const home = Boolean(config.model_picker || config.approvals);
   if (home) events.push('app_home_opened');
   const lines = [
@@ -49,7 +49,7 @@ export function slackManifest(config: Config, name: string): string {
       '    messages_tab_read_only_enabled: false');
   }
   lines.push('oauth_config:', '  scopes:', '    bot:');
-  for (const scope of [...scopes].sort()) lines.push(`      - ${scope}`);
+  for (const scope of botScopes(config)) lines.push(`      - ${scope}`);
   lines.push('settings:', '  event_subscriptions:', '    bot_events:');
   for (const event of events) lines.push(`      - ${event}`);
   if (home) lines.push('  interactivity:', '    is_enabled: true');
@@ -274,9 +274,42 @@ export function keepNotices(config: Config, client: Pick<JobClient, 'chat'>, eve
   };
 }
 
-export function webClient(config: Config): WebClient {
+export function webClient(config: Config, timeout = 30_000): WebClient {
   return new WebClient(slackBotToken(config), { logger, logLevel: LogLevel.ERROR, retryConfig: { retries: 0 },
-    rejectRateLimitedCalls: true, timeout: 30_000 });
+    rejectRateLimitedCalls: true, timeout });
+}
+
+// The SDK splits the x-oauth-scopes header into response_metadata.scopes. A token is
+// an OAuth 2.0 scope-token (RFC 6749), excluding Slack's comma separator.
+const invalidScopeChar = /[^\x21\x23-\x2b\x2d-\x5b\x5d-\x7e]/;
+
+export function slackScopeCheck(config: Config, client: Pick<WebClient, 'auth'>): () => Promise<string[] | null> {
+  const required = botScopes(config);
+  let previous: string[] = [];
+  let unread = false;
+  return async () => {
+    let granted: Set<string>;
+    try {
+      const response = await client.auth.test();
+      const scopes = response.response_metadata?.scopes;
+      if (response.ok !== true || !Array.isArray(scopes) ||
+        !scopes.every((scope: unknown) => typeof scope === 'string' && scope.length > 0 && !invalidScopeChar.test(scope))) {
+        throw new TypeError();
+      }
+      granted = new Set(scopes);
+    } catch (error) {
+      if (!unread) log.error({ event: 'slack_scopes_unread', ...failure(error) });
+      unread = true;
+      return null;
+    }
+    unread = false;
+    const missing = required.filter((scope) => !granted.has(scope));
+    if (missing.length && (missing.length !== previous.length || missing.some((scope, i) => scope !== previous[i]))) {
+      log.error({ event: 'slack_scopes_missing', scopes: missing });
+    }
+    previous = missing;
+    return missing;
+  };
 }
 
 export function slack(config: Config, state: State, catalog: Catalog,

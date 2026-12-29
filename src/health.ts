@@ -14,25 +14,29 @@ const started = Date.now() / 1000 - process.uptime();
 
 export class Health {
   connected = false;
-  private inference = false;
 
   constructor(private readonly path: string, private readonly config: Config, private readonly state: State,
-              private readonly catalog: Catalog, private readonly toolbox?: Toolbox) {}
+              private readonly catalog: Catalog, private readonly slackScopes: () => Promise<string[] | null>,
+              private readonly toolbox?: Toolbox) {}
 
   async beat(): Promise<void> {
-    try {
-      // Listing models proves the router answers this key without spending a completion.
-      await this.catalog.refresh(AbortSignal.timeout(10_000));
-      this.inference = true;
-    } catch {
-      this.inference = false;
-    }
-    const row = { updated: Date.now() / 1000, started, connected: this.connected, inference_available: this.inference,
-      jobs: this.state.outcomes(), model: this.model(),
+    const [slack_scopes_missing, inference_available] = await Promise.all([this.slackScopes(), this.checkInference()]);
+    const row = { updated: Date.now() / 1000, started, connected: this.connected, inference_available,
+      slack_scopes_missing, jobs: this.state.outcomes(), model: this.model(),
       models_setup_failed: this.catalog.setupFailed, ...this.toolbox && { tools: this.toolbox.failures() } };
     const temp = `${this.path}.tmp`;
     writeFileSync(temp, JSON.stringify(row));
     renameSync(temp, this.path);
+  }
+
+  private async checkInference(): Promise<boolean> {
+    try {
+      // Listing models proves the router answers this key without spending a completion.
+      await this.catalog.refresh(AbortSignal.timeout(10_000));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private model() {
