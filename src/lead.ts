@@ -108,6 +108,7 @@ export class Fires {
       const capped = () => {
         if (cap === undefined) return false;
         const seen = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(status != 'ended' OR outcome IS NULL
+          OR outcome = 'planned'
           OR silenced_at IS NOT NULL OR ended_at - fired_at > ?), 0) AS bad FROM lead_fires
           WHERE proposal = ? AND status != 'refused'`).get(cap.within_ms, proposal) as { n: number; bad: number };
         return seen.n >= cap.runs || seen.bad > 0;
@@ -174,8 +175,16 @@ export class Fires {
       AND outcome IS NULL ORDER BY fired_at`).all() as Fire[];
   }
 
-  setOutcome(fire: string, outcome: string): void {
-    this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended'`).run(outcome, fire);
+  // Settles an ended run's host outcome once: a check that read the file meanwhile and settled it wins.
+  setOutcome(fire: string, outcome: string): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended' AND outcome IS NULL`)
+      .run(outcome, fire).changes === 1;
+  }
+
+  // Fails an ended run whose host outcome is a failure or unreadable, in one statement, only while it is unsettled.
+  failOutcome(fire: string, error: string, now: number): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET status = 'failed', ended_at = COALESCE(ended_at, ?), error = ?
+      WHERE fire_id = ? AND status = 'ended' AND outcome IS NULL`).run(now, error, fire).changes === 1;
   }
 
   // A success resets every reason, even if another fire ended before serve looked. An approved api run
@@ -465,7 +474,7 @@ const OutcomeFile = z.union([
 // An outcome file that can't be read or doesn't fit fails its run once, with the code, so the next check passes and
 // one bad file is one alert, not one every five minutes. False when this check failed the run.
 function unreadable(fires: Fires, run: Fire, now: number, error: string, detail: object): boolean {
-  if (!fires.move(run.fire_id, ['ended'], 'failed', { ended_at: run.ended_at ?? now, error })) return true;
+  if (!fires.failOutcome(run.fire_id, error, now)) return true;
   log.warn({ event: 'lead_outcome_unread', ...fields(run), error, ...detail });
   return false;
 }
@@ -515,12 +524,12 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
       continue;
     }
     if (parsed.data.outcome === 'applied' || parsed.data.outcome === 'planned') {
-      fires.setOutcome(run.fire_id, parsed.data.outcome);
-      log.info({ event: `lead_${parsed.data.outcome}`, ...fields(run) });
+      if (fires.setOutcome(run.fire_id, parsed.data.outcome)) log.info({ event: `lead_${parsed.data.outcome}`, ...fields(run) });
     } else if (parsed.data.outcome === 'opened') {
-      fires.setOutcome(run.fire_id, parsed.data.url ?? 'opened');
-      log.info({ event: 'lead_opened', ...fields(run), url: parsed.data.url ?? null });
-    } else if (fires.move(run.fire_id, ['ended'], 'failed', { ended_at: run.ended_at ?? now, error: parsed.data.reason })) {
+      if (fires.setOutcome(run.fire_id, parsed.data.url ?? 'opened')) {
+        log.info({ event: 'lead_opened', ...fields(run), url: parsed.data.url ?? null });
+      }
+    } else if (fires.failOutcome(run.fire_id, parsed.data.reason, now)) {
       log.warn({ event: 'lead_host_failed', ...fields(run), error: parsed.data.reason });
     }
   }
@@ -540,7 +549,8 @@ function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
   const done = fires.ofProposal(grant.id);
   if (done.length === 0 || done.length >= runs) return 'none';
-  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.silenced_at === null
+  // A plan the host only recorded applied nothing: the items are still open, so the next run waits for a person.
+  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned' && run.silenced_at === null
     && inTime(leads, run))) return 'none';
   if (fires.live().length >= leads.max_live) return 'none';
   try {

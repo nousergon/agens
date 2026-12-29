@@ -379,6 +379,10 @@ it('a recorded plan with its actions settles the run as planned, and a bad outco
   // The next check finds nothing left to settle: one bad file was one alert.
   expect(await check(leads, fires, async () => [], async () => 0, 3)).toBe(true);
   expect(warn.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_outcome_unread')).toHaveLength(1);
+  // A settled run is never failed afterwards by a check that read the file late, and a recorded plan ends its start.
+  expect(fires.failOutcome('f1', 'lead_outcome_invalid', 4)).toBe(false);
+  expect(fires.get('f1')?.status).toBe('ended');
+  expect(fires.begin('f3', 'example/queue#12', 5, 1, 'p-f1', { runs: 5, within_ms: 1e9 })).toBe('capped');
   fires.close();
 });
 

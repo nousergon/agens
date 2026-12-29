@@ -203,7 +203,8 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
       const result = kind === 'applied' ? 'finished. The host applied its issue plan'
         : kind === 'planned' ? 'finished. The host recorded its issue plan and wrote nothing (record mode)'
         : run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
-      return `${which} ${result}. ${n >= runs ? 'That was the last approved run.'
+      return `${which} ${result}. ${kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
+        : n >= runs ? 'That was the last approved run.'
         : !late ? 'The next starts within five minutes while the track has open items.'
           : 'It ran past its deadline, so no further run starts until a new approval.'}`;
     }
