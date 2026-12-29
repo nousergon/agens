@@ -404,7 +404,8 @@ it('a host outcome that carries its whole plan settles its run, and its one URL 
   // The 12-29 run's outcome held its 3 issue texts, past the old 4 KB limit; a full plan is far larger.
   const actions = Array.from({ length: 20 }, (_, n) => ({ action: 'issue-comment', number: n + 1, body: 'é'.repeat(20000), outcome: 'planned' }));
   writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', actions, item: 1, track: 'example/queue#12' }));
-  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'opened', url: `https://github.com/${'a'.repeat(4096)}` }));
+  // 3,000 characters, over 4 KB in UTF-8.
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'opened', url: `https://github.com/${'é'.repeat(3000)}` }));
   expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
   expect(fires.get('f1')?.outcome).toBe('planned');
   expect([fires.get('f2')?.status, fires.get('f2')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
