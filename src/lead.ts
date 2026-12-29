@@ -463,10 +463,13 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
 
 // How long an ended api run may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
+// The host's outcome may carry its run's plan (krepis lead_run: MAX_OUTCOME, about 575 KiB). The one free-text field
+// read from it, the URL, keeps the 4 KB bound the whole file used to have.
+const OUTCOME_MAX_BYTES = 1 << 20;
 const OutcomeFile = z.union([
   z.object({ fire: z.string(), outcome: z.literal('applied') }),
   z.object({ fire: z.string(), outcome: z.literal('planned') }),
-  z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().url().nullish() }),
+  z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().refine((url) => Buffer.byteLength(url) <= 4096).pipe(z.url()).nullish() }),
   z.object({ fire: z.string(), outcome: z.literal('failed'), reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) }),
 ]);
 
@@ -482,10 +485,10 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
       // A link or anything but a small regular file is never read: the checks and the read use one open descriptor.
       fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const seen = fstatSync(fd);
-      if (!seen.isFile() || seen.size > 4096) throw new FixedError('lead_outcome_refused');
-      const buffer = Buffer.alloc(4097);
+      if (!seen.isFile() || seen.size > OUTCOME_MAX_BYTES) throw new FixedError('lead_outcome_refused');
+      const buffer = Buffer.alloc(OUTCOME_MAX_BYTES + 1);
       const size = readSync(fd, buffer, 0, buffer.length, 0);
-      if (size > 4096) throw new FixedError('lead_outcome_refused');
+      if (size > OUTCOME_MAX_BYTES) throw new FixedError('lead_outcome_refused');
       text = buffer.subarray(0, size).toString('utf8');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
