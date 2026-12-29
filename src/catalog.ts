@@ -86,6 +86,12 @@ export class Catalog {
     return this.modeOf.get(model)?.endsWith('-plan') ? 'plan' : 'api';
   }
 
+  // Whether the router serves the model over /v1/responses (its row's mode is `responses`): OpenAI refuses tools with
+  // reasoning on chat completions for such a model.
+  responses(model: string): boolean {
+    return this.modeOf.get(model) === 'responses';
+  }
+
   // Whether a refresh has succeeded, so modes are known.
   get known(): boolean {
     return this.ids !== null;

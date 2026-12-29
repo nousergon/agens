@@ -1,3 +1,4 @@
+import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, isStepCount } from 'ai';
 import { routerUrl, secret } from './config.js';
@@ -62,6 +63,8 @@ export function router(config: Config, role: string, pick: (listed: readonly str
                        context: () => string = () => '', inventory = catalog(config)): Router {
   const key = secret(config.router.key_env);
   const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
+  // A model the router lists with mode `responses` takes the Responses API through the same router and key.
+  const responses = createOpenAI({ baseURL: routerUrl(config), apiKey: key });
   // Only a complete reply proves a model's setup works again; an empty or unattributed one leaves it listed.
   const answered = (model: string, { reply, served }: { reply: string | null; served: string | null }) => {
     if (reply !== null && served !== null) inventory.setup(model, true);
@@ -101,8 +104,12 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           answered(model, planned);
           return { ...planned, fallback };
         }
+        const viaResponses = inventory.responses(model);
         const result = await generateText({
-          model: provider(model),
+          model: viaResponses ? responses.responses(model) : provider(model),
+          // `store: false` keeps no conversation at the model's provider, and `forceReasoning` (the SDK does not know the
+          // router's model names) asks for the encrypted reasoning that each tool step must then send back.
+          ...(viaResponses ? { providerOptions: { openai: { store: false, forceReasoning: true } } } : {}),
           system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
           messages: turns.map(({ role, content }) => ({ role, content })),
           ...(tools ? { tools, stopWhen: isStepCount(left) } : {}),

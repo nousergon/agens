@@ -70,6 +70,9 @@ export const NOTICES = {
   // Sent later for a request whose own reply or notice never reached the person.
   unfinished: 'I could not finish that or tell you why at the time. Please ask me again.',
   history: 'I could not read the earlier messages in this thread, so I did not answer. Please try again.',
+  // A refused request (400) is refused again on every reply that sends the same thread, so the person is told to leave it.
+  refused: 'My model service refused this request. That usually means something in this thread looks like a password or key. '
+    + 'Please ask again in a new thread, without that text.',
 } as const;
 // Why the first model did not answer, in the line that names the model that did. One entry per failure that moves on.
 const FALLBACK_REASONS: Record<MovedOn, string> = {
@@ -163,7 +166,8 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
       if (signal.aborted) return await ended();
       // The router's ModelError carries each model's class; nothing else about the failure decides the outcome.
       const code = error instanceof ModelError ? error.message : 'router_request_failed';
-      const notice = code === 'tool_step_limit' ? 'step_limit' : code === 'model_credit' ? 'budget' : 'model';
+      const notice = code === 'tool_step_limit' ? 'step_limit' : code === 'model_credit' ? 'budget'
+        : code === 'model_invalid' ? 'refused' : 'model';
       if (!work.notify) return finish('failed', code);
       // Only a chain whose every model was down is tried once more; any other class would fail, and alarm, again.
       if (error instanceof ModelError && error.retry && attempt === 1) continue;

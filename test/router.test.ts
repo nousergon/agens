@@ -686,7 +686,7 @@ it('budget_type_overrode_class: the notice and retry come only from each model\'
   vi.spyOn(log, 'error').mockImplementation(() => log);
   try {
     for (const [index, [status, error, calls, notice]] of ([
-      [500, 'model_down', 2, NOTICES.model], [400, 'model_invalid', 1, NOTICES.model],
+      [500, 'model_down', 2, NOTICES.model], [400, 'model_invalid', 1, NOTICES.refused],
       [401, 'model_setup', 1, NOTICES.model], [422, 'model_credit', 1, NOTICES.budget],
     ] as const).entries()) {
       let requests = 0;
@@ -778,4 +778,30 @@ it('unknown_tool_then_503_overspent: every request counts where it is made, and 
     chain: [{ model: 'example-first', error: 'model_down', requests: 2 }] });
   expect(requests).toEqual(['example-first', 'example-first']);
   expect(ran).toEqual([]);
+});
+
+// OpenAI refuses tools with reasoning on chat completions; the router lists such a model with mode `responses`.
+it('responses_model_sent_to_chat_completions: a responses-mode model runs its tool steps over /responses and stores nothing', async () => {
+  const config = loadConfig(configFile(['example-responses']));
+  const bodies: Array<{ store: boolean; include: string[]; input: Array<Record<string, unknown>> }> = [];
+  const response = (output: unknown) => Response.json({ id: 'resp_1', created_at: 0, model: 'example-responses',
+    status: 'completed', output, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } });
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: 'example-responses', mode: 'responses' }] });
+    expect(url).toBe('https://router.example/v1/responses');
+    bodies.push(JSON.parse(String(init.body)));
+    return bodies.length === 1
+      ? response([{ type: 'reasoning', id: 'rs_1', summary: [], encrypted_content: 'sealed' },
+        { type: 'function_call', id: 'fc_1', call_id: 'call-1', name: 'bash', arguments: '{"command":"x"}' }])
+      : response([{ type: 'message', id: 'msg_1', role: 'assistant', status: 'completed',
+        content: [{ type: 'output_text', text: 'Hello back.', annotations: [] }] }]);
+  });
+  const { toolbox, ran } = countingToolbox(5);
+  await expect(router(config, 'role', undefined, undefined, toolbox)(hello, new AbortController().signal))
+    .resolves.toMatchObject({ reply: 'Hello back.', served: 'example-responses' });
+  expect(ran).toEqual(['x']);
+  for (const body of bodies) expect(body).toMatchObject({ store: false, include: ['reasoning.encrypted_content'] });
+  expect(bodies[1]?.input).toEqual(expect.arrayContaining([
+    expect.objectContaining({ type: 'reasoning', encrypted_content: 'sealed' }),
+    expect.objectContaining({ type: 'function_call_output', call_id: 'call-1' })]));
 });
