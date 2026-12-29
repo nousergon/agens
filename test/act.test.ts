@@ -163,23 +163,6 @@ it('the GitHub client posts the approved content with the token, and a 4xx is re
   expect(JSON.stringify(card(store.get(row!.id)!).blocks)).toContain('Failed: github_refused. Nothing was written.');
 });
 
-it('label edits use targeted REST calls and a failure after the first mutation is unconfirmed', async () => {
-  const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(Response.json([{ name: 'other' }]))
-    .mockResolvedValueOnce(Response.json({ message: 'not found' }, { status: 404 }));
-  const client = github('https://api.github.example', 'synthetic-write-token');
-  const signal = new AbortController().signal;
-  const edit = { kind: 'github_issue_edit' as const, repo: comment.repo, number: comment.number,
-    labels_remove: ['ReadY', 'missing'], labels_add: ['added'], body: 'Replacement' };
-  await expect(client.post(edit, signal)).rejects.toThrow('github_unconfirmed');
-  expect(fetch.mock.calls.map(([url, options]) => [url, options?.method])).toEqual([
-    ['https://api.github.example/repos/example/queue/issues/7/labels/ReadY', 'DELETE'],
-    ['https://api.github.example/repos/example/queue/issues/7/labels/missing', 'DELETE'],
-  ]);
-  fetch.mockClear();
-  await expect(client.post({ ...edit, labels_remove: ['..'] }, signal)).rejects.toThrow('github_refused');
-  expect(fetch).not.toHaveBeenCalled();
-});
-
 it('a write token file the model process could read stops it from starting, and only act uses it, once per approval', async () => {
   const seen: { url: string; auth: string | undefined }[] = [];
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
@@ -188,7 +171,7 @@ it('a write token file the model process could read stops it from starting, and 
       seen.push({ url: `${request.method} ${request.url!}`, auth: request.headers.authorization });
       const github = request.url!.startsWith('/repos/');
       response.writeHead(github && request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' })
-        .end(JSON.stringify(!github ? { ok: true } : request.method === 'GET' ? { number: 7, pull_request: {} }
+        .end(JSON.stringify(!github ? { ok: true } : request.method === 'GET' ? { pull_request: {} }
           : { html_url: 'https://github.example/c/1' }));
     });
   });
@@ -309,7 +292,7 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   const runs = join(folder, 'runs');
   const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1,
     run: { brief_path: join(folder, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: runs,
-      workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -360,7 +343,7 @@ it('approved runs still settle or time out after their track is removed', async 
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -386,7 +369,7 @@ function handFiredRun(runner: 'api' | 'routine' = 'api') {
   const routine = { ...track, runner: 'routine' as const, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
   const leads = { tracks: runner === 'api' ? [api] : [routine, { ...api, number: 13 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -444,7 +427,7 @@ it('a recorded plan settles its run as planned and ends its start, and a bad out
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -476,7 +459,7 @@ it('a host outcome that carries its whole plan settles its run, and its one URL 
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -500,7 +483,7 @@ it('a run that outlived its deadline never continues a standing start, even when
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -536,7 +519,7 @@ it('a continuation whose start file cannot be written fails the check and says w
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -563,7 +546,7 @@ it('an api start that no run takes within the wait fails, frees its lease and it
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);

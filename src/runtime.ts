@@ -5,7 +5,7 @@ import { outside, REPLY_DEADLINE_S } from './config.js';
 import { failure, ModelError } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
-import { proposable, proposalDir, trackKey, writesEnabled } from './proposal.js';
+import { proposable, proposalDir, trackKey } from './proposal.js';
 import type { Fallback, MovedOn, Router, Turn } from './router.js';
 import type { Result, State } from './state.js';
 
@@ -355,14 +355,8 @@ export function proposalNote(config: Config, eventId: string): string {
   const kinds = proposable(config);
   if (!kinds.length) return '';
   const tracks = (config.leads?.tracks ?? []).map(trackKey);
-  const rules = approvals.unattended;
-  const unattended = rules?.enabled && writesEnabled(config) ? rules.kinds ?? [] : [];
-  const inboxes = rules?.enabled && writesEnabled(config) ? rules.inboxes.filter((each) => approvals.repos.includes(each.repo)) : [];
-  return `[Program note, not the person's words. To propose an action, write it as `
+  return `[Program note, not the person's words. To propose an action that waits for an approver's tap, write it as `
     + `one JSON object, {"kind": ..., ...}, in its own .json file in ${proposalDir(config, eventId)} (create the folder). `
     + `Kinds: ${kinds.join(', ')}. Repositories: ${approvals.repos.join(', ')}.`
-    + (tracks.length ? ` Tracks a lead_start may name: ${tracks.join(', ')}.` : '')
-    + (unattended.length ? ` These kinds can run without a tap: ${unattended.join(', ')}.` : '')
-    + (inboxes.length ? ` A github_pr_comment can run without a tap to these inboxes: ${inboxes.map(trackKey).join(', ')}.` : '')
-    + ' Other proposals wait for an approver\'s tap.]\n\n';
+    + (tracks.length ? ` Tracks a lead_start may name: ${tracks.join(', ')}.` : '') + ']\n\n';
 }

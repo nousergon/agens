@@ -1,10 +1,9 @@
 import type { BlockAction } from '@slack/bolt';
 import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
-import { unattendedKinds } from './config.js';
 import { failure } from './errors.js';
 import { escape, slackPost } from './events.js';
-import { HOST_WRITE_FAILED, parse, proposalDir, readProposals, trackKey, UNATTENDED, writesEnabled } from './proposal.js';
+import { parse, proposalDir, readProposals, trackKey, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -15,7 +14,7 @@ export type CardClient = { chat: {
 } };
 
 const titles = { github_issue_comment: 'Comment on a GitHub issue', github_pr_comment: 'Comment on a GitHub pull request',
-  github_issue_create: 'Open a GitHub issue', github_issue_edit: 'Edit a GitHub issue', lead_start: 'Start a run of a track lead' };
+  github_issue_create: 'Open a GitHub issue', lead_start: 'Start a run of a track lead' };
 // Slack's "Escaping text" rule (docs.slack.dev/messaging/formatting-message-text) applies to every
 // text object, plain_text included: &, < and > are control characters, sent as &amp;, &lt; and &gt;,
 // and Slack decodes the entities for display. So the card displays exactly the raw text that will
@@ -48,18 +47,14 @@ export function header(config: Config, row: Row): string {
   return `${tag} ${row.id} · hash ${row.sha256} · ${attribution}`;
 }
 
-export function outcome(row: Row): string {
-  const by = row.decided_by === UNATTENDED ? (row.kind === 'github_pr_comment'
-    ? 'a track inbox, without a tap' : 'the unattended issue policy, without a tap') : `<@${row.decided_by}>`;
+function outcome(row: Row): string {
+  const by = row.decided_by === UNATTENDED ? 'a track inbox, without a tap' : `<@${row.decided_by}>`;
   switch (row.status) {
-    case 'approved': return `Approved by ${by}. ${row.error ? `Host outcome unknown (${row.error}).` :
-      `Waiting for the ${row.kind === 'lead_start' ? 'lead unit' : 'executor'}.`}`;
+    case 'approved': return `Approved by ${by}. Waiting for the ${row.kind === 'lead_start' ? 'lead unit' : 'executor'}.`;
     case 'rejected': return `Rejected by ${by}.`;
     case 'expired': return 'Expired without a decision.';
     case 'done': return row.url ? `Done (approved by ${by}): <${row.url}>` : `Done (approved by ${by}).`;
-    case 'failed': return row.error === HOST_WRITE_FAILED
-      ? `The host reported a failed write (approved by ${by}). Check the target before proposing again.`
-      : `Failed: ${row.error}. Nothing was written.`;
+    case 'failed': return `Failed: ${row.error}. Nothing was written.`;
     default: return `Outcome unknown: ${row.error}. Not retried; check the target before proposing again.`;
   }
 }
@@ -74,20 +69,15 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
     lines.push(`Title: ${action.title}`, ...labels.length ? labels.map((label) => `Label: ${label}`) : ['Labels: none']);
   } else {
     lines.push(`Number: ${action.number}`);
-    if (action.kind === 'github_issue_edit') {
-      lines.push(...(action.labels_add ?? []).map((label) => `Add label: ${label}`),
-        ...(action.labels_remove ?? []).map((label) => `Remove label: ${label}`));
-    }
   }
   // A lead start carries no text: the card names the track, and the run reads its own instructions.
   if (action.kind === 'lead_start' && (action.runs ?? 1) > 1) {
     lines.push(`Runs: up to ${action.runs}. Each run returns a plan of issue changes.`,
       'The next run can start once the host confirms it applied the plan. A failed run stops the sequence.');
   }
-  const body = action.kind === 'lead_start' ? undefined : action.body;
-  const sections = body === undefined ? [] : pieces(body);
-  if (body !== undefined) lines.push(sections.length ? 'Body:' : 'Body: (empty)');
-  const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...sections.map(plain),
+  const body = action.kind === 'lead_start' ? [] : pieces(action.body);
+  if (action.kind !== 'lead_start') lines.push(body.length ? 'Body:' : 'Body: (empty)');
+  const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain),
     { type: 'context', elements: [{ type: 'plain_text', emoji: false,
       text: `Proposal ${row.id} · sha256 ${row.sha256} · expires ${new Date(row.expires_at).toISOString()}` }] }];
   if (row.status === 'pending') {
@@ -111,15 +101,22 @@ function fits(rendered: { text: string; blocks: unknown[] }): boolean {
 
 const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo });
 
-export function unattendedAllowed(config: Config, action: Action): boolean {
-  const approvals = config.approvals;
-  const rules = approvals?.unattended;
-  if (!rules?.enabled || !approvals!.repos.includes(action.repo)) return false;
-  if (action.kind === 'github_pr_comment') {
-    return rules.inboxes.some((listed) => listed.repo === action.repo && listed.number === action.number);
+// A PR comment to a listed track inbox runs without a tap while unattended is on and the hour's
+// backstop is not reached. Every other proposal waits for an approver.
+export function inbox(config: Config, action: Action): boolean {
+  const rules = config.approvals!.unattended;
+  return !!rules && rules.enabled && action.kind === 'github_pr_comment' &&
+    rules.inboxes.some((listed) => listed.repo === action.repo && listed.number === action.number);
+}
+
+function unattended(config: Config, store: Proposals, row: Row, now: number): boolean {
+  const rules = config.approvals!.unattended;
+  if (!rules || !inbox(config, parse(row.content))) return false;
+  if (store.unattendedSince(now - 3_600_000) >= rules.max_per_hour) {
+    log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit: rules.max_per_hour, ...fields(row) });
+    return false;
   }
-  const kind = unattendedKinds.safeParse(action.kind);
-  return kind.success && !!rules.kinds?.includes(kind.data);
+  return store.decide(row.id, 'approved', UNATTENDED, now);
 }
 
 // Turns the conversation's proposal files into stored proposals, then posts every missing card.
@@ -132,8 +129,9 @@ export async function collect(config: Config, store: Proposals, client: CardClie
   const expires = now + approvals.expire_minutes * 60_000;
   for (const { path, intake } of readProposals(proposalDir(config, event.event_id), approvals.repos,
     (config.leads?.tracks ?? []).map(trackKey), writesEnabled(config))) {
-    if ('refused' in intake || !fits(card(draft(intake.content, expires)))) {
-      const refused = 'refused' in intake ? intake.refused : 'proposal_too_large_for_card';
+    const refused = 'refused' in intake ? intake.refused
+      : fits(card(draft(intake.content, expires))) ? undefined : 'proposal_too_large_for_card';
+    if (refused) {
       log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
       try {
         await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${refused}`, event.thread));
@@ -143,12 +141,9 @@ export async function collect(config: Config, store: Proposals, client: CardClie
       }
       continue;
     }
-    const limit = unattendedAllowed(config, intake.action) ? approvals.unattended!.max_per_hour : undefined;
-    const added = store.add(event.event_id, intake.content, event, now, expires, limit);
-    if (limit !== undefined && added?.status === 'pending') {
-      log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit, ...fields(added) });
-    }
+    const added = store.add(event.event_id, (intake as { content: string }).content, event, now, expires);
     rmSync(path, { force: true });
+    if (added) unattended(config, store, added, now);
   }
   await reconcile(store, client, now);
 }
@@ -167,7 +162,7 @@ async function reconcile(store: Proposals, client: CardClient, now: number): Pro
     try {
       const posted = await client.chat.postMessage({ channel: row.channel, thread_ts: row.thread, ...card(row) });
       if (posted.ts) store.setCard(row.id, posted.ts);
-      log.info({ event: 'proposal_offered', ...fields(row), outcome: row.status === 'pending' ? 'awaiting_tap' : row.status === 'approved' ? 'unattended' : row.status });
+      log.info({ event: 'proposal_offered', ...fields(row), outcome: row.status === 'approved' ? 'unattended' : 'awaiting_tap' });
     } catch (error) {
       ok = false;
       log.warn({ event: 'card_post_failed', ...fields(row), ...failure(error) });

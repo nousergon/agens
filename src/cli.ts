@@ -12,11 +12,12 @@ import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
 import { catalog } from './catalog.js';
+import { withLeadModels } from './tools/lead-model.js';
 import { withReminders } from './remind.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { isAway, jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
+import { jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -104,20 +105,17 @@ async function main() {
     const shared = config.wiki;
     // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
     const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
-    const answer = router(config, role, pick, pickable,
-      command === 'serve' && toolbox && config.reminders ? withReminders(toolbox, config.reminders, state) : toolbox,
+    let tools = toolbox;
+    if (command === 'serve' && tools) {
+      if (config.reminders) tools = withReminders(tools, config.reminders, state);
+      if (config.leads?.run) tools = withLeadModels(tools, config, state, models);
+    }
+    const answer = router(config, role, pick, pickable, tools,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
-      const client = webClient(config);
-      const person = config.jobs?.[spec.name]?.wait_for;
-      if (person && await isAway(client, person)) {
-        // Nothing is recorded, so the same run id runs when the timer finds them back.
-        log.info({ event: 'job_waiting', job: spec.name, run_id: spec.runId });
-      } else {
-        // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
-        const result = await job(config, state, answer, jobSlack(client), spec, AbortSignal.timeout(spec.timeout_s * 1000));
-        if (result.status !== 'delivered') process.exitCode = 1;
-      }
+      // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
+      const result = await job(config, state, answer, jobSlack(webClient(config)), spec, AbortSignal.timeout(spec.timeout_s * 1000));
+      if (result.status !== 'delivered') process.exitCode = 1;
     } else if (command === 'serve') {
       const checkScopes = slackScopeCheck(config, webClient(config, 10_000));
       const health = config.health_path
@@ -177,10 +175,10 @@ await main().catch((error: unknown) => {
   process.exitCode = 1;
 });
 
-// A lead run's settings: the run's own model and step limit, and its own sandbox folder.
+// A lead run's settings: the run's step limit, and its own sandbox folder.
 function forLeadRun(loaded: Config, fireId: string): Config {
   const run = loaded.leads?.run;
   if (!run || !loaded.bash) throw new FixedError('leads_not_configured');
-  return { ...loaded, router: { ...loaded.router, models: [run.model] },
+  return { ...loaded,
     bash: { ...loaded.bash, workdir: join(run.workdir, fireId), max_steps: run.max_steps } };
 }
