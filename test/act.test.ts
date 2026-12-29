@@ -10,7 +10,7 @@ import type { GitHub } from '../src/act.js';
 import { card, collect, decide } from '../src/approve.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { proposalDir, Proposals } from '../src/proposal.js';
+import { proposalDir, Proposals, trackKey } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
 import { check, Fires, settle, start } from '../src/lead.js';
 import type { OpenItems } from '../src/lead.js';
@@ -338,182 +338,7 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   fires.close();
 });
 
-async function startLead(runs: number) {
-  const track = { runner: 'api' as const, repo: 'example/queue', number: 12 };
-  const outPath = join(folder, 'runs');
-  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1,
-    run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: outPath,
-      workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
-  config.leads = leads;
-  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
-  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  const row = approve(await proposeLead('Ev-retries', track, runs));
-  const fires = new Fires(config.state_path);
-  expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, 0)).toBe(true);
-  const history = () => fires.ofProposal(row.id);
-  const poll = (now: number, db = fires, items = 3) => check(leads, db, async () => [], async () => items, now, store);
-  const fail = (error: string, ended_at: number) => {
-    const run = history().at(-1)!;
-    expect(fires.claimRun(run.fire_id, ended_at)).toBe(true);
-    expect(fires.move(run.fire_id, ['running'], 'failed', { ended_at, error })).toBe(true);
-    return run;
-  };
-  const finish = (ended_at: number) => {
-    const run = history().at(-1)!;
-    expect(fires.claimRun(run.fire_id, ended_at)).toBe(true);
-    expect(fires.move(run.fire_id, ['running'], 'ended', { ended_at })).toBe(true);
-    writeFileSync(join(outPath, `outcome-${run.fire_id}.json`), JSON.stringify({ fire: run.fire_id, outcome: 'applied' }));
-  };
-  return { row, fires, history, poll, fail, finish, info, warn };
-}
-
-it('model_down_run_retries_under_same_start', async () => {
-  const { row, fires, history, poll, fail, finish, info } = await startLead(2);
-  const first = fail('model_down', 0);
-  const minute = 60_000;
-  await poll(4 * minute);
-  expect(history()).toHaveLength(1);
-  const other = new Fires(config.state_path);
-  await Promise.all([poll(5 * minute), poll(5 * minute, other)]);
-  other.close();
-  expect(history()).toHaveLength(2);
-  const retry = history()[1]!;
-  expect(retry).toMatchObject({ status: 'running', proposal: row.id });
-  expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_retried')).toEqual([[
-    { event: 'lead_retried', proposal: row.id, track: first.track, fire: retry.fire_id, failed_fire: first.fire_id,
-      error: 'model_down', retry: 1 },
-  ]]);
-  finish(5 * minute + 1);
-  expect(fires.setOutcome(retry.fire_id, 'applied')).toBe(true);
-  // The retry already finished when a check that saw the first failure finally tries to take the lease.
-  expect(fires.begin('stale', first.track, 5 * minute + 2, 1, row.id,
-    { runs: 2, within_ms: 1e9, after: first.fire_id })).toBe('capped');
-  await poll(5 * minute + 2);
-  expect(history()).toHaveLength(3);
-  expect(history()[2]).toMatchObject({ status: 'running', proposal: row.id });
-  expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'lead_continued', run: 2, runs: 2 }));
-  const posted = vi.fn(async (args: { text: string }) => ({ ts: args.text ? '1' : '0' }));
-  await showAll(config, store, { chat: { postMessage: posted, update } }, 5 * minute + 2, fires);
-  const lines = posted.mock.calls.map(([args]) => args.text);
-  expect(lines).toContain('Run 1 of 2 on example/queue#12 failed (model_down). Eligible for a retry under this approval after 5 minutes.');
-  expect(lines).toContain('Run 1 of 2 on example/queue#12 finished. The host applied its issue plan. The next starts within five minutes while the track has open items.');
-  fires.close();
-});
-
-it.each(['silent', 'overdue'])('a %s model_down run neither retries nor offers a retry in the thread', async (reason) => {
-  const { fires, history, poll } = await startLead(2);
-  const first = history()[0]!;
-  expect(fires.claimRun(first.fire_id, 0)).toBe(true);
-  const minute = 60_000;
-  // A silence already recorded still counts even if the configured timeout has since increased.
-  if (reason === 'silent') expect(fires.silence(first.fire_id, 'run_overdue', minute)).toBe(true);
-  const ended_at = reason === 'silent' ? 2 * minute : 56 * minute;
-  expect(fires.move(first.fire_id, ['running', 'silent'], 'failed', { ended_at, error: 'model_down' })).toBe(true);
-  const now = ended_at + 5 * minute;
-  await poll(now);
-  expect(history()).toHaveLength(1);
-  const posted = vi.fn(async (args: { text: string }) => ({ ts: args.text ? '1' : '0' }));
-  await showAll(config, store, { chat: { postMessage: posted, update } }, now, fires);
-  expect(posted.mock.calls.map(([args]) => args.text)).toContain(
-    'Run 1 of 2 on example/queue#12 failed (model_down). No further run starts until a new approval.');
-  fires.close();
-});
-
-it.each(['lead_retried', 'lead_retries_exhausted'])('a failed %s write is recovered once after restart', async (event) => {
-  const { fires, history, poll, fail, info, warn } = await startLead(1);
-  let now = 0;
-  if (event === 'lead_retries_exhausted') {
-    for (const minutes of [5, 15, 45]) {
-      fail('model_down', now);
-      now += minutes * 60_000;
-      await poll(now);
-    }
-  }
-  const last = fail('model_down', now);
-  now += 5 * 60_000;
-  const logger = event === 'lead_retried' ? info : warn;
-  logger.mockImplementation((line) => {
-    if ((line as { event: string }).event === event) throw new Error('write failed');
-    return log;
-  });
-  await expect(poll(now)).rejects.toThrow('write failed');
-  const ids = history().map((run) => run.fire_id);
-  fires.close();
-  logger.mockClear().mockImplementation(() => log);
-  const other = new Fires(config.state_path);
-  await poll(now, other, 0);
-  await poll(now, other);
-  expect(other.ofProposal(last.proposal!).map((run) => run.fire_id)).toEqual(ids);
-  expect(logger.mock.calls.filter(([line]) => (line as { event: string }).event === event)).toEqual([
-    [expect.objectContaining({ event, fire: ids.at(-1), proposal: last.proposal })],
-  ]);
-  other.close();
-});
-
-it('plan_failure_still_stops_start', async () => {
-  const { fires, history, poll, fail } = await startLead(2);
-  fail('lead_reply_invalid', 0);
-  for (const minutes of [5, 15, 60]) {
-    await poll(minutes * 60_000);
-    expect(history()).toHaveLength(1);
-  }
-  fires.close();
-});
-
-it('retries_are_capped_at_three', async () => {
-  const { row, fires, history, poll, fail, warn } = await startLead(1);
-  let now = 0;
-  for (const [i, minutes] of [5, 15, 45].entries()) {
-    fail('model_down', now);
-    now += minutes * 60_000;
-    await poll(now - 1);
-    expect(history()).toHaveLength(i + 1);
-    await poll(now);
-    expect(history()).toHaveLength(i + 2);
-  }
-  const last = fail('model_down', now);
-  // Even with no work left, exhaustion is reported, and a fresh connection does not report it again.
-  await poll(now, fires, 0);
-  const other = new Fires(config.state_path);
-  await poll(now + 60 * 60_000, other);
-  other.close();
-  expect(history()).toHaveLength(4);
-  expect(warn.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_retries_exhausted')).toEqual([[
-    { event: 'lead_retries_exhausted', proposal: row.id, track: last.track, fire: last.fire_id },
-  ]]);
-  fires.close();
-});
-
-it('a successful retry does not reset the backoff for a later host failure under the same start', async () => {
-  const { fires, history, poll, fail, finish, info } = await startLead(2);
-  const minute = 60_000;
-  fail('model_down', 0);
-  await poll(5 * minute);
-  finish(5 * minute + 1);
-  await poll(5 * minute + 2);
-  const run = history().at(-1)!;
-  const ended_at = 6 * minute;
-  fires.move(run.fire_id, ['running'], 'ended', { ended_at });
-  writeFileSync(join(config.leads!.run!.out_path, `outcome-${run.fire_id}.json`),
-    JSON.stringify({ fire: run.fire_id, outcome: 'failed', reason: 'model_down' }));
-  await poll(ended_at + 5 * minute);
-  expect(history()).toHaveLength(3);
-  await poll(ended_at + 15 * minute);
-  expect(history()).toHaveLength(4);
-  expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'lead_retried', failed_fire: run.fire_id, retry: 2 }));
-  fires.close();
-});
-
-it('no_failed_run_no_retry', async () => {
-  const { fires, history, poll, finish } = await startLead(1);
-  finish(1);
-  await poll(60 * 60_000);
-  expect(history()).toHaveLength(1);
-  expect(history()[0]).toMatchObject({ status: 'ended', outcome: 'applied' });
-  fires.close();
-});
-
-it('an ended run whose host never reports fails after the wait, so a standing start never hangs on it', async () => {
+it('approved runs still settle or time out after their track is removed', async () => {
   const runs = join(folder, 'runs');
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
@@ -524,10 +349,76 @@ it('an ended run whose host never reports fails after the wait, so a standing st
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   expect(fires.begin('f1', 'example/queue#12', 0, 1, 'p1')).toBe('ok');
   fires.move('f1', ['delivery_unknown'], 'ended', { ended_at: 0 });
+  expect(fires.begin('f2', 'example/queue#12', 0, 1, 'p2')).toBe('ok');
+  fires.move('f2', ['delivery_unknown'], 'ended', { ended_at: 0 });
   expect(await check(leads, fires, async () => [], async () => 0, 60 * 60_000)).toBe(true);
+  leads.tracks[0]!.number = 13;
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'planned' }));
   expect(await check(leads, fires, async () => [], async () => 0, 91 * 60_000)).toBe(false);
+  expect(fires.get('f2')).toMatchObject({ status: 'ended', outcome: 'planned' });
   expect([fires.get('f1')?.status, fires.get('f1')?.error]).toEqual(['failed', 'lead_outcome_missing']);
   expect(warn.mock.calls.map(([line]) => (line as { event: string }).event)).toContain('lead_outcome_missing');
+  fires.close();
+});
+
+function handFiredRun(runner: 'api' | 'routine' = 'api') {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const track = { repo: 'example/queue', number: 12 };
+  const api = { ...track, runner: 'api' as const };
+  const routine = { ...track, runner: 'routine' as const, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
+  const leads = { tracks: runner === 'api' ? [api] : [routine, { ...api, number: 13 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  expect(fires.begin('f1', trackKey(track), 0, 1)).toBe('ok');
+  expect(fires.move('f1', ['delivery_unknown'], 'ended', { ended_at: 0 })).toBe(true);
+  return { fires, info, warn, track: trackKey(track), path: join(runs, 'outcome-f1.json'),
+    pass: (now: number) => check(leads, fires, async () => [], async () => 0, now, store) };
+}
+
+it.each([
+  [{ outcome: 'planned' }, { status: 'ended', outcome: 'planned', error: null }],
+  [{ outcome: 'failed', reason: 'bot_refused' }, { status: 'failed', outcome: null, error: 'bot_refused' }],
+])('hand_fired_api_run_settles_its_outcome: %j', async (outcome, expected) => {
+  const { fires, track, path, pass } = handFiredRun();
+  writeFileSync(path, JSON.stringify({ fire: 'f1', ...outcome }));
+  expect(await pass(1)).toBe(true);
+  expect(fires.get('f1')).toMatchObject({ proposal: null, ...expected });
+  expect(fires.sinceSuccess(track).map((run) => run.fire_id)).toEqual(expected.status === 'failed' ? ['f1'] : []);
+  fires.close();
+});
+
+it('hand_fired_run_without_file_is_left_alone', async () => {
+  const { fires, info, warn, pass } = handFiredRun();
+  expect(await pass(1)).toBe(true);
+  expect(await pass(1 + 91 * 60_000)).toBe(true);
+  expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: null, error: null });
+  expect(warn).not.toHaveBeenCalled();
+  expect(info.mock.calls.map(([line]) => (line as { event: string }).event)).toEqual(['lead_tracks', 'lead_tracks']);
+  fires.close();
+});
+
+it('routine_track_never_waits', async () => {
+  const { fires, warn, path, pass } = handFiredRun('routine');
+  // This would fail the run if the file were read, even though another track is api.
+  writeFileSync(path, '[]');
+  expect(await pass(91 * 60_000)).toBe(true);
+  expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: null, error: null });
+  expect(warn).not.toHaveBeenCalled();
+  fires.close();
+});
+
+it.each(['', '[]'])('empty_or_odd_file: %j fails a hand-fired run only once', async (text) => {
+  const { fires, warn, path, pass } = handFiredRun();
+  writeFileSync(path, text);
+  expect(await pass(1)).toBe(false);
+  expect(fires.get('f1')).toMatchObject({ status: 'failed', outcome: null, error: 'lead_outcome_invalid' });
+  expect(await pass(2)).toBe(true);
+  expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ event: 'lead_outcome_unread',
+    error: 'lead_outcome_invalid' }));
   fires.close();
 });
 
@@ -559,7 +450,7 @@ it('a recorded plan settles its run as planned and ends its start, and a bad out
   expect(fires.failOutcome('f1', 'lead_outcome_missing', 4)).toBe(false);
   expect(fires.setOutcome('f1', 'applied')).toBe(false);
   expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: 'planned' });
-  expect(fires.begin('f4', 'example/queue#12', 5, 1, 'p-f1', { runs: 5, within_ms: 1e9, after: 'f1' })).toBe('capped');
+  expect(fires.begin('f4', 'example/queue#12', 5, 1, 'p-f1', { runs: 5, within_ms: 1e9 })).toBe('capped');
   fires.close();
 });
 
@@ -618,9 +509,9 @@ it('a run that outlived its deadline never continues a standing start, even when
     'Run 1 of 2 on example/queue#12 opened <https://github.example/pull/42>. It ran past its deadline, so no further run starts until a new approval.',
   ]);
   // A second run under the same approval past its cap is refused inside the lease's transaction.
-  expect(fires.begin('f2', 'example/queue#12', 0, 1, row!.id, { runs: 1, within_ms: 1e9, after: first!.fire_id })).toBe('capped');
+  expect(fires.begin('f2', 'example/queue#12', 0, 1, row!.id, { runs: 1, within_ms: 1e9 })).toBe('capped');
   // So is one after a run that did not end well, whatever budget remains: the check that read an old state can't pass.
-  expect(fires.begin('f3', 'example/queue#12', 0, 1, row!.id, { runs: 5, within_ms: 1e9, after: first!.fire_id })).toBe('capped');
+  expect(fires.begin('f3', 'example/queue#12', 0, 1, row!.id, { runs: 5, within_ms: 1e9 })).toBe('capped');
   fires.close();
 });
 

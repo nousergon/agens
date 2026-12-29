@@ -11,7 +11,7 @@ import { API, installationToken } from './github.js';
 import { z } from 'zod';
 import { commands } from './help.js';
 import { parse, Proposals, trackKey } from './proposal.js';
-import { log, logSync } from './runtime.js';
+import { log } from './runtime.js';
 
 type Leads = NonNullable<Config['leads']>;
 export type Track = Leads['tracks'][number];
@@ -25,9 +25,7 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 // a pull request URL (or `opened` without its address) for older runs. `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
-  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null;
-  retry_of?: string | null; retry_number?: number | null; pending_retry?: number | null;
-  retries_exhausted?: number | null; log_owner?: number | null };
+  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null };
 export type Comment = { body: string; author: string; at: number };
 
 // The outside calls, injected so tests need no network.
@@ -39,61 +37,6 @@ export type Reach = (signal: AbortSignal) => Promise<void>;
 
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
 const MINUTE = 60_000;
-const RETRY_MINUTES = [5, 15, 45];
-export const retryMinutes = (priorFailures: number): number | undefined => RETRY_MINUTES[priorFailures];
-
-const hasEnd = (run: Fire): run is Fire & { ended_at: number } =>
-  run.ended_at !== null && Number.isFinite(run.ended_at) && run.ended_at >= run.fired_at;
-
-export const endedWithin = (run: Fire, ms: number): run is Fire & { ended_at: number } =>
-  run.silenced_at === null && hasEnd(run) && run.ended_at - run.fired_at <= ms;
-
-export const retryable = (run: Fire, ms: number): run is Fire & { ended_at: number; error: 'model_down' } =>
-  run.status === 'failed' && run.error === 'model_down' && endedWithin(run, ms);
-
-const ownerAlive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
-};
-
-type RunCap = { runs: number; within_ms: number; after: string };
-type Next =
-  | { kind: 'retry'; last: Fire; number: number }
-  | { kind: 'next'; last: Fire; number: number }
-  | { kind: 'exhausted'; last: Fire };
-
-// Only successful runs spend the run budget. Router failures spend the separate, start-wide retry budget. A failure
-// that already has a retry stays a router failure even if the configured deadline later changes.
-function continuation(history: Fire[], runs: number, withinMs: number, now: number): Next | undefined {
-  const last = history.at(-1);
-  if (!last) return;
-  const retried = new Set(history.flatMap((run) => run.retry_of ? [run.retry_of] : []));
-  const routerFailure = (run: Fire) => retryable(run, withinMs) || (run.status === 'failed'
-    && run.error === 'model_down' && retried.has(run.fire_id));
-  let completed = 0;
-  let failures = 0;
-  for (const run of history) {
-    if (routerFailure(run)) failures++;
-    else if (run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned'
-      && endedWithin(run, withinMs)) completed++;
-    else return;
-  }
-  if (completed >= runs) return;
-  if (routerFailure(last)) {
-    const minutes = retryMinutes(failures - 1);
-    if (minutes === undefined) return { kind: 'exhausted', last };
-    if (last.ended_at !== null && now - last.ended_at >= minutes * MINUTE) {
-      return { kind: 'retry', last, number: failures };
-    }
-  } else if (last.ended_at !== null && now >= last.ended_at) {
-    return { kind: 'next', last, number: completed + 1 };
-  }
-}
-
 // How long past its deadline an api run may still be settling before the check calls it stopped.
 const RUN_MARGIN_S = 600;
 // How long an api start may wait for its run to take it: six host dispatches, each five minutes apart.
@@ -133,9 +76,7 @@ export class Fires {
     // `run_claimed_at`: when an api run took its fire, so a fire is run at most once, whatever starts it twice.
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
-      ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT'],
-      ['retries_exhausted', 'INTEGER'], ['retry_of', 'TEXT'], ['retry_number', 'INTEGER'],
-      ['pending_retry', 'INTEGER'], ['log_owner', 'INTEGER']]) {
+      ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -144,8 +85,6 @@ export class Fires {
         if (!String(error).includes('duplicate column')) throw error;
       }
     }
-    this.db.exec(`UPDATE lead_fires SET retry_number = pending_retry
-      WHERE retry_number IS NULL AND pending_retry IS NOT NULL`);
   }
 
   // Takes a running fire for its one api run. False when it is not running or a run already took it.
@@ -154,28 +93,36 @@ export class Fires {
       AND run_claimed_at IS NULL`).run(now, fire).changes === 1;
   }
 
-  // Takes the track's lease and records the fire before any request, in one transaction, so two processes can never
+  // Takes the track's lease and records the fire before any request, in one statement, so two processes can never
   // pass the limit together. 'running': a fire already holds this track. 'limit': `max` runs are live already; the
-  // refusal is recorded as its own row, except for a standing start waiting for capacity.
-  // 'capped': the continuation is no longer due, or the predecessor changed. Recheck under the write lock.
-  begin(fire: string, track: string, now: number, max: number, proposal: string | null = null, cap?: RunCap):
+  // refusal is recorded as its own row, so every hit is counted.
+  // 'capped': a continuation of the approved start `proposal` that may not run: it ran `cap` times already, or one of
+  // its runs did not end in time with a successful host outcome (`cap.within_ms`), checked in the same transaction.
+  begin(fire: string, track: string, now: number, max: number, proposal: string | null = null,
+        cap?: { runs: number; within_ms: number }):
     'ok' | 'running' | 'limit' | 'capped' {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const live = this.db.prepare(`SELECT track FROM lead_fires WHERE status IN ${LIVE}`).all() as { track: string }[];
       let result: 'ok' | 'running' | 'limit' | 'capped' = 'ok';
-      const next = cap && proposal ? continuation(this.ofProposal(proposal), cap.runs, cap.within_ms, now) : undefined;
+      const capped = () => {
+        if (cap === undefined) return false;
+        const seen = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(status != 'ended' OR outcome IS NULL
+          -- A plan the host only recorded applied nothing: its items are still open, so the next run waits for a person.
+          OR outcome = 'planned'
+          OR silenced_at IS NOT NULL OR ended_at - fired_at > ?), 0) AS bad FROM lead_fires
+          WHERE proposal = ? AND status != 'refused'`).get(cap.within_ms, proposal) as { n: number; bad: number };
+        return seen.n >= cap.runs || seen.bad > 0;
+      };
       if (live.some((row) => row.track === track)) result = 'running';
-      else if (cap && (!next || next.kind === 'exhausted' || next.last.fire_id !== cap.after)) result = 'capped';
+      else if (capped()) result = 'capped';
       else if (live.length >= max) {
         result = 'limit';
-        if (!cap) this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error, proposal)
+        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error, proposal)
           VALUES (?, ?, 'refused', ?, ?, 'lead_limit', ?)`).run(fire, track, now, now, proposal);
       } else {
-        const retry = next?.kind === 'retry' ? next : undefined;
-        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, proposal, retry_of, retry_number,
-          pending_retry) VALUES (?, ?, 'delivery_unknown', ?, ?, ?, ?, ?)`).run(fire, track, now, proposal,
-          retry?.last.fire_id ?? null, retry?.number ?? null, retry?.number ?? null);
+        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, proposal)
+          VALUES (?, ?, 'delivery_unknown', ?, ?)`).run(fire, track, now, proposal);
       }
       this.db.exec('COMMIT');
       return result;
@@ -223,86 +170,11 @@ export class Fires {
     return this.db.prepare('SELECT * FROM lead_fires WHERE proposal = ? ORDER BY fired_at, rowid').all(proposal) as Fire[];
   }
 
-  // Zero means the warning is due. A later check must never reset a delivered warning.
-  markRetriesExhausted(fire: string): void {
-    this.db.prepare('UPDATE lead_fires SET retries_exhausted = 0 WHERE fire_id = ? AND retries_exhausted IS NULL')
-      .run(fire);
-  }
-
-  // Claim each retry and exhaustion event under the write lock before emitting it, so overlapping checks never emit
-  // the same event. A claim is recoverable: a later check takes over when its owner is gone, and a failed write puts
-  // the event back as due.
-  reportRetries(): void {
-    const due = this.db.prepare(`SELECT f.fire_id, f.track, f.proposal, f.pending_retry, f.retry_of,
-      f.retries_exhausted, f.log_owner, p.error FROM lead_fires f LEFT JOIN lead_fires p ON p.fire_id = f.retry_of
-      WHERE f.pending_retry IS NOT NULL OR f.retries_exhausted IN (0, -1) ORDER BY f.rowid`).all() as {
-      fire_id: string; track: string; proposal: string | null; pending_retry: number | null;
-      retry_of: string | null; retries_exhausted: number | null; log_owner: number | null;
-      error: string | null }[];
-    for (const run of due) {
-      const info = { fire: run.fire_id, track: run.track, proposal: run.proposal };
-      if (run.pending_retry !== null) {
-        const retry = Math.abs(run.pending_retry);
-        const owner = run.log_owner;
-        if (run.pending_retry > 0 || owner === null || !ownerAlive(owner)) {
-          const claimed = this.claim(`UPDATE lead_fires SET pending_retry = ?, log_owner = ?
-            WHERE fire_id = ? AND pending_retry = ? AND log_owner IS ?`,
-          [-retry, process.pid, run.fire_id, run.pending_retry, owner]);
-          if (claimed) {
-            try {
-              logSync('info', { event: 'lead_retried', ...info, failed_fire: run.retry_of, error: run.error, retry });
-            } catch (error) {
-              this.db.prepare(`UPDATE lead_fires SET pending_retry = ?, log_owner = NULL
-                WHERE fire_id = ? AND pending_retry = ? AND log_owner = ?`)
-                .run(retry, run.fire_id, -retry, process.pid);
-              throw error;
-            }
-            this.db.prepare(`UPDATE lead_fires SET pending_retry = NULL, log_owner = NULL
-              WHERE fire_id = ? AND pending_retry = ? AND log_owner = ?`)
-              .run(run.fire_id, -retry, process.pid);
-          }
-        }
-      }
-      if (run.retries_exhausted === 0 || run.retries_exhausted === -1) {
-        const owner = run.log_owner;
-        if (run.retries_exhausted === 0 || owner === null || !ownerAlive(owner)) {
-          const claimed = this.claim(`UPDATE lead_fires SET retries_exhausted = -1, log_owner = ?
-            WHERE fire_id = ? AND retries_exhausted = ? AND log_owner IS ?`,
-          [process.pid, run.fire_id, run.retries_exhausted, owner]);
-          if (claimed) {
-            try {
-              logSync('warn', { event: 'lead_retries_exhausted', ...info });
-            } catch (error) {
-              this.db.prepare(`UPDATE lead_fires SET retries_exhausted = 0, log_owner = NULL
-                WHERE fire_id = ? AND retries_exhausted = -1 AND log_owner = ?`)
-                .run(run.fire_id, process.pid);
-              throw error;
-            }
-            this.db.prepare(`UPDATE lead_fires SET retries_exhausted = 1, log_owner = NULL
-              WHERE fire_id = ? AND retries_exhausted = -1 AND log_owner = ?`)
-              .run(run.fire_id, process.pid);
-          }
-        }
-      }
-    }
-  }
-
-  private claim(sql: string, args: (string | number | null)[]): boolean {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const claimed = this.db.prepare(sql).run(...args).changes === 1;
-      this.db.exec('COMMIT');
-      return claimed;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
-  }
-
-  // Ended api runs of an approved start whose host step has not reported yet.
-  awaitingOutcome(): Fire[] {
-    return this.db.prepare(`SELECT * FROM lead_fires WHERE status = 'ended' AND proposal IS NOT NULL
-      AND outcome IS NULL ORDER BY fired_at`).all() as Fire[];
+  // A proposal identifies an api run even if its track has since changed or disappeared.
+  awaitingOutcome(tracks: string[]): Fire[] {
+    return this.db.prepare(`SELECT * FROM lead_fires WHERE status = 'ended' AND outcome IS NULL
+      AND (proposal IS NOT NULL OR track IN (SELECT value FROM json_each(?))) ORDER BY fired_at`)
+      .all(JSON.stringify(tracks)) as Fire[];
   }
 
   // Each settlement of an ended run's host outcome changes the run only while it is unsettled, in one statement, so of
@@ -371,11 +243,12 @@ export function steps(run: Fire): string[] {
 
 // Whether an api run ended inside its deadline and margin, the same bound the check calls it silent by: a run that
 // outlived it never continues a standing start, even if it later ended well.
-export const runWindow = (leads: Leads) => (leads.run!.timeout_s + RUN_MARGIN_S) * 1000;
+export const inTime = (leads: Leads, run: Fire) =>
+  run.ended_at !== null && run.ended_at - run.fired_at <= (leads.run!.timeout_s + RUN_MARGIN_S) * 1000;
 
 // Takes the track's lease or refuses the start, logging a busy track or a full limit.
 function lease(leads: Leads, fires: Fires, id: string, track: string, now: number,
-               proposal: string | null = null, cap?: RunCap): void {
+               proposal: string | null = null, cap?: { runs: number; within_ms: number }): void {
   const begun = fires.begin(id, track, now, leads.max_live, proposal, cap);
   if (begun === 'capped') throw new FixedError('lead_capped');
   if (begun === 'running') {
@@ -383,7 +256,7 @@ function lease(leads: Leads, fires: Fires, id: string, track: string, now: numbe
     throw new FixedError('lead_running');
   }
   if (begun === 'limit') {
-    if (!cap) log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
+    log.warn({ event: 'lead_limit', fire: id, track, max_live: leads.max_live });
     throw new FixedError('lead_limit');
   }
 }
@@ -424,7 +297,7 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
 // writes `start-<fire>.json` for the host, which starts `agens lead run --fire <id>` in its own container. A start
 // file that cannot be written frees the lease again.
 export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>, now: number,
-                      proposal: string | null = null, cap?: RunCap): Fire {
+                      proposal: string | null = null, cap?: { runs: number; within_ms: number }): Fire {
   const id = randomBytes(8).toString('hex');
   const track = trackKey(target);
   const start = join(leads.run!.out_path, `start-${id}.json`);
@@ -499,7 +372,10 @@ export async function notices(leads: Leads, fires: Fires, post: (text: string) =
 export async function check(leads: Leads, fires: Fires, comments: Comments, openItems: OpenItems,
                             now = Date.now(), proposals?: Proposals): Promise<boolean> {
   let ok = true;
-  if (leads.run && !settleOutcomes(leads.run.out_path, fires, now)) ok = false;
+  if (leads.run) {
+    const apiTracks = leads.tracks.filter((track) => track.runner === 'api').map(trackKey);
+    if (!settleOutcomes(leads.run.out_path, fires, apiTracks, now)) ok = false;
+  }
   for (const run of fires.live()) {
     const listed = leads.tracks.find((each) => trackKey(each) === run.track);
     // An api start that no run took within the wait (the host dispatches every five minutes): it never began, so it
@@ -525,7 +401,7 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
     }
     // An api run settles itself when it exits; one still running past its deadline and a margin has stopped.
     if (target.runner === 'api') {
-      if (now - run.fired_at > runWindow(leads)
+      if (now - run.fired_at > (leads.run!.timeout_s + RUN_MARGIN_S) * 1000
         && fires.silence(run.fire_id, 'run_overdue', now)) {
         ok = false;
         log.warn({ event: 'lead_silent', ...fields(run) });
@@ -578,28 +454,18 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
   }
   if (proposals) {
-    // Report exhaustion for every completed start, even one whose track a later approval has since replaced.
-    for (const grant of proposals.doneStarts()) {
-      const action = parse(grant.content);
-      if (action.kind !== 'lead_start') continue;
-      const target = leads.tracks.find((listed) => trackKey(listed) === trackKey(action));
-      if (target?.runner !== 'api') continue;
-      const runs = action.runs ?? 1;
-      const next = continuation(fires.ofProposal(grant.id), runs, runWindow(leads), now);
-      if (next?.kind === 'exhausted') fires.markRetriesExhausted(next.last.fire_id);
-    }
     for (const row of tracks) {
-      const continued = proceed(leads, fires, proposals, row.track, now, !row.live && !!row.open_items);
+      if (row.live || !row.open_items) continue;
+      const continued = proceed(leads, fires, proposals, row.track, now);
       if (continued === 'started') row.live = true;
       if (continued === 'failed') ok = false;
     }
   }
-  fires.reportRetries();
   log.info({ event: 'lead_tracks', tracks, idle: tracks.filter((row) => !row.live && !!row.open_items).length });
   return ok;
 }
 
-// How long an ended api run may wait for the host to report its outcome.
+// How long an ended api run of an approved start may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
 // The host's outcome may carry its run's plan (krepis lead_run: MAX_OUTCOME, about 575 KiB). The one free-text field
 // read from it, the URL, keeps the 4 KB bound the whole file used to have.
@@ -611,11 +477,10 @@ const OutcomeFile = z.union([
   z.object({ fire: z.string(), outcome: z.literal('failed'), reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) }),
 ]);
 
-// Settles each ended run of an approved start from the host's `outcome-<fire>.json`: the plan it applied, or
-// the host step that refused, which fails the fire. False when a run's outcome is unreadable or overdue.
-function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
+// Settles ended api runs from the host's `outcome-<fire>.json`. False when a run's outcome is unreadable or overdue.
+function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now: number): boolean {
   let ok = true;
-  for (const run of fires.awaitingOutcome()) {
+  for (const run of fires.awaitingOutcome(apiTracks)) {
     const path = join(outPath, `outcome-${run.fire_id}.json`);
     let text: string | undefined;
     let fd: number | undefined;
@@ -642,7 +507,9 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
       if (fd !== undefined) closeSync(fd);
     }
     if (text === undefined) {
-      if (now - (run.ended_at ?? run.fired_at) > OUTCOME_WAIT_MS && fires.failOutcome(run.fire_id, 'lead_outcome_missing', now)) {
+      // A hand-fired run may predate host outcome files, so only approved starts time out waiting for one.
+      if (run.proposal !== null && now - (run.ended_at ?? run.fired_at) > OUTCOME_WAIT_MS
+        && fires.failOutcome(run.fire_id, 'lead_outcome_missing', now)) {
         ok = false;
         log.warn({ event: 'lead_outcome_missing', ...fields(run) });
       }
@@ -675,9 +542,10 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
   return ok;
 }
 
-// Continues the latest standing start, retrying only router failures. Exhaustion is reported even when there are
-// no open items or no spare lease. A waiting track records no refusal every five minutes.
-function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string, now: number, canStart: boolean):
+// Starts the next run of a standing start: the track's latest approved start allows more runs, and every run it
+// started so far succeeded. A failed, refused or silent run stops it until a person approves again.
+// Respects `max_live` before taking the lease, so a waiting track records no refusal every five minutes.
+function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string, now: number):
   'started' | 'none' | 'failed' {
   const target = leads.tracks.find((listed) => trackKey(listed) === track);
   if (target?.runner !== 'api') return 'none';
@@ -685,16 +553,15 @@ function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string
   if (!grant) return 'none';
   const action = parse(grant.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
-  const within_ms = runWindow(leads);
-  const next = continuation(fires.ofProposal(grant.id), runs, within_ms, now);
-  if (!next) return 'none';
-  if (next.kind === 'exhausted') return 'none';
-  if (!canStart) return 'none';
+  const done = fires.ofProposal(grant.id);
+  if (done.length === 0 || done.length >= runs) return 'none';
+  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.silenced_at === null
+    && inTime(leads, run))) return 'none';
+  if (fires.live().length >= leads.max_live) return 'none';
   try {
-    const run = queue(leads, fires, target, now, grant.id, { runs, within_ms, after: next.last.fire_id });
-    if (next.kind === 'next') {
-      log.info({ event: 'lead_continued', proposal: grant.id, ...fields(run), run: next.number, runs });
-    }
+    const run = queue(leads, fires, target, now, grant.id,
+      { runs, within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 });
+    log.info({ event: 'lead_continued', proposal: grant.id, ...fields(run), run: done.length + 1, runs });
     if (run.status !== 'running') log.warn({ event: 'lead_continue_failed', proposal: grant.id, ...fields(run), error: run.error });
     return run.status === 'running' ? 'started' : 'failed';
   } catch (error) {
