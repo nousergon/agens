@@ -5,7 +5,7 @@ import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
-import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
+import { Fires, inTime, retryable, retryMinutes, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
 import { log } from './runtime.js';
 import { webClient } from './slack.js';
@@ -192,7 +192,10 @@ const LATE_START = 'Approved more than 10 minutes ago, but no lead check has tak
 function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean): string {
   const action = parse(row.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
-  const n = fires.ofProposal(row.id).findIndex((each) => each.fire_id === run.fire_id) + 1;
+  const history = fires.ofProposal(row.id);
+  const prior = history.slice(0, history.findIndex((each) => each.fire_id === run.fire_id));
+  const failures = prior.filter(retryable).length;
+  const n = prior.length - failures + 1;
   const which = `Run ${n} of ${runs} on ${run.track}`;
   const [kind] = step.split(':', 1);
   switch (kind) {
@@ -212,9 +215,13 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
     case 'failed': {
       const detail = run.error_detail ? `: ${run.error_detail}` : '';
-      return `${which} failed (${run.error ?? 'unknown'}${detail}). No further run starts until a new approval.`;
+      const minutes = retryable(run) ? retryMinutes(failures) : undefined;
+      const next = minutes === undefined ? 'No further run starts until a new approval.'
+        : `Eligible for a retry under this approval after ${minutes} minutes.`;
+      return `${which} failed (${run.error ?? 'unknown'}${detail}). ${next}`;
     }
-    default: return `${which} stopped reporting (deadline passed). No further run starts until a new approval.`;
+    default: return `${which} stopped reporting (deadline passed).`
+      + (retryable(run) ? '' : ' No further run starts until a new approval.');
   }
 }
 
