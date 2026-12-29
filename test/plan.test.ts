@@ -1,10 +1,11 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { tool } from 'ai';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Config } from '../src/config.js';
+import { codexFolder } from '../src/config.js';
 import { catalog } from '../src/catalog.js';
 import { router } from '../src/router.js';
 import { planReply, serveTools } from '../src/plan.js';
@@ -23,6 +24,7 @@ const base = { model: 'sample', baseUrl: 'http://127.0.0.1:7123/v1', key: 'inven
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-acp-'));
   vi.stubEnv('PATH', folder + delimiter + process.env.PATH);
+  vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'invented-signin');
 });
 
 afterEach(() => {
@@ -50,6 +52,8 @@ createInterface({ input: process.stdin }).on('close', () => writeFileSync(record
     if (method === 'initialize') {
       if (process.argv[2] !== 'sample' || process.env.KREPIS_ROUTER_URL !== 'http://127.0.0.1:7123'
           || process.env.KREPIS_ROUTER_KEY !== 'invented') process.exit(2);
+      writeFileSync(record + '.env', JSON.stringify(process.env));
+      writeFileSync(record + '.args', JSON.stringify(process.argv));
       send({ id, result: { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } } });
     }
     if (method === 'session/new') {
@@ -116,6 +120,52 @@ it('reads a streamed plan reply from the named ACP command', async () => {
   agent('reply');
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
     .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
+});
+
+it('plan_signin_from_file: the sign-in comes from the mounted file, in the environment and not the arguments', async () => {
+  agent('reply');
+  const file = join(folder, 'signin');
+  writeFileSync(file, 'file-signin\n');
+  vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN_FILE', file);
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
+  const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
+  const args = JSON.parse(readFileSync(join(folder, 'record.json.args'), 'utf8')) as string[];
+  expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('file-signin');
+  expect(args).not.toContain('file-signin');
+});
+
+it('codex_without_a_claude_signin: a model starts when the deployment has no Claude sign-in; the connector judges it', async () => {
+  agent('reply');
+  vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', '');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
+});
+
+it('codex_folder_without_a_database: the connector uses the one folder that the bash sandbox hides', async () => {
+  agent('reply');
+  vi.stubEnv('CODEX_HOME', join(folder, 'own'));
+  await planReply({ ...base, statePath: ':memory:', signal: AbortSignal.timeout(5000) });
+  const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
+  expect(env.CODEX_HOME).toBe(join(folder, 'own'));
+  expect(codexFolder(':memory:')).toBe(env.CODEX_HOME);
+});
+
+it('codex_home_missing: the connector gets a kept codex folder beside state_path with mode 0700', async () => {
+  agent('reply');
+  const statePath = join(folder, 'state.db');
+  await expect(planReply({ ...base, statePath, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
+  const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
+  expect(env.CODEX_HOME).toBe(join(folder, 'codex'));
+  expect(statSync(join(folder, 'codex')).mode & 0o777).toBe(0o700);
+});
+
+it('codex_home_unwritable_moves_on: a codex folder that cannot be created is a setup failure', async () => {
+  const blocker = join(folder, 'blocker');
+  writeFileSync(blocker, 'not a folder');
+  await expect(planReply({ ...base, statePath: join(blocker, 'state.db'), signal: AbortSignal.timeout(5000) }))
+    .rejects.toThrow('model_setup');
 });
 
 it('a connector that is not installed is a setup failure, not a crash', async () => {

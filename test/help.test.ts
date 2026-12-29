@@ -13,7 +13,7 @@ afterEach(() => { rmSync(folder, { recursive: true, force: true }); });
 // invalid_command before reading its config. A command the table lists reaches its handler, and every argument
 // the table does not know prints help on stderr.
 it('help_lists_every_command_on_stdout_prints_help_for_an_unknown_command_on_stderr_and_every_listed_command_reaches_its_handler', async () => {
-  const names = ['serve', 'script', 'job', 'eval', 'act', 'wiki check', 'wiki note', 'wiki consolidate',
+  const names = ['serve', 'slack manifest', 'script', 'job', 'eval', 'act', 'wiki check', 'wiki note', 'wiki sync', 'wiki consolidate',
     'wiki publish-reports', 'wiki publish-expert', 'lead fire', 'lead check', 'lead settle', 'lead run', 'lead list'];
   expect(helpText().trimEnd().split('\n').map((line) => line.split(' --')[0])).toEqual(names);
   expect(helpText()).toContain('wiki check --dir <dir>  ');

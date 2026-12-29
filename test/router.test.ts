@@ -519,6 +519,22 @@ it('pick_reached_scheduled_work: a job or script never reads the pick or the rou
   expect(stored).toHaveBeenCalledExactlyOnceWith(['example-second-id']);
 });
 
+// Each of a burst of messages read the list itself, which spent the router's request limit before the first model call.
+it('catalog_burst_spent_request_limit: calls that start together share one list read, and one abort ends only its own', async () => {
+  let finish!: (rows: { id: string }[]) => void;
+  const read = vi.fn(() => new Promise<{ id: string }[]>((resolve) => { finish = resolve; }));
+  const shared = new Catalog(read);
+  const stop = new AbortController();
+  const stopped = shared.load(stop.signal);
+  const others = [shared.load(AbortSignal.timeout(5_000)), shared.load(AbortSignal.timeout(5_000))];
+  stop.abort();
+  await expect(stopped).rejects.toThrow();
+  finish([{ id: 'example-model' }]);
+  await Promise.all(others);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(shared.kind('example-model')).toBe('api');
+});
+
 // The first catalog read waited only on the caller's deadline, so a stalled /models spent the whole run.
 it('catalog_stall_consumed_deadline: a stalled list read gives up at its own bound and the API model answers', async () => {
   const config = loadConfig(configFile(['example-first']));
