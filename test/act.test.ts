@@ -287,25 +287,31 @@ it('a lead start for a listed track is tapped, started by the lead unit alone, a
   expect(update).toHaveBeenCalledTimes(1);
 });
 
-it('a standing lead start continues after the host applies a plan, stops at a failure, and posts each step once in its card thread', async () => {
+it.each([
+  { change: 'a newer update', count: 3, day: 3 },
+  { change: 'an item closing', count: 2, day: 2 },
+])('a standing start ignores its own edits and unchanged checks, continues once on $change and stops on failure', async ({ count, day }) => {
   const track = { runner: 'api' as const, repo: 'example/queue', number: 12 };
   const runs = join(folder, 'runs');
   const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1,
     run: { brief_path: join(folder, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: runs,
       workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
-  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
+  slack.chat.postMessage.mockClear();
   const row = await proposeLead('Ev-3', track, 3);
   const blocks = JSON.stringify(card(row!).blocks);
   expect(blocks).toContain('Runs: up to 3. Each run returns a plan of issue changes.');
-  expect(blocks).toContain('The next run can start once the host confirms it applied the plan.');
+  expect(blocks).toContain('After the host applies the plan, the next run waits for a change to open items.');
   approve(row!);
   const fires = new Fires(config.state_path);
   const threadLines = () => (slack.chat.postMessage.mock.calls as unknown as [{ thread_ts?: string; text: string }][])
     .map(([args]) => args)
     .filter((args) => args.thread_ts === row!.card_ts && args.text.startsWith('Run ')).map((args) => args.text);
-  const items: OpenItems = async () => 3;
+  const summary = (open_items: number, date: number) => ({ open_items, newest_item_at: `2026-01-0${date}T00:00:00Z` });
+  let current = summary(3, 1);
+  const items: OpenItems = async () => current;
   const T = 1_000_000;
   expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, T)).toBe(true);
   const [first] = fires.ofProposal(row!.id);
@@ -317,7 +323,18 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   expect(fires.ofProposal(row!.id)).toHaveLength(1);
   writeFileSync(join(runs, `outcome-${first!.fire_id}.json`),
     JSON.stringify({ fire: first!.fire_id, outcome: 'applied' }));
-  expect(await check(leads, fires, async () => [], items, T + 3, store)).toBe(true);
+  current = summary(3, 2);
+  const pass = (read = items) => check(leads, fires, async () => [], read, T + 3, store);
+  expect(await pass(async () => { throw new FixedError('github_unconfirmed'); })).toBe(false);
+  expect(fires.get(first!.fire_id)).toMatchObject({ outcome: 'applied', open_items: null, newest_item_at: null });
+  expect(await pass()).toBe(true);
+  expect(fires.get(first!.fire_id)).toMatchObject(current);
+  for (let i = 0; i < 3; i++) expect(await pass()).toBe(true);
+  expect(fires.ofProposal(row!.id)).toHaveLength(1);
+  expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ event: 'lead_tracks', tracks: [{ waiting: true, live: false }] });
+  current = summary(count, day);
+  expect(await pass()).toBe(true);
+  expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ event: 'lead_tracks', tracks: [{ waiting: false, live: true }] });
   const [, second] = fires.ofProposal(row!.id);
   expect(second).toMatchObject({ status: 'running', proposal: row!.id });
   expect(fires.claimRun(second!.fire_id, T + 3)).toBe(true);
@@ -332,7 +349,7 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   expect(threadLines()).toEqual([
     'Run 1 of 3 on example/queue#12 started.',
     'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. '
-      + 'The next starts within five minutes while the track has open items. Updated one issue.',
+      + 'The next run waits for a change to open items. Updated one issue.',
     'Run 2 of 3 on example/queue#12 started.',
     'Run 2 of 3 on example/queue#12 failed (plan_apply_failed). No further run starts until a new approval.',
   ]);

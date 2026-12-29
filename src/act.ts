@@ -298,7 +298,7 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
           : 'finished. The host recorded its issue plan and wrote nothing (record mode)';
       const next = kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
         : n >= runs ? 'That was the last approved run.'
-        : !late ? 'The next starts within five minutes while the track has open items.'
+        : !late ? 'The next run waits for a change to open items.'
           : 'It ran past its deadline, so no further run starts until a new approval.';
       return `${which} ${result}. ${next}${kind !== 'opened' && run.stopped ? ` ${run.stopped}` : ''}`;
     }

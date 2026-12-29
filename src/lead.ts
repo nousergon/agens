@@ -29,7 +29,7 @@ export type Fire = { fire_id: string; track: string; status: Status; session_url
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
   outcome: string | null; posted: string | null; silenced_at: number | null;
   stopped: string | null; action_count: number | null; run_claimed_at?: number | null;
-  served?: string | null; tried?: string | null };
+  open_items?: number | null; newest_item_at?: string | null; served?: string | null; tried?: string | null };
 export type Comment = { body: string; author: string; at: number };
 
 // The outside calls, injected so tests need no network.
@@ -81,7 +81,7 @@ export class Fires {
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['served', 'TEXT'], ['tried', 'TEXT'], ['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
       ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT'],
-      ['stopped', 'TEXT'], ['action_count', 'INTEGER']]) {
+      ['stopped', 'TEXT'], ['action_count', 'INTEGER'], ['open_items', 'INTEGER'], ['newest_item_at', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -195,6 +195,13 @@ export class Fires {
   setOutcome(fire: string, outcome: string): boolean {
     return this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended' AND outcome IS NULL`)
       .run(outcome, fire).changes === 1;
+  }
+
+  // Only the first successful read after settlement sets the baseline, even across overlapping checks.
+  recordItems(fire: string, items: ItemSummary): void {
+    this.db.prepare(`UPDATE lead_fires SET open_items = ?, newest_item_at = ?
+      WHERE fire_id = ? AND open_items IS NULL AND outcome IS NOT NULL`)
+      .run(items.open_items, items.newest_item_at, fire);
   }
 
   failOutcome(fire: string, error: string, now: number): boolean {
@@ -453,8 +460,12 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   // The last line, for the host: each listed track, whether a lead holds it, and its open sub-issues. A track with open
   // items and no lead is idle. An unreadable count or time fails the check.
   const held = new Set(fires.live().map((run) => run.track));
-  const tracks: { track: string; live: boolean; open_items: number | null; newest_item_at: string | null }[] = [];
+  const tracks: { track: string; live: boolean; waiting: boolean; open_items: number | null; newest_item_at: string | null }[] = [];
   for (const target of leads.tracks) {
+    const track = trackKey(target);
+    let live = held.has(track);
+    // A run settled during the request must wait for a fresh read.
+    const next = proposals && !live && target.runner === 'api' ? standing(leads, fires, proposals, track) : undefined;
     let items: ItemSummary | null = null;
     try {
       const result = await openItems(target, AbortSignal.timeout(30_000));
@@ -463,16 +474,14 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       ok = false;
       log.warn({ event: 'lead_items_unread', track: trackKey(target), ...failure(error) });
     }
-    tracks.push({ track: trackKey(target), live: held.has(trackKey(target)),
-      open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
-  }
-  if (proposals) {
-    for (const row of tracks) {
-      if (row.live || !row.open_items) continue;
-      const continued = proceed(leads, fires, proposals, row.track, now);
-      if (continued === 'started') row.live = true;
+    let waiting = false;
+    if (next && items && target.runner === 'api') {
+      const continued = proceed(leads, fires, target, next, items, now);
+      waiting = continued === 'waiting';
+      if (continued === 'started') live = true;
       if (continued === 'failed') ok = false;
     }
+    tracks.push({ track, live, waiting, open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
   }
   log.info({ event: 'lead_tracks', tracks, idle: tracks.filter((row) => !row.live && !!row.open_items).length });
   return ok;
@@ -539,32 +548,42 @@ function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now:
   return ok;
 }
 
-// Starts the next run of a standing start: the track's latest approved start allows more runs, and every run it
-// started so far succeeded. A failed, refused or silent run stops it until a person approves again.
-// Respects `max_live` before taking the lease, so a waiting track records no refusal every five minutes.
-function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string, now: number):
-  'started' | 'none' | 'failed' {
-  const target = leads.tracks.find((listed) => trackKey(listed) === track);
-  if (target?.runner !== 'api') return 'none';
+// Only a successful standing start with runs left can wait for a change.
+function standing(leads: Leads, fires: Fires, proposals: Proposals, track: string) {
   const grant = proposals.latestStart(track);
-  if (!grant) return 'none';
+  if (!grant) return;
   const action = parse(grant.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
   const done = fires.ofProposal(grant.id);
-  if (done.length === 0 || done.length >= runs) return 'none';
-  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.silenced_at === null
-    && inTime(leads, run))) return 'none';
+  if (done.length === 0 || done.length >= runs) return;
+  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned' && run.silenced_at === null
+    && inTime(leads, run))) return;
+  return { proposal: grant.id, last: done.at(-1)!, number: done.length + 1, runs };
+}
+
+function proceed(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>,
+                 next: NonNullable<ReturnType<typeof standing>>, items: ItemSummary, now: number):
+  'started' | 'waiting' | 'none' | 'failed' {
+  const { proposal, last, number, runs } = next;
+  if (last.open_items == null) {
+    fires.recordItems(last.fire_id, items);
+    return 'waiting';
+  }
+  if (!items.open_items || (last.open_items === items.open_items && last.newest_item_at === items.newest_item_at)) {
+    return 'waiting';
+  }
+  // Cap this check at the very next run in case another check already started and settled it.
   if (fires.live().length >= leads.max_live) return 'none';
   try {
-    const run = queue(leads, fires, target, now, grant.id,
-      { runs, within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 });
-    log.info({ event: 'lead_continued', proposal: grant.id, ...fields(run), run: done.length + 1, runs });
-    if (run.status !== 'running') log.warn({ event: 'lead_continue_failed', proposal: grant.id, ...fields(run), error: run.error });
+    const run = queue(leads, fires, target, now, proposal,
+      { runs: number, within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 });
+    log.info({ event: 'lead_continued', proposal, ...fields(run), run: number, runs });
+    if (run.status !== 'running') log.warn({ event: 'lead_continue_failed', proposal, ...fields(run), error: run.error });
     return run.status === 'running' ? 'started' : 'failed';
   } catch (error) {
     // Another check took the lease or the last run meanwhile: nothing to start, nothing wrong.
     if (error instanceof FixedError && ['lead_capped', 'lead_running', 'lead_limit'].includes(error.message)) return 'none';
-    log.warn({ event: 'lead_continue_failed', proposal: grant.id, track, ...failure(error) });
+    log.warn({ event: 'lead_continue_failed', proposal, track: trackKey(target), ...failure(error) });
     return 'failed';
   }
 }
