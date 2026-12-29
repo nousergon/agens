@@ -146,7 +146,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   }, signal);
   fires.recordModels(fireId, outcome.served, tried);
   let error = outcome.status === 'delivered' ? undefined : outcome.error ?? 'lead_run_failed';
-  let details: { item?: number; stopped: string } | undefined;
+  let details: { item?: number; stopped: string; action_count: number } | undefined;
   const written: string[] = [];
   if (!error) {
     try {
@@ -155,7 +155,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
       const named = Number(/#(\d+)\b/.exec(result.stopped)?.[1]);
       const item = Number.isSafeInteger(named) && named > 0 ? named
         : result.actions.findLast((action) => 'number' in action)?.number;
-      details = { stopped: result.stopped, ...item ? { item } : {} };
+      details = { stopped: result.stopped, action_count: result.actions.length, ...item ? { item } : {} };
       // A fire a person settled, or one that was called stopped, while the model worked gets nothing to apply.
       if (!['running', 'silent'].includes(fires.get(fireId)?.status ?? '')) throw new FixedError('lead_fire_settled');
       const name = `${fireId}.json`;

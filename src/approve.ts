@@ -9,7 +9,7 @@ import { log } from './runtime.js';
 
 // The two Web API methods a card needs, so a test can supply them without a network.
 export type CardClient = { chat: {
-  postMessage: (args: { channel: string; thread_ts?: string; text: string; blocks?: unknown[] }) => Promise<{ ts?: string }>;
+  postMessage: (args: { channel: string; thread_ts?: string; text: string; blocks?: unknown[]; parse?: 'none' }) => Promise<{ ts?: string }>;
   update: (args: { channel: string; ts: string; text: string; blocks: unknown[] }) => Promise<unknown>;
 } };
 

@@ -3,6 +3,7 @@ import { card, header, inbox } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
+import { escape } from './events.js';
 import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
 import type { Action, GitHubAction, Row } from './proposal.js';
 import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
@@ -129,7 +130,8 @@ async function showCard(client: CardClient, row: Row): Promise<boolean> {
 // Posts one line in a card's thread. False, logged, when Slack refused it.
 async function post(client: CardClient, row: Row, text: string, extra: Record<string, unknown>): Promise<boolean> {
   try {
-    await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts!, text });
+    // Slack's parse: 'none' disables bare URL autolinking while keeping explicit links in older run lines.
+    await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts!, text, parse: 'none' });
     return true;
   } catch (error) {
     log.warn({ event: 'lead_post_failed', ...fields(row), ...extra, ...failure(error) });
@@ -200,13 +202,16 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
     case 'applied':
     case 'planned':
     case 'opened': {
-      const result = kind === 'applied' ? 'finished. The host applied its issue plan'
-        : kind === 'planned' ? 'finished. The host recorded its issue plan and wrote nothing (record mode)'
-        : run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request';
-      return `${which} ${result}. ${kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
+      const result = kind === 'opened'
+        ? run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request'
+        : run.action_count === 0 ? 'finished and changed nothing'
+        : kind === 'applied' ? 'finished. The host applied its issue plan'
+          : 'finished. The host recorded its issue plan and wrote nothing (record mode)';
+      const next = kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
         : n >= runs ? 'That was the last approved run.'
         : !late ? 'The next starts within five minutes while the track has open items.'
-          : 'It ran past its deadline, so no further run starts until a new approval.'}`;
+          : 'It ran past its deadline, so no further run starts until a new approval.';
+      return `${which} ${result}. ${next}${kind !== 'opened' && run.stopped ? ` ${escape(run.stopped)}` : ''}`;
     }
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
