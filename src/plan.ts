@@ -10,11 +10,10 @@ import { once } from 'node:events';
 import { chmodSync, mkdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { dirname, join } from 'node:path';
 import { Readable, Writable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { routerBase, secret } from './config.js';
+import { codexFolder, kept, routerBase, secret } from './config.js';
 import { classify, FixedError, ModelError } from './errors.js';
 import type { Turn } from './router.js';
 
@@ -110,14 +109,14 @@ export async function planReply(options: {
   let child: ChildProcess;
   let settings: Writable;
   let signin: string;
-  let codexHome: string | undefined;
+  const codexHome = codexFolder(statePath);
   try {
     if (/[\r\n]/.test(key)) throw new FixedError('model_setup');
-    signin = secret('CLAUDE_CODE_OAUTH_TOKEN');
+    // The connector knows which sign-in a model needs, and answers with a setup error when it is missing.
+    signin = process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE || process.env.CLAUDE_CODE_OAUTH_TOKEN ? secret('CLAUDE_CODE_OAUTH_TOKEN') : '';
     if (/[\r\n]/.test(signin)) throw new FixedError('model_setup');
-    // Codex renews its own sign-in in this folder, one kept folder per agent. The bash sandbox never sees it.
-    if (statePath !== undefined && statePath !== ':memory:') {
-      codexHome = join(dirname(statePath), 'codex');
+    // Codex renews its own sign-in here. The bash sandbox denies this folder, even under a read path.
+    if (kept(statePath)) {
       mkdirSync(codexHome, { recursive: true, mode: 0o700 });
       chmodSync(codexHome, 0o700);
     }
@@ -134,7 +133,7 @@ export async function planReply(options: {
       'exec krepis-agent "$1"',
     ].join('\n'), 'krepis-agent', model], {
       stdio: ['pipe', 'pipe', 'ignore', 'pipe'],
-      ...(codexHome ? { env: { ...process.env, CODEX_HOME: codexHome } } : {}),
+      env: { ...process.env, CODEX_HOME: codexHome },
     });
     // A start that fails (no shell, no permission) surfaces as a closed transport below, never as an unhandled 'error'.
     child.on('error', () => {});
