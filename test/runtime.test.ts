@@ -232,7 +232,7 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   await health.beat();
   const row = JSON.parse(readFileSync(path, 'utf8'));
   expect(row).toMatchObject({ connected: true, inference_available: true, jobs: { delivered: 0, failed: 3 },
-    model: { active: 'example-model', source: 'config' } });
+    model: { active: 'example-model', source: 'config' }, models_setup_failed: [] });
   expect(row.updated).toBeGreaterThanOrEqual(before);
   // The process start time stays put across beats; a supervisor reads a restart from it.
   expect(row.started).toBeLessThanOrEqual(before);
