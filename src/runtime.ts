@@ -1,4 +1,5 @@
 import pino from 'pino';
+import { uncited } from './cite.js';
 import type { Config } from './config.js';
 import { outside, REPLY_DEADLINE_S } from './config.js';
 import { failure, ModelError } from './errors.js';
@@ -28,7 +29,7 @@ export type Offer = (event: Event) => Promise<void>;
 export type History = (event: Event, signal: AbortSignal) => Promise<Turn[]>;
 
 // One unit of work through the shared lifecycle: a durable claim, the turns to send, one model
-// call and at most one delivery. Only the identity fields, never text, reach the log lines.
+// call (with an optional rewrite) and at most one delivery. Reply text never reaches the log lines.
 export type Work = {
   record: Pick<Result, 'event_id' | 'kind'>;
   fields: Record<string, string>;
@@ -44,10 +45,12 @@ export type Work = {
   requester?: string;
   // Tells the person at once, before any model call, that the request arrived and is being worked on.
   acknowledge?: () => Promise<void>;
-  // A reply over max_words goes back to the model once with `shortenNote`. The second reply is sent
-  // whatever its length, and the first is sent if the second fails: a reply is never cut or lost.
+  // Ask for citations before considering length. Either rewrite gets one try; keep the first reply if it fails.
+  repairCitations?: boolean;
   shorten?: { max_words: number; reports: boolean };
 };
+
+const CITE_NOTE = 'Your answer states facts without a source. Add a footnote ¹ for each fact you read and a Sources line, or say what you could not read.';
 
 // What the model is told when its reply runs over the limit. Fixed text; only the two numbers vary.
 function shortenNote(words: number, max: number, reports: boolean): string {
@@ -173,22 +176,33 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     return finish('failed', 'incomplete_router_response');
   }
   const count = wordCount(result.reply);
+  // The router counts one reply step plus any tool-backed steps on both transports.
+  const needsCitation = work.repairCitations && uncited(result.reply, (result.steps ?? 0) > 1);
+  let rewrite = needsCitation ? CITE_NOTE : undefined;
   if (work.shorten && count > work.shorten.max_words) {
     log.info({ event: 'reply_over_limit', ...work.fields, words: count, max_words: work.shorten.max_words });
+    rewrite ??= shortenNote(count, work.shorten.max_words, work.shorten.reports);
+  }
+  if (rewrite) {
+    let passed = false;
     try {
       const second = await answer([...turns, { role: 'assistant', content: result.reply },
-        { role: 'user', content: shortenNote(count, work.shorten.max_words, work.shorten.reports) }], signal, work.record.event_id, work.requester);
+        { role: 'user', content: rewrite }], signal, work.record.event_id, work.requester);
       if (second.reply && second.served) {
         result.reply = second.reply;
         result.served = second.served;
         headers = second.headers;
         fallback = second.fallback ?? null;
         result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
-        log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
+        if (needsCitation) passed = !uncited(second.reply, true);
+        else log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
       }
     } catch (error) {
-      // Includes a deadline or stop during the second call: the first reply is already good, so it is sent.
-      log.warn({ event: 'reply_shorten_failed', ...work.fields, ...failure(error) });
+      // Includes a deadline or stop during the second call: keep the first reply.
+      if (!needsCitation) log.warn({ event: 'reply_shorten_failed', ...work.fields, ...failure(error) });
+    }
+    if (needsCitation) {
+      log.info({ event: 'reply_uncited_repaired', event_id: result.event_id, passed });
     }
   }
 
@@ -305,6 +319,7 @@ export class Runtime {
         answered = true;
       },
       notify: true,
+      repairCitations: true,
       ...(event.user ? { requester: event.user } : {}),
       ...this.config.reply_max_words
         ? { shorten: { max_words: this.config.reply_max_words, reports: this.config.reports !== undefined } } : {},

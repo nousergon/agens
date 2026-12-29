@@ -313,6 +313,91 @@ it('an overlong reply goes back to the model once and the second is sent; a fail
   expect(texts(third)).toEqual([long]);
 });
 
+it('uncited_fact_is_sent_back_once', async () => {
+  const first = 'There were 12 merged.';
+  const second = 'There were 12 merged.¹\nSources: ¹ GitHub search';
+  const answer = vi.fn()
+    .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
+    .mockResolvedValueOnce({ reply: second, served: 'example-served', steps: 1 });
+  const send = vi.fn();
+  const info = vi.spyOn(log, 'info');
+  try {
+    const runtime = new Runtime(config, state, answer, send, none);
+    expect(await runtime.receive(envelope, signal)).toMatchObject({ status: 'delivered', reply: second, steps: 3 });
+    await runtime.receive(envelope, signal);
+    expect(answer).toHaveBeenCalledTimes(2);
+    expect(answer).toHaveBeenNthCalledWith(2, [
+      { role: 'user', content: 'Hello' },
+      { role: 'assistant', content: first },
+      { role: 'user', content: 'Your answer states facts without a source. Add a footnote ¹ for each fact you read and a Sources line, or say what you could not read.' },
+    ], expect.any(AbortSignal), envelope.event_id, envelope.event.user);
+    expect(texts(send)).toEqual([second]);
+    expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'reply_uncited_repaired'))
+      .toEqual([[{ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: true }]]);
+  } finally {
+    info.mockRestore();
+  }
+});
+
+it.each([
+  '12 merged.¹\nSources: ¹ x', "I can't read that repository.", 'Done, see above.',
+])('cited_or_unknown_reply_is_posted_as_is: %s', async (reply) => {
+  const answer = vi.fn().mockResolvedValueOnce({ reply, served: 'example-served', steps: 2 });
+  const send = vi.fn();
+  await new Runtime(config, state, answer, send, none).receive(envelope, signal);
+  expect(answer).toHaveBeenCalledTimes(1);
+  expect(texts(send)).toEqual([reply]);
+});
+
+it('no_tool_no_repair', async () => {
+  const reply = 'There were 12 merged.';
+  const answer = vi.fn().mockResolvedValueOnce({ reply, served: 'example-served', steps: 1 });
+  const send = vi.fn();
+  await new Runtime(config, state, answer, send, none).receive(envelope, signal);
+  expect(answer).toHaveBeenCalledTimes(1);
+  expect(texts(send)).toEqual([reply]);
+});
+
+it('uncited_repair_runs_once, even when both replies also exceed the word limit', async () => {
+  config.reply_max_words = 50;
+  const first = 'word '.repeat(60) + 'There were 12 merged.';
+  const second = 'word '.repeat(60) + 'There were 13 merged.';
+  const answer = vi.fn()
+    .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
+    .mockResolvedValueOnce({ reply: second, served: 'example-served', steps: 1 });
+  const send = vi.fn();
+  const info = vi.spyOn(log, 'info');
+  try {
+    await new Runtime(config, state, answer, send, none).receive(envelope, signal);
+    expect(answer).toHaveBeenCalledTimes(2);
+    expect(texts(send)).toEqual([second]);
+    expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
+  } finally {
+    info.mockRestore();
+  }
+});
+
+it.each([
+  ['a router rejection', () => { throw new Error('private error detail'); }],
+  ['an empty model response', () => ({ reply: null, served: 'example-served', steps: 1 })],
+])('keeps the first answer after %s during citation repair', async (_reason, repair) => {
+  const reply = 'There were 12 merged.';
+  const answer = vi.fn()
+    .mockResolvedValueOnce({ reply, served: 'example-served', steps: 2 })
+    .mockImplementationOnce(repair);
+  const send = vi.fn();
+  const info = vi.spyOn(log, 'info');
+  try {
+    await new Runtime(config, state, answer, send, none).receive(envelope, signal);
+    expect(answer).toHaveBeenCalledTimes(2);
+    expect(texts(send)).toEqual([reply]);
+    expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
+    expect(JSON.stringify(info.mock.calls)).not.toContain('private error detail');
+  } finally {
+    info.mockRestore();
+  }
+});
+
 // A person once could not tell that a reply came from a fallback model rather than the one they picked.
 it('fallback_reply_says_which_model_answered', async () => {
   const line = '\n\n_Answered by example-second because example-first is not set up correctly._';
