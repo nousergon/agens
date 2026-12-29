@@ -329,7 +329,7 @@ it('uncited_fact_is_sent_back_once', async () => {
     expect(answer).toHaveBeenNthCalledWith(2, [
       { role: 'user', content: 'Hello' },
       { role: 'assistant', content: first },
-      { role: 'user', content: 'Your answer states facts without a source. Add a footnote ¹ for each fact you read and a Sources line, or say what you could not read.' },
+      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add a footnote ¹ to each fact you read, with a Sources line naming where you read it.' },
     ], expect.any(AbortSignal), envelope.event_id, envelope.event.user);
     expect(texts(send)).toEqual([second]);
     expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'reply_uncited_repaired'))
@@ -358,25 +358,62 @@ it('no_tool_no_repair', async () => {
   expect(texts(send)).toEqual([reply]);
 });
 
-it('uncited_repair_runs_once and requests shortening in the same turn', async () => {
-  config.reply_max_words = 50;
-  const first = 'word '.repeat(60) + 'There were 12 merged.';
-  const second = '12 merged.';
+// The repair note once invited the model to "say what you could not read": it gave up on facts it had read, and
+// the bench's lookup cases failed because the posted reply said it could not look them up.
+it.each([
+  ["I could not read the repository's dashboards."],
+  ['There are 12 dashboards: Code size, Costs and Runs.'],
+])('repair_dropped_read_facts: a rewrite without sources keeps the first answer (%s)', async (second) => {
+  const first = 'There are 12 dashboards: Code size, Costs and Runs.';
   const answer = vi.fn()
-    .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
+    .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 3 })
     .mockResolvedValueOnce({ reply: second, served: 'example-served', steps: 1 });
   const send = vi.fn();
   const info = vi.spyOn(log, 'info');
   try {
+    expect(await new Runtime(config, state, answer, send, none).receive(envelope, signal))
+      .toMatchObject({ status: 'delivered', reply: first, steps: 3 });
+    expect(answer).toHaveBeenCalledTimes(2);
+    expect(texts(send)).toEqual([first]);
+    expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
+  } finally {
+    info.mockRestore();
+  }
+});
+
+it('uncited_repair_runs_once and requests shortening in the same turn', async () => {
+  config.reply_max_words = 50;
+  const first = 'word '.repeat(60) + 'There were 12 merged.';
+  const info = vi.spyOn(log, 'info');
+  const warn = vi.spyOn(log, 'warn');
+  try {
+    // A shorter rewrite without a source would drop what the model read: the first answer is posted.
+    let answer = vi.fn()
+      .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
+      .mockResolvedValueOnce({ reply: '12 merged.', served: 'example-served', steps: 1 });
+    let send = vi.fn();
     await new Runtime(config, state, answer, send, none).receive(envelope, signal);
     expect(answer).toHaveBeenCalledTimes(2);
     const note = answer.mock.calls[1]![0].at(-1).content;
-    expect(note).toContain('Add a footnote ¹ for each fact you read and a Sources line');
+    expect(note).toContain('add a footnote ¹ to each fact you read, with a Sources line');
     expect(note).toContain('Your reply has 64 words; replies here are at most 50.');
-    expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened', words: 2 }));
-    expect(texts(send)).toEqual([second]);
+    expect(info).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened' }));
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shorten_failed', error: 'rewrite_unsourced' }));
+    expect(texts(send)).toEqual([first]);
     expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
+    // A shorter rewrite with its source replaces it.
+    const cited = '12 merged.¹\nSources: ¹ x';
+    answer = vi.fn()
+      .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
+      .mockResolvedValueOnce({ reply: cited, served: 'example-served', steps: 1 });
+    send = vi.fn();
+    const next = { ...envelope, event_id: 'Ev-shortened-cited' };
+    await new Runtime(config, state, answer, send, none).receive(next, signal);
+    expect(texts(send)).toEqual([cited]);
+    expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened', words: 5 }));
+    expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: 'Ev-shortened-cited', passed: true });
   } finally {
+    warn.mockRestore();
     info.mockRestore();
   }
 });
