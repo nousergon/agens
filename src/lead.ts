@@ -108,6 +108,7 @@ export class Fires {
       const capped = () => {
         if (cap === undefined) return false;
         const seen = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(status != 'ended' OR outcome IS NULL
+          -- A plan the host only recorded applied nothing: its items are still open, so the next run waits for a person.
           OR outcome = 'planned'
           OR silenced_at IS NOT NULL OR ended_at - fired_at > ?), 0) AS bad FROM lead_fires
           WHERE proposal = ? AND status != 'refused'`).get(cap.within_ms, proposal) as { n: number; bad: number };
@@ -546,8 +547,7 @@ function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
   const done = fires.ofProposal(grant.id);
   if (done.length === 0 || done.length >= runs) return 'none';
-  // A plan the host only recorded applied nothing: its items are still open, so the next run waits for a person.
-  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned' && run.silenced_at === null
+  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.silenced_at === null
     && inTime(leads, run))) return 'none';
   if (fires.live().length >= leads.max_live) return 'none';
   try {
