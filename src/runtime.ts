@@ -355,7 +355,7 @@ export function proposalNote(config: Config, eventId: string): string {
   const kinds = proposable(config);
   if (!kinds.length) return '';
   const tracks = (config.leads?.tracks ?? []).map(trackKey);
-  return `[Program note, not the person's words. To propose an action that waits for an approver's tap, write it as `
+  return `[Program note, not the person's words. An action may run without a tap under unattended rules. To propose one, write it as `
     + `one JSON object, {"kind": ..., ...}, in its own .json file in ${proposalDir(config, eventId)} (create the folder). `
     + `Kinds: ${kinds.join(', ')}. Repositories: ${approvals.repos.join(', ')}.`
     + (tracks.length ? ` Tracks a lead_start may name: ${tracks.join(', ')}.` : '') + ']\n\n';

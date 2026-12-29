@@ -11,7 +11,7 @@ const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid
   'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed',
   'bash_sandbox_unavailable', 'bash_proxy_set', 'bash_run_failed', 'github_token_failed', 'tool_step_limit', 'invalid_questions', 'unknown_job',
   'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private', 'approvals_not_configured',
-  'write_token_readable', 'github_refused', 'github_unconfirmed', 'invalid_note',
+  'write_token_readable', 'write_conflict', 'github_refused', 'github_unconfirmed', 'invalid_note',
   'wiki_not_configured', 'wiki_locked', 'wiki_invalid_reply', 'wiki_check_failed', 'wiki_secret_found', 'wiki_scan_failed', 'wiki_sync_failed',
   'wiki_commit_failed', 'wiki_push_failed', 'leads_not_configured', 'lead_running', 'lead_limit', 'routine_refused', 'routine_limited',
   'routine_unconfirmed', 'routine_unreachable', 'unknown_fire', 'track_not_listed', 'lead_state_outdated', 'lead_reply_invalid', 'lead_result_unwritten', 'lead_fire_settled', 'lead_run_held', 'expert_outline_failed', 'expert_path_refused', 'report_invalid', 'report_too_long', 'report_path_refused', 'lead_outcome_refused', 'lead_capped', 'lead_model_unknown',

@@ -1,10 +1,11 @@
 import { readFileSync } from 'node:fs';
-import { card, header, inbox } from './approve.js';
+import { allowedUnattended, card, header, outcome } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
-import { parse, Proposals, UNATTENDED, writesEnabled } from './proposal.js';
-import type { Action, GitHubAction, Row } from './proposal.js';
+import { parse, Proposals, UNATTENDED } from './proposal.js';
+import type { GitHubAction, Row } from './proposal.js';
+import { publishWrite, targetType, writeOutcome } from './lead-files.js';
 import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
 import { log } from './runtime.js';
@@ -21,7 +22,7 @@ export type GitHub = {
 // GitHub's REST API. A 4xx to a write means nothing was written; anything else without a URL back
 // may have written.
 export function github(apiUrl: string, token: string): GitHub {
-  const request = async (method: 'GET' | 'POST', path: string, signal: AbortSignal, payload?: object) => {
+  const request = async (method: 'GET' | 'POST' | 'DELETE' | 'PATCH', path: string, signal: AbortSignal, payload?: object) => {
     try {
       return await fetch(`${apiUrl.replace(/\/$/, '')}${path}`, { method, signal,
         ...payload ? { body: JSON.stringify(payload) } : {},
@@ -36,47 +37,114 @@ export function github(apiUrl: string, token: string): GitHub {
     const response = await request('GET', `/repos/${repo}/issues/${number}`, signal);
     if (response.status === 404 || response.status === 410) return 'missing';
     const issue: unknown = response.ok ? await response.json().catch(() => null) : null;
-    if (typeof issue !== 'object' || issue === null) throw new FixedError('github_unconfirmed', response);
-    return 'pull_request' in issue && issue.pull_request != null ? 'pull_request' : 'issue';
+    if (typeof issue !== 'object' || issue === null || !('number' in issue) || issue.number !== number) {
+      throw new FixedError('github_unconfirmed', response);
+    }
+    if (!('pull_request' in issue)) return 'issue';
+    if (!issue.pull_request || typeof issue.pull_request !== 'object') throw new FixedError('github_unconfirmed', response);
+    return 'pull_request';
   };
   const post: GitHub['post'] = async (action, signal) => {
+    if (action.kind === 'github_issue_edit') {
+      const path = `/repos/${action.repo}/issues/${action.number}`;
+      // Label endpoints change only the approved names, even if other labels change concurrently.
+      // A later failure cannot prove that nothing was written.
+      const remove = action.labels_remove ?? [];
+      if (remove.some((name) => name === '.' || name === '..')) throw new FixedError('github_refused');
+      let changed = false;
+      const change = async (method: 'POST' | 'DELETE' | 'PATCH', suffix: string, payload?: object) => {
+        const response = await request(method, path + suffix, signal, payload);
+        if (!response.ok) {
+          throw new FixedError(!changed && response.status >= 400 && response.status < 500
+            ? 'github_refused' : 'github_unconfirmed', response);
+        }
+        changed = true;
+        return response;
+      };
+      if (action.labels_add?.length) await change('POST', '/labels', { labels: action.labels_add });
+      for (const name of remove) await change('DELETE', '/labels/' + encodeURIComponent(name));
+      return result(action.body === undefined ? await request('GET', path, signal)
+        : await change('PATCH', '', { body: action.body }));
+    }
     const response = action.kind === 'github_issue_create'
       ? await request('POST', `/repos/${action.repo}/issues`, signal,
         { title: action.title, body: action.body, labels: action.labels ?? [] })
       : await request('POST', `/repos/${action.repo}/issues/${action.number}/comments`, signal, { body: action.body });
     if (response.status >= 400 && response.status < 500) throw new FixedError('github_refused', response);
+    return result(response);
+  };
+  async function result(response: Response) {
     const url: unknown = (await response.json().catch(() => ({})) as { html_url?: unknown }).html_url;
     if (!response.ok || typeof url !== 'string' || !/^https:\/\/[^\s<>|]+$/.test(url)) {
       throw new FixedError('github_unconfirmed', response);
     }
     return url;
-  };
+  }
   return { post, target };
 }
 
 // A comment goes only to the type of item it was proposed for. Undefined means the check passed;
 // a failed read leaves the row approved for the next run, unsent.
-async function targetRefusal(gh: GitHub, action: Action): Promise<string | undefined> {
-  if (action.kind === 'github_issue_create' || action.kind === 'lead_start') return undefined;
+async function targetRefusal(gh: GitHub, action: GitHubAction): Promise<string | undefined> {
+  if (action.kind === 'github_issue_create') return undefined;
   const found = await gh.target(action.repo, action.number, AbortSignal.timeout(30_000));
-  const wanted = action.kind === 'github_pr_comment' ? 'pull_request' : 'issue';
+  const wanted = targetType(action);
   return found === 'missing' ? 'target_not_found' : found === wanted ? undefined : 'target_type_mismatch';
 }
 
 const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo });
 
-// One pass: perform each approved GitHub write at most once and show its outcome on its card. Everything else a card
-// or thread shows is `showAll`'s, which only `serve` runs. Returns false when any action or card update did not
-// succeed. `gh` is undefined with no write token: an approved GitHub row is then refused unsent.
+// A queued write belongs to the host even if the token or permissions have since changed.
+function settleWrite(store: Proposals, row: Row, directory: string): boolean {
+  try {
+    const result = writeOutcome(directory, row.id);
+    if (!result) {
+      if (Date.now() - row.decided_at! <= LATE_MS) return true;
+      log.warn({ event: 'write_outcome_missing', ...fields(row) });
+      return false;
+    }
+    const error = result.outcome === 'failed' ? result.reason : null;
+    if (store.settleWrite(row.id, result.outcome === 'done' ? result.url : null, error)) {
+      log.info({ event: 'action_finished', ...fields(row), outcome: result.outcome, error });
+    }
+    return !error;
+  } catch (error) {
+    log.warn({ event: 'write_outcome_invalid', ...fields(row), ...failure(error) });
+    return false;
+  }
+}
+
+// Perform each approved GitHub write once, directly with a token or through the lead host.
 export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient): Promise<boolean> {
   let ok = true;
   const show = async (row: Row) => { if (!await showCard(client, row)) ok = false; };
   for (const row of store.approved('github')) {
+    let directory: string | undefined;
+    try {
+      directory = store.hostDirectory(row.id);
+    } catch (error) {
+      ok = false;
+      log.warn({ event: 'write_handoff_unread', ...fields(row), ...failure(error) });
+      continue;
+    }
+    if (directory) {
+      if (!settleWrite(store, row, directory)) ok = false;
+      continue;
+    }
     const action = parse(row.content);
     if (action.kind === 'lead_start') continue;
-    // Config may have changed since the tap: a repo or inbox removed since then is refused unsent.
-    let refusal = !gh ? 'github_token_missing' : !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
-      : row.decided_by === UNATTENDED && !inbox(config, action) ? 'unattended_not_allowed' : undefined;
+    const dir = config.leads?.run?.out_path;
+    let refusal = !gh && !dir ? 'github_token_missing' : !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
+      : row.decided_by === UNATTENDED && !allowedUnattended(config, action) ? 'unattended_not_allowed' : undefined;
+    if (!refusal && !gh && dir) {
+      try {
+        publishWrite(store, dir, row.id, action, row.decided_by === UNATTENDED ? header(config, row) : undefined);
+      } catch (error) {
+        ok = false;
+        log.warn({ event: 'write_unwritten', ...fields(row), ...failure(error) });
+      }
+      continue;
+    }
     try {
       refusal ??= await targetRefusal(gh!, action);
     } catch (error) {
@@ -93,7 +161,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
       continue;
     }
     if (!store.claim(row.id)) continue;
-    if (row.decided_by === UNATTENDED) {
+    if (row.decided_by === UNATTENDED && action.body !== undefined) {
       action.body = `${header(config, row)}\n\n${action.body}`;
     }
     let outcome: 'done' | 'failed' | 'delivery_unknown' = 'done';
@@ -110,6 +178,25 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
     log.info({ event: 'action_finished', ...fields(row), sha256: row.sha256, decided_by: row.decided_by, outcome, error, cause });
     if (outcome !== 'done') ok = false;
     await show(store.get(row.id)!);
+  }
+  return await showWrites(store, client) && ok;
+}
+
+// Both act and serve can retry. Claim the card and thread together before either Slack call.
+async function showWrites(store: Proposals, client: CardClient): Promise<boolean> {
+  let ok = true;
+  for (const row of store.unpostedWrites()) {
+    if (!row.card_ts) {
+      ok = false;
+      continue;
+    }
+    if (!store.takePost(row.id, Date.now())) continue;
+    try {
+      if (await showCard(client, row) && await post(client, row, outcome(row), {})) store.setShown(row);
+      else ok = false;
+    } finally {
+      store.releasePost(row.id);
+    }
   }
   return ok;
 }
@@ -132,34 +219,36 @@ async function post(client: CardClient, row: Row, text: string, extra: Record<st
     await client.chat.postMessage({ channel: row.channel, thread_ts: row.card_ts!, text });
     return true;
   } catch (error) {
-    log.warn({ event: 'lead_post_failed', ...fields(row), ...extra, ...failure(error) });
+    log.warn({ event: row.kind === 'lead_start' ? 'lead_post_failed' : 'write_post_failed', ...fields(row), ...extra, ...failure(error) });
     return false;
   }
 }
 
-// How long an approved start may wait for a lead check, or a queued run for the host, before its thread is told.
+// How long an approval or a queued run may wait before its thread is told.
 const LATE_MS = 10 * 60_000;
 
-// Everything a card and its thread must show that needs no write token: expired cards, lead start outcomes, a start
+// Serve retries host notices and shows expired cards, lead start outcomes, a start
 // or run still not begun after LATE_MS, and each step of each run of an approved start, in order, so the person
 // learns of every start, success, failure and stop without asking. Only `serve` runs it, in one loop, so one
 // process posts every line in order. A line is recorded after Slack accepted it, so a failed post, or a process
 // stopped before Slack answered, is posted on a later pass. Returns false when any update or post failed.
 export async function showAll(config: Config, store: Proposals, client: CardClient, now = Date.now(),
                               fires?: Fires): Promise<boolean> {
-  let ok = true;
+  let ok = await showWrites(store, client);
   for (const row of store.expire(now)) log.info({ event: 'proposal_expired', ...fields(row) });
   // Expired cards, and lead starts whose outcome the lead unit wrote without a Slack token.
   for (const row of store.unshown(now)) {
     if (await showCard(client, row)) store.setShown(row);
     else ok = false;
   }
-  for (const listed of store.lateStarts(now - LATE_MS)) {
+  for (const listed of store.lateApprovals(now - LATE_MS)) {
     // Read again: a lead check may have taken the start while an earlier line was being posted.
     const row = store.get(listed.id)!;
     if (row.status !== 'approved' || row.shown !== null) continue;
-    log.warn({ event: 'lead_start_late', ...fields(row), reason: 'start_not_taken' });
-    if (await post(client, row, LATE_START, {})) store.markLate(row.id);
+    const lead = row.kind === 'lead_start';
+    log.warn(lead ? { event: 'lead_start_late', ...fields(row), reason: 'start_not_taken' }
+      : { event: 'write_late', ...fields(row) });
+    if (await post(client, row, lead ? LATE_START : 'No GitHub outcome after 10 minutes. Check the executor and host.', {})) store.markLate(row.id);
     else ok = false;
   }
   for (const listed of fires?.recentGranted(now) ?? []) {
@@ -230,7 +319,7 @@ function token(path: string): string {
 }
 
 // `serve` shows cards and threads on its own, every `every` ms after the last pass ended, so passes never overlap and
-// a deployment needs no scheduled `agens act` for them. Returns a function that stops the loop.
+// retries do not depend on conversation traffic. Returns a function that stops the loop.
 export function keepShowing(config: Config, client: CardClient, every = 60_000): () => Promise<void> {
   const store = new Proposals(config.state_path);
   const fires = config.leads ? new Fires(config.state_path) : undefined;
@@ -261,8 +350,7 @@ export async function actCommand(config: Config): Promise<boolean> {
   new State(config).close();
   const store = new Proposals(config.state_path);
   try {
-    // With no write token, only lead starts are proposed: act shows their outcomes and refuses any GitHub row unsent.
-    const client = writesEnabled(config) ? github(approvals.github_api_url, token(approvals.github_token_file!)) : undefined;
+    const client = approvals.github_token_file ? github(approvals.github_api_url, token(approvals.github_token_file)) : undefined;
     return await act(config, store, client, webClient(config));
   } finally {
     store.close();

@@ -7,6 +7,7 @@ import { loadRole, pinnedFile, refuseReadableWriteToken, repoName } from './conf
 import type { Config } from './config.js';
 import type { Attempt } from './errors.js';
 import { FixedError } from './errors.js';
+import { comment, createIssue, editIssue } from './lead-files.js';
 import { Fires } from './lead.js';
 import { trackKey } from './proposal.js';
 import { router } from './router.js';
@@ -14,18 +15,14 @@ import type { Router } from './router.js';
 import { log, run } from './runtime.js';
 import { State } from './state.js';
 
-const text = (max: number) => z.string().max(max).regex(/\S/);
-const labels = z.array(text(50)).max(10);
 function tagged<K extends 'kind' | 'action', N extends string>(key: K, name: N): { [P in K]: z.ZodLiteral<N> } {
   return { [key]: z.literal(name) } as { [P in K]: z.ZodLiteral<N> };
 }
 function actions(key: 'kind' | 'action') {
   return z.discriminatedUnion(key, [
-    z.strictObject({ ...tagged(key, 'create_issue'), repo: repoName.optional(), title: text(256),
-      body: z.string().max(60_000), labels }),
-    z.strictObject({ ...tagged(key, 'edit_issue'), repo: repoName.optional(), number: z.int().min(1),
-      body: z.string().max(60_000).optional(), labels_add: labels.optional(), labels_remove: labels.optional() }),
-    z.strictObject({ ...tagged(key, 'comment'), repo: repoName.optional(), number: z.int().min(1), body: text(60_000) }),
+    z.strictObject({ ...tagged(key, 'create_issue'), repo: repoName.optional(), ...createIssue }),
+    z.strictObject({ ...tagged(key, 'edit_issue'), repo: repoName.optional(), ...editIssue }),
+    z.strictObject({ ...tagged(key, 'comment'), repo: repoName.optional(), ...comment }),
     z.strictObject({ ...tagged(key, 'blocked_by'), repo: repoName.optional(), number: z.int().min(1), by: z.int().min(1) }),
   ]);
 }
