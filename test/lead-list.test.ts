@@ -55,11 +55,12 @@ it('lists an empty database and mixed statuses newest first without session link
   legacy.run('3333333333333330', 3, 'https://secret.example/pull/7');
   legacy.run('4444444444444440', 4, 'opened');
   legacy.run('5555555555555550', 5, 'applied');
+  legacy.run('6666666666666660', 6, 'planned');
   db.close();
   const before = readFileSync(state);
   const result = await run();
   expect(result).toMatchObject({ code: 0, stderr: '' });
-  expect(result.lines).toHaveLength(12);
+  expect(result.lines).toHaveLength(13);
   expect(result.lines.slice(0, 6)).toEqual([
     { fire_id: '6666666666666666', track: 'example/three#6', status: 'silent',
       fired_at: new Date(6_000).toISOString(), ended_at: null, error: 'silent_timeout', outcome: null, proposal: 'proposal-6' },
@@ -74,11 +75,11 @@ it('lists an empty database and mixed statuses newest first without session link
     { fire_id: '1111111111111111', track: 'example/one#1', status: 'delivery_unknown',
       fired_at: new Date(1_000).toISOString(), ended_at: null, error: null, outcome: null, proposal: null },
   ]);
-  expect(result.lines.slice(6, 11)).toMatchObject([
-    { outcome: 'applied' }, { outcome: 'opened' }, { outcome: 'opened' }, { outcome: 'opened' },
+  expect(result.lines.slice(6, 12)).toMatchObject([
+    { outcome: 'planned' }, { outcome: 'applied' }, { outcome: 'opened' }, { outcome: 'opened' }, { outcome: 'opened' },
     { outcome: 'https://github.com/example/two/pull/7' },
   ]);
-  expect(result.lines.at(-1)).toEqual({ event: 'lead_list', fires: 11 });
+  expect(result.lines.at(-1)).toEqual({ event: 'lead_list', fires: 12 });
   expect(result.stdout).not.toContain('secret.example');
   expect(result.output).not.toContain('secret');
   expect(readFileSync(state).equals(before)).toBe(true);

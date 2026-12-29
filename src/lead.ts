@@ -20,7 +20,8 @@ type RoutineTrack = Extract<Track, { runner: 'routine' }>;
 // idempotency key, so such a fire is never repeated; a person settles it. `silent`: no "stopped at" line within
 // `silent_minutes` of the run's last line. Both hold the lease, so no second run starts.
 type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 'failed';
-// `proposal`: the approved start a fire runs under. `outcome`: `applied` for a plan the host applied, or
+// `proposal`: the approved start a fire runs under. `outcome`: `applied` for a plan the host applied, `planned` for one it
+// only recorded (its record mode), or
 // a pull request URL (or `opened` without its address) for older runs. `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
@@ -107,6 +108,8 @@ export class Fires {
       const capped = () => {
         if (cap === undefined) return false;
         const seen = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(status != 'ended' OR outcome IS NULL
+          -- A plan the host only recorded applied nothing: its items are still open, so the next run waits for a person.
+          OR outcome = 'planned'
           OR silenced_at IS NOT NULL OR ended_at - fired_at > ?), 0) AS bad FROM lead_fires
           WHERE proposal = ? AND status != 'refused'`).get(cap.within_ms, proposal) as { n: number; bad: number };
         return seen.n >= cap.runs || seen.bad > 0;
@@ -167,14 +170,23 @@ export class Fires {
     return this.db.prepare('SELECT * FROM lead_fires WHERE proposal = ? ORDER BY fired_at, rowid').all(proposal) as Fire[];
   }
 
-  // Ended api runs of an approved start whose host step has not reported yet.
-  awaitingOutcome(): Fire[] {
-    return this.db.prepare(`SELECT * FROM lead_fires WHERE status = 'ended' AND proposal IS NOT NULL
-      AND outcome IS NULL ORDER BY fired_at`).all() as Fire[];
+  // A proposal identifies an api run even if its track has since changed or disappeared.
+  awaitingOutcome(tracks: string[]): Fire[] {
+    return this.db.prepare(`SELECT * FROM lead_fires WHERE status = 'ended' AND outcome IS NULL
+      AND (proposal IS NOT NULL OR track IN (SELECT value FROM json_each(?))) ORDER BY fired_at`)
+      .all(JSON.stringify(tracks)) as Fire[];
   }
 
-  setOutcome(fire: string, outcome: string): void {
-    this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended'`).run(outcome, fire);
+  // Each settlement of an ended run's host outcome changes the run only while it is unsettled, in one statement, so of
+  // two overlapping checks the first wins and the second changes nothing.
+  setOutcome(fire: string, outcome: string): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended' AND outcome IS NULL`)
+      .run(outcome, fire).changes === 1;
+  }
+
+  failOutcome(fire: string, error: string, now: number): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET status = 'failed', ended_at = COALESCE(ended_at, ?), error = ?
+      WHERE fire_id = ? AND status = 'ended' AND outcome IS NULL`).run(now, error, fire).changes === 1;
   }
 
   // A success resets every reason, even if another fire ended before serve looked. An approved api run
@@ -224,7 +236,7 @@ export function steps(run: Fire): string[] {
   if (run.silenced_at !== null) out.push('silent');
   if (run.status === 'failed') out.push(`failed:${run.error ?? ''}`);
   if (run.status === 'ended' && run.outcome !== null) {
-    out.push(run.outcome === 'applied' ? 'applied' : `opened:${run.outcome}`);
+    out.push(run.outcome === 'applied' || run.outcome === 'planned' ? run.outcome : `opened:${run.outcome}`);
   }
   return out;
 }
@@ -360,7 +372,10 @@ export async function notices(leads: Leads, fires: Fires, post: (text: string) =
 export async function check(leads: Leads, fires: Fires, comments: Comments, openItems: OpenItems,
                             now = Date.now(), proposals?: Proposals): Promise<boolean> {
   let ok = true;
-  if (leads.run && !settleOutcomes(leads.run.out_path, fires, now)) ok = false;
+  if (leads.run) {
+    const apiTracks = leads.tracks.filter((track) => track.runner === 'api').map(trackKey);
+    if (!settleOutcomes(leads.run.out_path, fires, apiTracks, now)) ok = false;
+  }
   for (const run of fires.live()) {
     const listed = leads.tracks.find((each) => trackKey(each) === run.track);
     // An api start that no run took within the wait (the host dispatches every five minutes): it never began, so it
@@ -450,19 +465,22 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   return ok;
 }
 
-// How long an ended api run may wait for the host to report its outcome.
+// How long an ended api run of an approved start may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
+// The host's outcome may carry its run's plan (krepis lead_run: MAX_OUTCOME, about 575 KiB). The one free-text field
+// read from it, the URL, keeps the 4 KB bound the whole file used to have.
+const OUTCOME_MAX_BYTES = 1 << 20;
 const OutcomeFile = z.union([
   z.object({ fire: z.string(), outcome: z.literal('applied') }),
-  z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().url().nullish() }),
+  z.object({ fire: z.string(), outcome: z.literal('planned') }),
+  z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().refine((url) => Buffer.byteLength(url) <= 4096).pipe(z.url()).nullish() }),
   z.object({ fire: z.string(), outcome: z.literal('failed'), reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) }),
 ]);
 
-// Settles each ended run of an approved start from the host's `outcome-<fire>.json`: the plan it applied, or
-// the host step that refused, which fails the fire. False when a run's outcome is unreadable or overdue.
-function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
+// Settles ended api runs from the host's `outcome-<fire>.json`. False when a run's outcome is unreadable or overdue.
+function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now: number): boolean {
   let ok = true;
-  for (const run of fires.awaitingOutcome()) {
+  for (const run of fires.awaitingOutcome(apiTracks)) {
     const path = join(outPath, `outcome-${run.fire_id}.json`);
     let text: string | undefined;
     let fd: number | undefined;
@@ -470,23 +488,28 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
       // A link or anything but a small regular file is never read: the checks and the read use one open descriptor.
       fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       const seen = fstatSync(fd);
-      if (!seen.isFile() || seen.size > 4096) throw new FixedError('lead_outcome_refused');
-      const buffer = Buffer.alloc(4097);
+      if (!seen.isFile() || seen.size > OUTCOME_MAX_BYTES) throw new FixedError('lead_outcome_refused');
+      const buffer = Buffer.alloc(OUTCOME_MAX_BYTES + 1);
       const size = readSync(fd, buffer, 0, buffer.length, 0);
-      if (size > 4096) throw new FixedError('lead_outcome_refused');
+      if (size > OUTCOME_MAX_BYTES) throw new FixedError('lead_outcome_refused');
       text = buffer.subarray(0, size).toString('utf8');
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        ok = false;
-        log.warn({ event: 'lead_outcome_unread', ...fields(run), ...failure(error) });
+        // Fails the run once, so one bad file is one alert, not one every five minutes.
+        const code = error instanceof FixedError ? error.message : 'lead_outcome_unread';
+        if (fires.failOutcome(run.fire_id, code, now)) {
+          ok = false;
+          log.warn({ event: 'lead_outcome_unread', ...fields(run), ...failure(error) });
+        }
         continue;
       }
     } finally {
       if (fd !== undefined) closeSync(fd);
     }
     if (text === undefined) {
-      if (now - (run.ended_at ?? run.fired_at) > OUTCOME_WAIT_MS
-        && fires.move(run.fire_id, ['ended'], 'failed', { ended_at: run.ended_at ?? now, error: 'lead_outcome_missing' })) {
+      // A hand-fired run may predate host outcome files, so only approved starts time out waiting for one.
+      if (run.proposal !== null && now - (run.ended_at ?? run.fired_at) > OUTCOME_WAIT_MS
+        && fires.failOutcome(run.fire_id, 'lead_outcome_missing', now)) {
         ok = false;
         log.warn({ event: 'lead_outcome_missing', ...fields(run) });
       }
@@ -500,17 +523,19 @@ function settleOutcomes(outPath: string, fires: Fires, now: number): boolean {
       }
     })();
     if (!parsed?.success || parsed.data.fire !== run.fire_id) {
-      ok = false;
-      log.warn({ event: 'lead_outcome_unread', ...fields(run), error: 'lead_outcome_invalid' });
+      if (fires.failOutcome(run.fire_id, 'lead_outcome_invalid', now)) {
+        ok = false;
+        log.warn({ event: 'lead_outcome_unread', ...fields(run), error: 'lead_outcome_invalid' });
+      }
       continue;
     }
-    if (parsed.data.outcome === 'applied') {
-      fires.setOutcome(run.fire_id, 'applied');
-      log.info({ event: 'lead_applied', ...fields(run) });
+    if (parsed.data.outcome === 'applied' || parsed.data.outcome === 'planned') {
+      if (fires.setOutcome(run.fire_id, parsed.data.outcome)) log.info({ event: `lead_${parsed.data.outcome}`, ...fields(run) });
     } else if (parsed.data.outcome === 'opened') {
-      fires.setOutcome(run.fire_id, parsed.data.url ?? 'opened');
-      log.info({ event: 'lead_opened', ...fields(run), url: parsed.data.url ?? null });
-    } else if (fires.move(run.fire_id, ['ended'], 'failed', { ended_at: run.ended_at ?? now, error: parsed.data.reason })) {
+      if (fires.setOutcome(run.fire_id, parsed.data.url ?? 'opened')) {
+        log.info({ event: 'lead_opened', ...fields(run), url: parsed.data.url ?? null });
+      }
+    } else if (fires.failOutcome(run.fire_id, parsed.data.reason, now)) {
       log.warn({ event: 'lead_host_failed', ...fields(run), error: parsed.data.reason });
     }
   }

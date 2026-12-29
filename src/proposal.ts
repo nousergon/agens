@@ -15,9 +15,6 @@ const schema = z.discriminatedUnion('kind', [
   comment('github_pr_comment'),
   z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, title: text(256),
     body: z.string().max(60_000), labels: z.array(text(50)).max(10).optional() }),
-  z.strictObject({ kind: z.literal('github_issue_edit'), repo: repoName, number: z.int().min(1),
-    body: z.string().max(60_000).optional(), labels_add: z.array(text(50)).max(10).optional(),
-    labels_remove: z.array(text(50)).max(10).optional() }),
   // Start one run of a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
   // `runs`: a standing start. After each successful run, `agens lead check` starts the next while the
   // track has open items, up to this many runs; a failed or silent run stops it.
@@ -39,21 +36,13 @@ function canonical(action: Action): string {
     return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number,
       ...action.runs && action.runs > 1 ? { runs: action.runs } : {} });
   }
-  if (action.kind === 'github_issue_edit') {
-    return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number,
-      ...action.body !== undefined ? { body: action.body } : {},
-      ...action.labels_add !== undefined ? { labels_add: action.labels_add } : {},
-      ...action.labels_remove !== undefined ? { labels_remove: action.labels_remove } : {} });
-  }
   return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number, body: action.body });
 }
 
 export const parse = (content: string): Action => schema.parse(JSON.parse(content));
 
-// Whether GitHub writes may be proposed: with a write token for `agens act`, or with a lead run folder the
-// host reads so approved writes can be handed to it. Without either, only lead starts can be proposed.
-export const writesEnabled = (config: Config): boolean =>
-  !!config.approvals?.github_token_file || !!config.leads?.run;
+// Whether GitHub writes may be proposed: only with a write token for `agens act`. Without one, lead starts only.
+export const writesEnabled = (config: Config): boolean => !!config.approvals?.github_token_file;
 
 // The kinds intake admits under this config, each with its fields as the schema states them (`?` when optional).
 export function proposable(config: Config): string[] {
@@ -124,10 +113,7 @@ export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
   url: string | null; error: string | null; shown: string | null;
-  handoff: 'pending' | 'staged' | 'queued' | null; handoff_dir: string | null;
-  outcome_shown: string | null; outcome_claim: string | null; outcome_claim_at: number | null;
 };
-type HandoffStep = 'staged' | 'queued' | { refused: string };
 export const UNATTENDED = 'unattended';
 // Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
 const IN_FLIGHT_MS = 15 * 60_000;
@@ -154,13 +140,9 @@ export class Proposals {
     `);
     // The status a lead start's card last showed: the lead unit finishes it, and `agens act` updates its card.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
-    for (const [name, type] of [
-      ['shown', 'TEXT'], ['handoff', 'TEXT'], ['handoff_dir', 'TEXT'], ['outcome_shown', 'TEXT'],
-      ['outcome_claim', 'TEXT'], ['outcome_claim_at', 'INTEGER'],
-    ] as const) {
-      if (columns.some((column) => column.name === name)) continue;
+    if (!columns.some((column) => column.name === 'shown')) {
       try {
-        this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
+        this.db.exec('ALTER TABLE proposals ADD COLUMN shown TEXT');
       } catch (error) {
         // Another process opening the same database added it first.
         if (!String(error).includes('duplicate column')) throw error;
@@ -189,9 +171,7 @@ export class Proposals {
   // Stored proposals whose card was never posted, so a failed post is retried on the next pass.
   uncarded(now: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NULL
-      AND (status = 'approved' OR (status = 'pending' AND expires_at > ?)
-        OR (kind != 'lead_start' AND (handoff IS NOT NULL OR decided_at > ?) AND (status IN ('done', 'failed')
-          OR (status = 'delivery_unknown' AND error IS NOT 'send_pending')))) ORDER BY rowid`).all(now, now - RECENT_MS) as Row[];
+      AND (status = 'approved' OR (status = 'pending' AND expires_at > ?)) ORDER BY rowid`).all(now) as Row[];
   }
 
   setCard(id: string, ts: string): void {
@@ -221,76 +201,15 @@ export class Proposals {
       ORDER BY decided_at, rowid`).all(kind === 'lead_start' ? 1 : 0) as Row[];
   }
 
-  // Limit direct write retries to the last week because older executors never recorded successful
-  // card updates. Leave an in-flight claim alone until the run could no longer be going.
+  // Expired cards from the last week, and lead starts, whose card does not show their outcome yet. A start claimed and still in flight (`send_pending`) is
+  // left alone until the lead unit's run could no longer be going, then shown as unknown. `shown` records the status
+  // and error a card showed, so a later outcome still reaches it.
   unshown(now: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NOT NULL
       AND ((kind = 'lead_start' AND (status IN ('done', 'failed')
           OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?))))
-        OR (kind != 'lead_start' AND handoff IS NULL AND decided_at > ? AND (status IN ('done', 'failed')
-          OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?))))
         OR (status = 'expired' AND expires_at > ?))
-      AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`)
-      .all(now - IN_FLIGHT_MS, now - RECENT_MS, now - IN_FLIGHT_MS, now - RECENT_MS) as Row[];
-  }
-
-  // Host-handled writes whose outcome has not reached both its card and its thread yet.
-  pendingOutcomes(): Row[] {
-    return this.db.prepare(`SELECT * FROM proposals WHERE kind != 'lead_start' AND handoff IS NOT NULL
-      AND status IN ('done', 'failed')
-      AND (shown IS NOT (status || ':' || COALESCE(error, ''))
-        OR outcome_shown IS NOT (status || ':' || COALESCE(error, ''))) ORDER BY rowid`).all() as Row[];
-  }
-
-  handoffStart(id: string, dir: string, state: 'pending' | 'queued' = 'pending'): boolean {
-    return this.db.prepare(`UPDATE proposals SET handoff = ?, handoff_dir = ?
-      WHERE id = ? AND status = 'approved' AND handoff IS NULL`).run(state, dir, id).changes === 1;
-  }
-
-  // Serialize each filesystem transition with recovery and revocation. Commit staging before
-  // publishing, so a missing staged file after a crash means the rename already happened.
-  advanceHandoff(id: string, advance: (row: Row) => HandoffStep): HandoffStep | undefined {
-    let next: HandoffStep | undefined;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const row = this.get(id);
-      if (row?.status === 'approved' && (row.handoff === 'pending' || row.handoff === 'staged')) {
-        next = advance(row);
-        if (typeof next === 'string') {
-          this.db.prepare('UPDATE proposals SET handoff = ? WHERE id = ?').run(next, id);
-        } else {
-          this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?, handoff = NULL, handoff_dir = NULL
-            WHERE id = ?`).run(next.refused, id);
-        }
-      }
-      this.db.exec('COMMIT');
-      return next;
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
-  }
-
-  // Atomically claim delivery of one host write's outcome so concurrent passes post it once. A stale claim
-  // from a stopped process is taken over after the same in-flight bound as a lead run.
-  claimOutcome(id: string, token: string, now: number): boolean {
-    return this.db.prepare(`UPDATE proposals SET outcome_claim = ?, outcome_claim_at = ?
-      WHERE id = ? AND kind != 'lead_start' AND handoff IS NOT NULL
-        AND status IN ('done', 'failed') AND card_ts IS NOT NULL
-        AND (shown IS NOT (status || ':' || COALESCE(error, ''))
-          OR outcome_shown IS NOT (status || ':' || COALESCE(error, '')))
-        AND (outcome_claim IS NULL OR outcome_claim_at IS NULL OR outcome_claim_at < ?)`)
-      .run(token, now, id, now - IN_FLIGHT_MS).changes === 1;
-  }
-
-  releaseOutcome(id: string, token: string): void {
-    this.db.prepare(`UPDATE proposals SET outcome_claim = NULL, outcome_claim_at = NULL
-      WHERE id = ? AND outcome_claim = ?`).run(id, token);
-  }
-
-  markOutcomeShown(id: string, shown: string, token: string): boolean {
-    return this.db.prepare(`UPDATE proposals SET outcome_shown = ?, outcome_claim = NULL, outcome_claim_at = NULL
-      WHERE id = ? AND outcome_claim = ?`).run(shown, id, token).changes === 1;
+      AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS, now - RECENT_MS) as Row[];
   }
 
   // The latest lead start for a track that the lead unit carried out: the one a standing start continues from.
@@ -322,24 +241,17 @@ export class Proposals {
   // mid-send is never retried, by this process or another.
   claim(id: string): boolean {
     return this.db.prepare(`UPDATE proposals SET status = 'delivery_unknown', error = 'send_pending'
-      WHERE id = ? AND status = 'approved' AND handoff IS NULL`).run(id).changes === 1;
+      WHERE id = ? AND status = 'approved'`).run(id).changes === 1;
   }
 
   // Refused before any claim, so nothing was sent.
   refuse(id: string, error: string): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?
-      WHERE id = ? AND status = 'approved' AND handoff IS NULL`)
+    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ? WHERE id = ? AND status = 'approved'`)
       .run(error, id).changes === 1;
   }
 
   finish(id: string, status: 'done' | 'failed' | 'delivery_unknown', url: string | null, error: string | null): void {
     this.db.prepare('UPDATE proposals SET status = ?, url = ?, error = ? WHERE id = ?').run(status, url, error, id);
-  }
-
-  finishApproved(id: string, status: 'done' | 'failed', url: string | null, error: string | null): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ?
-      WHERE id = ? AND status = 'approved' AND handoff IS NOT NULL`)
-      .run(status, url, error, id).changes === 1;
   }
 
   close(): void {

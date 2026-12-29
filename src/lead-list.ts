@@ -13,7 +13,7 @@ const iso = (at: number | null) => at === null ? null : new Date(at).toISOString
 
 // The host can supply any URL. Keep only the pull request link, without credentials, query or fragment.
 function listedOutcome(row: Row, githubOrigin: string): string | null {
-  if (row.outcome === null || row.outcome === 'applied') return row.outcome;
+  if (row.outcome === null || row.outcome === 'applied' || row.outcome === 'planned') return row.outcome;
   const url = URL.parse(row.outcome);
   if (!url || (url.origin !== 'https://github.com' && url.origin !== githubOrigin)) return 'opened';
   const repo = row.track.split('#')[0];

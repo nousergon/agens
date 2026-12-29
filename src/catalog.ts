@@ -20,9 +20,13 @@ const RETRY_MS = 60_000;
 export class Catalog {
   private ids: readonly string[] | null = null;
   private names = new Map<string, Model>();
+  private namesMissing: boolean | undefined;
   // Each listed model's mode, null for a listed model without one. A model missing here is unclassified.
   private modeOf = new Map<string, string | null>();
   private retryAt = 0;
+  // Models whose last call failed for a sign-in or setup reason, until one of their calls answers (decision 0030:
+  // a broken setup alerts, even while the next model answers). The health file lists them.
+  private broken = new Set<string>();
   private loading: Promise<void> | undefined;
 
   // `modes` reads the router's list without the anthropic-version header: the one source of every model's `mode`.
@@ -40,7 +44,14 @@ export class Catalog {
     const bounded = AbortSignal.any([signal, AbortSignal.timeout(this.readMs)]);
     const [rows, namedRows] = await Promise.all([this.modes(bounded), this.named?.(bounded) ?? []]);
     const named = namedRows.filter(({ description }) => description);
-    if (this.picker && !named.length) log.warn({ event: 'model_names_missing' });
+    if (this.picker) {
+      const missing = !named.length;
+      if (missing !== this.namesMissing) {
+        if (missing) log.warn({ event: 'model_names_missing' });
+        else if (this.namesMissing) log.info({ event: 'model_names_present' });
+        this.namesMissing = missing;
+      }
+    }
     this.names = new Map(named.map((row) => [row.id, row]));
     // A model the headerless list leaves out is unclassified, whatever the named list says about it.
     this.modeOf = new Map(rows.map(({ id, mode }) => [id, mode ?? null]));
@@ -68,15 +79,30 @@ export class Catalog {
     signal.throwIfAborted();
   }
 
-  // 'plan', 'api', or null when the router's list has not named the model, so its mode is unknown.
+  // 'plan', 'api', or null when the router's list has not named the model, so its mode is unknown. The router names
+  // every subscription mode `<plan>-plan` (claude-plan, chatgpt-plan), so a new plan needs no change here.
   kind(model: string): 'plan' | 'api' | null {
     if (!this.modeOf.has(model)) return null;
-    return this.modeOf.get(model) === 'claude-plan' ? 'plan' : 'api';
+    return this.modeOf.get(model)?.endsWith('-plan') ? 'plan' : 'api';
   }
 
   // Whether a refresh has succeeded, so modes are known.
   get known(): boolean {
     return this.ids !== null;
+  }
+
+  setup(model: string, works: boolean): void {
+    if (works) this.broken.delete(model);
+    else this.broken.add(model);
+  }
+
+  get setupFailed(): string[] {
+    return [...this.broken].sort();
+  }
+
+  // Whether display names are available; a catalog without a picker never needs them.
+  get namesPresent(): boolean {
+    return !this.picker || this.names.size > 0;
   }
 
   name(id: string) {
