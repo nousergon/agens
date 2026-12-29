@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import type { Turn } from '../src/router.js';
@@ -31,9 +32,18 @@ it('runs the script contract through the same runtime without reading Slack cred
       { event_id: 'example-command', kind: 'dm', text: 'settle unknown' },
     ]));
     // A reply that used a tool took more than one model step, so a bench can see it; one without steps records null.
-    const answer = vi.fn(async (turns: readonly Turn[]) => ({ reply: turns[0]!.content, served: 'example-model',
-      ...(turns[0]!.content === 'Hello in channel' ? { steps: 2 } : {}) }));
+    // All events at once would be a burst that a router's rate limit refuses: the bench then fails by its own pace.
+    let open = 0;
+    let most = 0;
+    const answer = vi.fn(async (turns: readonly Turn[]) => {
+      most = Math.max(most, open += 1);
+      await setTimeout(5);
+      open -= 1;
+      return { reply: turns[0]!.content, served: 'example-model',
+        ...(turns[0]!.content === 'Hello in channel' ? { steps: 2 } : {}) };
+    });
     await script(new Runtime(config, state, answer, outbox(output), async () => []), config, events, results, 1);
+    expect(most).toBe(2);
     expect(answer.mock.calls).toEqual([
       [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-dm', 'UREADER'],
       [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal), 'example-mention', 'UREADER'],
