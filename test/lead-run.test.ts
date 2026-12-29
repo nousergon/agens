@@ -12,6 +12,7 @@ import type { Config } from '../src/config.js';
 import { check, Fires, notices, queue } from '../src/lead.js';
 import { leadRun, leadRunCommand } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
+import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -102,22 +103,26 @@ it('a run writes only its plan for the host, copies no planted bundle, runs no g
 });
 
 it('a run whose reply is not a valid plan for its track, or names another repository, hands the host nothing and fails its fire', async () => {
-  const cases: [string, string][] = [
-    ['an action on another repository', plan([{ ...create, repo: 'example/other' }])],
-    ['a plan naming another repository', plan([create], { repo: 'example/other' })],
-    ['an unknown action', plan([{ kind: 'delete_issue', number: 12 }])],
-    ['more than 20 actions', plan(Array.from({ length: 21 }, () => ({ kind: 'comment', number: 12, body: 'Hi' })))],
-    ['a reply that is not the plan', 'I could not finish.'],
-    ['a plan with extra fields', plan([create], { extra: true })],
-    ['an action with extra fields', plan([{ ...create, extra: true }])],
+  const cases: [string, string, string][] = [
+    ['an action on another repository', plan([create, { ...create, repo: 'example/other' }]), 'actions.1.repo: other_repo'],
+    ['a plan naming another repository', plan([create], { repo: 'example/other' }), 'repo: other_repo'],
+    ['an unknown action', plan([{ kind: 'delete_issue', number: 12 }]), 'actions.0.kind: invalid_union'],
+    ['a comment with no body', plan([{ kind: 'comment', number: 12 }]), 'actions.0.body: invalid_type'],
+    ['more than 20 actions', plan(Array.from({ length: 21 }, () => ({ kind: 'comment', number: 12, body: 'Hi' }))), 'actions: too_big'],
+    ['a reply that is not the plan', 'I could not finish.', '.: json_unparsed'],
+    ['a plan with extra fields', plan([create], { extra: true }), '.: unrecognized_keys'],
+    ['an action with extra fields', plan([{ ...create, extra: true }]), 'actions.0: unrecognized_keys'],
   ];
-  for (const [name, text] of cases) {
+  const warn = vi.spyOn(log, 'warn');
+  for (const [name, text, issue] of cases) {
     const run = queue(config.leads!, fires, track, 0);
     const box = sandbox();
     expect(await leadRun(config, fires, state, answer(text), box, run.fire_id), name).toBe(false);
     expect(box.exec, name).not.toHaveBeenCalled();
     expect(existsSync(join(out(), `${run.fire_id}.json`)), name).toBe(false);
     expect([fires.get(run.fire_id)!.status, fires.get(run.fire_id)!.error], name).toEqual(['failed', 'lead_reply_invalid']);
+    expect(warn, name).toHaveBeenCalledWith(expect.objectContaining(
+      { event: 'lead_reply_invalid', fire: run.fire_id, issues: expect.arrayContaining([issue]) }));
   }
 });
 
