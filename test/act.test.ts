@@ -356,6 +356,38 @@ it('an ended run whose host never reports fails after the wait, so a standing st
   fires.close();
 });
 
+it('a recorded plan settles its run as planned and ends its start, and a bad outcome file fails its run once', async () => {
+  const runs = join(folder, 'runs');
+  mkdirSync(runs);
+  const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+  const fires = new Fires(config.state_path);
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  for (const id of ['f1', 'f2', 'f3']) {
+    expect(fires.begin(id, 'example/queue#12', 0, 1, `p-${id}`)).toBe('ok');
+    fires.move(id, ['delivery_unknown'], 'ended', { ended_at: 1 });
+  }
+  writeFileSync(join(runs, 'outcome-f1.json'), JSON.stringify({ fire: 'f1', outcome: 'planned', item: 1, track: 'example/queue#12' }));
+  writeFileSync(join(runs, 'outcome-f2.json'), JSON.stringify({ fire: 'f2', outcome: 'unknown' }));
+  // A file past the reader's limit, as the host once wrote with a plan's texts in it.
+  writeFileSync(join(runs, 'outcome-f3.json'), JSON.stringify({ fire: 'f3', outcome: 'planned', actions: ['x'.repeat(5000)] }));
+  expect(await check(leads, fires, async () => [], async () => 0, 2)).toBe(false);
+  expect([fires.get('f1')?.status, fires.get('f1')?.outcome]).toEqual(['ended', 'planned']);
+  expect([fires.get('f2')?.status, fires.get('f2')?.error]).toEqual(['failed', 'lead_outcome_invalid']);
+  expect([fires.get('f3')?.status, fires.get('f3')?.error]).toEqual(['failed', 'lead_outcome_refused']);
+  // The next check finds nothing left to settle: each bad file was one alert.
+  expect(await check(leads, fires, async () => [], async () => 0, 3)).toBe(true);
+  expect(warn.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_outcome_unread')).toHaveLength(2);
+  // A settled run is never failed afterwards by a check that read late, and a recorded plan ends its start.
+  expect(fires.failOutcome('f1', 'lead_outcome_missing', 4)).toBe(false);
+  expect(fires.setOutcome('f1', 'applied')).toBe(false);
+  expect(fires.get('f1')).toMatchObject({ status: 'ended', outcome: 'planned' });
+  expect(fires.begin('f4', 'example/queue#12', 5, 1, 'p-f1', { runs: 5, within_ms: 1e9 })).toBe('capped');
+  fires.close();
+});
+
 it('a run that outlived its deadline never continues a standing start, even when it later opens a pull request', async () => {
   const runs = join(folder, 'runs');
   mkdirSync(runs);
