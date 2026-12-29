@@ -10,7 +10,9 @@ import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { check, Fires, notices, queue } from '../src/lead.js';
-import { leadRun, leadRunCommand } from '../src/lead-run.js';
+import { leadRun, leadRunCommand, withSubmitPlan } from '../src/lead-run.js';
+import type { Submitted } from '../src/lead-run.js';
+import { log } from '../src/runtime.js';
 import { Proposals } from '../src/proposal.js';
 import { State } from '../src/state.js';
 
@@ -271,4 +273,21 @@ it('a fire is run at most once: a second start is refused and settles nothing, a
   expect(fires.claimRun(next.fire_id, 2)).toBe(true);
   await expect(leadRunCommand(config, join(folder, 'config.json'), next.fire_id)).rejects.toThrow('lead_run_held');
   expect(fires.get(next.fire_id)!.status).toBe('running');
+});
+
+it('submit_plan refuses an invalid or second plan with its paths and keeps the first valid one, which beats the reply text', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const submitted: Submitted = {};
+  const box = withSubmitPlan(sandbox(), 'example/strategy', submitted);
+  const submit = (input: unknown) => (box.tools('lead:x', 'lead') as Record<string, { execute: (input: unknown, options: unknown) => unknown }>)
+    .submit_plan!.execute(input, { toolCallId: 'call', messages: [] });
+  const warn = vi.spyOn(log, 'warn');
+  expect(await submit({ actions: [{ kind: 'delete_issue', number: 12 }], stopped: 'x' }))
+    .toEqual({ accepted: false, problems: ['actions.0: invalid_union'] });
+  expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'lead_plan_refused' }));
+  expect(await submit(JSON.parse(plan([{ ...create, repo: 'example/other' }])))).toEqual({ accepted: false, problems: ['repo: other_repo'] });
+  expect(await submit(JSON.parse(plan()))).toEqual({ accepted: true });
+  expect(await submit(JSON.parse(plan([{ kind: 'comment', number: 12, body: 'Later' }])))).toEqual({ accepted: false, problems: ['already_submitted'] });
+  expect(await leadRun(config, fires, state, answer('Plan submitted.'), box, run.fire_id, submitted)).toBe(true);
+  expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8')).actions).toEqual([create]);
 });
