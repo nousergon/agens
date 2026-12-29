@@ -11,7 +11,7 @@ import { API, installationToken } from './github.js';
 import { z } from 'zod';
 import { commands } from './help.js';
 import { parse, Proposals, trackKey } from './proposal.js';
-import { log } from './runtime.js';
+import { log, logSync } from './runtime.js';
 
 type Leads = NonNullable<Config['leads']>;
 export type Track = Leads['tracks'][number];
@@ -25,7 +25,9 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 // a pull request URL (or `opened` without its address) for older runs. `posted`: the JSON list of steps its card's thread shows.
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
-  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null };
+  outcome: string | null; posted: string | null; silenced_at: number | null; run_claimed_at?: number | null;
+  retry_of?: string | null; retry_number?: number | null; pending_retry?: number | null;
+  retries_exhausted?: number | null; log_owner?: number | null };
 export type Comment = { body: string; author: string; at: number };
 
 // The outside calls, injected so tests need no network.
@@ -49,29 +51,44 @@ export const endedWithin = (run: Fire, ms: number): run is Fire & { ended_at: nu
 export const retryable = (run: Fire, ms: number): run is Fire & { ended_at: number; error: 'model_down' } =>
   run.status === 'failed' && run.error === 'model_down' && endedWithin(run, ms);
 
+const ownerAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+};
+
 type RunCap = { runs: number; within_ms: number; after: string };
 type Next =
   | { kind: 'retry'; last: Fire; number: number }
   | { kind: 'next'; last: Fire; number: number }
   | { kind: 'exhausted'; last: Fire };
 
-// Only successful runs spend the run budget. Router failures spend the separate, start-wide retry budget.
+// Only successful runs spend the run budget. Router failures spend the separate, start-wide retry budget. A failure
+// that already has a retry stays a router failure even if the configured deadline later changes.
 function continuation(history: Fire[], runs: number, withinMs: number, now: number): Next | undefined {
   const last = history.at(-1);
   if (!last) return;
+  const retried = new Set(history.flatMap((run) => run.retry_of ? [run.retry_of] : []));
+  const routerFailure = (run: Fire) => retryable(run, withinMs) || (run.status === 'failed'
+    && run.error === 'model_down' && retried.has(run.fire_id));
   let completed = 0;
   let failures = 0;
   for (const run of history) {
-    if (retryable(run, withinMs)) failures++;
+    if (routerFailure(run)) failures++;
     else if (run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned'
       && endedWithin(run, withinMs)) completed++;
     else return;
   }
   if (completed >= runs) return;
-  if (retryable(last, withinMs)) {
+  if (routerFailure(last)) {
     const minutes = retryMinutes(failures - 1);
     if (minutes === undefined) return { kind: 'exhausted', last };
-    if (now - last.ended_at >= minutes * MINUTE) return { kind: 'retry', last, number: failures };
+    if (last.ended_at !== null && now - last.ended_at >= minutes * MINUTE) {
+      return { kind: 'retry', last, number: failures };
+    }
   } else if (last.ended_at !== null && now >= last.ended_at) {
     return { kind: 'next', last, number: completed + 1 };
   }
@@ -117,7 +134,8 @@ export class Fires {
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
       ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT'],
-      ['retries_exhausted', 'INTEGER'], ['retry_of', 'TEXT'], ['pending_retry', 'INTEGER']]) {
+      ['retries_exhausted', 'INTEGER'], ['retry_of', 'TEXT'], ['retry_number', 'INTEGER'],
+      ['pending_retry', 'INTEGER'], ['log_owner', 'INTEGER']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE lead_fires ADD COLUMN ${name} ${type}`);
@@ -126,6 +144,8 @@ export class Fires {
         if (!String(error).includes('duplicate column')) throw error;
       }
     }
+    this.db.exec(`UPDATE lead_fires SET retry_number = pending_retry
+      WHERE retry_number IS NULL AND pending_retry IS NOT NULL`);
   }
 
   // Takes a running fire for its one api run. False when it is not running or a run already took it.
@@ -153,9 +173,9 @@ export class Fires {
           VALUES (?, ?, 'refused', ?, ?, 'lead_limit', ?)`).run(fire, track, now, now, proposal);
       } else {
         const retry = next?.kind === 'retry' ? next : undefined;
-        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, proposal, retry_of, pending_retry)
-          VALUES (?, ?, 'delivery_unknown', ?, ?, ?, ?)`).run(fire, track, now, proposal,
-          retry?.last.fire_id ?? null, retry?.number ?? null);
+        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, proposal, retry_of, retry_number,
+          pending_retry) VALUES (?, ?, 'delivery_unknown', ?, ?, ?, ?, ?)`).run(fire, track, now, proposal,
+          retry?.last.fire_id ?? null, retry?.number ?? null, retry?.number ?? null);
       }
       this.db.exec('COMMIT');
       return result;
@@ -209,25 +229,73 @@ export class Fires {
       .run(fire);
   }
 
-  // Emit each pending retry and exhaustion record once, keeping it pending until its log write returns.
+  // Claim each retry and exhaustion event under the write lock before emitting it, so overlapping checks never emit
+  // the same event. A claim is recoverable: a later check takes over when its owner is gone, and a failed write puts
+  // the event back as due.
   reportRetries(): void {
     const due = this.db.prepare(`SELECT f.fire_id, f.track, f.proposal, f.pending_retry, f.retry_of,
-      f.retries_exhausted, p.error FROM lead_fires f LEFT JOIN lead_fires p ON p.fire_id = f.retry_of
-      WHERE f.pending_retry IS NOT NULL OR f.retries_exhausted = 0 ORDER BY f.rowid`).all() as {
+      f.retries_exhausted, f.log_owner, p.error FROM lead_fires f LEFT JOIN lead_fires p ON p.fire_id = f.retry_of
+      WHERE f.pending_retry IS NOT NULL OR f.retries_exhausted IN (0, -1) ORDER BY f.rowid`).all() as {
       fire_id: string; track: string; proposal: string | null; pending_retry: number | null;
-      retry_of: string | null; retries_exhausted: number | null; error: string | null }[];
+      retry_of: string | null; retries_exhausted: number | null; log_owner: number | null;
+      error: string | null }[];
     for (const run of due) {
       const info = { fire: run.fire_id, track: run.track, proposal: run.proposal };
       if (run.pending_retry !== null) {
-        log.info({ event: 'lead_retried', ...info, failed_fire: run.retry_of, error: run.error, retry: run.pending_retry });
-        this.db.prepare('UPDATE lead_fires SET pending_retry = NULL WHERE fire_id = ? AND pending_retry = ?')
-          .run(run.fire_id, run.pending_retry);
+        const retry = Math.abs(run.pending_retry);
+        const owner = run.log_owner;
+        if (run.pending_retry > 0 || owner === null || !ownerAlive(owner)) {
+          const claimed = this.claim(`UPDATE lead_fires SET pending_retry = ?, log_owner = ?
+            WHERE fire_id = ? AND pending_retry = ? AND log_owner IS ?`,
+          [-retry, process.pid, run.fire_id, run.pending_retry, owner]);
+          if (claimed) {
+            try {
+              logSync('info', { event: 'lead_retried', ...info, failed_fire: run.retry_of, error: run.error, retry });
+            } catch (error) {
+              this.db.prepare(`UPDATE lead_fires SET pending_retry = ?, log_owner = NULL
+                WHERE fire_id = ? AND pending_retry = ? AND log_owner = ?`)
+                .run(retry, run.fire_id, -retry, process.pid);
+              throw error;
+            }
+            this.db.prepare(`UPDATE lead_fires SET pending_retry = NULL, log_owner = NULL
+              WHERE fire_id = ? AND pending_retry = ? AND log_owner = ?`)
+              .run(run.fire_id, -retry, process.pid);
+          }
+        }
       }
-      if (run.retries_exhausted === 0) {
-        log.warn({ event: 'lead_retries_exhausted', ...info });
-        this.db.prepare('UPDATE lead_fires SET retries_exhausted = 1 WHERE fire_id = ? AND retries_exhausted = 0')
-          .run(run.fire_id);
+      if (run.retries_exhausted === 0 || run.retries_exhausted === -1) {
+        const owner = run.log_owner;
+        if (run.retries_exhausted === 0 || owner === null || !ownerAlive(owner)) {
+          const claimed = this.claim(`UPDATE lead_fires SET retries_exhausted = -1, log_owner = ?
+            WHERE fire_id = ? AND retries_exhausted = ? AND log_owner IS ?`,
+          [process.pid, run.fire_id, run.retries_exhausted, owner]);
+          if (claimed) {
+            try {
+              logSync('warn', { event: 'lead_retries_exhausted', ...info });
+            } catch (error) {
+              this.db.prepare(`UPDATE lead_fires SET retries_exhausted = 0, log_owner = NULL
+                WHERE fire_id = ? AND retries_exhausted = -1 AND log_owner = ?`)
+                .run(run.fire_id, process.pid);
+              throw error;
+            }
+            this.db.prepare(`UPDATE lead_fires SET retries_exhausted = 1, log_owner = NULL
+              WHERE fire_id = ? AND retries_exhausted = -1 AND log_owner = ?`)
+              .run(run.fire_id, process.pid);
+          }
+        }
       }
+    }
+  }
+
+  private claim(sql: string, args: (string | number | null)[]): boolean {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const claimed = this.db.prepare(sql).run(...args).changes === 1;
+      this.db.exec('COMMIT');
+      return claimed;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
     }
   }
 
@@ -510,6 +578,16 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
   }
   if (proposals) {
+    // Report exhaustion for every completed start, even one whose track a later approval has since replaced.
+    for (const grant of proposals.doneStarts()) {
+      const action = parse(grant.content);
+      if (action.kind !== 'lead_start') continue;
+      const target = leads.tracks.find((listed) => trackKey(listed) === trackKey(action));
+      if (target?.runner !== 'api') continue;
+      const runs = action.runs ?? 1;
+      const next = continuation(fires.ofProposal(grant.id), runs, runWindow(leads), now);
+      if (next?.kind === 'exhausted') fires.markRetriesExhausted(next.last.fire_id);
+    }
     for (const row of tracks) {
       const continued = proceed(leads, fires, proposals, row.track, now, !row.live && !!row.open_items);
       if (continued === 'started') row.live = true;
@@ -610,10 +688,7 @@ function proceed(leads: Leads, fires: Fires, proposals: Proposals, track: string
   const within_ms = runWindow(leads);
   const next = continuation(fires.ofProposal(grant.id), runs, within_ms, now);
   if (!next) return 'none';
-  if (next.kind === 'exhausted') {
-    fires.markRetriesExhausted(next.last.fire_id);
-    return 'none';
-  }
+  if (next.kind === 'exhausted') return 'none';
   if (!canStart) return 'none';
   try {
     const run = queue(leads, fires, target, now, grant.id, { runs, within_ms, after: next.last.fire_id });

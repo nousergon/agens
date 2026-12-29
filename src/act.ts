@@ -194,8 +194,8 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, withinMs: numb
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
   const history = fires.ofProposal(row.id);
   const prior = history.slice(0, history.findIndex((each) => each.fire_id === run.fire_id));
-  const failures = prior.filter((each) => withinMs !== undefined && retryable(each, withinMs)).length;
-  const n = prior.length - failures + 1;
+  const isRetry = (each: Fire) => each.retry_of != null;
+  const n = prior.filter((each) => !isRetry(each)).length + (isRetry(run) ? 0 : 1);
   const which = `Run ${n} of ${runs} on ${run.track}`;
   const [kind] = step.split(':', 1);
   switch (kind) {
@@ -215,7 +215,11 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, withinMs: numb
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
     case 'failed': {
       const detail = run.error_detail ? `: ${run.error_detail}` : '';
-      const minutes = withinMs !== undefined && retryable(run, withinMs) ? retryMinutes(failures) : undefined;
+      const child = history.find((each) => each.retry_of === run.fire_id);
+      const retry = child?.retry_number ?? child?.pending_retry;
+      const retries = history.filter(isRetry).length;
+      const minutes = retry != null ? retryMinutes(retry - 1)
+        : withinMs !== undefined && retryable(run, withinMs) ? retryMinutes(retries) : undefined;
       const next = minutes === undefined ? 'No further run starts until a new approval.'
         : `Eligible for a retry under this approval after ${minutes} minutes.`;
       return `${which} failed (${run.error ?? 'unknown'}${detail}). ${next}`;

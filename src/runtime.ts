@@ -1,3 +1,4 @@
+import { writeFileSync } from 'node:fs';
 import pino from 'pino';
 import { uncited } from './cite.js';
 import type { Config } from './config.js';
@@ -14,12 +15,23 @@ const stderr = pino.destination(2);
 // `eval` may write its result table to /dev/stdout; while it does, all its log lines go to stderr.
 let logToStderr = false;
 export const setLogToStderr = (value: boolean) => { logToStderr = value; };
+let synchronous = false;
 const destination = {
   write(line: string) {
+    if (synchronous) return writeFileSync(logToStderr ? 2 : 1, line);
     (logToStderr ? stderr : stdout).write(line);
   },
 };
 export const log = pino({ base: null }, destination);
+// For records whose delivery is acknowledged in durable state before the process exits.
+export function logSync(level: 'info' | 'warn', fields: Record<string, unknown>): void {
+  synchronous = true;
+  try {
+    log[level](fields);
+  } finally {
+    synchronous = false;
+  }
+}
 export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
 export type Send = (event: Event, reply: string) => Promise<void>;

@@ -212,6 +212,12 @@ export class Proposals {
       AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS, now - RECENT_MS) as Row[];
   }
 
+  // Lead starts the lead unit carried out, oldest first, so a later start cannot hide an earlier one's exhaustion.
+  doneStarts(): Row[] {
+    return this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND status = 'done'
+      ORDER BY decided_at, rowid`).all() as Row[];
+  }
+
   // The latest lead start for a track that the lead unit carried out: the one a standing start continues from.
   latestStart(track: string): Row | undefined {
     return (this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND status = 'done'
