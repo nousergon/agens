@@ -26,7 +26,7 @@ beforeEach(() => {
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER', 'UAPPROVER'], channels: ['CWORK'],
     state_path: join(folder, 'state.db'), context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     approvals: { approvers: ['UAPPROVER'], repos: ['example/queue'], outbox_path: join(folder, 'outbox'),
       expire_minutes: 60, github_token_file: join(folder, 'github-token'), github_api_url: 'https://api.github.example' },
   };
@@ -423,7 +423,7 @@ describe('host GitHub writes', () => {
       max_per_hour: 1, tag: 'agent', attribution: 'agent text' };
     config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 12 }], authors: ['lead-bot'],
       silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-        out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
+        out_path: folder, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   });
 
   it('close_is_dropped_on_the_way', async () => {

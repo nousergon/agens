@@ -1,10 +1,10 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { z } from 'zod';
-import { exactModelId } from './config.js';
+import { leadModelChain } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
+import { log } from './runtime.js';
 import type { Kind } from './events.js';
 
 type Status = 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
@@ -20,16 +20,14 @@ export type Result = {
 
 export type Post = { channel: string; thread: string };
 
+type Orphan = Post & { event_id: string; ts: string | null; answered: number | null; held_at: number; status: string | null };
+
 export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
   set_at: number; due_at: number };
 
-type LeadModel = { model: string; set_by: string; set_at: string; reason: string };
+type LeadModels = { models: string[]; set_by: string; set_at: string; reason: string };
 
 export type Pick = { model: string; picked_by: string; picked_at: string };
-
-export function activeModel(config: Config, pick: Pick | null): string {
-  return pick?.model ?? config.router.model;
-}
 
 export class State {
   private readonly db: DatabaseSync;
@@ -52,6 +50,10 @@ export class State {
         ) STRICT;
         CREATE TABLE IF NOT EXISTS pending (
           event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS pending_reactions (
+          event_id TEXT PRIMARY KEY REFERENCES pending(event_id) ON DELETE CASCADE,
+          ts TEXT NOT NULL, answered INTEGER NOT NULL DEFAULT 0
         ) STRICT;
         CREATE TABLE IF NOT EXISTS reminders (
           id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread TEXT NOT NULL, user TEXT NOT NULL,
@@ -127,7 +129,7 @@ export class State {
       FROM events WHERE kind != 'job'`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
   }
 
-  leadModel(track: string): LeadModel | null {
+  leadModels(track: string): LeadModels | null {
     const row = this.db.prepare('SELECT models, set_by, set_at, reason FROM lead_models WHERE track = ?').get(track);
     if (!row) return null;
     let models: unknown;
@@ -136,24 +138,30 @@ export class State {
     } catch (error) {
       throw new FixedError('lead_models_invalid', error);
     }
-    const parsed = z.array(exactModelId).min(1).safeParse(models);
-    if (!parsed.success) throw new FixedError('lead_models_invalid');
-    return { model: parsed.data[0]!, set_by: String(row.set_by), set_at: String(row.set_at), reason: String(row.reason) };
+    const parsed = leadModelChain.safeParse(models);
+    // Stored IDs were already normalized and checked against the catalog when set; do not repair them on read.
+    if (!parsed.success || !Array.isArray(models) || parsed.data.some((id, i) => id !== models[i])) {
+      throw new FixedError('lead_models_invalid');
+    }
+    return { models: parsed.data, set_by: String(row.set_by), set_at: String(row.set_at), reason: String(row.reason) };
   }
 
-  setLeadModel(track: string, settings: LeadModel): void {
+  setLeadModels(track: string, settings: LeadModels): void {
     this.db.prepare('INSERT OR REPLACE INTO lead_models VALUES (?, ?, ?, ?, ?)')
-      .run(track, JSON.stringify([settings.model]), settings.set_by, settings.set_at, settings.reason);
+      .run(track, JSON.stringify(settings.models), settings.set_by, settings.set_at, settings.reason);
   }
 
-  clearLeadModel(track: string): void {
+  clearLeadModels(track: string): void {
     this.db.prepare('DELETE FROM lead_models WHERE track = ?').run(track);
   }
 
-  getPick(): Pick | null {
+  getPick(listed: readonly string[] | null = null): Pick | null {
     const pick = this.db.prepare('SELECT model, picked_by, picked_at FROM model_pick').get() as Pick | undefined;
-    if (pick && !exactModelId.safeParse(pick.model).success) throw new FixedError('model_pick_invalid');
-    return pick ?? null;
+    if (!pick || listed === null || listed.includes(pick.model)) return pick ?? null;
+    if (this.db.prepare('DELETE FROM model_pick WHERE model = ?').run(pick.model).changes) {
+      log.warn({ event: 'model_pick_cleared', model: pick.model });
+    }
+    return null;
   }
 
   setPick(model: string, by: string, at: string): void {
@@ -167,17 +175,26 @@ export class State {
     return this.db.prepare('INSERT OR IGNORE INTO pending VALUES (?, ?, ?, ?)').run(eventId, channel, thread, now).changes === 1;
   }
 
+  trackReaction(eventId: string, ts: string): void {
+    this.db.prepare('INSERT INTO pending_reactions (event_id, ts) VALUES (?, ?)').run(eventId, ts);
+  }
+
+  // A crash during removal must not turn an already posted notice into another notice on restart.
+  answered(eventId: string): void {
+    this.db.prepare('UPDATE pending_reactions SET answered = 1 WHERE event_id = ?').run(eventId);
+  }
+
   release(eventId: string): void {
     this.db.prepare('DELETE FROM pending WHERE event_id = ?').run(eventId);
   }
 
   // Held requests no running handler of this process owns, with the recorded outcome of each.
-  orphans(): { event_id: string; channel: string; thread: string; held_at: number; status: string | null }[] {
-    return this.db.prepare(`SELECT p.event_id, p.channel, p.thread, p.held_at, e.status FROM pending p
+  orphans(): Orphan[] {
+    return this.db.prepare(`SELECT p.event_id, p.channel, p.thread, r.ts, r.answered, p.held_at, e.status FROM pending p
+      LEFT JOIN pending_reactions r ON r.event_id = p.event_id
       LEFT JOIN events e ON e.event_id = p.event_id
       WHERE p.event_id NOT IN (SELECT value FROM json_each(?)) ORDER BY p.held_at`)
-      .all(JSON.stringify([...this.active])) as
-      { event_id: string; channel: string; thread: string; held_at: number; status: string | null }[];
+      .all(JSON.stringify([...this.active])) as Orphan[];
   }
 
   // A follow-up in the thread of the held request that makes the promise. False when `max` are open already.

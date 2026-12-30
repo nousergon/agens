@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Ajv from 'ajv';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { forJob, loadConfig } from '../src/config.js';
 import { failure } from '../src/errors.js';
+import { cli } from './child.js';
 
 let folder: string;
 let path: string;
@@ -11,7 +13,7 @@ let path: string;
 const base = () => ({
   workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
   state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-  router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+  router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
 });
 
 const job = () => ({
@@ -55,11 +57,9 @@ it('checks each key separately, names an unknown key by its place and an unsafe 
 });
 
 it('names a wrong value and a missing field, and the fields of a rule across fields', () => {
-  const { base_url, key_env } = base().router;
-  expect(failed({ ...base(), router: { base_url, key_env, models: ['a'] } }).fields).toContain('router.models');
   const wrong = base();
-  wrong.router.model = '';
-  expect(failed(wrong)).toStrictEqual({ error: 'invalid_config', fields: ['router.model'] });
+  wrong.router.models = [];
+  expect(failed(wrong)).toStrictEqual({ error: 'invalid_config', fields: ['router.models'] });
 
   const missing: Partial<ReturnType<typeof base>> = base();
   delete missing.context_path;
@@ -147,6 +147,20 @@ it('names the App private key field when the agent or a job reads it', () => {
     error: 'invalid_config', fields: ['jobs.daily.bash.env', 'bash.github_app.private_key_env'],
   });
 });
+
+it('prints the schema without a config file and rejects unknown bash keys', async () => {
+  const run = await cli(folder, 0, ['config', 'schema'], {});
+  expect(run).toMatchObject({ code: 0, stderr: '' });
+  const validate = new Ajv().compile(JSON.parse(run.stdout));
+  expect(validate(base())).toBe(true);
+  expect(validate({ ...base(), bash: { workdir: '/w' } })).toBe(true);
+  expect(validate({ ...base(), bash: { workdir: '/w', workdirs: '/x' } })).toBe(false);
+}, 60_000);
+
+it('rejects flags on config schema', async () => {
+  const run = await cli(folder, 0, ['config', 'schema', '--config', path], {});
+  expect(run.code).toBe(1);
+}, 60_000);
 
 it('refuses reminders without bash, because the model would have no tool loop to use them in', () => {
   expect(failed({ ...base(), reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });

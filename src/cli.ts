@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { actCommand, keepShowing } from './act.js';
 import { collect } from './approve.js';
 import { connect } from './bash.js';
-import { forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
+import { configJsonSchema, forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
@@ -16,7 +16,7 @@ import { catalog } from './catalog.js';
 import { withLeadModels } from './tools/lead-model.js';
 import { withReminders } from './remind.js';
 import { Proposals } from './proposal.js';
-import { router } from './router.js';
+import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
@@ -38,6 +38,11 @@ async function main() {
   }
   // Refused before any flag is parsed, so an unknown command reports itself whatever follows it.
   if (!known(process.argv.slice(2))) throw new FixedError('invalid_command');
+  if (process.argv[2] === 'config' && process.argv[3] === 'schema') {
+    parseArgs({ args: process.argv.slice(4), options: commands['config schema'].flags });
+    process.stdout.write(`${JSON.stringify(configJsonSchema())}\n`);
+    return;
+  }
   process.umask(0o077);
   if (process.argv[2] === 'slack' && process.argv[3] === 'manifest') {
     const { values } = parseArgs({ args: process.argv.slice(4), options: commands['slack manifest'].flags });
@@ -105,12 +110,14 @@ async function main() {
     const models = catalog(config, command === 'serve');
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
+    // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
+    const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
     let tools = toolbox;
     if (command === 'serve' && tools) {
       if (config.reminders) tools = withReminders(tools, config.reminders, state);
       if (config.leads?.run) tools = withLeadModels(tools, config, state, models);
     }
-    const answer = router(config, role, tools,
+    const answer = router(config, role, pick, pickable, tools,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
@@ -130,7 +137,7 @@ async function main() {
       const health = config.health_path
         ? new Health(config.health_path, config, state, models, checkScopes, toolbox) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
-      const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true);
+      const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true, transport.react);
       // End each running request with a plain notice, stop the sandbox's proxy, then exit 0. Re-raising the signal
       // does nothing in a container, where this process is PID 1 and the kernel drops a signal's default action, so
       // the stop would hang until the runtime killed it and recorded a failure.

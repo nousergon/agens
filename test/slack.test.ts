@@ -16,7 +16,7 @@ import type { Event } from '../src/events.js';
 import { Health } from '../src/health.js';
 import { check, fire, Fires } from '../src/lead.js';
 import { Catalog } from '../src/catalog.js';
-import { log, Runtime } from '../src/runtime.js';
+import { ACKNOWLEDGED, log, Runtime } from '../src/runtime.js';
 import { keepNotices, slack, slackManifest, slackScopeCheck, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
@@ -73,7 +73,7 @@ function config(dir: string, port: number) {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     context_path: join(dir, 'role.md'), context_sha256: createHash('sha256').update(role).digest('hex'),
     state_path: ':memory:',
-    router: { base_url: `http://127.0.0.1:${port}/v1`, key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: `http://127.0.0.1:${port}/v1`, key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' },
   } satisfies Config;
 }
@@ -128,6 +128,52 @@ async function serve(mode: 'reset' | 'drop', dir: string) {
   }
 }
 
+it('missing_right_leaves_silence', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agens-reactions-'));
+  const settings = config(dir, 0);
+  const state = new State(settings);
+  vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
+  vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+  let refused = false;
+  const call = vi.spyOn(WebClient.prototype, 'apiCall').mockImplementation(async (method) => {
+    if (method === 'chat.postMessage') return { ok: true };
+    const error = refused ? 'missing_scope' : method === 'reactions.add' ? 'already_reacted' : 'no_reaction';
+    throw Object.assign(new Error(token), { data: { ok: false, error } });
+  });
+  try {
+    const transport = slack(settings, state, new Catalog(async () => []));
+    const runtime = new Runtime(settings, state, async () => ({ reply: 'Hello back.', served: 'example-model' }),
+      transport.send, transport.history, undefined, true, transport.react);
+    const ask = (event_id: string) => runtime.receive({ event_id, team_id: settings.workspace, api_app_id: settings.app,
+      event: { type: 'message', channel: 'DREADER', channel_type: 'im', user: 'UREADER',
+        ts: '2.000', thread_ts: '1.000', text: 'Hello' } }, new AbortController().signal);
+    await ask('already');
+    const reaction = { channel: 'DREADER', timestamp: '2.000', name: 'eyes' };
+    expect(call.mock.calls).toEqual([['reactions.add', reaction], ['chat.postMessage', expect.objectContaining({
+      thread_ts: '1.000', text: 'Hello back.' })], ['reactions.remove', reaction]]);
+    expect(warn).not.toHaveBeenCalled();
+    refused = true;
+    call.mockClear();
+    for (const id of ['first', 'second']) expect(await ask(id)).toMatchObject({ status: 'delivered' });
+    expect(call.mock.calls.filter(([method]) => method === 'chat.postMessage').map(([, args]) => args?.text))
+      .toEqual([ACKNOWLEDGED, 'Hello back.', ACKNOWLEDGED, 'Hello back.']);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      event: 'slack_reaction_refused', platform: 'missing_scope' }));
+    expect(JSON.stringify(warn.mock.calls)).not.toContain(token);
+
+    // A lost response can leave eyes on the message even though add threw.
+    refused = false;
+    call.mockRejectedValueOnce(Object.assign(new Error(token), { code: 'ECONNRESET' }));
+    expect(await ask('lost')).toMatchObject({ status: 'delivered' });
+    expect(call).toHaveBeenLastCalledWith('reactions.remove', reaction);
+    expect(warn).toHaveBeenCalledTimes(1);
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+
 it('a failed Slack call surfaces only a fixed code and its diagnosis', async () => {
   const { port, close } = await endpoint('reset');
   vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
@@ -170,7 +216,7 @@ it('slack failures at start or after connecting never log a credential', async (
     ]);
     expect(drop.code).toBe(1);
     const [scopes, first, ...rest] = lines(drop.output);
-    expect(scopes).toEqual(expect.objectContaining({ event: 'slack_scopes_missing', scopes: ['chat:write'] }));
+    expect(scopes).toEqual(expect.objectContaining({ event: 'slack_scopes_missing', scopes: ['chat:write', 'reactions:write'] }));
     expect(first).toEqual(expect.objectContaining({ event: 'socket_mode_started' }));
     // The SDK's error line and the rejection are written in the same tick; either may come first.
     expect(rest).toHaveLength(2);
@@ -188,7 +234,7 @@ it('Home publishes lead tracks only for a listed user in the configured Slack wo
   const settings = { ...config(dir, 0), leads: { tracks: [{ runner: 'api', repo: 'example/project', number: 7 }],
     authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
     run: { brief_path: join(dir, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 600,
-      out_path: join(dir, 'out'), workdir: join(dir, 'work'), max_steps: 50 } } } satisfies Config;
+      out_path: join(dir, 'out'), workdir: join(dir, 'work'), models: ['lead-model'], max_steps: 50 } } } satisfies Config;
   const state = new State(settings);
   vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
   vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
@@ -216,8 +262,8 @@ it('Home publishes lead tracks only for a listed user in the configured Slack wo
     await open(settings.workspace, settings.app, 'UREADER');
     expect(call.mock.calls.filter(([method]) => method === 'views.publish')).toEqual([
       ['views.publish', expect.objectContaining({ user_id: 'UREADER', view: { type: 'home', blocks: [
-        expect.objectContaining({ text: { type: 'mrkdwn', text: 'Agent: example-model (settings)' } }),
-        expect.objectContaining({ text: { type: 'mrkdwn', text: 'example/project#7: example-model (settings)' } }),
+        expect.objectContaining({ text: { type: 'plain_text', text: 'Lead models (default): lead-model' } }),
+        expect.objectContaining({ text: { type: 'plain_text', text: 'example/project#7 (default)' } }),
       ] } })],
     ]);
   } finally {
@@ -230,7 +276,7 @@ describe('slack app manifest', () => {
   const base: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     context_path: 'role.md', context_sha256: '0'.repeat(64), state_path: ':memory:',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
   };
   const scopes = (output: string) => output.split('\n')
     .filter((line) => line.startsWith('      - ') && line.includes(':'))
@@ -242,7 +288,7 @@ describe('slack app manifest', () => {
   it('the base manifest omits identifiers and enables Home for the picker or approvals', async () => {
     const output = slackManifest(base, 'Example Agent');
     expect(output).toContain('display_information:\n  name: Example Agent\n');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
+    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read', 'reactions:write']);
     expect(events(output)).toEqual(['app_mention', 'message.im']);
     expect(output).toContain('socket_mode_enabled: true');
     expect(output).not.toContain('app_home');
@@ -286,14 +332,14 @@ describe('slack app manifest', () => {
     const output = slackManifest({ ...base, thread_history: { max_messages: 20, max_chars: 4000 } }, 'Example');
     expect(events(output)).toEqual(['app_mention', 'message.im', 'message.channels', 'message.groups']);
     expect(scopes(output)).toEqual(['app_mentions:read', 'channels:history', 'chat:write',
-      'groups:history', 'im:history', 'im:read']);
+      'groups:history', 'im:history', 'im:read', 'reactions:write']);
   });
 
   it('jobs add the channel read scopes', () => {
     const output = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
       prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
     expect(scopes(output)).toEqual(['app_mentions:read', 'channels:read', 'chat:write',
-      'groups:read', 'im:history', 'im:read']);
+      'groups:read', 'im:history', 'im:read', 'reactions:write']);
   });
 });
 
@@ -323,7 +369,7 @@ async function scopeHealth(run: (beat: () => Promise<unknown>, scopes: (header?:
   }
 }
 
-const jobsGrant = 'app_mentions:read, channels:read, chat:write, im:history, im:read';
+const jobsGrant = 'app_mentions:read, channels:read, chat:write, im:history, im:read, reactions:write';
 
 it('slack_scope_missing_unseen_until_job', async () => {
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
@@ -334,9 +380,9 @@ it('slack_scope_missing_unseen_until_job', async () => {
     expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'slack_scopes_missing', scopes: ['groups:read'] });
 
     scopes('im:history,chat:write,im:read,app_mentions:read');
-    expect(await beat()).toEqual(['channels:read', 'groups:read']);
+    expect(await beat()).toEqual(['channels:read', 'groups:read', 'reactions:write']);
     expect(error).toHaveBeenCalledTimes(2);
-    expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['channels:read', 'groups:read'] });
+    expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['channels:read', 'groups:read', 'reactions:write'] });
 
     scopes(`${jobsGrant}, groups:read`);
     expect(await beat()).toEqual([]);
