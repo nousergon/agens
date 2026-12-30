@@ -116,12 +116,6 @@ createInterface({ input: process.stdin }).on('close', () => writeFileSync(record
   return () => JSON.parse(readFileSync(evidence, 'utf8')) as string[];
 }
 
-it('reads a streamed plan reply from the named ACP command', async () => {
-  agent('reply');
-  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
-    .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
-});
-
 it('plan_signin_from_file: the sign-in comes from the mounted file, in the environment and not the arguments', async () => {
   agent('reply');
   const file = join(folder, 'signin');
@@ -159,18 +153,25 @@ it('codex_home_missing: the connector gets a kept codex folder beside state_path
   const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
   expect(env.CODEX_HOME).toBe(join(folder, 'codex'));
   expect(statSync(join(folder, 'codex')).mode & 0o777).toBe(0o700);
-});
 
-it('codex_home_unwritable_moves_on: a codex folder that cannot be created is a setup failure', async () => {
   const blocker = join(folder, 'blocker');
   writeFileSync(blocker, 'not a folder');
   await expect(planReply({ ...base, statePath: join(blocker, 'state.db'), signal: AbortSignal.timeout(5000) }))
     .rejects.toThrow('model_setup');
 });
 
-it('a connector that is not installed is a setup failure, not a crash', async () => {
+it('a missing connector, failed tool server or invalid key is a setup failure', async () => {
   // No krepis-agent in the test folder: the shell exits 127 and the transport closes.
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
+
+  const { Server } = await import('node:http');
+  vi.spyOn(Server.prototype, 'listen').mockImplementationOnce(function (this: InstanceType<typeof Server>) {
+    process.nextTick(() => this.emit('error', Object.assign(new Error('listen EMFILE'), { code: 'EMFILE' })));
+    return this;
+  });
+  const make = tool({ inputSchema: z.object({ value: z.string() }), execute: async () => 'ran' });
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: { bash: make } })).rejects.toThrow('model_setup');
+  await expect(planReply({ ...base, key: 'bad\nkey', signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
 });
 
 // Out of file descriptors, Node returns a child with no pipes and emits 'error' a tick later: reading its pipes crashed
@@ -187,18 +188,6 @@ it('spawn_without_pipes_crashed: a start with no file descriptors is a setup fai
   const make = tool({ inputSchema: z.object({ value: z.string() }), execute: async () => 'ran' });
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: { bash: make } })).rejects.toThrow('model_setup');
   await expect.poll(servers).toBe(before);
-});
-
-// The tool server failing to start (out of file descriptors) was read as the model being down: no alarm, and a retry.
-it('tool_server_failure_read_as_down: every failure before the connector runs is a setup failure', async () => {
-  const { Server } = await import('node:http');
-  vi.spyOn(Server.prototype, 'listen').mockImplementationOnce(function (this: InstanceType<typeof Server>) {
-    process.nextTick(() => this.emit('error', Object.assign(new Error('listen EMFILE'), { code: 'EMFILE' })));
-    return this;
-  });
-  const make = tool({ inputSchema: z.object({ value: z.string() }), execute: async () => 'ran' });
-  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: { bash: make } })).rejects.toThrow('model_setup');
-  await expect(planReply({ ...base, key: 'bad\nkey', signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
 });
 
 // Every tool_call_update cleared the reply, so a late update to a finished call dropped the answer.
@@ -261,11 +250,6 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
   } })).resolves.toEqual({ reply: 'Hi back ran bash saved report', served: 'sample', steps: 3 });
 });
 
-it('returns the plan limits as a typed model failure', async () => {
-  agent('limit');
-  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_limit');
-});
-
 it('sends session/cancel before the child sees EOF', async () => {
   const calls = agent('cancel');
   const abort = new AbortController();
@@ -279,6 +263,7 @@ it('sends session/cancel before the child sees EOF', async () => {
 
 it('advances from an ACP plan limit to the next API model in the same list', async () => {
   agent('limit');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_limit');
   vi.stubEnv('EXAMPLE_KEY', 'invented');
   const config: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
@@ -296,7 +281,7 @@ it('advances from an ACP plan limit to the next API model in the same list', asy
   expect(attempts).toHaveLength(1);
   expect(attempts[0]).toHaveProperty('model', 'example-api');
   expect(attempts[0]).not.toHaveProperty('fallbacks');
-});
+}, 10_000);
 
 // Modes were taken from the named list when every row there had one, so a plan model it left out went to the API.
 it('plan_mode_only_from_headerless: a plan model the named list omits still goes to ACP', async () => {

@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { act, github, keepShowing, showAll } from '../src/act.js';
+import { act, actCommand, github, keepShowing, showAll } from '../src/act.js';
 import type { GitHub } from '../src/act.js';
 import { card, collect, decide } from '../src/approve.js';
 import type { Config } from '../src/config.js';
@@ -164,6 +164,12 @@ it('the GitHub client posts the approved content with the token, and a 4xx is re
 });
 
 it('a write token file the model process could read stops it from starting, and only act uses it, once per approval', async () => {
+  new State(config).close();
+  await approved('Approved body');
+  await expect(actCommand(config)).rejects.toThrow('missing_credential');
+  writeFileSync(config.approvals!.github_token_file!, '  \n', { mode: 0o600 });
+  await expect(actCommand(config)).rejects.toThrow('missing_credential');
+
   const seen: { url: string; auth: string | undefined }[] = [];
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     request.resume();
@@ -175,13 +181,11 @@ it('a write token file the model process could read stops it from starting, and 
           : { html_url: 'https://github.example/c/1' }));
     });
   });
-  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;
   try {
     const role = 'Example role\n';
     writeFileSync(join(folder, 'role.md'), role);
-    new State(config).close();
-    await approved('Approved body');
     const path = join(folder, 'config.json');
     writeFileSync(path, JSON.stringify({ ...config, context_sha256: createHash('sha256').update(role).digest('hex'),
       approvals: { ...config.approvals, github_api_url: `http://127.0.0.1:${port}` } }));
