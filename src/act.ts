@@ -3,7 +3,7 @@ import { allowedUnattended, card, header, outcome } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
-import { slackPost } from './events.js';
+import { plainPost } from './events.js';
 import { parse, Proposals, reposAllowed, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
@@ -218,8 +218,8 @@ async function showCard(client: CardClient, row: Row): Promise<boolean> {
 // Posts one line in a card's thread. False, logged, when Slack refused it.
 async function post(client: CardClient, row: Row, text: string, extra: Record<string, unknown>, plain = false): Promise<boolean> {
   try {
-    // slackPost escapes explicit links; Slack's parse: 'none' also disables bare URL autolinking.
-    await client.chat.postMessage(plain ? { ...slackPost(row.channel, text, row.card_ts!), parse: 'none' }
+    // plainPost escapes explicit links; Slack's parse: 'none' also disables bare URL autolinking.
+    await client.chat.postMessage(plain ? { ...plainPost(row.channel, text, row.card_ts!), parse: 'none' }
       : { channel: row.channel, thread_ts: row.card_ts!, text });
     return true;
   } catch (error) {

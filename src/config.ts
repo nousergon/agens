@@ -180,7 +180,7 @@ const schema = z.object({
   // `wiki publish-reports` commits them to reports/<author>/ in the wiki. link_base + /<author>/<name>.md is the
   // address a reply links.
   reports: z.strictObject({ rules_path: nonempty, rules_sha256: digest, outbox_path: absolute, link_base: endpoint,
-    max_words: z.int().min(100).max(5000).default(900) }).optional(),
+    max_words: z.int().min(100).max(5000).default(900), publish_wait_s: z.int().min(0).max(120).default(0) }).optional(),
 }).superRefine((config, ctx) => {
   if (!isRecord(config)) return;
   const path = config.policy_context_path;

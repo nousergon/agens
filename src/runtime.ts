@@ -52,7 +52,7 @@ export type Work = {
 };
 
 // Asks for the sources of what was read, not for a new answer: a rewrite that drops the facts is worse than none.
-const CITE_NOTE = 'Your answer states facts without a source. Keep the answer and add a footnote ¹ to each fact you read, with a Sources line naming where you read it.';
+const CITE_NOTE = 'Your answer states facts without a source. Keep the answer and add one line at the end starting with "Sources:" naming where you read the facts. List each source once.';
 
 // What the model is told when its reply runs over the limit. Fixed text; only the two numbers vary.
 function shortenNote(words: number, max: number, reports: boolean): string {
