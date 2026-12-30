@@ -19,7 +19,7 @@ import { Proposals } from './proposal.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
+import { cardClient, jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -146,7 +146,7 @@ async function main() {
       else await checkScopes();
       await transport.start(runtime);
       // Cards and lead threads are kept current by this process, with or without a scheduled `agens act`.
-      if (config.approvals) keepShowing(config, webClient(config));
+      if (config.approvals) keepShowing(config, cardClient(webClient(config), runtime));
       // Answer what a stopped process left, then retry any notice that failed to send, every five minutes.
       await runtime.recover();
       setInterval(() => { void runtime.recover(); }, 300_000).unref();

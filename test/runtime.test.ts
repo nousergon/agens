@@ -89,6 +89,37 @@ describe('Slack thread status', () => {
     expect(status).toHaveBeenCalledTimes(3);
   });
 
+  it.each(['reply', 'follow-up', 'recovery'])('a %s clears a status before Slack confirms the write', async (post) => {
+    vi.useFakeTimers();
+    const slow = Promise.withResolvers<{ reply: string; served: string }>();
+    const pending = Promise.withResolvers<void>();
+    const status = vi.fn().mockReturnValueOnce(pending.promise);
+    const send = vi.fn();
+    const runtime = new Runtime(config, state, model().mockReturnValueOnce(slow.promise), send, none, undefined, status);
+    const first = runtime.receive(envelope, signal);
+    await vi.advanceTimersByTimeAsync(0);
+    if (post === 'reply') {
+      await runtime.receive({ ...envelope, event_id: 'second' }, signal);
+    } else {
+      state.hold('original', envelope.event.channel, envelope.event.thread_ts);
+      if (post === 'follow-up') {
+        state.promise('original', envelope.event.user, 1, 'Follow up', 0, 1);
+        state.release('original');
+        await runtime.followUp(2);
+      } else await runtime.recover();
+    }
+    expect(texts(send)).toEqual([post === 'recovery' ? NOTICES.unfinished : 'Hello back.']);
+    const writes = post === 'reply' ? 2 : 1;
+    expect(status).toHaveBeenCalledTimes(writes);
+    pending.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(status).toHaveBeenCalledTimes(writes + 1);
+    expect(status).toHaveBeenLastCalledWith(expect.objectContaining({ event_id: envelope.event_id }), 'is thinking...');
+    slow.resolve({ reply: 'Done', served: 'example' });
+    await first;
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it.each(['model', 'deadline', 'restart'] as const)('status_outlives_its_work: %s', async (reason) => {
     vi.useFakeTimers();
     const status = vi.fn();

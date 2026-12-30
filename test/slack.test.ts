@@ -17,7 +17,7 @@ import { Health } from '../src/health.js';
 import { check, fire, Fires } from '../src/lead.js';
 import { Catalog } from '../src/catalog.js';
 import { log, Runtime } from '../src/runtime.js';
-import { keepNotices, slack, slackManifest, slackScopeCheck, threadHistory, threadStatus } from '../src/slack.js';
+import { cardClient, keepNotices, slack, slackManifest, slackScopeCheck, threadHistory, threadStatus } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -362,6 +362,17 @@ it('a missing or malformed OAuth scope header never leaves an old healthy scope 
     expect(await beat()).toEqual(['groups:read']);
     expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['groups:read'] });
   });
+});
+
+it('a retried proposal card restores progress in the thread where it was posted', async () => {
+  const posted = vi.fn();
+  const postMessage = vi.fn().mockRejectedValueOnce(new Error()).mockResolvedValue({ ts: '2.000' });
+  const client = cardClient({ chat: { postMessage, update: vi.fn() } }, { posted });
+  const card = { channel: 'CEXAMPLE', thread_ts: '1.000', text: 'Proposal' };
+  await expect(client.chat.postMessage(card)).rejects.toThrow();
+  expect(posted).not.toHaveBeenCalled();
+  await expect(client.chat.postMessage(card)).resolves.toEqual({ ts: '2.000' });
+  expect(posted).toHaveBeenCalledExactlyOnceWith({ channel: card.channel, thread: card.thread_ts });
 });
 
 it('sets and clears the thread status on the parent, never the incoming reply', async () => {

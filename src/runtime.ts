@@ -241,10 +241,22 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
 let statusRefused = false;
 type ThreadStatus = Post & { refresh: () => Promise<void> };
 
+// Slack clears the whole thread on any reply. Restore one request still working there.
+function restore(threads: Set<ThreadStatus>, post: Post): boolean {
+  for (const other of threads) {
+    if (other.channel === post.channel && other.thread === post.thread) {
+      void other.refresh();
+      return true;
+    }
+  }
+  return false;
+}
+
 // Keep Slack writes in order without making the model or delivery wait for them.
 function progress(event: Event, set: SetStatus, acknowledge: () => Promise<void>, threads: Set<ThreadStatus>) {
   let active = true;
   let pending: Promise<boolean> | undefined;
+  let queued = false;
   let tools = 0;
   const current = () => tools ? reading : thinking;
   const write = async (status: Status) => {
@@ -258,7 +270,12 @@ function progress(event: Event, set: SetStatus, acknowledge: () => Promise<void>
     }
   };
   const refresh = async (first = false) => {
-    if (!active || pending) return;
+    if (!active) return;
+    if (pending) {
+      queued = true;
+      return;
+    }
+    queued = false;
     const status = current();
     pending = write(status);
     const accepted = await pending;
@@ -271,7 +288,7 @@ function progress(event: Event, set: SetStatus, acknowledge: () => Promise<void>
         log.warn({ event: 'acknowledgement_unsent', event_id: event.event_id, ...failure(error) });
       }
     }
-    if (status !== current()) void refresh();
+    if (queued) void refresh();
   };
   const timer = setInterval(() => { void refresh(); }, 60_000).unref();
   const thread = { channel: event.channel, thread: event.thread, refresh };
@@ -291,14 +308,11 @@ function progress(event: Event, set: SetStatus, acknowledge: () => Promise<void>
     async finish(answered: boolean) {
       // A write in flight can reach Slack after the reply that would have cleared it.
       const late = await pending;
-      // Slack clears the whole thread on reply, even if another request is still running there.
-      for (const other of threads) {
-        if (other.channel === event.channel && other.thread === event.thread) {
-          void other.refresh();
-          return;
-        }
+      if ((!answered || late) && !restore(threads, event)) {
+        await write('');
+        // Another request may have started while the clear was in flight.
+        restore(threads, event);
       }
-      if (!answered || late) await write('');
     },
   };
 }
@@ -311,8 +325,17 @@ export class Runtime {
   // `acknowledge`: a person waits in Slack, so each request is acknowledged at once and held until it is answered.
   // Script mode writes an outbox and passes false.
   constructor(private readonly config: Config, private readonly state: State, private readonly answer: Router,
-              private readonly send: Send, private readonly history: History, private readonly offer?: Offer,
+              private readonly deliver: Send, private readonly history: History, private readonly offer?: Offer,
               private readonly acknowledge: boolean | SetStatus = false) {}
+
+  posted(post: Post) {
+    restore(this.threads, post);
+  }
+
+  private async send(event: Event, reply: string) {
+    await this.deliver(event, reply);
+    this.posted(event);
+  }
 
   // Answers each acknowledged request that has no final message yet and no handler running: one a stopped process
   // left, or one whose notice failed to send. Run at start and on an interval. A row is released only once its

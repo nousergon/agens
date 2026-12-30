@@ -1,6 +1,7 @@
 import { App, LogLevel, SocketModeReceiver } from '@slack/bolt';
 import { WebClient } from '@slack/web-api';
 import type { BlockAction } from '@slack/bolt';
+import type { CardClient } from './approve.js';
 import { card, collect, decide, keepCards } from './approve.js';
 import { REPLY_DEADLINE_S, slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
@@ -274,6 +275,18 @@ export function threadStatus(client: Pick<WebClient, 'assistant'>): SetStatus {
   });
 }
 
+// Reconciliation can post a missing card in a different thread from the current request.
+export function cardClient(client: CardClient, runtime: Pick<Runtime, 'posted'>): CardClient {
+  return { chat: {
+    update: client.chat.update,
+    async postMessage(args) {
+      const result = await client.chat.postMessage(args);
+      if (args.thread_ts) runtime.posted({ channel: args.channel, thread: args.thread_ts });
+      return result;
+    },
+  } };
+}
+
 export function slack(config: Config, state: State, catalog: Catalog,
                       onConnection: (connected: boolean) => void = () => {}) {
   const { token, appToken } = slackTokens(config);
@@ -292,13 +305,15 @@ export function slack(config: Config, state: State, catalog: Catalog,
   const send: Send = (event, reply) =>
     boundary('slack_send_failed', async () => { await app.client.chat.postMessage(slackReply(event, reply)); });
   const proposals = config.approvals ? new Proposals(config.state_path) : undefined;
-  const offer: Offer | undefined = proposals && ((event) => collect(config, proposals, app.client, event));
+  let cards: CardClient = app.client;
+  const offer: Offer | undefined = proposals && ((event) => collect(config, proposals, cards, event));
   return {
     send,
     status: threadStatus(app.client),
     offer,
     history: threadHistory(config, app.client),
     async start(runtime: Runtime) {
+      cards = cardClient(app.client, runtime);
       app.error(async () => { log.error({ event: 'slack_listener_failed' }); });
       const deadline = (config.reply_deadline_s ?? REPLY_DEADLINE_S) * 1000;
       app.event('message', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
@@ -333,7 +348,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
       await boundary('slack_start_failed', async () => { await app.init(); await app.start(); });
       log.info({ event: 'socket_mode_started' });
       // Cards whose post failed are posted at start and on an interval, with or without new events.
-      if (proposals) keepCards(proposals, app.client);
+      if (proposals) keepCards(proposals, cards);
       keepNotices(config, app.client);
     },
   };
