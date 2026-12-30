@@ -12,7 +12,7 @@ import { API, installationToken } from './github.js';
 import { z } from 'zod';
 import { readOutcome } from './lead-files.js';
 import { commands } from './help.js';
-import { parse, Proposals, trackKey } from './proposal.js';
+import { type Action, parse, Proposals, trackKey } from './proposal.js';
 import { log } from './runtime.js';
 
 type Leads = NonNullable<Config['leads']>;
@@ -317,7 +317,7 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
 // writes `start-<fire>.json` for the host, which starts `agens lead run --fire <id>` in its own container. A start
 // file that cannot be written frees the lease again.
 export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>, now: number,
-                      proposal: string | null = null, cap?: { runs: number; within_ms: number }): Fire {
+                      proposal: string | null = null, runs = 1, cap?: { runs: number; within_ms: number }): Fire {
   const id = randomBytes(8).toString('hex');
   const track = trackKey(target);
   const start = join(leads.run!.out_path, `start-${id}.json`);
@@ -325,7 +325,8 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
   try {
     mkdirSync(leads.run!.out_path, { recursive: true, mode: 0o700 });
     try {
-      writeFileSync(start, JSON.stringify({ fire: id, track }) + '\n', { flag: 'wx', mode: 0o600 });
+      const position = proposal === null ? {} : { run: cap?.runs ?? 1, runs };
+      writeFileSync(start, JSON.stringify({ fire: id, track, ...position }) + '\n', { flag: 'wx', mode: 0o600 });
     } catch (error) {
       // A partly written start file must not reach the host.
       rmSync(start, { force: true });
@@ -548,12 +549,13 @@ function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now:
   return ok;
 }
 
+const approvedRuns = (action: Action) => action.kind === 'lead_start' ? action.runs ?? 1 : 1;
+
 // Only a successful standing start with runs left can wait for a change.
 function standing(leads: Leads, fires: Fires, proposals: Proposals, track: string) {
   const grant = proposals.latestStart(track);
   if (!grant) return;
-  const action = parse(grant.content);
-  const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
+  const runs = approvedRuns(parse(grant.content));
   const done = fires.ofProposal(grant.id);
   if (done.length === 0 || done.length >= runs) return;
   if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned' && run.silenced_at === null
@@ -575,7 +577,7 @@ function proceed(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'a
   // Cap this check at the very next run in case another check already started and settled it.
   if (fires.live().length >= leads.max_live) return 'none';
   try {
-    const run = queue(leads, fires, target, now, proposal,
+    const run = queue(leads, fires, target, now, proposal, runs,
       { runs: number, within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 });
     log.info({ event: 'lead_continued', proposal, ...fields(run), run: number, runs });
     if (run.status !== 'running') log.warn({ event: 'lead_continue_failed', proposal, ...fields(run), error: run.error });
@@ -721,7 +723,7 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
       try {
         let run: Fire;
         if (target.runner === 'api') {
-          run = queue(leads, fires, target, now, row.id);
+          run = queue(leads, fires, target, now, row.id, approvedRuns(action));
         } else {
           const { routine: send, reach: route } = runner(target);
           run = await fire(leads, fires, send, target, now, route);
