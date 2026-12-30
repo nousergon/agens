@@ -34,7 +34,7 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
-function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update') {
+function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update' | 'draft' | 'no-ids') {
   const path = join(folder, 'krepis-agent');
   const evidence = join(folder, 'record.json');
   writeFileSync(path, `#!${process.execPath}
@@ -106,8 +106,14 @@ createInterface({ input: process.stdin }).on('close', () => writeFileSync(record
         text += ' ' + payload.result.content[0].text;
       }
     }
-    send({ method: 'session/update', params: { sessionId: 'session',
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    if (scenario === 'draft' || scenario === 'no-ids') {
+      for (const [messageId, text] of [['a', 'Dra'], ['a', 'ft'], ['b', 'Ans'], ['b', 'wer']]) {
+        update({ sessionUpdate: 'agent_message_chunk', messageId: scenario === 'draft' ? messageId : undefined,
+          content: { type: 'text', text } });
+      }
+    } else {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+    }
     send({ id, result: { stopReason: 'end_turn',
       _meta: { workedBy: [{ model: scenario === 'wrong-model' ? 'different' : 'sample', family: 'example' }] } } });
   });
@@ -188,6 +194,18 @@ it('spawn_without_pipes_crashed: a start with no file descriptors is a setup fai
   const make = tool({ inputSchema: z.object({ value: z.string() }), execute: async () => 'ran' });
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: { bash: make } })).rejects.toThrow('model_setup');
   await expect.poll(servers).toBe(before);
+});
+
+it('draft_joined_to_the_answer: only the last message is the reply', async () => {
+  agent('draft');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Answer', served: 'sample', steps: 1 });
+});
+
+it('connector_without_message_ids: all chunks belong to one message', async () => {
+  agent('no-ids');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'DraftAnswer', served: 'sample', steps: 1 });
 });
 
 // Every tool_call_update cleared the reply, so a late update to a finished call dropped the answer.

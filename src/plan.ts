@@ -90,14 +90,16 @@ export async function planReply(options: {
   const { model, baseUrl, key, system, turns, signal } = options;
   const statePath = options.statePath ?? options.state_path;
   signal.throwIfAborted();
-  // The reply is the text after the last tool call, as the API path's final text is. A run of tool calls with no
-  // text between them counts as one model step, and the reply as one more.
+  // The reply is the last message after the last tool call. A run of tool calls with no text between them
+  // counts as one model step, and the reply as one more.
   let chunks: string[] = [];
+  let messageId: string | undefined;
   let toolRuns = 0;
   let inTools = false;
   const callIds = new Set<string>();
   const toolCalled = () => {
     chunks = [];
+    messageId = undefined;
     if (!inTools) {
       toolRuns += 1;
       options.requested?.();
@@ -160,7 +162,12 @@ export async function planReply(options: {
         callIds.add(update.toolCallId);
         toolCalled();
       }
-      if (update.sessionUpdate === 'agent_message_chunk' && update.content.type === 'text') {
+      if (update.sessionUpdate === 'agent_message_chunk') {
+        if (update.messageId != null && update.messageId !== messageId) {
+          messageId = update.messageId;
+          chunks = [];
+        }
+        if (update.content.type !== 'text') return;
         chunks.push(update.content.text);
         inTools = false;
       }
