@@ -23,6 +23,8 @@ export const log = pino({ base: null }, destination);
 export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
 export type Send = (event: Event, reply: string) => Promise<void>;
+// False means Slack refused the reaction and the person needs a text acknowledgement instead.
+export type React = (method: 'add' | 'remove', channel: string, timestamp: string) => Promise<boolean>;
 // Offers the work's proposal files as Approve cards in its Slack thread.
 export type Offer = (event: Post & { event_id: string }) => Promise<void>;
 // The thread's earlier turns, oldest first, starting with a user turn.
@@ -121,14 +123,10 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   };
 
   log.info({ event: work.started, ...work.fields });
-  // The person hears that their request is being worked on from the program, whatever the model then does.
-  if (work.acknowledge) {
-    try {
-      await work.acknowledge();
-    } catch (error) {
-      log.warn({ event: 'acknowledgement_unsent', ...work.fields, ...failure(error) });
-    }
-  }
+  // Start the acknowledgement before the model call, without making the answer wait for Slack.
+  void work.acknowledge?.().catch((error: unknown) => {
+    log.warn({ event: 'acknowledgement_unsent', ...work.fields, ...failure(error) });
+  });
   // A person waiting on this reply hears a plain notice when none can be produced, whatever the cause.
   const tell = async (notice: keyof typeof NOTICES) => {
     if (!work.notify) return;
@@ -236,36 +234,42 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
 
 export class Runtime {
   private readonly stopping = new AbortController();
+  private recovery: Promise<void> | undefined;
   private readonly running = new Set<Promise<unknown>>();
 
   // `acknowledge`: a person waits in Slack, so each request is acknowledged at once and held until it is answered.
   // Script mode writes an outbox and passes false.
   constructor(private readonly config: Config, private readonly state: State, private readonly answer: Router,
               private readonly send: Send, private readonly history: History, private readonly offer?: Offer,
-              private readonly acknowledge = false) {}
+              private readonly acknowledge = false, private readonly react?: React) {}
 
   // Answers each acknowledged request that has no final message yet and no handler running: one a stopped process
   // left, or one whose notice failed to send. Run at start and on an interval. A row is released only once its
   // message is sent; a reply already delivered needs none; after a day the row is dropped, with a log line.
-  async recover(now = Date.now()): Promise<void> {
+  recover(now = Date.now()): Promise<void> {
+    return this.recovery ??= this.recoverPending(now).finally(() => { this.recovery = undefined; });
+  }
+
+  private async recoverPending(now: number): Promise<void> {
     for (const orphan of this.state.orphans()) {
-      if (orphan.status === 'delivered') {
-        this.state.release(orphan.event_id);
-        continue;
+      const expired = now - orphan.held_at > 86_400_000;
+      if (!orphan.answered && orphan.status !== 'delivered') {
+        if (expired) {
+          log.warn({ event: 'orphan_expired', event_id: orphan.event_id });
+        } else {
+          try {
+            await this.send({ event_id: orphan.event_id, kind: 'mention', text: '', channel: orphan.channel,
+              thread: orphan.thread, ts: orphan.ts ?? orphan.thread, threaded: true }, NOTICES.unfinished);
+            if (orphan.ts) this.state.answered(orphan.event_id);
+            log.info({ event: 'orphan_answered', event_id: orphan.event_id });
+          } catch (error) {
+            log.warn({ event: 'notice_unsent', event_id: orphan.event_id, notice: 'unfinished', ...failure(error) });
+            continue;
+          }
+        }
       }
-      if (now - orphan.held_at > 86_400_000) {
-        log.warn({ event: 'orphan_expired', event_id: orphan.event_id });
-        this.state.release(orphan.event_id);
-        continue;
-      }
-      try {
-        await this.send({ event_id: orphan.event_id, kind: 'mention', text: '', channel: orphan.channel,
-          thread: orphan.thread, ts: orphan.thread, threaded: true }, NOTICES.unfinished);
-        log.info({ event: 'orphan_answered', event_id: orphan.event_id });
-        this.state.release(orphan.event_id);
-      } catch (error) {
-        log.warn({ event: 'notice_unsent', event_id: orphan.event_id, notice: 'unfinished', ...failure(error) });
-      }
+      if (orphan.ts && !await this.react?.('remove', orphan.channel, orphan.ts) && !expired) continue;
+      this.state.release(orphan.event_id);
     }
   }
 
@@ -318,6 +322,8 @@ export class Runtime {
 
   private async handle(event: Event, signal: AbortSignal, site: CallSite): Promise<Outcome> {
     let answered = false;
+    let sending = false;
+    let reaction: Promise<boolean> | undefined;
     const result = await run(this.state, this.answer, {
       site,
       record: { event_id: event.event_id, kind: event.kind },
@@ -331,6 +337,7 @@ export class Runtime {
       ],
       refusal: 'thread_history_failed',
       deliver: async (reply) => {
+        sending = true;
         await this.send(event, reply);
         answered = true;
       },
@@ -341,11 +348,18 @@ export class Runtime {
         ? { shorten: { max_words: this.config.reply_max_words, reports: this.config.reports !== undefined } } : {},
       ...this.acknowledge ? { acknowledge: async () => {
         // One that was held before it came here is a promised follow-up, which nobody just asked for.
-        if (this.state.hold(event.event_id, event.channel, event.thread)) await this.send(event, ACKNOWLEDGED);
+        if (!this.state.hold(event.event_id, event.channel, event.thread)) return;
+        if (this.react) {
+          this.state.trackReaction(event.event_id, event.ts);
+          reaction = this.react('add', event.channel, event.ts);
+        }
+        if (!await reaction && !sending) await this.send(event, ACKNOWLEDGED);
       } } : {},
     }, signal);
-    // Released only once the reply or a notice reached the person; otherwise `recover` sends the notice later.
-    if (answered) this.state.release(event.event_id);
+    // Record delivery before waiting for Slack. Recovery can retry removal without repeating a notice.
+    if (answered && reaction) this.state.answered(event.event_id);
+    const cleared = !reaction || !await reaction || await this.react?.('remove', event.channel, event.ts);
+    if (answered && cleared) this.state.release(event.event_id);
     if (this.stopping.signal.aborted) return result;
     const offer = this.offer;
     if (offer) await offerProposals(event.event_id, () => offer(event));

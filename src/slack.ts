@@ -11,7 +11,7 @@ import type { Code } from './errors.js';
 import { homeView } from './home.js';
 import type { Catalog } from './catalog.js';
 import { ACKNOWLEDGED, log } from './runtime.js';
-import type { History, Offer, Runtime, Send } from './runtime.js';
+import type { History, Offer, React, Runtime, Send } from './runtime.js';
 import { Proposals } from './proposal.js';
 import type { JobSlack } from './job.js';
 import type { State } from './state.js';
@@ -25,7 +25,7 @@ function scalar(value: string): string {
 }
 
 function botScopes(config: Config): string[] {
-  const scopes = ['app_mentions:read', 'chat:write', 'im:read', 'im:history'];
+  const scopes = ['app_mentions:read', 'chat:write', 'im:read', 'im:history', 'reactions:write'];
   if (config.thread_history) scopes.push('channels:history', 'groups:history');
   if (config.jobs) scopes.push('channels:read', 'groups:read');
   return scopes.sort();
@@ -268,6 +268,8 @@ export function slackScopeCheck(config: Config, client: Pick<WebClient, 'auth'>)
   };
 }
 
+let reactionRefused = false;
+
 export function slack(config: Config, state: State, catalog: Catalog,
                       onConnection: (connected: boolean) => void = () => {}) {
   const { token, appToken } = slackTokens(config);
@@ -285,10 +287,26 @@ export function slack(config: Config, state: State, catalog: Catalog,
   });
   const send: Send = (event, reply) =>
     boundary('slack_send_failed', async () => { await app.client.chat.postMessage(slackReply(event, reply)); });
+  const react: React = async (method, channel, timestamp) => {
+    try {
+      const response = await app.client.reactions[method]({ channel, timestamp, name: 'eyes' });
+      if (response.ok !== true) throw new TypeError();
+      return true;
+    } catch (error) {
+      const diagnosis = failure(error);
+      if (diagnosis.platform === 'already_reacted' || diagnosis.platform === 'no_reaction') return true;
+      if (!reactionRefused) {
+        reactionRefused = true;
+        log.warn({ event: 'slack_reaction_refused', method, ...diagnosis });
+      }
+      return false;
+    }
+  };
   const proposals = config.approvals ? new Proposals(config.state_path) : undefined;
   const offer: Offer | undefined = proposals && ((event) => collect(config, proposals, app.client, event));
   return {
     send,
+    react,
     offer,
     history: threadHistory(config, app.client),
     async start(runtime: Runtime) {
