@@ -2,7 +2,7 @@ import { RequestError } from '@agentclientprotocol/sdk';
 import { ErrorCode as BoltErrorCode } from '@slack/bolt';
 import { ErrorCode as SocketModeErrorCode } from '@slack/socket-mode';
 import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
-import { APICallError } from 'ai';
+import { APICallError, RetryError } from 'ai';
 
 // Every fixed code this program raises.
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
@@ -152,6 +152,7 @@ const planClasses = new Map<number, ModelClass>([
 // The one mapping from a failed model call to its class. A failure with no status, such as a refused connection, a
 // timeout or an error nothing here names, is the model being down for this call.
 export function classify(error: unknown): ModelClass {
+  if (RetryError.isInstance(error)) error = error.lastError;
   if (error instanceof ModelError) return error.message;
   if (error instanceof FixedError && error.message === 'tool_step_limit') return 'tool_step_limit';
   if (error instanceof RequestError) return planClasses.get(error.code) ?? 'model_setup';

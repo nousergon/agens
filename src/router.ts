@@ -1,6 +1,7 @@
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, isStepCount } from 'ai';
+import { APICallError, generateText, isStepCount, wrapLanguageModel } from 'ai';
+import type { LanguageModelMiddleware } from 'ai';
 import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
@@ -63,6 +64,22 @@ export function models(config: Config, pick: string | null, pickable: readonly s
   return { chain: [pick, ...config.router.models.filter((model) => model !== pick)], source: 'pick' as const };
 }
 
+// The SDK also retries rate limits and conflicts. Keep their usual fallback rules even for leads.
+const leadRetries: LanguageModelMiddleware = {
+  specificationVersion: 'v4',
+  async wrapGenerate({ doGenerate }) {
+    try {
+      return await doGenerate();
+    } catch (error) {
+      if (APICallError.isInstance(error) && error.isRetryable) {
+        const code = classify(error);
+        if (code !== 'model_down') throw new ModelError(code, error);
+      }
+      throw error;
+    }
+  },
+};
+
 // Model selection is local. Both transports attempt one model and report the same failures.
 export function router(config: Config, role: string, pick: (listed: readonly string[] | null) => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
@@ -112,9 +129,11 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           return { ...planned, fallback };
         }
         const viaResponses = inventory.responses(model);
+        const languageModel = viaResponses ? responses.responses(model) : provider(model);
+        const isLead = site[0] === 'lead';
         const result = await generateText({
           headers: { 'krepis-call-site': label },
-          model: viaResponses ? responses.responses(model) : provider(model),
+          model: isLead ? wrapLanguageModel({ model: languageModel, middleware: leadRetries }) : languageModel,
           // `store: false` asks for the response not to be stored for later retrieval, and `forceReasoning` (the SDK does not know the
           // router's model names) asks for the encrypted reasoning that each tool step must then send back.
           ...(viaResponses ? { providerOptions: { openai: { store: false, forceReasoning: true } } } : {}),
@@ -122,7 +141,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           messages: turns.map(({ role, content }) => ({ role, content })),
           ...(tools ? { tools, stopWhen: isStepCount(left) } : {}),
           abortSignal: signal,
-          maxRetries: 0,
+          maxRetries: isLead ? 7 : 0,
           telemetry: { isEnabled: false },
           onWarning: () => {},
           onLanguageModelCallStart: requested,
