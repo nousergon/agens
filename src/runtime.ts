@@ -6,7 +6,7 @@ import { failure, ModelError } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
-import type { Fallback, MovedOn, Router, Turn } from './router.js';
+import type { CallSite, Fallback, MovedOn, Router, Turn } from './router.js';
 import type { Post, Result, State } from './state.js';
 
 const stdout = pino.destination(1);
@@ -31,6 +31,7 @@ export type History = (event: Event, signal: AbortSignal) => Promise<Turn[]>;
 // One unit of work through the shared lifecycle: a durable claim, the turns to send, one model
 // call (with an optional rewrite) and at most one delivery. Reply text never reaches the log lines.
 export type Work = {
+  site: CallSite;
   record: Pick<Result, 'event_id' | 'kind'>;
   fields: Record<string, string>;
   started: string;
@@ -155,7 +156,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // in a fixed notice, rather than hearing nothing.
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const reply = await answer(turns, signal, work.record.event_id, work.requester);
+      const reply = await answer(turns, signal, work.site, work.record.event_id, work.requester);
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
@@ -194,7 +195,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     let passed = false;
     try {
       const second = await answer([...turns, { role: 'assistant', content: result.reply },
-        { role: 'user', content: notes.join('\n') }], signal, work.record.event_id, work.requester);
+        { role: 'user', content: notes.join('\n') }], signal, work.site, work.record.event_id, work.requester);
       const sourced = second.reply !== null && cites(second.reply);
       // A rewrite asked for sources replaces the answer only when it brings them, with or without a shortening: one
       // that gives up, or still cites nothing, would replace facts the model read with less.
@@ -274,7 +275,7 @@ export class Runtime {
     await Promise.allSettled([...this.running]);
   }
 
-  async receive(envelope: unknown, signal: AbortSignal): Promise<Outcome | undefined> {
+  async receive(envelope: unknown, signal: AbortSignal, site?: CallSite): Promise<Outcome | undefined> {
     const event = admit(this.config, envelope);
     if (!event || signal.aborted) return;
     // A request that arrives while the process stops is told so, not dropped.
@@ -287,7 +288,7 @@ export class Runtime {
       }
       return;
     }
-    const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal]));
+    const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal]), site ?? ['reply', event.thread]);
     this.running.add(task);
     try {
       return await task;
@@ -315,9 +316,10 @@ export class Runtime {
     }));
   }
 
-  private async handle(event: Event, signal: AbortSignal): Promise<Outcome> {
+  private async handle(event: Event, signal: AbortSignal, site: CallSite): Promise<Outcome> {
     let answered = false;
     const result = await run(this.state, this.answer, {
+      site,
       record: { event_id: event.event_id, kind: event.kind },
       fields: { event_id: event.event_id, kind: event.kind },
       started: 'event_admitted',

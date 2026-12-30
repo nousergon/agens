@@ -83,7 +83,7 @@ function proposingJob() {
   const scheduled = spec('proposal-run');
   const eventId = `job:${scheduled.name}:${scheduled.runId}`;
   const dir = proposalDir(config, eventId);
-  const answer = vi.fn<Router>(async (turns, _signal, id) => {
+  const answer = vi.fn<Router>(async (turns, _signal, _site, id) => {
     expect(id).toBe(eventId);
     expect(turns).toEqual([{ role: 'user', content: expect.stringMatching(/^\[Program note[\s\S]+\]\n\nSummarise/) }]);
     expect(turns[0]?.content).toContain(dir);
@@ -312,7 +312,7 @@ it('posts the reply top-level, escaped, to the job channel, so a report never la
   const { slack, postMessage } = client();
   const answer = model();
   await job(config, state, answer, slack, spec(), signal);
-  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, 'job:weekly:2026-12-23T09:00:00Z', undefined);
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, ['job', 'weekly'], 'job:weekly:2026-12-23T09:00:00Z', undefined);
   expect(postMessage).toHaveBeenCalledWith({ channel: 'CREPORT', text: 'Weekly &lt;report&gt; &amp; notes.',
     mrkdwn: false, unfurl_links: false, unfurl_media: false });
 });

@@ -127,8 +127,9 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   // The reply is kept, not sent: the host applies the plan only after the checks below pass.
   const chain = state.leadModels(fire.track)?.models ?? settings.models;
   const tried: Attempt[] = [];
-  const lead: Router = (turns, signal, id) => answer(turns, signal, id, undefined, { models: chain, tried });
+  const lead: Router = (turns, signal, site, id) => answer(turns, signal, site, id, undefined, { models: chain, tried });
   const outcome = await run(state, lead, {
+    site: ['lead', fire.track],
     record: { event_id: `lead:${fireId}`, kind: 'job' },
     fields: { fire: fireId, track: fire.track },
     started: 'lead_run_started',

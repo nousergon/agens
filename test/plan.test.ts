@@ -18,7 +18,7 @@ vi.mock('node:child_process', async (actual) => {
 });
 
 let folder: string;
-const base = { model: 'sample', baseUrl: 'http://127.0.0.1:7123/v1', key: 'invented', system: 'Answer plainly.',
+const base = { callSite: 'reply 1.000', model: 'sample', baseUrl: 'http://127.0.0.1:7123/v1', key: 'invented', system: 'Answer plainly.',
   turns: [{ role: 'user', content: 'Hi' }] as const };
 
 beforeEach(() => {
@@ -241,7 +241,7 @@ it('trailing_slash_doubled_path: every router URL has one slash before its path'
     return String(url).endsWith('/models') ? Response.json({ data: [] })
       : Response.json({ model: 'example-api', choices: [{ message: { content: 'Hi' } }] });
   });
-  await router(config, 'Role')(base.turns, AbortSignal.timeout(5000));
+  await router(config, 'Role')(base.turns, AbortSignal.timeout(5000), ['reply', '1.000']);
   expect(urls).toEqual(['https://router.example/v1/models', 'https://router.example/v1/chat/completions']);
 });
 
@@ -291,7 +291,7 @@ it('advances from an ACP plan limit to the next API model in the same list', asy
     attempts.push(JSON.parse(String(init.body)));
     return Response.json({ model: 'example-api', choices: [{ message: { content: 'API answered.' } }] });
   });
-  await expect(router(config, base.system)(base.turns, AbortSignal.timeout(5000), 'event', 'UREADER'))
+  await expect(router(config, base.system)(base.turns, AbortSignal.timeout(5000), ['reply', '1.000'], 'event', 'UREADER'))
     .resolves.toMatchObject({ reply: 'API answered.', served: 'example-api' });
   expect(attempts).toHaveLength(1);
   expect(attempts[0]).toHaveProperty('model', 'example-api');
@@ -320,7 +320,9 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
   });
   const inventory = catalog(config, true);
   await expect(router(config, base.system, undefined, undefined, undefined, undefined, inventory)(
-    base.turns, AbortSignal.timeout(5000), 'event', 'UREADER')).resolves.toMatchObject({ reply: 'Hi back', served: base.model });
+    base.turns, AbortSignal.timeout(5000), ['reply', 'a\n☃' + 'x'.repeat(90)], 'event', 'UREADER')).resolves.toMatchObject({ reply: 'Hi back', served: base.model });
   expect(attempts).toEqual([]);
+  const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
+  expect(env.KREPIS_CALL_SITE).toBe('reply a__' + 'x'.repeat(71));
   expect(inventory.kind(base.model)).toBe('plan');
 });

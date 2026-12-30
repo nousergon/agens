@@ -8,13 +8,14 @@ import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import { ModelError } from '../src/errors.js';
 import { Catalog, catalog } from '../src/catalog.js';
+import { job } from '../src/job.js';
 import { evaluate } from '../src/eval.js';
 import { pickFor, router } from '../src/router.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 let dir: string;
-const hello = [{ role: 'user', content: 'Hello' }] as const;
+const hello = (signal = new AbortController().signal) => [[{ role: 'user', content: 'Hello' }], signal, ['reply', '1.000']] as const;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'agens-router-'));
@@ -54,12 +55,29 @@ function mockRouter(extra: Record<string, unknown> = {}, headers: Record<string,
   return requests;
 }
 
+it('chat replies and scheduled jobs send distinct call sites to the router', async () => {
+  mockRouter();
+  const requests = vi.spyOn(globalThis, 'fetch');
+  const config = loadConfig(configFile(['example-primary-id']));
+  const state = new State(config);
+  try {
+    await receive(config, state, vi.fn(), 'example-event');
+    await job(config, state, router(config, 'Role'), {
+      members: async () => [config.bot_user], post: async () => '2.000',
+    }, { name: 'sweep', runId: 'one', channel: 'CEXAMPLE', prompt: 'Hello', timeout_s: 60 }, new AbortController().signal);
+    expect(requests.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))
+      .map(([, init]) => new Headers(init?.headers).get('krepis-call-site'))).toEqual(['reply 1.000', 'job sweep']);
+  } finally {
+    state.close();
+  }
+});
+
 it('model_list_comes_from_config_not_a_frozen_release', async () => {
   const requests = mockRouter();
   for (const id of ['example-first-id', 'example-updated-id']) {
     // A model change in the config takes effect even with surrounding whitespace.
     const config = loadConfig(configFile([` ${id} `]));
-    await router(config, 'Example role')(hello, new AbortController().signal);
+    await router(config, 'Example role')(...hello());
   }
   expect(requests.map(({ model }) => model)).toEqual(['example-first-id', 'example-updated-id']);
 });
@@ -161,7 +179,7 @@ it('credential_read_from_a_named_file_never_needs_the_environment', async () => 
     if (_url.endsWith('/models')) return Response.json({ data: [] });
     return Response.json({ model: 'served', choices: [{ message: { content: 'Hi' } }] });
   });
-  await router(config, 'Example role')(hello, new AbortController().signal);
+  await router(config, 'Example role')(...hello());
   expect(auth).toBe('Bearer file-key');
 });
 
@@ -247,9 +265,9 @@ it('the next request starts with the picked model and sends one name', async () 
   const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
   let pick: string | null = 'example-third-id';
   const answer = router(config, 'Example role', () => pick, () => ['example-third-id']);
-  await answer(hello, new AbortController().signal);
+  await answer(...hello());
   pick = null;
-  await answer(hello, new AbortController().signal);
+  await answer(...hello());
   expect(requests.map(({ model, fallbacks }) => [model, fallbacks])).toEqual([
     ['example-third-id', undefined],
     ['example-primary-id', undefined],
@@ -257,7 +275,7 @@ it('the next request starts with the picked model and sends one name', async () 
   expect(warn).not.toHaveBeenCalled();
   // With no pick, the fallbacks keep the config's own order, unsorted.
   const unsorted = loadConfig(configFile(['example-primary-id', 'example-third-id', 'example-second-id']));
-  await router(unsorted, 'Example role')(hello, new AbortController().signal);
+  await router(unsorted, 'Example role')(...hello());
   expect(requests.at(-1)).toEqual({
     model: 'example-primary-id',
     messages: [{ role: 'system', content: 'Example role' }, { role: 'user', content: 'Hello' }],
@@ -269,9 +287,9 @@ it('the shared notes go as their own system message after the role, read again f
   const config = loadConfig(configFile(['example-primary-id']));
   let notes = '';
   const answer = router(config, 'Example role', undefined, undefined, undefined, () => notes);
-  await answer(hello, new AbortController().signal);
+  await answer(...hello());
   notes = 'Teammates notes [{"fact":"x"}]';
-  await answer(hello, new AbortController().signal);
+  await answer(...hello());
   expect(requests.map(({ messages }) => messages)).toEqual([
     [{ role: 'system', content: 'Example role' }, { role: 'user', content: 'Hello' }],
     [{ role: 'system', content: 'Example role' }, { role: 'system', content: notes }, { role: 'user', content: 'Hello' }],
@@ -287,12 +305,12 @@ it('a pick the router no longer lists falls back to config order', async () => {
   let listed: string[] | null = null;
   const answer = router(config, 'Example role', (ids) => state.getPick(ids)?.model ?? null, () => listed);
   try {
-    await answer(hello, new AbortController().signal);
+    await answer(...hello());
     expect(state.getPick()?.model).toBe('example-third-id');
     listed = ['example-second-id'];
-    await answer(hello, new AbortController().signal);
+    await answer(...hello());
     expect(state.getPick()).toBeNull();
-    await answer(hello, new AbortController().signal);
+    await answer(...hello());
     expect(requests.map(({ model }) => model)).toEqual(Array(3).fill('example-primary-id'));
     expect(requests[1]).not.toHaveProperty('fallbacks');
     expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_cleared', model: 'example-third-id' });
@@ -389,10 +407,10 @@ it('catalog_failure_blocked_scheduled_work: API models still answer, and an uncl
     return Response.json({ model: 'example-first', choices: [{ message: { content: 'Hi' } }] });
   });
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-job')).resolves.toMatchObject({ served: 'example-first' });
+  await expect(router(config, 'Role')(...hello(), 'example-job')).resolves.toMatchObject({ served: 'example-first' });
   expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'model_list_failed', event_id: 'example-job', error: 'router_models_failed', status: '5xx' }));
   // The model may be a plan model, so a requester outside users is never sent to it.
-  await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-event', 'UOUTSIDER'))
+  await expect(router(config, 'Role')(...hello(), 'example-event', 'UOUTSIDER'))
     .rejects.toThrow('model_requester_refused');
   expect(requests).toEqual(['example-first']);
 });
@@ -410,11 +428,11 @@ it('budget_type_overrode_status: only a 422 budget_exceeded is a spent budget', 
   });
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
-  await expect(router(config, 'Role')(hello, new AbortController().signal)).rejects.toThrow('model_invalid');
+  await expect(router(config, 'Role')(...hello())).rejects.toThrow('model_invalid');
   expect(requests).toEqual(['example-first']);
   status = 401;
   requests.length = 0;
-  await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-event')).resolves
+  await expect(router(config, 'Role')(...hello(), 'example-event')).resolves
     .toMatchObject({ fallback: { from: 'example-first', error: 'model_setup' } });
   expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'model_setup_failed', event_id: 'example-event', model: 'example-first', next: true });
 });
@@ -435,7 +453,7 @@ it.each([
       : Response.json({ model: 'example-second', choices: [{ message: { content: 'Hi' } }] });
   });
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  const run = router(config, 'Example role')(hello, new AbortController().signal);
+  const run = router(config, 'Example role')(...hello());
   if (next) {
     await expect(run).resolves.toMatchObject({ served: 'example-second' });
     expect(warn.mock.calls).toEqual([[{ event: 'model_failed', event_id: undefined, model: 'example-first', error: code, next }]]);
@@ -459,7 +477,7 @@ it('setup_failure_moves_to_next_model', async () => {
   });
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await expect(router(config, 'Example role')(hello, new AbortController().signal, 'example-event')).resolves
+  await expect(router(config, 'Example role')(...hello(), 'example-event')).resolves
     .toMatchObject({ reply: 'Hi', served: 'example-second', fallback: { from: 'example-first', error: 'model_setup' } });
   expect(requests).toEqual(['example-first', 'example-second']);
   expect(error.mock.calls).toEqual([[{ event: 'model_setup_failed', event_id: 'example-event', model: 'example-first', next: true }]]);
@@ -467,12 +485,12 @@ it('setup_failure_moves_to_next_model', async () => {
   // With no model after it, the setup failure is the outcome, and it is still logged for the operator.
   const alone = loadConfig(configFile(['example-first']));
   requests.length = 0;
-  await expect(router(alone, 'Example role')(hello, new AbortController().signal, 'example-event')).rejects.toThrow('model_setup');
+  await expect(router(alone, 'Example role')(...hello(), 'example-event')).rejects.toThrow('model_setup');
   expect(error).toHaveBeenLastCalledWith({ event: 'model_setup_failed', event_id: 'example-event', model: 'example-first', next: false });
   // The first model answering is no fallback.
   vi.stubGlobal('fetch', async (url: string) => url.endsWith('/models') ? Response.json({ data: [] })
     : Response.json({ model: 'example-first', choices: [{ message: { content: 'Hi' } }] }));
-  await expect(router(config, 'Example role')(hello, new AbortController().signal)).resolves.toMatchObject({ fallback: null });
+  await expect(router(config, 'Example role')(...hello())).resolves.toMatchObject({ fallback: null });
 });
 
 // A broken sign-in was only a log line while the next model answered, so no check turned red (decision 0030: alert).
@@ -490,17 +508,17 @@ it('setup_failure_unseen_while_next_model_answers: the catalog lists the model u
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const ask = router(config, 'Role', undefined, undefined, undefined, undefined, inventory);
   expect(inventory.setupFailed).toEqual([]);
-  await expect(ask(hello, new AbortController().signal)).resolves.toMatchObject({ served: 'example-second' });
+  await expect(ask(...hello())).resolves.toMatchObject({ served: 'example-second' });
   expect(inventory.setupFailed).toEqual(['example-first']);
   // Another class of failure neither lists nor clears it.
   first = 503;
-  await ask(hello, new AbortController().signal);
+  await ask(...hello());
   expect(inventory.setupFailed).toEqual(['example-first']);
   // An empty reply from it is no proof that its setup works again.
   first = 200;
   vi.stubGlobal('fetch', async (url: string) => url.endsWith('/models') ? Response.json({ data: [] })
     : Response.json({ model: 'example-first', choices: [{ message: { content: '  ' } }] }));
-  await expect(ask(hello, new AbortController().signal)).resolves.toMatchObject({ reply: null });
+  await expect(ask(...hello())).resolves.toMatchObject({ reply: null });
   expect(inventory.setupFailed).toEqual(['example-first']);
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     if (url.endsWith('/models')) return Response.json({ data: [] });
@@ -508,10 +526,10 @@ it('setup_failure_unseen_while_next_model_answers: the catalog lists the model u
     return model === 'example-first' && first !== 200 ? Response.json({ error: { message: 'x' } }, { status: first })
       : Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
   });
-  await expect(ask(hello, new AbortController().signal)).resolves.toMatchObject({ served: 'example-first' });
+  await expect(ask(...hello())).resolves.toMatchObject({ served: 'example-first' });
   expect(inventory.setupFailed).toEqual([]);
   first = 503;
-  await ask(hello, new AbortController().signal);
+  await ask(...hello());
   expect(inventory.setupFailed).toEqual([]);
   // Several are listed in sorted order.
   inventory.setup('example-second', false);
@@ -530,7 +548,7 @@ it('invalid_request_stops', async () => {
   });
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
-  await expect(router(config, 'Example role')(hello, new AbortController().signal)).rejects.toThrow('model_invalid');
+  await expect(router(config, 'Example role')(...hello())).rejects.toThrow('model_invalid');
   expect(requests).toEqual(['example-first']);
   expect(warn).not.toHaveBeenCalled();
   expect(error).not.toHaveBeenCalled();
@@ -545,14 +563,14 @@ it('a requester outside users never starts a plan model and is answered by the n
     return Response.json({ model: 'example-second', choices: [{ message: { content: 'Hi' } }] });
   });
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-event', 'UOUTSIDER'))
+  await expect(router(config, 'Role')(...hello(), 'example-event', 'UOUTSIDER'))
     .resolves.toMatchObject({ served: 'example-second' });
   expect(requests.map(({ model }) => model)).toEqual(['example-second']);
   expect(warn.mock.calls).toEqual([[{ event: 'model_failed', event_id: 'example-event', model: 'example-first',
     error: 'model_requester_refused', next: true }]]);
   // With no model after it, the refusal is the outcome.
   const alone = loadConfig(configFile(['example-first']));
-  await expect(router(alone, 'Role')(hello, new AbortController().signal, 'example-event', 'UOUTSIDER'))
+  await expect(router(alone, 'Role')(...hello(), 'example-event', 'UOUTSIDER'))
     .rejects.toThrow('model_requester_refused');
 });
 
@@ -596,12 +614,12 @@ it('catalog_stall_consumed_deadline: a stalled list read gives up at its own bou
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const stalled = (signal: AbortSignal) => fetch('https://router.example/v1/models', { signal }) as Promise<never>;
   await expect(router(config, 'Role', undefined, undefined, undefined, undefined, new Catalog(stalled, undefined, 50))(
-    hello, new AbortController().signal, 'example-job')).resolves.toMatchObject({ served: 'example-first' });
+    ...hello(), 'example-job')).resolves.toMatchObject({ served: 'example-first' });
   expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'model_list_failed', event_id: 'example-job', name: 'TimeoutError' }));
   // A caller deadline shorter than the bound still ends the call: the read adds no time to the run.
   const started = performance.now();
   await expect(router(config, 'Role', undefined, undefined, undefined, undefined, new Catalog(stalled, undefined, 60_000))(
-    hello, AbortSignal.timeout(50), 'example-job')).rejects.toThrow();
+    ...hello(AbortSignal.timeout(50)), 'example-job')).rejects.toThrow();
   expect(performance.now() - started).toBeLessThan(5_000);
 });
 
@@ -620,7 +638,7 @@ it('scheduled_work_read_picker_catalog: only serve reads the named list; other w
   });
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   // The router as a job, a lead run or the wiki builds it: its own catalog, with the picker configured.
-  await expect(router(config, 'Role')(hello, new AbortController().signal, 'example-job', 'UOUTSIDER'))
+  await expect(router(config, 'Role')(...hello(), 'example-job', 'UOUTSIDER'))
     .resolves.toMatchObject({ served: 'example-api', fallback: { from: 'example-plan', error: 'model_requester_refused' } });
   expect(reads).toEqual([false]);
   expect(requests).toEqual(['example-api']);
@@ -730,7 +748,7 @@ it('fallback_reset_step_budget: the next model gets only the steps the chain has
   });
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const { toolbox, ran } = countingToolbox(3);
-  await expect(router(config, 'Role', undefined, undefined, toolbox)(hello, new AbortController().signal))
+  await expect(router(config, 'Role', undefined, undefined, toolbox)(...hello()))
     .rejects.toThrow('tool_step_limit');
   expect(requests).toEqual(['example-first', 'example-second', 'example-second']);
   expect(ran).toHaveLength(2);
@@ -748,7 +766,7 @@ it('fallback_after_tools_repeated_effects: a model that ran a tool ends the chai
   });
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const { toolbox, ran } = countingToolbox(5);
-  const failed = await router(config, 'Role', undefined, undefined, toolbox)(hello, new AbortController().signal)
+  const failed = await router(config, 'Role', undefined, undefined, toolbox)(...hello())
     .catch((error: unknown) => error);
   expect(failed).toBeInstanceOf(ModelError);
   expect(failed).toMatchObject({ message: 'model_down', retry: false,
@@ -772,7 +790,7 @@ it('unknown_tool_then_503_overspent: every request counts where it is made, and 
   });
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const { toolbox, ran } = countingToolbox(2);
-  const failed = await router(config, 'Role', undefined, undefined, toolbox)(hello, new AbortController().signal)
+  const failed = await router(config, 'Role', undefined, undefined, toolbox)(...hello())
     .catch((error: unknown) => error);
   expect(failed).toMatchObject({ message: 'model_down', retry: false,
     chain: [{ model: 'example-first', error: 'model_down', requests: 2 }] });
@@ -797,7 +815,7 @@ it('responses_model_sent_to_chat_completions: a responses-mode model runs its to
         content: [{ type: 'output_text', text: 'Hello back.', annotations: [] }] }]);
   });
   const { toolbox, ran } = countingToolbox(5);
-  await expect(router(config, 'role', undefined, undefined, toolbox)(hello, new AbortController().signal))
+  await expect(router(config, 'role', undefined, undefined, toolbox)(...hello()))
     .resolves.toMatchObject({ reply: 'Hello back.', served: 'example-responses' });
   expect(ran).toEqual(['x']);
   for (const body of bodies) expect(body).toMatchObject({ store: false, include: ['reasoning.encrypted_content'] });

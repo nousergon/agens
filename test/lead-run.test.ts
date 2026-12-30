@@ -238,13 +238,14 @@ it('dependency, initialization, probe and proxy failures reach the fire and its 
   }
 });
 
-it('each lead run reads the model catalog before it asks its configured model', async () => {
+it('each lead run reads the catalog and identifies its track on the model request', async () => {
   config.context_path = config.leads!.run!.brief_path;
   config.context_sha256 = config.leads!.run!.brief_sha256;
   vi.stubEnv('EXAMPLE_KEY', 'invented-key');
   vi.spyOn(bash, 'connect').mockResolvedValue(sandbox());
   const requests: string[] = [];
-  vi.stubGlobal('fetch', async (url: string) => {
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (!url.endsWith('/models')) expect(new Headers(init.headers).get('krepis-call-site')).toBe('lead ' + key);
     requests.push(new URL(url).pathname);
     return url.endsWith('/models') ? Response.json({ data: [{ id: 'example-model', mode: 'chat' }] })
       : Response.json({ model: 'example-model', choices: [{ message: { content: plan() } }] });
