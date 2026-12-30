@@ -332,6 +332,6 @@ A change to main that touches what the image is built from is tagged as the next
 
 Run the container with a read-only root filesystem. `scripts/image-smoke.sh IMAGE` runs an image this way in script and serve mode against the fake router.
 
-The image carries the ACP connector `krepis-agent` on the `node` user's PATH, at v0.59.425 of the [krepis](https://github.com/nousergon/krepis) release. `connector/package-lock.json` pins it and every dependency it pulls from npm, and the Containerfile's `KREPIS_AGENT_SHA256` pins the release tarball. To bump it, change the tag in `connector/package.json`, the sha256 and the lockfile (`npm install --package-lock-only` in `connector/`, with npm 11) in one change. It writes a temporary folder, so give the container a writable `/tmp`, such as a tmpfs.
+The image carries the ACP connector `krepis-agent` on the `node` user's PATH, at v0.59.433 of the [krepis](https://github.com/nousergon/krepis) release. `connector/package-lock.json` pins it and every dependency it pulls from npm, and the Containerfile's `KREPIS_AGENT_SHA256` pins the release tarball. To bump it, change the tag in `connector/package.json`, the sha256 and the lockfile (`npm install --package-lock-only` in `connector/`, with npm 11) in one change. It writes a temporary folder, so give the container a writable `/tmp`, such as a tmpfs.
 
 Apache-2.0. See [architecture](ARCHITECTURE.md) and [contributing](CONTRIBUTING.md).
