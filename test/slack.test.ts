@@ -284,7 +284,6 @@ describe('slack app manifest', () => {
 
   it('thread_history adds the history scopes once each and keeps them sorted', () => {
     const output = slackManifest({ ...base, thread_history: { max_messages: 20, max_chars: 4000 } }, 'Example');
-    expect(events(output)).toEqual(['app_mention', 'message.im', 'message.channels', 'message.groups']);
     expect(scopes(output)).toEqual(['app_mentions:read', 'channels:history', 'chat:write',
       'groups:history', 'im:history', 'im:read']);
   });
@@ -407,33 +406,6 @@ describe('thread history reader', () => {
       turns: 3, dropped: 0 });
   });
 
-  it('a mention of a person does not take the thread from a bot outside the context limit', async () => {
-    const { client: fake } = client([[message(1, 'UBOT', 'Answer'), message(2, 'UREADER', 'Ask <@UVISITOR>')],
-      [message(3, 'UVISITOR', 'Here'), message(4, 'UREADER', 'More')]]);
-    const history = threadHistory(settings({ max_messages: 1, max_chars: 1000 }), fake);
-    expect(await history({ ...event, implicit: true }, signal)).toEqual([{ role: 'user', content: 'More' }]);
-  });
-
-  it('a broadcast or file share can redirect a thread without entering model history', async () => {
-    const messages = [message(1, 'UBOT', 'Answer'),
-      message(2, 'UREADER', 'Ask <@UOTHER>', { subtype: 'thread_broadcast' })];
-    const read = () => threadHistory(settings(), client([messages]).client)({ ...event, implicit: true }, signal);
-    expect(await read()).toBeNull();
-    messages.push(message(3, 'UREADER', 'Ask <@UBOT>', { subtype: 'file_share' }));
-    expect(await read()).toEqual([]);
-  });
-
-  it.each([{}, { subtype: 'file_share' }])('a missing author cannot leave the previous agent in charge (%j)', async (extra) => {
-    const { client: fake } = client([[message(1, 'UBOT', 'Answer'), { ts: '100.000002', text: '<@UOTHER>', ...extra }]]);
-    await expect(threadHistory(settings(), fake)({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
-  });
-
-  it('a missing cursor cannot route a reply from a partial thread', async () => {
-    const replies = async () => ({ messages: [message(1, 'UBOT', 'Answer')], has_more: true });
-    const history = threadHistory(settings(), { conversations: { replies } });
-    await expect(history({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
-  });
-
   it('a long thread keeps its newest turns within both caps, which count only earlier messages', async () => {
     vi.spyOn(log, 'info').mockImplementation(() => log);
     const history = [1, 2, 3, 4, 5, 6].map((n) =>
@@ -441,10 +413,10 @@ describe('thread history reader', () => {
     const read = (caps: { max_messages: number; max_chars: number }) =>
       threadHistory(settings(caps), client([history]).client)(event, signal);
     // Count cap: the newest three are 4 (bot), 5 and 6; the leading bot turn is dropped.
-    expect((await read({ max_messages: 3, max_chars: 200_000 }))!.map((turn) => turn.content[0]))
+    expect((await read({ max_messages: 3, max_chars: 200_000 })).map((turn) => turn.content[0]))
       .toEqual(['5', '6']);
     // Character cap: 3 x 300 fits in 1000; a fourth turn would pass it.
-    expect((await read({ max_messages: 200, max_chars: 1000 }))!.map((turn) => turn.content[0]))
+    expect((await read({ max_messages: 200, max_chars: 1000 })).map((turn) => turn.content[0]))
       .toEqual(['5', '6']);
     // 4 x 300 = 1200: the cap counts earlier turns only, never the current message.
     expect(await read({ max_messages: 200, max_chars: 1200 })).toHaveLength(4);

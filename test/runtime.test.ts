@@ -11,7 +11,6 @@ import { FixedError } from '../src/errors.js';
 import { job } from '../src/job.js';
 import { Catalog } from '../src/catalog.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
-import { threadHistory } from '../src/slack.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -322,7 +321,7 @@ it('uncited_fact_is_sent_back_once', async () => {
     expect(answer).toHaveBeenNthCalledWith(2, [
       { role: 'user', content: 'Hello' },
       { role: 'assistant', content: first },
-      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add a footnote ¹ to each fact you read, with a Sources line naming where you read it.' },
+      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add one line at the end starting with "Sources:" naming where you read the facts. List each source once.' },
     ], expect.any(AbortSignal), ['reply', envelope.event.thread_ts], envelope.event_id, envelope.event.user);
     expect(texts(send)).toEqual([second]);
     expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'reply_uncited_repaired'))
@@ -388,7 +387,9 @@ it('uncited_repair_runs_once and requests shortening in the same turn', async ()
     await new Runtime(config, state, answer, send, none).receive(envelope, signal);
     expect(answer).toHaveBeenCalledTimes(2);
     const note = answer.mock.calls[1]![0].at(-1).content;
-    expect(note).toContain('add a footnote ¹ to each fact you read, with a Sources line');
+    expect(note).toContain('"Sources:"');
+    expect(note).toContain('each source once');
+    expect(note).not.toContain('each fact');
     expect(note).toContain('Your reply has 64 words; replies here are at most 50.');
     expect(info).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened' }));
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shorten_failed', error: 'rewrite_unsourced' }));
@@ -478,111 +479,4 @@ it('fallback_reply_says_which_model_answered', async () => {
   { name: 'weekly', runId: 'run-1', channel: 'CREPORT', prompt: 'Report', timeout_s: 60 }, signal);
   expect(posted).toEqual(['Report.\n\n_Answered by example-second because example-first is down._']);
   info.mockRestore();
-});
-
-describe('channel thread replies', () => {
-  const event = { ...envelope.event, channel: 'CEXAMPLE', channel_type: 'channel' };
-  const question = { ts: event.thread_ts, user: event.user, text: 'Question' };
-  const bot = (user: string, ts: string) => ({ user, ts, bot_id: 'B' + user, text: 'Answer' });
-
-  function setup(messages: typeof question[] | null) {
-    config.thread_history = { max_messages: 2, max_chars: 1000 };
-    const answer = model();
-    const send = vi.fn();
-    const replies = vi.fn(async () => {
-      if (!messages) throw new Error('private');
-      return { messages };
-    });
-    const history = threadHistory(config, { conversations: { replies } });
-    const runtime = new Runtime(config, state, answer, send, history, undefined, true);
-    return { runtime, answer, send, replies };
-  }
-
-  it.each(['channel', 'group'])('thread_reply_needs_no_name in a %s', async (channel_type) => {
-    const { runtime, answer, send, replies } = setup([question, bot('UBOT', '121.0'), event, bot('UOTHER', '124.0')]);
-    expect(await runtime.receive({ ...envelope, event: { ...event, channel_type } }, signal))
-      .toMatchObject({ status: 'delivered', kind: 'mention' });
-    expect(replies).toHaveBeenCalledExactlyOnceWith({ channel: event.channel, ts: event.thread_ts, limit: 200 });
-    expect(replies).toHaveBeenCalledBefore(send);
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Question' }, { role: 'assistant', content: 'Answer' },
-      { role: 'user', content: 'Hello' }], expect.any(AbortSignal), ['reply', event.thread_ts], envelope.event_id, event.user);
-    expect(texts(send)).toEqual([ACK, 'Hello back.']);
-    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ thread: event.thread_ts, channel: event.channel }), 'Hello back.');
-  });
-
-  it.each(['UBOT', 'UOTHER'])('two_agents_answer_one_message when %s wrote or was named last', async (last) => {
-    const first = last === 'UBOT' ? 'UOTHER' : 'UBOT';
-    const posts = [question, bot(first, '121.0'), bot(last, '122.0')];
-    for (const named of [false, true]) {
-      const messages = named ? [...posts, { ...question, ts: '123.0', text: `Ask <@${first}>` }] : posts;
-      const { runtime, send, answer } = setup(messages);
-      await runtime.receive({ ...envelope, event_id: String(named), event }, signal);
-      const ours = (named ? first : last) === config.bot_user;
-      expect(texts(send)).toEqual(ours ? [ACK, 'Hello back.'] : []);
-      expect(answer).toHaveBeenCalledTimes(ours ? 1 : 0);
-    }
-  });
-
-  it('overlapping thread reads and a retry produce only one acknowledgement and answer', async () => {
-    const { runtime, answer, send } = setup([question, bot('UBOT', '121.0')]);
-    const receive = () => runtime.receive({ ...envelope, event }, signal);
-    await Promise.all([receive(), receive()]);
-    await receive();
-    expect(answer).toHaveBeenCalledTimes(1);
-    expect(texts(send)).toEqual([ACK, 'Hello back.']);
-  });
-
-  it('named_message_answered_twice', async () => {
-    const { runtime, answer, send } = setup([question]);
-    const named = { ...event, text: 'Hello <@UBOT>' };
-    await runtime.receive({ ...envelope, event: named }, signal);
-    await runtime.receive({ ...envelope, event_id: 'mention', event: { ...named, type: 'app_mention' } }, signal);
-    expect(answer).toHaveBeenCalledTimes(1);
-    expect(texts(send)).toEqual([ACK, 'Hello back.']);
-    expect(state.result('mention')?.status).toBe('delivered');
-  });
-
-  it('channel_talk_is_answered', async () => {
-    const { runtime, answer, send, replies } = setup([question, { ts: '121.0', user: 'UOTHER', text: '<@UBOT>' }]);
-    for (const change of [{ thread_ts: undefined }, { thread_ts: event.ts }, { text: 'Ask <@UOTHER|other>' },
-      { user: 'UOTHER' }, { channel: 'COTHER' }, { channel_type: 'mpim' }, { bot_id: 'BBOT' },
-      { subtype: 'thread_broadcast' }, { is_ext_shared_channel: true }, { text: 'x'.repeat(20_001) }]) {
-      expect(await runtime.receive({ ...envelope, event: { ...event, ...change } }, signal)).toBeUndefined();
-    }
-    const info = vi.spyOn(log, 'info');
-    try {
-      expect(await runtime.receive({ ...envelope, event }, signal)).toBeUndefined();
-      expect(info).toHaveBeenCalledExactlyOnceWith({ event: 'thread_not_ours', event_id: envelope.event_id });
-    } finally {
-      info.mockRestore();
-    }
-    expect(replies).toHaveBeenCalledTimes(1);
-    expect(send).not.toHaveBeenCalled();
-    expect(answer).not.toHaveBeenCalled();
-    expect(state.result(envelope.event_id)).toBeUndefined();
-    expect(state.orphans()).toEqual([]);
-  });
-
-  it('a stopped agent never sends a restart notice to an unverified thread', async () => {
-    const { runtime, send, replies } = setup([question]);
-    await runtime.stop();
-    await runtime.receive({ ...envelope, event }, signal);
-    expect(replies).not.toHaveBeenCalled();
-    expect(send).not.toHaveBeenCalled();
-  });
-
-  it('unread_thread_guesses', async () => {
-    const { runtime, answer, send } = setup(null);
-    const warn = vi.spyOn(log, 'warn');
-    try {
-      expect(await runtime.receive({ ...envelope, event }, signal)).toBeUndefined();
-      expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'thread_unread', event_id: envelope.event_id });
-      expect(send).not.toHaveBeenCalled();
-      expect(answer).not.toHaveBeenCalled();
-      expect(state.result(envelope.event_id)).toBeUndefined();
-      expect(state.orphans()).toEqual([]);
-    } finally {
-      warn.mockRestore();
-    }
-  });
 });

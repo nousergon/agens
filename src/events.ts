@@ -27,14 +27,11 @@ const envelope = z.object({
 export type Kind = 'dm' | 'mention';
 // ts is the admitted message's own timestamp. threaded is true when it was posted inside a thread.
 export type Event = { event_id: string; kind: Kind; text: string; channel: string; thread: string; ts: string;
-  threaded: boolean; implicit?: boolean; user?: string };
+  threaded: boolean; user?: string };
 
 export function listedSlackUser(config: Config, workspace: string, app: string, user: string): boolean {
   return workspace === config.workspace && app === config.app && config.users.includes(user) && user !== config.bot_user;
 }
-
-// Slack user mentions, including the older form with a display label.
-export const userMentions = (text: string) => Array.from(text.matchAll(/<@([UW][A-Z0-9]+)(?:\|[^<>]*)?>/g), (match) => match[1]!);
 
 export function admit(config: Config, input: unknown): Event | undefined {
   const parsed = envelope.safeParse(input);
@@ -44,17 +41,15 @@ export function admit(config: Config, input: unknown): Event | undefined {
   if (!listedSlackUser(config, data.team_id, data.api_app_id, event.user) ||
       event.bot_id || event.subtype || data.is_ext_shared_channel || event.is_ext_shared_channel ||
       Buffer.byteLength(event.text) > 20_000) return;
-  const dm = event.type === 'message' && event.channel_type === 'im';
-  if (dm ? !event.channel.startsWith('D') : !config.channels.includes(event.channel)) return;
-  const implicit = event.type === 'message' && !dm;
-  if (implicit && (!config.thread_history || (event.channel_type !== 'channel' && event.channel_type !== 'group') ||
-      !event.thread_ts || event.thread_ts === event.ts || userMentions(event.text).length)) return;
+  const dm = event.type === 'message';
+  if (dm ? !(event.channel_type === 'im' && event.channel.startsWith('D')) :
+      !config.channels.includes(event.channel)) return;
   const mention = `<@${config.bot_user}>`;
   const text = (event.text.startsWith(mention) ? event.text.slice(mention.length) : event.text).trim();
   if (text) {
     return { event_id: data.event_id, kind: dm ? 'dm' : 'mention', text,
       channel: event.channel, thread: event.thread_ts ?? event.ts, ts: event.ts,
-      threaded: event.thread_ts !== undefined, user: event.user, ...implicit ? { implicit } : {} };
+      threaded: event.thread_ts !== undefined, user: event.user };
   }
 }
 
@@ -65,8 +60,8 @@ export function slackReply(event: Event, reply: string) {
 // Slack's three escapes, so text can never mention or link.
 export const escape = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
-// Plain text with Slack's three escapes, so a reply can never mention, link or format.
-export function slackPost(channel: string, reply: string, thread?: string) {
+// Plan completion notices must stay plain even when they contain an address.
+export function plainPost(channel: string, reply: string, thread?: string) {
   return {
     channel,
     ...thread === undefined ? {} : { thread_ts: thread },
@@ -74,5 +69,52 @@ export function slackPost(channel: string, reply: string, thread?: string) {
     mrkdwn: false,
     unfurl_links: false,
     unfurl_media: false,
+  };
+}
+
+type Part = { type: 'text'; text: string } | { type: 'link'; url: string; text?: string };
+
+function links(reply: string): Part[] | undefined {
+  // Keep the whole reply in one section, including its newlines.
+  if (reply.length > 3000) return;
+  const parts: Part[] = [];
+  const start = /(?:\[([^[\]\r\n]+)\]\(|\b)(https?:\/\/)/gi;
+  let from = 0;
+  let match;
+  while ((match = start.exec(reply))) {
+    const label = match[1];
+    const at = start.lastIndex - match[2]!.length;
+    // A closing parenthesis belongs to the address only if it closes one inside it.
+    let depth = 0;
+    let end = start.lastIndex;
+    while (end < reply.length && !/[\s<>"|\\]/.test(reply[end]!)) {
+      if (reply[end] === '(') depth++;
+      if (reply[end] === ')' && depth-- === 0) break;
+      end++;
+    }
+    start.lastIndex = end;
+    if (label && reply[end] !== ')') continue;
+    const address = reply.slice(at, end);
+    const url = label ? address : address.replace(/[.,;:!?]+$/, '');
+    if (!URL.canParse(url)) continue;
+    if (match.index > from) parts.push({ type: 'text', text: reply.slice(from, match.index) });
+    parts.push(label ? { type: 'link', url, text: label } : { type: 'link', url });
+    from = at + url.length + (label ? 1 : 0);
+    start.lastIndex = from;
+  }
+  if (!parts.length) return;
+  if (from < reply.length) parts.push({ type: 'text', text: reply.slice(from) });
+  if (parts.length <= 100) return parts;
+}
+
+export function slackPost(channel: string, reply: string, thread?: string) {
+  const elements = links(reply);
+  if (!elements) return plainPost(channel, reply, thread);
+  const fallback = elements.map((part) => part.type === 'text' ? part.text
+    : part.text ? `${part.text} (${part.url})` : part.url).join('');
+  return {
+    ...plainPost(channel, fallback, thread),
+    parse: 'none' as const,
+    blocks: [{ type: 'rich_text' as const, elements: [{ type: 'rich_text_section' as const, elements }] }],
   };
 }

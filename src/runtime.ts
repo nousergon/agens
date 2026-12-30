@@ -2,7 +2,7 @@ import pino from 'pino';
 import { cites, uncited } from './cite.js';
 import type { Config } from './config.js';
 import { outside, REPLY_DEADLINE_S } from './config.js';
-import { failure, FixedError, ModelError } from './errors.js';
+import { failure, ModelError } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
@@ -25,8 +25,8 @@ export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).len
 export type Send = (event: Event, reply: string) => Promise<void>;
 // Offers the work's proposal files as Approve cards in its Slack thread.
 export type Offer = (event: Post & { event_id: string }) => Promise<void>;
-// The thread's earlier turns, oldest first, starting with a user turn. Null declines an implicit reply.
-export type History = (event: Event, signal: AbortSignal) => Promise<Turn[] | null>;
+// The thread's earlier turns, oldest first, starting with a user turn.
+export type History = (event: Event, signal: AbortSignal) => Promise<Turn[]>;
 
 // One unit of work through the shared lifecycle: a durable claim, the turns to send, one model
 // call (with an optional rewrite) and at most one delivery. Reply text never reaches the log lines.
@@ -52,7 +52,7 @@ export type Work = {
 };
 
 // Asks for the sources of what was read, not for a new answer: a rewrite that drops the facts is worse than none.
-const CITE_NOTE = 'Your answer states facts without a source. Keep the answer and add a footnote ¹ to each fact you read, with a Sources line naming where you read it.';
+const CITE_NOTE = 'Your answer states facts without a source. Keep the answer and add one line at the end starting with "Sources:" naming where you read the facts. List each source once.';
 
 // What the model is told when its reply runs over the limit. Fixed text; only the two numbers vary.
 function shortenNote(words: number, max: number, reports: boolean): string {
@@ -279,7 +279,7 @@ export class Runtime {
     const event = admit(this.config, envelope);
     if (!event || signal.aborted) return;
     // A request that arrives while the process stops is told so, not dropped.
-    if (this.stopping.signal.aborted && !event.implicit) {
+    if (this.stopping.signal.aborted) {
       if (!this.acknowledge) return;
       try {
         await this.send(event, NOTICES.restart);
@@ -316,23 +316,7 @@ export class Runtime {
     }));
   }
 
-  private async handle(event: Event, signal: AbortSignal, site: CallSite): Promise<Outcome | undefined> {
-    // Decide before claiming or promising a reply. Reuse the same snapshot for the model.
-    let earlier: Turn[] | null = null;
-    if (event.implicit) {
-      try {
-        signal.throwIfAborted();
-        earlier = await this.history(event, signal);
-        signal.throwIfAborted();
-      } catch {
-        log.warn({ event: 'thread_unread', event_id: event.event_id });
-        return;
-      }
-      if (!earlier) {
-        log.info({ event: 'thread_not_ours', event_id: event.event_id });
-        return;
-      }
-    }
+  private async handle(event: Event, signal: AbortSignal, site: CallSite): Promise<Outcome> {
     let answered = false;
     const result = await run(this.state, this.answer, {
       site,
@@ -341,11 +325,10 @@ export class Runtime {
       started: 'event_admitted',
       finished: 'reply_finished',
       // Fail closed: a thread that cannot be read is never answered as if it were empty.
-      prepare: async (signal) => {
-        const turns = earlier ?? (this.config.thread_history && event.threaded ? await this.history(event, signal) : []);
-        if (!turns) throw new FixedError('slack_history_failed');
-        return [...turns, proposalTurn(this.config, this.offer, event.event_id, event.text)];
-      },
+      prepare: async (signal) => [
+        ...this.config.thread_history && event.threaded ? await this.history(event, signal) : [],
+        proposalTurn(this.config, this.offer, event.event_id, event.text),
+      ],
       refusal: 'thread_history_failed',
       deliver: async (reply) => {
         await this.send(event, reply);
