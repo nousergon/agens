@@ -163,15 +163,16 @@ it('router failures log only their diagnosis and retry and notify by error class
 
     vi.spyOn(log, 'warn').mockImplementation(() => log);
     vi.spyOn(log, 'error').mockImplementation(() => log);
-    for (const [index, [status, error, calls, notice]] of ([
+    for (const [index, [status, error, calls, notice, message = 'x']] of ([
       [500, 'model_down', 2, NOTICES.model], [400, 'model_invalid', 1, NOTICES.refused],
       [401, 'model_setup', 1, NOTICES.model], [422, 'model_credit', 1, NOTICES.budget],
+      [400, 'model_credit', 1, NOTICES.budget, 'Your CREDIT balance is too low to access the Anthropic API'],
     ] as const).entries()) {
       let requests = 0;
       vi.stubGlobal('fetch', async (url: string) => {
         if (url.endsWith('/models')) return Response.json({ data: [] });
         requests += 1;
-        return Response.json({ error: { message: 'x', type: 'budget_exceeded' } }, { status });
+        return Response.json({ error: { message, type: 'budget_exceeded' } }, { status });
       });
       const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
       await expect(receive(config, state, send, `example-event-${index}`)).resolves.toMatchObject({ status: 'failed', error });
@@ -623,7 +624,7 @@ it.each([
 });
 
 it.each([
-  [429, 'model_limit'], [402, 'model_credit'], [503, 'model_down'], [401, 'model_setup'],
+  [429, 'model_limit'], [402, 'model_credit'], [503, 'model_down'], [401, 'model_setup'], [400, 'model_invalid'],
 ] as const)('retry_error_lost_its_class: the final HTTP %i determines the failure', (statusCode, code) => {
   const last = new APICallError({ message: 'failed', url: 'https://example.com', requestBodyValues: {}, statusCode });
   expect(classify(new RetryError({ message: 'failed', reason: 'maxRetriesExceeded', errors: [new Error(), last] })))
