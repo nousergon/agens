@@ -122,7 +122,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           messages: turns.map(({ role, content }) => ({ role, content })),
           ...(tools ? { tools, stopWhen: isStepCount(left) } : {}),
           abortSignal: signal,
-          maxRetries: 0,
+          maxRetries: site[0] === 'lead' ? 7 : 0,
           telemetry: { isEnabled: false },
           onWarning: () => {},
           onLanguageModelCallStart: requested,

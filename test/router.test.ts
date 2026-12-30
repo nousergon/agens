@@ -2,11 +2,11 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { tool } from 'ai';
+import { APICallError, RetryError, tool } from 'ai';
 import { z } from 'zod';
 import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
-import { ModelError } from '../src/errors.js';
+import { classify, ModelError } from '../src/errors.js';
 import { Catalog, catalog } from '../src/catalog.js';
 import { job } from '../src/job.js';
 import { evaluate } from '../src/eval.js';
@@ -735,6 +735,41 @@ function countingToolbox(max_steps: number) {
 }
 const toolCall = (model: string) => Response.json({ model, choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant',
   content: null, tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'bash', arguments: '{"command":"x"}' } }] } }] });
+
+it('router_restart_failed_lead_run: a lead retries only the failed request after a tool call', async () => {
+  const models = ['example-first', 'example-second'];
+  const config = loadConfig(configFile(models));
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    const model = String(JSON.parse(String(init.body)).model);
+    requests.push(model);
+    if (requests.length === 1) return toolCall(model);
+    if (requests.length <= 3) return Response.json({ error: { message: 'down' } }, { status: 503 });
+    return Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
+  });
+  const { toolbox, ran } = countingToolbox(2);
+  const [turns, signal] = hello();
+  vi.useFakeTimers();
+  try {
+    const run = router(config, 'Role', undefined, undefined, toolbox)(turns, signal, ['lead', 'track'],
+      undefined, undefined, { models, tried: [] });
+    await vi.advanceTimersByTimeAsync(6000);
+    await expect(run).resolves.toMatchObject({ reply: 'Hi', steps: 2 });
+    expect(ran).toEqual(['x']);
+    expect(requests).toEqual(Array(4).fill(models[0]));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  [429, 'model_limit'], [402, 'model_credit'], [503, 'model_down'], [401, 'model_setup'],
+] as const)('retry_error_lost_its_class: the final HTTP %i determines the failure', (statusCode, code) => {
+  const last = new APICallError({ message: 'failed', url: 'https://example.com', requestBodyValues: {}, statusCode });
+  expect(classify(new RetryError({ message: 'failed', reason: 'maxRetriesExceeded', errors: [new Error(), last] })))
+    .toBe(code);
+});
 
 // Each fallback model started with the whole step allowance again, so one reply could spend it twice.
 it('fallback_reset_step_budget: the next model gets only the steps the chain has left', async () => {
