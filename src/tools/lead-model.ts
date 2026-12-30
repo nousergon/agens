@@ -2,42 +2,42 @@ import { tool } from 'ai';
 import { z } from 'zod';
 import type { Toolbox } from '../bash.js';
 import type { Catalog } from '../catalog.js';
-import { leadModelChain } from '../config.js';
+import { modelId } from '../config.js';
 import type { Config } from '../config.js';
 import { trackKey } from '../proposal.js';
 import { log } from '../runtime.js';
+import { activeModel } from '../state.js';
 import type { State } from '../state.js';
 
 const input = z.strictObject({
   action: z.enum(['set', 'clear', 'show']),
   track: z.string().min(1).optional(),
-  models: leadModelChain.optional(),
+  model: modelId.optional(),
   reason: z.string().trim().max(500).optional(),
 });
 
 export function withLeadModels(toolbox: Toolbox, config: Config, state: State, catalog: Catalog): Toolbox {
-  const defaults = config.leads?.run?.models;
   const tracks = config.leads?.tracks.filter(({ runner }) => runner === 'api').map(trackKey) ?? [];
-  if (!defaults || !tracks.length) return toolbox;
+  if (!config.leads?.run || !tracks.length) return toolbox;
 
   const show = (track: string) => {
-    const saved = state.leadModels(track);
-    return saved ? { track, source: 'set', ...saved } : { track, source: 'default', models: defaults };
+    const saved = state.leadModel(track);
+    return saved ? { track, source: 'set', ...saved } : { track, source: 'default', model: activeModel(config, state.getPick()) };
   };
   const leadModel = (user: string) => tool({
-    description: 'Show lead models for one or all API tracks. Set an ordered list of model IDs for one track '
+    description: 'Show lead models for one or all API tracks. Set one model ID for one track '
       + '(owner/repo#number) starting next run, or clear that track to restore the default. Include a reason when known.',
     inputSchema: input,
-    execute: async ({ action, track, models, reason }, { abortSignal }) => {
+    execute: async ({ action, track, model, reason }, { abortSignal }) => {
       abortSignal?.throwIfAborted();
       if (track !== undefined && !tracks.includes(track)) return { error: 'track_not_listed' };
       if (action === 'show') return { tracks: (track ? [track] : tracks).map(show) };
       if (!track) return { error: 'track_required' };
       if (action === 'clear') {
-        state.clearLeadModels(track);
+        state.clearLeadModel(track);
         log.info({ event: 'lead_model_cleared', track });
       } else {
-        if (!models?.length) return { error: 'models_required' };
+        if (!model) return { error: 'model_required' };
         // Check the deployment's current list, independent of which names fit the Slack picker.
         try {
           await catalog.refresh(abortSignal ?? new AbortController().signal);
@@ -47,9 +47,9 @@ export function withLeadModels(toolbox: Toolbox, config: Config, state: State, c
           return { error: 'lead_model_unknown' };
         }
         abortSignal?.throwIfAborted();
-        if (models.some((model) => catalog.kind(model) === null)) return { error: 'lead_model_unknown' };
-        state.setLeadModels(track, { models, set_by: user, set_at: new Date().toISOString(), reason: reason ?? '' });
-        log.info({ event: 'lead_model_set', track, models });
+        if (catalog.kind(model) === null) return { error: 'lead_model_unknown' };
+        state.setLeadModel(track, { model, set_by: user, set_at: new Date().toISOString(), reason: reason ?? '' });
+        log.info({ event: 'lead_model_set', track, model });
       }
       return show(track);
     },

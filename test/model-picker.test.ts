@@ -21,7 +21,7 @@ beforeEach(() => {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER', 'UCHOOSER'], channels: [],
     state_path: join(folder, 'state.db'), health_path: join(folder, 'health.json'), context_path: 'role.md', context_sha256: '0'.repeat(64),
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY',
-      models: ['example-primary-id', 'example-second-id', 'example-third-id'] },
+      model: 'example-primary-id' },
     model_picker: { choosers: ['UCHOOSER'] },
   };
   state = new State(config);
@@ -76,6 +76,18 @@ it('a pick of an unlisted model is refused', () => {
   expect(loadConfig(path).model_picker).toEqual(config.model_picker);
 });
 
+it('a malformed catalog ID cannot replace a pick and a corrupt pick cannot select the default', async () => {
+  const rows = ['good', '', ' good ', 'bad\nname'].map((id) => ({ id, description: 'v1' }));
+  const catalog = new Catalog(async () => rows, async () => rows);
+  await catalog.refresh(new AbortController().signal);
+  expect(catalog.pickable).toEqual(['good']);
+  state.setPick('good', 'UCHOOSER', 'then');
+  expect(pickModel(config, state, pick(' good '), catalog.pickable)).toBe(false);
+  expect(state.getPick()?.model).toBe('good');
+  state.setPick(' ', 'UCHOOSER', 'then');
+  expect(() => state.getPick()).toThrow('model_pick_invalid');
+});
+
 it('a pick persists across a state reopen', () => {
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   const before = new Date().toISOString();
@@ -89,7 +101,7 @@ it('a pick persists across a state reopen', () => {
   expect(stored!.picked_at >= before && stored!.picked_at <= new Date().toISOString()).toBe(true);
 });
 
-it('Home shows versions and distinguishes a conversation pick from scheduled work', async () => {
+it('Home shows versions and shows who picked the agent model', async () => {
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const rows = [
     { id: 'example-primary-id', display_name: 'Example (API)', description: 'example-5.6' },
@@ -98,23 +110,17 @@ it('Home shows versions and distinguishes a conversation pick from scheduled wor
   const catalog = new Catalog(async () => rows, async () => rows);
   await catalog.refresh(new AbortController().signal);
   const first = JSON.stringify(homeView(config, state, catalog));
-  expect(first).toContain('Conversation model: Example (API) (example-5.6) (settings)');
+  expect(first).toContain('Agent: Example (API) (example-5.6) · example-primary-id (settings)');
   expect(first).not.toContain('different model');
-  expect(first).toContain('No pick yet');
   pickModel(config, state, pick('example-second-id'), catalog.pickable);
   const second = homeView(config, state, catalog);
   const options = rows.map(({ id, display_name, description }) => ({
     text: { type: 'plain_text', text: display_name }, value: id, description: { type: 'plain_text', text: description },
   }));
   expect(second.blocks[0]).toMatchObject({
-    text: { type: 'mrkdwn', text: [
-      'Conversation model: Example (subscription) (example-5.7) (pick)',
-      'Scheduled work: Example (API) (example-5.6)',
-      'Scheduled work uses a different model.',
-    ].join('\n') },
+    text: { type: 'mrkdwn', text: `Agent: Example (subscription) (example-5.7) · example-second-id (set by <@UCHOOSER> at ${state.getPick()!.picked_at})` },
     accessory: { type: 'static_select', action_id: 'model_pick', options, initial_option: options[1] },
   });
-  expect(JSON.stringify(second)).toContain(`Last pick: <@UCHOOSER> at ${state.getPick()!.picked_at}`);
 });
 
 it('only the described keyword is selectable and its grey version fits Slack', async () => {
@@ -130,11 +136,9 @@ it('only the described keyword is selectable and its grey version fits Slack', a
     { text: { type: 'plain_text', text: 'Example (API)' }, value: 'example',
       description: { type: 'plain_text', text: 'v'.repeat(75) } },
   ] } });
-  const warn = refusals();
   state.setPick('example-5.6', 'UCHOOSER', 'then');
-  expect(JSON.stringify(homeView(config, state, catalog))).toContain('No pick yet');
-  expect(state.getPick()).toBeNull();
-  expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_cleared', model: 'example-5.6' });
+  expect(JSON.stringify(homeView(config, state, catalog))).toContain('example-5.6 (set by <@UCHOOSER> at then)');
+  expect(state.getPick()?.model).toBe('example-5.6');
 });
 
 it('Home handles an unknown list and caps the legacy id list at Slack limits', async () => {
