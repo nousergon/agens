@@ -132,7 +132,7 @@ async function main() {
       const health = config.health_path
         ? new Health(config.health_path, config, state, models, checkScopes, toolbox) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
-      const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true);
+      const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, transport.status);
       // End each running request with a plain notice, stop the sandbox's proxy, then exit 0. Re-raising the signal
       // does nothing in a container, where this process is PID 1 and the kernel drops a signal's default action, so
       // the stop would hang until the runtime killed it and recorded a failure.

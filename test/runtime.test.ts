@@ -3,6 +3,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { tool } from 'ai';
+import { z } from 'zod';
+import { toolbox } from '../src/bash.js';
+import { router } from '../src/router.js';
 import { loadRole } from '../src/config.js';
 import { admit } from '../src/events.js';
 import type { Config } from '../src/config.js';
@@ -40,6 +44,140 @@ beforeEach(() => {
 afterEach(() => {
   state.close();
   rmSync(folder, { recursive: true });
+});
+
+describe('Slack thread status', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  });
+
+  it('silent_work: refreshes each minute until the reply', async () => {
+    vi.useFakeTimers();
+    const times: number[] = [];
+    const start = Date.now();
+    const status = vi.fn(async () => { times.push(Date.now() - start); });
+    const send = vi.fn();
+    const runtime = new Runtime(config, state, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 150_000));
+      return { reply: 'Done', served: 'example' };
+    }, send, none, undefined, status);
+    const result = runtime.receive(envelope, signal);
+    await vi.advanceTimersByTimeAsync(240_000);
+    await result;
+    expect(times).toEqual([0, 60_000, 120_000]);
+    expect(texts(status)).toEqual(Array(3).fill('is thinking...'));
+    expect(texts(send)).toEqual(['Done']);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('a reply does not leave another request in the same thread silent', async () => {
+    const slow = Promise.withResolvers<{ reply: string; served: string }>();
+    const status = vi.fn();
+    const send = vi.fn();
+    const runtime = new Runtime(config, state, model().mockReturnValueOnce(slow.promise), send, none, undefined, status);
+    const first = runtime.receive(envelope, signal);
+    await runtime.receive({ ...envelope, event_id: 'second' }, signal);
+    expect(texts(send)).toEqual(['Hello back.']);
+    expect(status).toHaveBeenCalledTimes(3);
+    expect(status).toHaveBeenLastCalledWith(expect.objectContaining({ event_id: envelope.event_id }), 'is thinking...');
+    slow.resolve({ reply: 'Done', served: 'example' });
+    await first;
+    expect(texts(send)).toEqual(['Hello back.', 'Done']);
+    expect(status).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['model', 'deadline', 'restart'] as const)('status_outlives_its_work: %s', async (reason) => {
+    vi.useFakeTimers();
+    const status = vi.fn();
+    const send = vi.fn();
+    const cancel = new AbortController();
+    const runtime = new Runtime(config, state, async (_turns, signal) => {
+      if (reason === 'model') throw new Error();
+      return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(new Error())));
+    }, send, none, undefined, status);
+    const result = runtime.receive(envelope, cancel.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    if (reason === 'deadline') cancel.abort();
+    if (reason === 'restart') await runtime.stop();
+    await result;
+    expect(texts(status)).toEqual(['is thinking...']);
+    expect(texts(send)).toEqual([NOTICES[reason]]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('status_outlives_its_work: a failed delivery clears the status and keeps the hold', async () => {
+    vi.useFakeTimers();
+    const status = vi.fn();
+    await new Runtime(config, state, model(), vi.fn().mockRejectedValue(new Error()), none, undefined, status)
+      .receive(envelope, signal);
+    expect(texts(status)).toEqual(['is thinking...', '']);
+    expect(state.orphans()).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('status_refused_blocks_the_answer: only the first refusal per process logs, each request gets one line', async () => {
+    const warn = vi.spyOn(log, 'warn');
+    const status = vi.fn().mockRejectedValue(Object.assign(new Error('private'), {
+      code: 'slack_webapi_platform_error', data: { error: 'missing_scope' },
+    }));
+    const send = vi.fn();
+    const runtime = new Runtime(config, state, model(), send, none, undefined, status);
+    for (const id of ['one', 'two']) await runtime.receive({ ...envelope, event_id: id }, signal);
+    expect(texts(send)).toEqual([ACK, 'Hello back.', ACK, 'Hello back.']);
+    expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'slack_status_refused', error: 'unexpected_error',
+      name: 'Error', code: 'slack_webapi_platform_error', platform: 'missing_scope' });
+  });
+
+  it('a late status cannot delay the answer or restore the indicator after delivery', async () => {
+    const late = Promise.withResolvers<void>();
+    const status = vi.fn().mockReturnValueOnce(late.promise);
+    const send = vi.fn();
+    const runtime = new Runtime(config, state, model(), send, none, undefined, status);
+    await runtime.receive(envelope, signal);
+    expect(texts(send)).toEqual(['Hello back.']);
+    const stopped = runtime.stop();
+    late.resolve();
+    await stopped;
+    expect(texts(status)).toEqual(['is thinking...', '']);
+  });
+
+  it('status_leaks_a_tool_call: only fixed text surrounds a real tool execution', async () => {
+    vi.stubEnv(config.router.key_env, 'example');
+    const status = vi.fn();
+    let during: unknown;
+    const execute = vi.fn(async () => {
+      during = texts(status).at(-1);
+      return 'private result';
+    });
+    const tools = toolbox({ run: vi.fn(), close: vi.fn() }, 3, {
+      private_name: tool({ inputSchema: z.object({ file: z.string() }), execute }),
+    });
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url.endsWith('/models')) return Response.json({ data: [] });
+      const message = execute.mock.calls.length ? { content: 'Done' } : { role: 'assistant', content: null,
+        tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'private_name', arguments: '{"file":"private"}' } }] };
+      return Response.json({ model: 'example', choices: [{ message, finish_reason: message.content ? 'stop' : 'tool_calls' }] });
+    });
+    const answer = router(config, 'Role', undefined, undefined, tools);
+    await new Runtime(config, state, answer, vi.fn(), none, undefined, status).receive(envelope, signal);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(during).toBe('is reading...');
+    expect(texts(status)).toEqual(['is thinking...', 'is reading...', 'is thinking...']);
+  });
+
+  it('a promised follow-up shows no status or acknowledgement', async () => {
+    state.hold('original', envelope.event.channel, envelope.event.thread_ts);
+    state.promise('original', envelope.event.user, 1, 'Follow up', 0, 1);
+    state.release('original');
+    const status = vi.fn();
+    const send = vi.fn();
+    await new Runtime(config, state, model(), send, none, undefined, status).followUp(2);
+    expect(status).not.toHaveBeenCalled();
+    expect(texts(send)).toEqual(['Hello back.']);
+  });
 });
 
 describe('Slack admission', () => {

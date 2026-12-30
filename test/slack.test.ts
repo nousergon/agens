@@ -17,7 +17,7 @@ import { Health } from '../src/health.js';
 import { check, fire, Fires } from '../src/lead.js';
 import { Catalog } from '../src/catalog.js';
 import { log, Runtime } from '../src/runtime.js';
-import { keepNotices, slack, slackManifest, slackScopeCheck, threadHistory } from '../src/slack.js';
+import { keepNotices, slack, slackManifest, slackScopeCheck, threadHistory, threadStatus } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -362,6 +362,18 @@ it('a missing or malformed OAuth scope header never leaves an old healthy scope 
     expect(await beat()).toEqual(['groups:read']);
     expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['groups:read'] });
   });
+});
+
+it('sets and clears the thread status on the parent, never the incoming reply', async () => {
+  const client = new WebClient(token);
+  const set = vi.spyOn(client.assistant.threads, 'setStatus').mockResolvedValue({ ok: true });
+  const status = threadStatus(client);
+  const event: Event = { event_id: 'example-event', kind: 'mention', text: 'private', channel: 'CEXAMPLE',
+    thread: '100.000001', ts: '100.000050', threaded: true };
+  for (const text of ['is thinking...', 'is reading...', ''] as const) {
+    await status(event, text);
+    expect(set).toHaveBeenLastCalledWith({ channel_id: event.channel, thread_ts: event.thread, status: text });
+  }
 });
 
 describe('thread history reader', () => {

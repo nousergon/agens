@@ -1,7 +1,7 @@
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { APICallError, generateText, isStepCount, wrapLanguageModel } from 'ai';
-import type { LanguageModelMiddleware } from 'ai';
+import type { LanguageModelMiddleware, ToolSet } from 'ai';
 import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
@@ -23,7 +23,7 @@ function callSite([part, task]: CallSite): string {
 }
 
 export type Router = (turns: readonly Turn[], signal: AbortSignal, site: CallSite, event_id?: string, requester?: string,
-                      lead?: { models: string[]; tried: Attempt[] }) => Promise<{
+                      lead?: { models: string[]; tried: Attempt[] }, tool?: (start: boolean) => void) => Promise<{
   reply: string | null;
   served: string | null;
   headers?: RouterHeaders;
@@ -80,6 +80,24 @@ const leadRetries: LanguageModelMiddleware = {
   },
 };
 
+// Both transports execute these same tools. Only the start and end cross into the runtime.
+function watchTools(tools: ToolSet, notify: (start: boolean) => void): ToolSet {
+  const watched = { ...tools };
+  for (const [name, definition] of Object.entries(tools)) {
+    const execute = definition.execute;
+    if (!execute) continue;
+    watched[name] = { ...definition, execute: async (...args: Parameters<typeof execute>) => {
+      notify(true);
+      try {
+        return await execute(...args);
+      } finally {
+        notify(false);
+      }
+    } };
+  }
+  return watched;
+}
+
 // Model selection is local. Both transports attempt one model and report the same failures.
 export function router(config: Config, role: string, pick: (listed: readonly string[] | null) => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
@@ -92,7 +110,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
   const answered = (model: string, { reply, served }: { reply: string | null; served: string | null }) => {
     if (reply !== null && served !== null) inventory.setup(model, true);
   };
-  return async (turns, signal, site, event_id, requester, lead) => {
+  return async (turns, signal, site, event_id, requester, lead, tool) => {
     const label = callSite(site);
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
@@ -103,7 +121,8 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     // One reply has one step budget across the chain: each model request counts once, where it is made (the AI SDK's
     // per-step hook, or the plan connector's report). A model that made more than one request had tool calls, run
     // or not, whose effects can be neither undone nor safely repeated, so no other model follows it.
-    const tools = toolbox?.tools(event_id, requester);
+    const available = toolbox?.tools(event_id, requester);
+    const tools = available && tool ? watchTools(available, tool) : available;
     let used = 0;
     let requests = 0;
     const requested = () => { requests += 1; used += 1; };

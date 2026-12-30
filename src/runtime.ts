@@ -22,6 +22,10 @@ const destination = {
 export const log = pino({ base: null }, destination);
 export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
+const thinking = 'is thinking...';
+const reading = 'is reading...';
+type Status = typeof thinking | typeof reading | '';
+export type SetStatus = (event: Event, status: Status) => Promise<unknown>;
 export type Send = (event: Event, reply: string) => Promise<void>;
 // Offers the work's proposal files as Approve cards in its Slack thread.
 export type Offer = (event: Post & { event_id: string }) => Promise<void>;
@@ -234,15 +238,81 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   return finish('delivered', null, post || undefined);
 }
 
+let statusRefused = false;
+type ThreadStatus = Post & { refresh: () => Promise<void> };
+
+// Keep Slack writes in order without making the model or delivery wait for them.
+function progress(event: Event, set: SetStatus, acknowledge: () => Promise<void>, threads: Set<ThreadStatus>) {
+  let active = true;
+  let pending: Promise<boolean> | undefined;
+  let tools = 0;
+  const current = () => tools ? reading : thinking;
+  const write = async (status: Status) => {
+    try {
+      await set(event, status);
+      return true;
+    } catch (error) {
+      if (!statusRefused) log.warn({ event: 'slack_status_refused', ...failure(error) });
+      statusRefused = true;
+      return false;
+    }
+  };
+  const refresh = async (first = false) => {
+    if (!active || pending) return;
+    const status = current();
+    pending = write(status);
+    const accepted = await pending;
+    if (!active) return;
+    pending = undefined;
+    if (first && !accepted) {
+      try {
+        await acknowledge();
+      } catch (error) {
+        log.warn({ event: 'acknowledgement_unsent', event_id: event.event_id, ...failure(error) });
+      }
+    }
+    if (status !== current()) void refresh();
+  };
+  const timer = setInterval(() => { void refresh(); }, 60_000).unref();
+  const thread = { channel: event.channel, thread: event.thread, refresh };
+  threads.add(thread);
+  void refresh(true);
+  return {
+    tool(start: boolean) {
+      const before = current();
+      tools += start ? 1 : -1;
+      if (before !== current()) void refresh();
+    },
+    stop() {
+      active = false;
+      threads.delete(thread);
+      clearInterval(timer);
+    },
+    async finish(answered: boolean) {
+      // A write in flight can reach Slack after the reply that would have cleared it.
+      const late = await pending;
+      // Slack clears the whole thread on reply, even if another request is still running there.
+      for (const other of threads) {
+        if (other.channel === event.channel && other.thread === event.thread) {
+          void other.refresh();
+          return;
+        }
+      }
+      if (!answered || late) await write('');
+    },
+  };
+}
+
 export class Runtime {
   private readonly stopping = new AbortController();
   private readonly running = new Set<Promise<unknown>>();
+  private readonly threads = new Set<ThreadStatus>();
 
   // `acknowledge`: a person waits in Slack, so each request is acknowledged at once and held until it is answered.
   // Script mode writes an outbox and passes false.
   constructor(private readonly config: Config, private readonly state: State, private readonly answer: Router,
               private readonly send: Send, private readonly history: History, private readonly offer?: Offer,
-              private readonly acknowledge = false) {}
+              private readonly acknowledge: boolean | SetStatus = false) {}
 
   // Answers each acknowledged request that has no final message yet and no handler running: one a stopped process
   // left, or one whose notice failed to send. Run at start and on an interval. A row is released only once its
@@ -272,7 +342,7 @@ export class Runtime {
   // Ends every request still running with the restart notice, then returns, so a stop never ends one silently.
   async stop(): Promise<void> {
     this.stopping.abort(SHUTDOWN);
-    await Promise.allSettled([...this.running]);
+    while (this.running.size) await Promise.allSettled([...this.running]);
   }
 
   async receive(envelope: unknown, signal: AbortSignal, site?: CallSite): Promise<Outcome | undefined> {
@@ -288,7 +358,10 @@ export class Runtime {
       }
       return;
     }
-    const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal]), site ?? ['reply', event.thread]);
+    return this.track(this.handle(event, AbortSignal.any([signal, this.stopping.signal]), site ?? ['reply', event.thread]));
+  }
+
+  private async track<T>(task: Promise<T>): Promise<T> {
     this.running.add(task);
     try {
       return await task;
@@ -318,7 +391,11 @@ export class Runtime {
 
   private async handle(event: Event, signal: AbortSignal, site: CallSite): Promise<Outcome> {
     let answered = false;
-    const result = await run(this.state, this.answer, {
+    let status: ReturnType<typeof progress> | undefined;
+    const answer: Router = (turns, signal, site, id, user) => status
+      ? this.answer(turns, signal, site, id, user, undefined, status.tool)
+      : this.answer(turns, signal, site, id, user);
+    const result = await run(this.state, answer, {
       site,
       record: { event_id: event.event_id, kind: event.kind },
       fields: { event_id: event.event_id, kind: event.kind },
@@ -331,6 +408,7 @@ export class Runtime {
       ],
       refusal: 'thread_history_failed',
       deliver: async (reply) => {
+        status?.stop();
         await this.send(event, reply);
         answered = true;
       },
@@ -341,9 +419,17 @@ export class Runtime {
         ? { shorten: { max_words: this.config.reply_max_words, reports: this.config.reports !== undefined } } : {},
       ...this.acknowledge ? { acknowledge: async () => {
         // One that was held before it came here is a promised follow-up, which nobody just asked for.
-        if (this.state.hold(event.event_id, event.channel, event.thread)) await this.send(event, ACKNOWLEDGED);
+        if (!this.state.hold(event.event_id, event.channel, event.thread)) return;
+        const acknowledge = () => this.send(event, ACKNOWLEDGED);
+        if (typeof this.acknowledge === 'function') status = progress(event, this.acknowledge, acknowledge, this.threads);
+        else await acknowledge();
       } } : {},
-    }, signal);
+    }, signal).finally(() => {
+      if (!status) return;
+      status.stop();
+      // Drain outstanding Slack writes on shutdown without holding up a delivered reply.
+      void this.track(status.finish(answered));
+    });
     // Released only once the reply or a notice reached the person; otherwise `recover` sends the notice later.
     if (answered) this.state.release(event.event_id);
     if (this.stopping.signal.aborted) return result;

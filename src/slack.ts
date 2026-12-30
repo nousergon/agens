@@ -11,7 +11,7 @@ import type { Code } from './errors.js';
 import { homeView } from './home.js';
 import type { Catalog } from './catalog.js';
 import { ACKNOWLEDGED, log } from './runtime.js';
-import type { History, Offer, Runtime, Send } from './runtime.js';
+import type { History, Offer, Runtime, Send, SetStatus } from './runtime.js';
 import { Proposals } from './proposal.js';
 import type { JobSlack } from './job.js';
 import type { State } from './state.js';
@@ -268,6 +268,12 @@ export function slackScopeCheck(config: Config, client: Pick<WebClient, 'auth'>)
   };
 }
 
+export function threadStatus(client: Pick<WebClient, 'assistant'>): SetStatus {
+  return (event, status) => client.assistant.threads.setStatus({
+    channel_id: event.channel, thread_ts: event.thread, status,
+  });
+}
+
 export function slack(config: Config, state: State, catalog: Catalog,
                       onConnection: (connected: boolean) => void = () => {}) {
   const { token, appToken } = slackTokens(config);
@@ -289,6 +295,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
   const offer: Offer | undefined = proposals && ((event) => collect(config, proposals, app.client, event));
   return {
     send,
+    status: threadStatus(app.client),
     offer,
     history: threadHistory(config, app.client),
     async start(runtime: Runtime) {
