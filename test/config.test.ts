@@ -146,11 +146,14 @@ it('names the App private key field when the agent or a job reads it', () => {
   });
 });
 
-it('refuses a job that waits for someone who is not an allowed user', () => {
-  expect(failed({ ...base(), jobs: { daily: { ...job(), wait_for: 'UOTHER' } } })).toStrictEqual({
-    error: 'invalid_config', fields: ['jobs.daily.wait_for'] });
-});
-
 it('refuses reminders without bash, because the model would have no tool loop to use them in', () => {
   expect(failed({ ...base(), reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });
+});
+
+it('unattended issue kinds need no inbox and cannot authorize a lead start or arbitrary PR comment', () => {
+  const settings = (kind: string) => ({ ...base(), approvals: { approvers: ['UREADER'], repos: ['example/queue'],
+    outbox_path: folder, expire_minutes: 60, unattended: { enabled: true, kinds: [kind] } } });
+  writeFileSync(path, JSON.stringify(settings('github_issue_edit')));
+  expect(loadConfig(path).approvals?.unattended).toMatchObject({ inboxes: [], kinds: ['github_issue_edit'] });
+  for (const kind of ['lead_start', 'github_pr_comment']) expect(failed(settings(kind)).error).toBe('invalid_config');
 });

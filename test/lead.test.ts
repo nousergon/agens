@@ -212,7 +212,7 @@ it('an approved start past the live-lead limit, or for a track since unlisted, s
   proposals.close();
 });
 
-it('an older fire table gains the error detail column without losing its rows, and one from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
+it('an older fire table gains nullable columns without losing its rows, and one from before tracks spanned repositories is replaced when empty and refused when it holds fires', () => {
   fires.close();
   const older = join(folder, 'older.db');
   const old = new DatabaseSync(older);
@@ -223,7 +223,7 @@ it('an older fire table gains the error detail column without losing its rows, a
   old.close();
   fires = new Fires(older);
   expect(fires.get('old')).toMatchObject({ fire_id: 'old', track: 'example/strategy#7', status: 'failed',
-    error: 'bash_sandbox_unavailable', error_detail: null });
+    error: 'bash_sandbox_unavailable', error_detail: null, stopped: null, action_count: null, open_items: null, newest_item_at: null });
   fires.close();
 
   const path = join(folder, 'old.db');
@@ -257,9 +257,9 @@ it('the check reports the newest open item per track across pages and null when 
     await fire(leads, fires, ok, t(7), 0, up);
     expect(await check(leads, fires, async () => [], openItems(async () => 'token'), MIN)).toBe(true);
     expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 1, tracks: [
-      { track: 'example/strategy#7', live: true, open_items: 3, newest_item_at: second },
-      { track: 'example/strategy#8', live: false, open_items: 1, newest_item_at: first },
-      { track: 'example/strategy#9', live: false, open_items: 0, newest_item_at: null }] });
+      { track: 'example/strategy#7', live: true, waiting: false, open_items: 3, newest_item_at: second },
+      { track: 'example/strategy#8', live: false, waiting: false, open_items: 1, newest_item_at: first },
+      { track: 'example/strategy#9', live: false, waiting: false, open_items: 0, newest_item_at: null }] });
   } finally {
     vi.restoreAllMocks();
   }
@@ -276,9 +276,9 @@ it('an unreadable item time or count fails the check and leaves the track unread
   try {
     expect(await check(leads, fires, async () => [], openItems(async () => 'token'), MIN)).toBe(false);
     expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 0, tracks: [
-      { track: 'example/strategy#7', live: false, open_items: null, newest_item_at: null },
-      { track: 'example/strategy#8', live: false, open_items: null, newest_item_at: null },
-      { track: 'example/strategy#9', live: false, open_items: null, newest_item_at: null }] });
+      { track: 'example/strategy#7', live: false, waiting: false, open_items: null, newest_item_at: null },
+      { track: 'example/strategy#8', live: false, waiting: false, open_items: null, newest_item_at: null },
+      { track: 'example/strategy#9', live: false, waiting: false, open_items: null, newest_item_at: null }] });
   } finally {
     vi.restoreAllMocks();
   }

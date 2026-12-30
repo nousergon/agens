@@ -2,13 +2,14 @@ import { pinnedFile } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import type { Router } from './router.js';
-import { run } from './runtime.js';
+import { offerProposals, proposalTurn, run } from './runtime.js';
+import type { Offer } from './runtime.js';
 import type { Result, State } from './state.js';
 
 // The two Web API reads and writes a job makes, so a test can supply them without a network.
 export type JobSlack = {
   members: (channel: string, signal: AbortSignal) => Promise<string[]>;
-  post: (channel: string, reply: string) => Promise<void>;
+  post: (channel: string, reply: string) => Promise<string>;
 };
 export type JobSpec = { name: string; runId: string; channel: string; teammates?: readonly string[]; prompt: string;
   timeout_s: number };
@@ -36,18 +37,28 @@ async function privateChannel(config: Config, slack: JobSlack, spec: JobSpec, si
 }
 
 // One scheduled post, at most once per run ID: a rerun returns the recorded result and posts nothing.
-export function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
-                    signal: AbortSignal): Promise<Result> {
-  return run(state, answer, {
-    record: { event_id: `job:${spec.name}:${spec.runId}`, kind: 'job' },
+export async function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
+                          signal: AbortSignal, offer?: Offer): Promise<Result> {
+  const event_id = `job:${spec.name}:${spec.runId}`;
+  const result = await run(state, answer, {
+    site: ['job', spec.name],
+    record: { event_id, kind: 'job' },
     fields: { job: spec.name, run_id: spec.runId },
     started: 'job_started',
     finished: 'job_finished',
     prepare: async (signal) => {
       await privateChannel(config, slack, spec, signal);
-      return [{ role: 'user', content: spec.prompt }];
+      return [proposalTurn(config, offer, event_id, spec.prompt)];
     },
     refusal: 'job_channel_not_private',
-    deliver: (reply) => slack.post(spec.channel, reply),
+    deliver: async (reply) => ({ channel: spec.channel, thread: await slack.post(spec.channel, reply) }),
   }, signal);
+  if (offer && result.status === 'delivered') {
+    await offerProposals(event_id, async () => {
+      const post = state.jobPost(event_id);
+      // Older delivered jobs did not record a thread or have a collector.
+      if (post) await offer({ event_id, ...post });
+    });
+  }
+  return result;
 }

@@ -1,16 +1,20 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { collect } from '../src/approve.js';
+import type { CardClient } from '../src/approve.js';
 import { forJob, loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { job, loadJob } from '../src/job.js';
 import type { JobSpec } from '../src/job.js';
+import { proposalDir, Proposals } from '../src/proposal.js';
+import type { Router } from '../src/router.js';
 import { log } from '../src/runtime.js';
-import { isAway, jobSlack } from '../src/slack.js';
+import { jobSlack } from '../src/slack.js';
 import type { JobClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -18,6 +22,9 @@ import { cli } from './child.js';
 const prompt = 'Summarise the private weekly numbers.';
 const reply = 'Weekly <report> & notes.';
 const signal = new AbortController().signal;
+const thread = '100.000001';
+const cardTs = '100.000002';
+const comment = { kind: 'github_issue_comment', repo: 'example/queue', number: 7, body: 'Work is stuck.' };
 let folder: string;
 let config: Config;
 let state: State;
@@ -31,8 +38,9 @@ function client(members: string[] | Error = ['UBOT', 'UREADER']) {
     if (members instanceof Error) throw members;
     return { members, response_metadata: { next_cursor: '' } };
   });
-  const postMessage = vi.fn(async () => ({ ok: true }));
-  return { membersCall, postMessage, slack: jobSlack({ conversations: { members: membersCall }, chat: { postMessage } } satisfies JobClient) };
+  const postMessage = vi.fn<CardClient['chat']['postMessage']>(async (args) => ({ ts: args.thread_ts ? cardTs : thread }));
+  const web = { conversations: { members: membersCall }, chat: { postMessage, update: vi.fn() } } satisfies JobClient & CardClient;
+  return { membersCall, postMessage, web, slack: jobSlack(web) };
 }
 const model = () => vi.fn(async () => ({ reply, served: 'example-served' }));
 
@@ -57,6 +65,172 @@ afterEach(() => {
 
 const spec = (runId = '2026-12-23T09:00:00Z'): JobSpec => loadJob(config, 'weekly', runId);
 
+function approvals() {
+  config.approvals = { approvers: ['UREADER'], repos: [comment.repo], outbox_path: join(folder, 'proposals'),
+    expire_minutes: 60, github_token_file: join(folder, 'absent-token'), github_api_url: 'https://api.github.com' };
+}
+
+function propose(dir: string) {
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, 'comment.json');
+  writeFileSync(file, JSON.stringify(comment));
+  return file;
+}
+
+function proposingJob() {
+  approvals();
+  config.bash = { workdir: folder } as Config['bash'];
+  const scheduled = spec('proposal-run');
+  const eventId = `job:${scheduled.name}:${scheduled.runId}`;
+  const dir = proposalDir(config, eventId);
+  const answer = vi.fn<Router>(async (turns, _signal, _site, id) => {
+    expect(id).toBe(eventId);
+    expect(turns).toEqual([{ role: 'user', content: expect.stringMatching(/^\[Program note[\s\S]+\]\n\nSummarise/) }]);
+    expect(turns[0]?.content).toContain(dir);
+    expect(turns[0]?.content).toContain(comment.kind);
+    propose(dir);
+    return { reply, served: 'example-served' };
+  });
+  const { slack, web, postMessage } = client();
+  const store = new Proposals(config.state_path);
+  const offer = vi.fn((event: Parameters<typeof collect>[3]) => collect(config, store, web, event));
+  const run = (db = state) => job(config, db, answer, slack, spec(scheduled.runId), signal, offer);
+  return { dir, eventId, run, store, postMessage, offer, answer };
+}
+
+it.each([false, true])('stores the sandbox proposal and replies under the job post (unattended: %s)', async (unattended) => {
+  const { dir, run, store, postMessage, answer } = proposingJob();
+  if (unattended) config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], inboxes: [],
+    max_per_hour: 1, tag: 'agent', attribution: 'agent text' };
+  // Capture the stored proposals before the card makes them disappear from the missing-card list.
+  const uncarded = vi.spyOn(store, 'uncarded');
+  try {
+    expect(await run()).toMatchObject({ status: 'delivered' });
+    const rows = uncarded.mock.results[0]?.value;
+    expect(rows).toHaveLength(1);
+    expect(store.get(rows[0]!.id)).toMatchObject({ content: JSON.stringify(comment), thread, card_ts: cardTs,
+      status: unattended ? 'approved' : 'pending', decided_by: unattended ? 'unattended' : null });
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(postMessage.mock.calls[0]?.[0]).not.toHaveProperty('thread_ts');
+    expect(postMessage.mock.calls[1]?.[0]).toMatchObject({ channel: 'CREPORT', thread_ts: thread, blocks: expect.any(Array) });
+    expect(existsSync(join(dir, 'comment.json'))).toBe(false);
+    expect(await run()).toMatchObject({ status: 'delivered' });
+    expect(answer).toHaveBeenCalledOnce();
+    expect(postMessage).toHaveBeenCalledTimes(2);
+  } finally {
+    store.close();
+  }
+});
+
+it.each(['rejected', 'missing timestamp', 'malformed timestamp'])('collects nothing when the job post is %s', async (failure) => {
+  const { dir, run, store, postMessage, offer } = proposingJob();
+  if (failure === 'rejected') postMessage.mockRejectedValueOnce(platformError('missing_scope'));
+  else postMessage.mockResolvedValueOnce(failure === 'missing timestamp' ? {} : { ts: 'not-a-timestamp' });
+  try {
+    expect(await run()).toMatchObject({ status: 'delivery_unknown', error: 'delivery_unconfirmed' });
+    expect(await run()).toMatchObject({ status: 'delivery_unknown' });
+    expect(postMessage).toHaveBeenCalledOnce();
+    expect(offer).not.toHaveBeenCalled();
+    expect(existsSync(join(dir, 'comment.json'))).toBe(true);
+  } finally {
+    store.close();
+  }
+});
+
+it('logs a failed intake without failing the delivered job, then a rerun collects without reposting', async () => {
+  const { dir, eventId, run, store, postMessage } = proposingJob();
+  const { outbox_path } = config.approvals!;
+  const blocked = join(folder, 'blocked-outbox');
+  writeFileSync(blocked, 'A file where a directory should be.');
+  const error = vi.spyOn(log, 'error');
+  const reopened = new State(config);
+  try {
+    // The model writes to the advertised directory; the reader then hits an unreadable directory.
+    postMessage.mockImplementationOnce(async () => {
+      config.approvals!.outbox_path = blocked;
+      return { ts: thread };
+    });
+    expect(await run()).toMatchObject({ status: 'delivered' });
+    expect(error).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ event: 'proposal_intake_failed', event_id: eventId,
+      code: 'ENOTDIR' }));
+    expect(JSON.stringify(error.mock.calls)).not.toContain(blocked);
+    expect(existsSync(join(dir, 'comment.json'))).toBe(true);
+    config.approvals!.outbox_path = outbox_path;
+    // Routing changes must not redirect leftover files to another channel.
+    config.jobs!.weekly!.channel = 'COTHER';
+    expect(await run(reopened)).toMatchObject({ status: 'delivered' });
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ channel: 'CREPORT', thread_ts: thread }));
+    expect(existsSync(join(dir, 'comment.json'))).toBe(false);
+  } finally {
+    reopened.close();
+    store.close();
+  }
+});
+
+it('a rerun and serve cannot both post the same missing card', async () => {
+  const { eventId, run, offer, store, postMessage } = proposingJob();
+  const other = new Proposals(config.state_path);
+  const competing = client();
+  try {
+    // Reject the card, not the top-level post.
+    postMessage.mockResolvedValueOnce({ ts: thread }).mockRejectedValueOnce(platformError('missing_scope'));
+    expect(await run()).toMatchObject({ status: 'delivered' });
+    postMessage.mockImplementationOnce(async () => {
+      await collect(config, other, competing.web, { event_id: eventId, channel: 'CREPORT', thread });
+      return { ts: cardTs };
+    });
+    expect(await run()).toMatchObject({ status: 'delivered' });
+    expect(offer).toHaveBeenCalledTimes(2);
+    expect(postMessage).toHaveBeenCalledTimes(3);
+    expect(competing.postMessage).not.toHaveBeenCalled();
+    expect(other.uncarded(Date.now())).toEqual([]);
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+it('overlapping reruns send only one reply for the same refused proposal file', async () => {
+  approvals();
+  const scheduled = spec('refusal');
+  const eventId = `job:${scheduled.name}:${scheduled.runId}`;
+  const file = propose(proposalDir(config, eventId));
+  writeFileSync(file, '{');
+  const first = client();
+  const second = client();
+  const store = new Proposals(config.state_path);
+  const other = new Proposals(config.state_path);
+  const answer = model();
+  const rerun = () => job(config, state, answer, second.slack, scheduled, signal, (event) => collect(config, other, second.web, event));
+  first.postMessage.mockResolvedValueOnce({ ts: thread }).mockImplementationOnce(async () => {
+    expect(await rerun()).toMatchObject({ status: 'delivered' });
+    return { ts: cardTs };
+  });
+  try {
+    expect(await job(config, state, answer, first.slack, scheduled, signal, (event) => collect(config, store, first.web, event)))
+      .toMatchObject({ status: 'delivered' });
+    expect(first.postMessage).toHaveBeenCalledTimes(2);
+    expect(first.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Proposal refused: proposal_invalid', thread_ts: thread }));
+    expect(second.postMessage).not.toHaveBeenCalled();
+    expect(existsSync(file)).toBe(false);
+  } finally {
+    other.close();
+    store.close();
+  }
+});
+
+it('does not tell a job to propose when no kind is admitted or no collector is supplied', async () => {
+  approvals();
+  config.bash = { workdir: folder } as Config['bash'];
+  const { slack } = client();
+  const answer = vi.fn<Router>(async () => ({ reply, served: 'example-served' }));
+  await job(config, state, answer, slack, spec('no-collector'), signal);
+  delete config.approvals!.github_token_file;
+  await job(config, state, answer, slack, spec('no-kinds'), signal, async () => {});
+  expect(answer.mock.calls.map((args) => args[0])).toEqual(Array.from({ length: 2 }, () => [{ role: 'user', content: prompt }]));
+});
+
 it('a timer rerun with the same run id posts once, and the job command exits 1 without posting or leaking the prompt or credentials until a same-id retry posts once', async () => {
   const { slack, postMessage } = client();
   const answer = model();
@@ -80,23 +254,22 @@ it('a timer rerun with the same run id posts once, and the job command exits 1 w
   expect(postMessage).toHaveBeenCalledTimes(2);
 
   // The command's exit status is what the timer's OnFailure acts on.
+  approvals();
   let routerUp = false;
-  const posts: string[] = [];
-  let presence = 'away';
+  const posts: URLSearchParams[] = [];
   const server = createServer((request: IncomingMessage, response: ServerResponse) => {
     let body = '';
     request.on('data', (chunk) => { body += chunk; });
     request.on('end', () => {
       const json = (status: number, value: object) =>
         response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(value));
-      if (request.url === '/api/users.getPresence') return json(200, { ok: true, presence });
-      if (request.url === '/api/dnd.info') return json(200, { ok: true, dnd_enabled: false });
       if (request.url === '/api/conversations.members') return json(200, { ok: true, members: ['UBOT', 'UREADER'] });
       if (request.url === '/api/chat.postMessage') {
-        posts.push(body);
-        return json(200, { ok: true, ts: '1.000001' });
+        posts.push(new URLSearchParams(body));
+        return json(200, { ok: true, ts: posts.length === 1 ? thread : cardTs });
       }
       if (request.url === '/v1/chat/completions' && routerUp) {
+        propose(proposalDir(config, 'job:weekly:first'));
         return json(200, { model: 'example-served', choices: [{ message: { role: 'assistant', content: reply } }] });
       }
       return json(500, { error: 'down' });
@@ -122,19 +295,12 @@ it('a timer rerun with the same run id posts once, and the job command exits 1 w
     const repeat = await run('first');
     expect(repeat.code).toBe(0);
     expect(repeat.output).toMatch(/"event":"claim_held"/);
-    expect(posts).toHaveLength(1);
-    // A job that waits for a person leaves its run id free until they are back.
-    const file = JSON.parse(readFileSync(join(folder, 'config.json'), 'utf8')) as Config;
-    file.jobs!.weekly!.wait_for = 'UREADER';
-    writeFileSync(join(folder, 'config.json'), JSON.stringify(file));
-    const waiting = await run('second');
-    expect(waiting.code).toBe(0);
-    expect(waiting.output).toMatch(/"event":"job_waiting"/);
-    expect(posts).toHaveLength(1);
-    presence = 'active';
-    expect((await run('second')).code).toBe(0);
-    expect((await run('second')).code).toBe(0);
     expect(posts).toHaveLength(2);
+    expect(posts[0]?.get('text')).toBe('Weekly &lt;report&gt; &amp; notes.');
+    expect(posts[0]?.has('thread_ts')).toBe(false);
+    expect(posts[1]?.get('channel')).toBe('CREPORT');
+    expect(posts[1]?.get('thread_ts')).toBe(thread);
+    expect(JSON.parse(posts[1]!.get('blocks')!)).toEqual(expect.any(Array));
     expect([failed.output, repeat.output].join('')).not.toMatch(/weekly numbers|synthetic-/);
   } finally {
     server.closeAllConnections();
@@ -146,7 +312,7 @@ it('posts the reply top-level, escaped, to the job channel, so a report never la
   const { slack, postMessage } = client();
   const answer = model();
   await job(config, state, answer, slack, spec(), signal);
-  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, 'job:weekly:2026-12-23T09:00:00Z', undefined);
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, ['job', 'weekly'], 'job:weekly:2026-12-23T09:00:00Z', undefined);
   expect(postMessage).toHaveBeenCalledWith({ channel: 'CREPORT', text: 'Weekly &lt;report&gt; &amp; notes.',
     mrkdwn: false, unfurl_links: false, unfurl_media: false });
 });
@@ -239,23 +405,4 @@ it('a job\'s extra host and credential reach only that job, never the live agent
   // A job cannot give itself a sandbox the agent does not have.
   writeFileSync(path, JSON.stringify({ ...valid, jobs: { weekly: { ...config.jobs!.weekly, bash: extra } } }));
   expect(() => loadConfig(path)).toThrow('invalid_config');
-});
-
-it.each([
-  ['active, no do-not-disturb', { presence: 'active' }, {}, false],
-  ['away', { presence: 'away' }, {}, true],
-  ['active inside do-not-disturb', { presence: 'active' }, { dnd_enabled: true, next_dnd_start_ts: 900, next_dnd_end_ts: 1001 }, true],
-  ['active after do-not-disturb', { presence: 'active' }, { dnd_enabled: true, next_dnd_start_ts: 900, next_dnd_end_ts: 1000 }, false],
-  ['active before do-not-disturb', { presence: 'active' }, { dnd_enabled: true, next_dnd_start_ts: 1001, next_dnd_end_ts: 1100 }, false],
-  ['active with do-not-disturb off', { presence: 'active' }, { dnd_enabled: false, next_dnd_start_ts: 900, next_dnd_end_ts: 1001 }, false],
-])('a person shown as %s is there or away accordingly', async (_name, presence, dnd, away) => {
-  const slack = { users: { getPresence: async () => presence }, dnd: { info: async () => dnd } };
-  expect(await isAway(slack, 'UREADER', 1000)).toBe(away);
-});
-
-it('a presence that Slack refuses to tell counts as there, so the post is never lost, and the log says why', async () => {
-  const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
-  const refused = async () => { throw platformError('missing_scope'); };
-  expect(await isAway({ users: { getPresence: refused }, dnd: { info: refused } }, 'UREADER')).toBe(false);
-  expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'presence_unread', error: 'slack_presence_failed', platform: 'missing_scope' }));
 });

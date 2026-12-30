@@ -47,9 +47,9 @@ it('runs the script contract through the same runtime without reading Slack cred
     await script(new Runtime(config, state, answer, outbox(output), async () => []), config, events, results, 1);
     expect(most).toBe(2);
     expect(answer.mock.calls).toEqual([
-      [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-dm', 'UREADER'],
-      [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal), 'example-mention', 'UREADER'],
-      [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal), 'example-command', 'UREADER'],
+      [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), ['script', 'example-dm'], 'example-dm', 'UREADER'],
+      [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal), ['script', 'example-mention'], 'example-mention', 'UREADER'],
+      [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal), ['script', 'example-command'], 'example-command', 'UREADER'],
     ]);
     expect(JSON.parse(readFileSync(results, 'utf8'))).toMatchObject([
       { event_id: 'example-dm', kind: 'dm', status: 'delivered', reply: 'Hello', served: 'example-model', error: null, steps: null },

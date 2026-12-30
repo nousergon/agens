@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.15.0",
+    "@ai-sdk/openai": "^4.0.143",
     "@ai-sdk/openai-compatible": "^3.0.111",
     "@anthropic-ai/sandbox-runtime": "^0.0.84",
     "@modelcontextprotocol/sdk": "1.32.3",

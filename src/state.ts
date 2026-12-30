@@ -1,6 +1,7 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { leadModelChain } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import { log } from './runtime.js';
@@ -17,8 +18,12 @@ export type Result = {
   error: string | null;
 };
 
+export type Post = { channel: string; thread: string };
+
 export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
   set_at: number; due_at: number };
+
+type LeadModels = { models: string[]; set_by: string; set_at: string; reason: string };
 
 export type Pick = { model: string; picked_by: string; picked_at: string };
 
@@ -38,12 +43,18 @@ export class State {
           event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
           reply TEXT, seconds REAL, served TEXT, error TEXT
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS job_posts (
+          event_id TEXT PRIMARY KEY REFERENCES events(event_id), channel TEXT NOT NULL, thread TEXT NOT NULL
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS pending (
           event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS reminders (
           id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread TEXT NOT NULL, user TEXT NOT NULL,
           note TEXT NOT NULL, set_at REAL NOT NULL, due_at REAL NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS lead_models (
+          track TEXT PRIMARY KEY, models TEXT NOT NULL, set_by TEXT NOT NULL, set_at TEXT NOT NULL, reason TEXT NOT NULL
         ) STRICT;
         CREATE TABLE IF NOT EXISTS model_pick (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -73,9 +84,27 @@ export class State {
     return true;
   }
 
-  save(result: Result): void {
-    this.db.prepare('UPDATE events SET status = ?, reply = ?, seconds = ?, served = ?, error = ? WHERE event_id = ?')
-      .run(result.status, result.reply, result.seconds, result.served, result.error, result.event_id);
+  // A delivered job and its thread are committed together, before intake can start.
+  save(result: Result, post?: Post): void {
+    const update = this.db.prepare('UPDATE events SET status = ?, reply = ?, seconds = ?, served = ?, error = ? WHERE event_id = ?');
+    const save = () => update.run(result.status, result.reply, result.seconds, result.served, result.error, result.event_id);
+    if (!post) {
+      save();
+      return;
+    }
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      save();
+      this.db.prepare('INSERT INTO job_posts VALUES (?, ?, ?)').run(result.event_id, post.channel, post.thread);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  jobPost(eventId: string): Post | undefined {
+    return this.db.prepare('SELECT channel, thread FROM job_posts WHERE event_id = ?').get(eventId) as Post | undefined;
   }
 
   result(eventId: string): Result | undefined {
@@ -92,6 +121,32 @@ export class State {
       COUNT(*) FILTER (WHERE status = 'failed' OR (status IN ('delivery_unknown', 'unfinished')
         AND event_id NOT IN (SELECT value FROM json_each(?)))) AS failed
       FROM events WHERE kind != 'job'`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
+  }
+
+  leadModels(track: string): LeadModels | null {
+    const row = this.db.prepare('SELECT models, set_by, set_at, reason FROM lead_models WHERE track = ?').get(track);
+    if (!row) return null;
+    let models: unknown;
+    try {
+      models = JSON.parse(String(row.models));
+    } catch (error) {
+      throw new FixedError('lead_models_invalid', error);
+    }
+    const parsed = leadModelChain.safeParse(models);
+    // Stored IDs were already normalized and checked against the catalog when set; do not repair them on read.
+    if (!parsed.success || !Array.isArray(models) || parsed.data.some((id, i) => id !== models[i])) {
+      throw new FixedError('lead_models_invalid');
+    }
+    return { models: parsed.data, set_by: String(row.set_by), set_at: String(row.set_at), reason: String(row.reason) };
+  }
+
+  setLeadModels(track: string, settings: LeadModels): void {
+    this.db.prepare('INSERT OR REPLACE INTO lead_models VALUES (?, ?, ?, ?, ?)')
+      .run(track, JSON.stringify(settings.models), settings.set_by, settings.set_at, settings.reason);
+  }
+
+  clearLeadModels(track: string): void {
+    this.db.prepare('DELETE FROM lead_models WHERE track = ?').run(track);
   }
 
   getPick(listed: readonly string[] | null = null): Pick | null {

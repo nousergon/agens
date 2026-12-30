@@ -1,3 +1,4 @@
+import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { generateText, isStepCount } from 'ai';
 import { routerUrl, secret } from './config.js';
@@ -14,7 +15,14 @@ type RouterHeaders = Record<string, string>;
 
 export type Turn = { role: 'user' | 'assistant'; content: string };
 
-export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string, requester?: string) => Promise<{
+export type CallSite = readonly [part: 'reply' | 'job' | 'lead' | 'wiki' | 'eval' | 'script', task: string];
+
+function callSite([part, task]: CallSite): string {
+  return `${part} ${task.trim() || '_'}`.replace(/[^a-zA-Z0-9 ./_#:-]/g, '_').slice(0, 80).trimEnd();
+}
+
+export type Router = (turns: readonly Turn[], signal: AbortSignal, site: CallSite, event_id?: string, requester?: string,
+                      lead?: { models: string[]; tried: Attempt[] }) => Promise<{
   reply: string | null;
   served: string | null;
   headers?: RouterHeaders;
@@ -61,16 +69,19 @@ export function router(config: Config, role: string, pick: (listed: readonly str
                        context: () => string = () => '', inventory = catalog(config)): Router {
   const key = secret(config.router.key_env);
   const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
+  // A model the router lists with mode `responses` takes the Responses API through the same router and key.
+  const responses = createOpenAI({ baseURL: routerUrl(config), apiKey: key });
   // Only a complete reply proves a model's setup works again; an empty or unattributed one leaves it listed.
   const answered = (model: string, { reply, served }: { reply: string | null; served: string | null }) => {
     if (reply !== null && served !== null) inventory.setup(model, true);
   };
-  return async (turns, signal, event_id, requester) => {
+  return async (turns, signal, site, event_id, requester, lead) => {
+    const label = callSite(site);
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
     await inventory.load(signal, event_id);
-    const listed = pickable();
-    const { chain } = models(config, pick(listed), listed);
+    const listed = lead ? null : pickable();
+    const chain = lead?.models ?? models(config, pick(listed), listed).chain;
     const shared = context();
     // One reply has one step budget across the chain: each model request counts once, where it is made (the AI SDK's
     // per-call hook, or the plan connector's report). A model that made more than one request had tool calls, run
@@ -80,7 +91,8 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     let requests = 0;
     const requested = () => { requests += 1; used += 1; };
     let fallback: Fallback | null = null;
-    const tried: Attempt[] = [];
+    // A lead retains earlier failures even if its deadline interrupts the next request.
+    const tried: Attempt[] = lead?.tried ?? [];
     for (const [index, model] of chain.entries()) {
       signal.throwIfAborted();
       const left = toolbox ? toolbox.max_steps - used : 0;
@@ -93,14 +105,19 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         }
         if (kind === 'plan') {
           const planned = await planReply({ model, baseUrl: routerUrl(config), key, turns, signal, requested,
-            statePath: config.state_path,
+            callSite: label, statePath: config.state_path,
             system: shared ? role + '\n\n' + shared : role,
             ...(tools ? { tools, maxSteps: left } : {}) });
           answered(model, planned);
           return { ...planned, fallback };
         }
+        const viaResponses = inventory.responses(model);
         const result = await generateText({
-          model: provider(model),
+          headers: { 'krepis-call-site': label },
+          model: viaResponses ? responses.responses(model) : provider(model),
+          // `store: false` asks for the response not to be stored for later retrieval, and `forceReasoning` (the SDK does not know the
+          // router's model names) asks for the encrypted reasoning that each tool step must then send back.
+          ...(viaResponses ? { providerOptions: { openai: { store: false, forceReasoning: true } } } : {}),
           system: shared ? [{ role: 'system', content: role }, { role: 'system', content: shared }] : role,
           messages: turns.map(({ role, content }) => ({ role, content })),
           ...(tools ? { tools, stopWhen: isStepCount(left) } : {}),

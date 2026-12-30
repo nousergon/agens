@@ -171,7 +171,7 @@ it('a write token file the model process could read stops it from starting, and 
       seen.push({ url: `${request.method} ${request.url!}`, auth: request.headers.authorization });
       const github = request.url!.startsWith('/repos/');
       response.writeHead(github && request.method === 'POST' ? 201 : 200, { 'content-type': 'application/json' })
-        .end(JSON.stringify(!github ? { ok: true } : request.method === 'GET' ? { pull_request: {} }
+        .end(JSON.stringify(!github ? { ok: true } : request.method === 'GET' ? { number: 7, pull_request: {} }
           : { html_url: 'https://github.example/c/1' }));
     });
   });
@@ -287,37 +287,54 @@ it('a lead start for a listed track is tapped, started by the lead unit alone, a
   expect(update).toHaveBeenCalledTimes(1);
 });
 
-it('a standing lead start continues after the host applies a plan, stops at a failure, and posts each step once in its card thread', async () => {
+it.each([
+  { change: 'a newer update', count: 3, day: 3 },
+  { change: 'an item closing', count: 2, day: 2 },
+])('a standing start ignores its own edits and unchanged checks, continues once on $change and stops on failure', async ({ count, day }) => {
   const track = { runner: 'api' as const, repo: 'example/queue', number: 12 };
   const runs = join(folder, 'runs');
   const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1,
     run: { brief_path: join(folder, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: runs,
-      workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
-  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
+  slack.chat.postMessage.mockClear();
   const row = await proposeLead('Ev-3', track, 3);
   const blocks = JSON.stringify(card(row!).blocks);
   expect(blocks).toContain('Runs: up to 3. Each run returns a plan of issue changes.');
-  expect(blocks).toContain('The next run can start once the host confirms it applied the plan.');
+  expect(blocks).toContain('After the host applies the plan, the next run waits for a change to open items.');
   approve(row!);
   const fires = new Fires(config.state_path);
   const threadLines = () => (slack.chat.postMessage.mock.calls as unknown as [{ thread_ts?: string; text: string }][])
     .map(([args]) => args)
     .filter((args) => args.thread_ts === row!.card_ts && args.text.startsWith('Run ')).map((args) => args.text);
-  const items: OpenItems = async () => 3;
+  const summary = (open_items: number, date: number) => ({ open_items, newest_item_at: `2026-01-0${date}T00:00:00Z` });
+  let current = summary(3, 1);
+  const items: OpenItems = async () => current;
   const T = 1_000_000;
   expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, T)).toBe(true);
   const [first] = fires.ofProposal(row!.id);
   expect(fires.claimRun(first!.fire_id, T)).toBe(true);
   expect(await showAll(config, store, slack, T, fires)).toBe(true);
   // The run ended in Agens; until the host confirms the plan was applied no next run starts.
-  fires.move(first!.fire_id, ['running'], 'ended', { ended_at: T + 1 });
+  fires.move(first!.fire_id, ['running'], 'ended', { ended_at: T + 1, action_count: 1, stopped: 'Updated one issue.' });
   expect(await check(leads, fires, async () => [], items, T + 2, store)).toBe(true);
   expect(fires.ofProposal(row!.id)).toHaveLength(1);
   writeFileSync(join(runs, `outcome-${first!.fire_id}.json`),
     JSON.stringify({ fire: first!.fire_id, outcome: 'applied' }));
-  expect(await check(leads, fires, async () => [], items, T + 3, store)).toBe(true);
+  current = summary(3, 2);
+  const pass = (read = items) => check(leads, fires, async () => [], read, T + 3, store);
+  expect(await pass(async () => { throw new FixedError('github_unconfirmed'); })).toBe(false);
+  expect(fires.get(first!.fire_id)).toMatchObject({ outcome: 'applied', open_items: null, newest_item_at: null });
+  expect(await pass()).toBe(true);
+  expect(fires.get(first!.fire_id)).toMatchObject(current);
+  for (let i = 0; i < 3; i++) expect(await pass()).toBe(true);
+  expect(fires.ofProposal(row!.id)).toHaveLength(1);
+  expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ event: 'lead_tracks', tracks: [{ waiting: true, live: false }] });
+  current = summary(count, day);
+  expect(await pass()).toBe(true);
+  expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ event: 'lead_tracks', tracks: [{ waiting: false, live: true }] });
   const [, second] = fires.ofProposal(row!.id);
   expect(second).toMatchObject({ status: 'running', proposal: row!.id });
   expect(fires.claimRun(second!.fire_id, T + 3)).toBe(true);
@@ -331,7 +348,8 @@ it('a standing lead start continues after the host applies a plan, stops at a fa
   expect(await showAll(config, store, slack, T + 7, fires)).toBe(true);
   expect(threadLines()).toEqual([
     'Run 1 of 3 on example/queue#12 started.',
-    'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. The next starts within five minutes while the track has open items.',
+    'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. '
+      + 'The next run waits for a change to open items. Updated one issue.',
     'Run 2 of 3 on example/queue#12 started.',
     'Run 2 of 3 on example/queue#12 failed (plan_apply_failed). No further run starts until a new approval.',
   ]);
@@ -343,7 +361,7 @@ it('approved runs still settle or time out after their track is removed', async 
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -369,7 +387,7 @@ function handFiredRun(runner: 'api' | 'routine' = 'api') {
   const routine = { ...track, runner: 'routine' as const, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
   const leads = { tracks: runner === 'api' ? [api] : [routine, { ...api, number: 13 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -427,7 +445,7 @@ it('a recorded plan settles its run as planned and ends its start, and a bad out
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -459,7 +477,7 @@ it('a host outcome that carries its whole plan settles its run, and its one URL 
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -483,7 +501,7 @@ it('a run that outlived its deadline never continues a standing start, even when
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -519,7 +537,7 @@ it('a continuation whose start file cannot be written fails the check and says w
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -546,7 +564,7 @@ it('an api start that no run takes within the wait fails, frees its lease and it
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), model: 'example-model', max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -678,4 +696,41 @@ it('an approved start a lead check takes while an earlier late notice is posted 
   });
   expect(await showAll(config, store, { chat: { postMessage: lines, update } }, tapped + 11 * 60_000)).toBe(true);
   expect(lines).toHaveBeenCalledTimes(1);
+});
+
+it('issue edits change only the named labels and report a partial edit as unconfirmed', async () => {
+  const send = github('https://api.github.example', 'synthetic').post;
+  const edit = { kind: 'github_issue_edit' as const, repo: comment.repo, number: 7, body: 'Edited',
+    labels_add: ['new'], labels_remove: ['old / label'] };
+  const url = 'https://github.example/example/queue/issues/7';
+  const signal = AbortSignal.timeout(1000);
+  const request = vi.spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([{ name: 'new' }]))
+    .mockResolvedValueOnce(Response.json([{ name: 'new' }]))
+    .mockResolvedValueOnce(Response.json({ html_url: url }));
+  expect(await send(edit, signal)).toBe(url);
+  const path = 'https://api.github.example/repos/example/queue/issues/7';
+  expect(request.mock.calls.map(([url, init]) => [init?.method, url, init?.body])).toEqual([
+    ['POST', path + '/labels', '{"labels":["new"]}'],
+    ['DELETE', path + '/labels/old%20%2F%20label', undefined],
+    ['PATCH', path, '{"body":"Edited"}'],
+  ]);
+  request.mockClear();
+  for (const name of ['.', '..']) {
+    await expect(send({ ...edit, labels_remove: [name] }, signal)).rejects.toThrow('github_refused');
+  }
+  expect(request).not.toHaveBeenCalled();
+  request.mockResolvedValueOnce(Response.json([])).mockResolvedValueOnce(new Response(null, { status: 404 }));
+  await expect(send(edit, signal)).rejects.toThrow('github_unconfirmed');
+  request.mockResolvedValueOnce(new Response(null, { status: 404 }));
+  await expect(send({ ...edit, labels_add: [] }, signal)).rejects.toThrow('github_refused');
+});
+
+it('an incomplete issue read cannot authorize an issue edit', async () => {
+  const client = github('https://api.github.example', 'synthetic');
+  const request = vi.spyOn(globalThis, 'fetch');
+  for (const response of [{}, { number: 8 }, { number: 7, pull_request: null }]) {
+    request.mockResolvedValueOnce(Response.json(response));
+    await expect(client.target(comment.repo, 7, AbortSignal.timeout(1000))).rejects.toThrow('github_unconfirmed');
+  }
 });

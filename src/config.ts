@@ -7,6 +7,7 @@ import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 
 const nonempty = z.string().trim().min(1);
+export const leadModelChain = z.array(nonempty).min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
@@ -103,8 +104,7 @@ const schema = z.object({
   // A job may add hosts and credentials to the sandbox and raise its own step and time limits; the live agent never
   // gets them, because only `forJob` merges them in.
   // `teammates`: other agents' bots that may also be in the job's channel, and so may read its post.
-  // `wait_for`: one of `users`. While Slack shows them as away, the job does nothing and its timer tries again.
-  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), wait_for: id.optional(), prompt_path: nonempty,
+  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), prompt_path: nonempty,
     prompt_sha256: digest,
     timeout_s: z.int().min(10).max(3600).default(120),
     bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
@@ -118,13 +118,14 @@ const schema = z.object({
     repos: z.tuple([repoName], repoName),
     outbox_path: nonempty,
     expire_minutes: z.int().min(1).max(10_080),
-    // Without it, only lead starts can be proposed: no GitHub write is ever approved.
+    // Without it, GitHub writes need the host folder in leads.run.
     github_token_file: nonempty.optional(),
     github_api_url: endpoint.default('https://api.github.com'),
-    // Off unless enabled: PR comments to these track inboxes run without a tap, up to max_per_hour.
+    // Off unless enabled: listed issue kinds and PR inboxes share one limit, up to max_per_hour.
     unattended: z.strictObject({
       enabled: z.boolean(),
-      inboxes: z.array(z.strictObject({ repo: repoName, number: z.int().min(1) })),
+      inboxes: z.array(z.strictObject({ repo: repoName, number: z.int().min(1) })).default([]),
+      kinds: z.array(z.enum(['github_issue_create', 'github_issue_comment', 'github_issue_edit'])).optional(),
       max_per_hour: z.int().min(1).max(1000).default(30),
       // The header's first word and last clause, around the proposal id and hash.
       tag: z.string().regex(/^[a-z][a-z0-9-]*$/).default('agent-instruction'),
@@ -150,10 +151,10 @@ const schema = z.object({
     ])).min(1).max(50),
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
     // to for the host, which starts each run and applies its plan through the operator's bot.
-    // `model` is the one model every run uses, whatever the teammate's own pick; `max_steps` is the run's tool-call
+    // `models` is the default chain for tracks without an override. `max_steps` is the run's tool-call
     // limit in place of `bash.max_steps`.
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
-      out_path: absolute, workdir: absolute, model: nonempty, max_steps: z.int().min(1).max(50).default(50) }).optional(),
+      out_path: absolute, workdir: absolute, models: leadModelChain, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
@@ -289,9 +290,8 @@ const schema = z.object({
   const jobs = isRecord(config.jobs) ? config.jobs : undefined;
   if (!channels || !jobs) return;
   for (const [name, job] of Object.entries(jobs)) {
-    if (!isRecord(job)) continue;
-    if (typeof job.channel === 'string' && !channels.includes(job.channel)) fail(ctx, [['jobs', name, 'channel']]);
-    if (typeof job.wait_for === 'string' && Array.isArray(config.users) && !config.users.includes(job.wait_for)) fail(ctx, [['jobs', name, 'wait_for']]);
+    if (!isRecord(job) || typeof job.channel !== 'string') continue;
+    if (!channels.includes(job.channel)) fail(ctx, [['jobs', name, 'channel']]);
   }
 }, whenInvalid)
 .superRefine((config, ctx) => {

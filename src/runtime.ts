@@ -1,13 +1,13 @@
 import pino from 'pino';
-import { uncited } from './cite.js';
+import { cites, uncited } from './cite.js';
 import type { Config } from './config.js';
 import { outside, REPLY_DEADLINE_S } from './config.js';
 import { failure, ModelError } from './errors.js';
 import { admit } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
-import type { Fallback, MovedOn, Router, Turn } from './router.js';
-import type { Result, State } from './state.js';
+import type { CallSite, Fallback, MovedOn, Router, Turn } from './router.js';
+import type { Post, Result, State } from './state.js';
 
 const stdout = pino.destination(1);
 const stderr = pino.destination(2);
@@ -23,14 +23,15 @@ export const log = pino({ base: null }, destination);
 export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
 export type Send = (event: Event, reply: string) => Promise<void>;
-// Runs after each admitted event, to offer the conversation's proposal files as Approve cards.
-export type Offer = (event: Event) => Promise<void>;
+// Offers the work's proposal files as Approve cards in its Slack thread.
+export type Offer = (event: Post & { event_id: string }) => Promise<void>;
 // The thread's earlier turns, oldest first, starting with a user turn.
 export type History = (event: Event, signal: AbortSignal) => Promise<Turn[]>;
 
 // One unit of work through the shared lifecycle: a durable claim, the turns to send, one model
 // call (with an optional rewrite) and at most one delivery. Reply text never reaches the log lines.
 export type Work = {
+  site: CallSite;
   record: Pick<Result, 'event_id' | 'kind'>;
   fields: Record<string, string>;
   started: string;
@@ -38,7 +39,7 @@ export type Work = {
   // Builds the turns. A throw fails the work closed with `refusal` before any model call.
   prepare: (signal: AbortSignal) => Promise<Turn[]>;
   refusal: string;
-  deliver: (reply: string) => Promise<void>;
+  deliver: (reply: string) => Promise<void | Post>;
   // A person is waiting on this reply: send a fixed notice if the model list cannot answer.
   // Scheduled work is retried by its own timer, so it posts nothing on failure.
   notify?: boolean;
@@ -50,7 +51,8 @@ export type Work = {
   shorten?: { max_words: number; reports: boolean };
 };
 
-const CITE_NOTE = 'Your answer states facts without a source. Add a footnote ¹ for each fact you read and a Sources line, or say what you could not read.';
+// Asks for the sources of what was read, not for a new answer: a rewrite that drops the facts is worse than none.
+const CITE_NOTE = 'Your answer states facts without a source. Keep the answer and add a footnote ¹ to each fact you read, with a Sources line naming where you read it.';
 
 // What the model is told when its reply runs over the limit. Fixed text; only the two numbers vary.
 function shortenNote(words: number, max: number, reports: boolean): string {
@@ -69,6 +71,10 @@ export const NOTICES = {
   // Sent later for a request whose own reply or notice never reached the person.
   unfinished: 'I could not finish that or tell you why at the time. Please ask me again.',
   history: 'I could not read the earlier messages in this thread, so I did not answer. Please try again.',
+  // Every model_invalid failure: the same thread sent again would most likely fail again. The class does not say which
+  // cause it was, so the notice names none and lists what the person can change.
+  refused: 'My model service did not accept this request, and trying again in this thread will probably not help. '
+    + 'Please ask in a new thread, shorter if it was long, and without anything that looks like a password or key.',
 } as const;
 // Why the first model did not answer, in the line that names the model that did. One entry per failure that moves on.
 const FALLBACK_REASONS: Record<MovedOn, string> = {
@@ -103,11 +109,11 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   let headers: Record<string, string> | undefined;
   let fallback: Fallback | null = null;
   let cause: ReturnType<typeof failure> | undefined;
-  const finish = (status: Result['status'], error: string | null) => {
+  const finish = (status: Result['status'], error: string | null, post?: Post) => {
     result.status = status;
     result.seconds = Math.round(performance.now() - started) / 1000;
     result.error = error;
-    state.save(result);
+    state.save(result, post);
     state.done(result.event_id);
     log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, fallback, error,
       cause, router_headers: headers, steps: result.steps ?? undefined });
@@ -150,7 +156,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // in a fixed notice, rather than hearing nothing.
   for (let attempt = 1; ; attempt += 1) {
     try {
-      const reply = await answer(turns, signal, work.record.event_id, work.requester);
+      const reply = await answer(turns, signal, work.site, work.record.event_id, work.requester);
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
@@ -162,7 +168,8 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
       if (signal.aborted) return await ended();
       // The router's ModelError carries each model's class; nothing else about the failure decides the outcome.
       const code = error instanceof ModelError ? error.message : 'router_request_failed';
-      const notice = code === 'tool_step_limit' ? 'step_limit' : code === 'model_credit' ? 'budget' : 'model';
+      const notice = code === 'tool_step_limit' ? 'step_limit' : code === 'model_credit' ? 'budget'
+        : code === 'model_invalid' ? 'refused' : 'model';
       if (!work.notify) return finish('failed', code);
       // Only a chain whose every model was down is tried once more; any other class would fail, and alarm, again.
       if (error instanceof ModelError && error.retry && attempt === 1) continue;
@@ -188,17 +195,22 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     let passed = false;
     try {
       const second = await answer([...turns, { role: 'assistant', content: result.reply },
-        { role: 'user', content: notes.join('\n') }], signal, work.record.event_id, work.requester);
-      if (second.reply && second.served) {
+        { role: 'user', content: notes.join('\n') }], signal, work.site, work.record.event_id, work.requester);
+      const sourced = second.reply !== null && cites(second.reply);
+      // A rewrite asked for sources replaces the answer only when it brings them, with or without a shortening: one
+      // that gives up, or still cites nothing, would replace facts the model read with less.
+      const kept = Boolean(second.reply && second.served) && (!needsCitation || sourced);
+      if (kept && second.reply && second.served) {
+        passed = Boolean(needsCitation) && sourced;
         result.reply = second.reply;
         result.served = second.served;
         headers = second.headers;
         fallback = second.fallback ?? null;
         result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
-        if (needsCitation) passed = !uncited(second.reply, true);
         if (shorten) log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
       } else if (shorten) {
-        log.warn({ event: 'reply_shorten_failed', ...work.fields, error: 'incomplete_router_response' });
+        log.warn({ event: 'reply_shorten_failed', ...work.fields,
+          error: second.reply && second.served ? 'rewrite_unsourced' : 'incomplete_router_response' });
       }
     } catch (error) {
       // Includes a deadline or stop during the second call: keep the first reply.
@@ -212,13 +224,14 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // A crash after this write leaves delivery unknown; a repeat cannot send again, even across
   // processes or restarts. After a restart the row counts as failed.
   state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
+  let post: Post | void;
   try {
-    await work.deliver(result.reply + fallbackLine(result.served, fallback));
+    post = await work.deliver(result.reply + fallbackLine(result.served, fallback));
   } catch (error) {
     cause = failure(error);
     return finish('delivery_unknown', 'delivery_unconfirmed');
   }
-  return finish('delivered', null);
+  return finish('delivered', null, post || undefined);
 }
 
 export class Runtime {
@@ -262,7 +275,7 @@ export class Runtime {
     await Promise.allSettled([...this.running]);
   }
 
-  async receive(envelope: unknown, signal: AbortSignal): Promise<Outcome | undefined> {
+  async receive(envelope: unknown, signal: AbortSignal, site?: CallSite): Promise<Outcome | undefined> {
     const event = admit(this.config, envelope);
     if (!event || signal.aborted) return;
     // A request that arrives while the process stops is told so, not dropped.
@@ -275,7 +288,7 @@ export class Runtime {
       }
       return;
     }
-    const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal]));
+    const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal]), site ?? ['reply', event.thread]);
     this.running.add(task);
     try {
       return await task;
@@ -303,9 +316,10 @@ export class Runtime {
     }));
   }
 
-  private async handle(event: Event, signal: AbortSignal): Promise<Outcome> {
+  private async handle(event: Event, signal: AbortSignal, site: CallSite): Promise<Outcome> {
     let answered = false;
     const result = await run(this.state, this.answer, {
+      site,
       record: { event_id: event.event_id, kind: event.kind },
       fields: { event_id: event.event_id, kind: event.kind },
       started: 'event_admitted',
@@ -313,8 +327,7 @@ export class Runtime {
       // Fail closed: a thread that cannot be read is never answered as if it were empty.
       prepare: async (signal) => [
         ...this.config.thread_history && event.threaded ? await this.history(event, signal) : [],
-        // Only a serving process collects proposals (`offer`), so only its model is told where to write them.
-        { role: 'user', content: (this.offer ? proposalNote(this.config, event.event_id) : '') + event.text },
+        proposalTurn(this.config, this.offer, event.event_id, event.text),
       ],
       refusal: 'thread_history_failed',
       deliver: async (reply) => {
@@ -334,22 +347,34 @@ export class Runtime {
     // Released only once the reply or a notice reached the person; otherwise `recover` sends the notice later.
     if (answered) this.state.release(event.event_id);
     if (this.stopping.signal.aborted) return result;
-    await this.offer?.(event).catch((error: unknown) => {
-      log.error({ event: 'proposal_intake_failed', event_id: event.event_id, ...failure(error) });
-    });
+    const offer = this.offer;
+    if (offer) await offerProposals(event.event_id, () => offer(event));
     return result;
   }
 }
 
-// Where this conversation's sandbox may write proposals, and what intake admits, ahead of the person's words. Only
-// when the sandbox can write there and some kind is admitted; the serving process reads the folder after the reply.
+export async function offerProposals(eventId: string, offer: () => Promise<void>): Promise<void> {
+  try {
+    await offer();
+  } catch (error) {
+    log.error({ event: 'proposal_intake_failed', event_id: eventId, ...failure(error) });
+  }
+}
+
+// Only work with a collector tells the model where to write proposals.
+export function proposalTurn(config: Config, offer: Offer | undefined, eventId: string, text: string): Turn {
+  return { role: 'user', content: (offer ? proposalNote(config, eventId) : '') + text };
+}
+
+// Where this work's sandbox may write proposals, and what intake admits. Only when the sandbox can
+// write there and some kind is admitted.
 export function proposalNote(config: Config, eventId: string): string {
   const approvals = config.approvals;
   if (!approvals || !config.bash || outside(approvals.outbox_path, config.bash.workdir)) return '';
   const kinds = proposable(config);
   if (!kinds.length) return '';
   const tracks = (config.leads?.tracks ?? []).map(trackKey);
-  return `[Program note, not the person's words. To propose an action that waits for an approver's tap, write it as `
+  return `[Program note, not the person's words. An action may run without a tap under unattended rules. To propose one, write it as `
     + `one JSON object, {"kind": ..., ...}, in its own .json file in ${proposalDir(config, eventId)} (create the folder). `
     + `Kinds: ${kinds.join(', ')}. Repositories: ${approvals.repos.join(', ')}.`
     + (tracks.length ? ` Tracks a lead_start may name: ${tracks.join(', ')}.` : '') + ']\n\n';

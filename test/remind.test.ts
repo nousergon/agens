@@ -48,7 +48,7 @@ function serving(answer: Router = async () => ({ reply: 'As promised.', served: 
     withReminders(plain, config.reminders!, state, () => start + now).tools(event, 'UREADER').remind!.execute!(input, {} as never);
   const ask = async (id: string, input: { at: string; note: string }, channel = 'CEXAMPLE') => {
     let result: unknown;
-    model.mockImplementationOnce(async (_turns, _signal, event) => {
+    model.mockImplementationOnce(async (_turns, _signal, _site, event) => {
       result = remind(event!, input);
       return { reply: 'I will.', served: 'example-served' };
     });
@@ -77,7 +77,7 @@ it.each(['CEXAMPLE', 'DEXAMPLE'])('a follow-up promised in %s before a restart a
   await after.runtime.recover();
   expect(after.sent()).toEqual([[channel, '100.0', 'As promised.']]);
   expect(after.history).toHaveBeenCalledWith(expect.objectContaining({ ts: `${(start + 3 * HOUR) / 1000}.700000` }), expect.any(AbortSignal));
-  const [turns, , , requester] = after.model.mock.calls[0]!;
+  const [turns, , , , requester] = after.model.mock.calls[0]!;
   expect(turns[0]!.content).toBe('Tell me at 3 PM');
   expect(turns[1]!.content).toContain(`for ${at(HOUR)}. It is now ${at(3 * HOUR + 700)}.`);
   expect(turns[1]!.content).toMatch(/\n\nReport the build\.$/);
@@ -147,7 +147,7 @@ it.each([['person', 'users'], ['channel', 'channels']] as const)('a follow-up wh
 it('a follow-up can promise the next one in the same thread', async () => {
   const process = serving();
   await process.ask('100', { at: at(HOUR), note: 'Report.' });
-  process.model.mockImplementationOnce(async (_turns, _signal, event) => {
+  process.model.mockImplementationOnce(async (_turns, _signal, _site, event) => {
     process.remind(event!, { at: at(2 * HOUR), note: 'Again.' }, HOUR);
     return { reply: 'Not yet.', served: 'example-served' };
   });

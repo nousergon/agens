@@ -56,7 +56,7 @@ export async function script(runtime: Runtime, config: Config, eventsPath: strin
   const signal = AbortSignal.timeout(Math.ceil(seconds * 1000));
   const results: Outcome[] = [];
   const receive = async ([index, event]: [number, ScriptEvent]) => {
-    results[index] = await runtime.receive(envelope(config, event), signal) ?? {
+    results[index] = await runtime.receive(envelope(config, event), signal, ['script', event.event_id]) ?? {
       event_id: event.event_id, kind: event.kind, status: signal.aborted ? 'unfinished' : 'failed',
       reply: null, seconds: null, served: null, error: signal.aborted ? 'deadline' : 'not_admitted', steps: null,
     };
