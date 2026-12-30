@@ -83,7 +83,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   // A lead start carries no text: the card names the track, and the run reads its own instructions.
   if (action.kind === 'lead_start' && (action.runs ?? 1) > 1) {
     lines.push(`Runs: up to ${action.runs}. Each run returns a plan of issue changes.`,
-      'After the host applies the plan, the next run waits for a change to open items. A failed run stops the sequence.');
+      'After the host applies the plan, the next run waits for a reason or the daily check. A failed run stops the sequence.');
   }
   const content = action.kind === 'lead_start' ? undefined : action.body;
   const body = pieces(content ?? '');

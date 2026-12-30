@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { check, fire, Fires, notices, openItems, routine, settle, start } from '../src/lead.js';
+import { check, comments, fire, Fires, notices, openItems, routine, runReasons, settle, start } from '../src/lead.js';
 import type { Comment, OpenItems, Reach, Routine, Track } from '../src/lead.js';
 import { Proposals } from '../src/proposal.js';
 import { log } from '../src/runtime.js';
@@ -246,9 +246,9 @@ it('the check reports the newest open item per track across pages and null when 
   vi.spyOn(log, 'info').mockImplementation(((line: unknown) => { lines.push(line); }) as never);
   const first = '2026-01-01T01:00:00Z';
   const second = '2026-01-02T01:00:00Z';
-  const closed = { state: 'closed', updated_at: '2026-01-03T01:00:00Z' };
-  const open = (updated_at: string, repo = 'strategy') => ({ state: 'open', updated_at,
+  const open = (updated_at: string, repo = 'strategy') => ({ state: 'open', updated_at, number: 1, user: { login: 'person' }, created_at: first,
     repository_url: `https://api.github.com/repos/example/${repo}` });
+  const closed = { ...open(second), state: 'closed', closed_at: second };
   vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json([open(first), ...Array(99).fill(closed)]))
     .mockResolvedValueOnce(Response.json([open(second), open(first)]))
@@ -258,9 +258,9 @@ it('the check reports the newest open item per track across pages and null when 
     await fire(leads, fires, ok, t(7), 0, up);
     expect(await check(leads, fires, async () => [], openItems(async () => 'token'), MIN)).toBe(true);
     expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 1, tracks: [
-      { track: 'example/strategy#7', live: true, waiting: false, open_items: 3, newest_item_at: second },
-      { track: 'example/strategy#8', live: false, waiting: false, open_items: 1, newest_item_at: first },
-      { track: 'example/strategy#9', live: false, waiting: false, open_items: 0, newest_item_at: null }] });
+      { track: 'example/strategy#7', live: true, waiting: false, reasons: [], open_items: 3, newest_item_at: second },
+      { track: 'example/strategy#8', live: false, waiting: false, reasons: [], open_items: 1, newest_item_at: first },
+      { track: 'example/strategy#9', live: false, waiting: false, reasons: [], open_items: 0, newest_item_at: null }] });
   } finally {
     vi.restoreAllMocks();
   }
@@ -277,9 +277,9 @@ it('an unreadable item repository, time or count fails the check and leaves the 
   try {
     expect(await check(leads, fires, async () => [], openItems(async () => 'token'), MIN)).toBe(false);
     expect(lines.at(-1)).toEqual({ event: 'lead_tracks', idle: 0, tracks: [
-      { track: 'example/strategy#7', live: false, waiting: false, open_items: null, newest_item_at: null },
-      { track: 'example/strategy#8', live: false, waiting: false, open_items: null, newest_item_at: null },
-      { track: 'example/strategy#9', live: false, waiting: false, open_items: null, newest_item_at: null }] });
+      { track: 'example/strategy#7', live: false, waiting: false, reasons: null, open_items: null, newest_item_at: null },
+      { track: 'example/strategy#8', live: false, waiting: false, reasons: null, open_items: null, newest_item_at: null },
+      { track: 'example/strategy#9', live: false, waiting: false, reasons: null, open_items: null, newest_item_at: null }] });
   } finally {
     vi.restoreAllMocks();
   }
@@ -311,4 +311,153 @@ it('a running fire whose track was taken out of the config keeps its lease and i
   } finally {
     vi.restoreAllMocks();
   }
+});
+
+const time = (minute: number) => new Date(minute * MIN).toISOString();
+const sub = (number: number, minute = 0) => ({ number, state: 'open', created_at: time(0), updated_at: time(minute),
+  repository_url: 'https://api.github.com/repos/example/strategy', user: { login: 'person' } });
+
+async function watch() {
+  const track = { repo: 'example/strategy', number: 7, runner: 'api' as const };
+  leads.tracks = [track];
+  leads.builders = ['Builder[bot]'];
+  leads.run = { out_path: folder, workdir: join(folder, 'work'), timeout_s: 600, brief_path: 'brief',
+    brief_sha256: '0'.repeat(64), models: ['example-model'], max_steps: 50 };
+  const proposals = new Proposals(join(folder, 'state.db'));
+  const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, runs: 10 }),
+    { channel: 'C', thread: '1' }, 0, 60_000)!;
+  proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
+  await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), 2);
+  const end = (minute: number) => {
+    const id = fires.live()[0]!.fire_id;
+    fires.move(id, ['running'], 'ended', { ended_at: minute * MIN });
+    fires.setOutcome(id, 'applied');
+  };
+  end(1);
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const token = async () => 'token';
+  const pass = async (minute: number, items: object[], ...changes: Response[]) => {
+    fetch.mockResolvedValueOnce(Response.json(items));
+    for (const response of changes) fetch.mockResolvedValueOnce(response);
+    return check(leads, fires, comments(token), openItems(token), minute * MIN, proposals);
+  };
+  return { pass, end, fetch, info, warn, proposals };
+}
+
+const changes = (editor: string | null, ...nodes: [string, string, number][]) => Response.json({
+  data: { repository: { issue: {
+    editor: editor && { login: editor, __typename: 'User' }, lastEditedAt: editor && time(4),
+    comments: { nodes: nodes.map(([login, body, minute]) => ({ body, createdAt: time(minute),
+      author: { login: login.replace('[bot]', ''), __typename: login.endsWith('[bot]') ? 'Bot' : 'User' } })),
+    pageInfo: { hasPreviousPage: false, startCursor: null } },
+  } } },
+});
+
+it('labels, links, pull requests, progress and the lead’s plan stay quiet until a builder sends an item back', async () => {
+  const { pass, fetch, proposals } = await watch();
+  try {
+    const own = { ...sub(4, 5), user: { login: 'lead-bot' }, created_at: time(5) };
+    expect(await pass(21, [sub(1), sub(2, 5), { ...sub(3, 5), pull_request: {} }, own],
+      changes('lead-bot', ['lead-bot', 'plan', 3], ['builder[bot]', 'progress', 4],
+        ['other[bot]', 'done', 4], ['person', 'old', 1]), changes(null))).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fires.live()).toHaveLength(0);
+    expect(await pass(22, [sub(1), sub(2, 22)], changes(null, ['builder[bot]', '<!-- shipru stopped-review -->', 22]))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'sent_back', item: 'example/strategy#2' }]);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a partial comments read cannot consume a human edit or reply while the gap batches closures and empty once', async () => {
+  const { pass, end, info, proposals } = await watch();
+  try {
+    const items = [sub(1, 5), sub(2, 5)];
+    expect(await pass(5, items, changes('person'), Response.json({ errors: [{}] }))).toBe(false);
+    const missing = await changes('person').json();
+    missing.data.repository.issue.editor = null;
+    expect(await pass(6, items, Response.json(missing))).toBe(false);
+    expect(await pass(6, items, changes('person'), changes(null, ['person', 'reply', 5]))).toBe(true);
+    expect(await pass(7, [sub(1, 0), sub(2, 5)])).toBe(false);
+    const closed = items.map((item) => ({ ...item, state: 'closed', updated_at: time(8), closed_at: time(8) }));
+    expect(await pass(20, closed, changes(null), changes(null))).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ waiting: true, reasons: expect.any(Array) }] });
+    expect(await pass(21, closed)).toBe(true);
+    expect(runReasons(fires.live()[0]!).map(({ reason }) => reason)).toEqual(['answered', 'answered', 'closed', 'closed', 'empty']);
+    end(22);
+    expect(await pass(45, closed)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('only an urgent stuck pair starts a run and an unreadable file cannot rearm it', async () => {
+  const { pass, end, warn, proposals } = await watch();
+  try {
+    const path = leads.stuck_path = join(folder, 'watch.json');
+    const pair = { item: 'example/strategy#1', state: 'building', hours: 3, urgent: true };
+    const items = [sub(1)];
+    const write = (stuck: object[]) => writeFileSync(path, JSON.stringify({ stuck }));
+    write([{ ...pair, urgent: false }]);
+    await pass(21, items);
+    expect(fires.live()).toHaveLength(0);
+    write([pair]);
+    await pass(22, items);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'stuck', item: 'example/strategy#1 (building)' }]);
+    end(23);
+    utimesSync(path, 0, 0);
+    await pass(61, items);
+    expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'lead_stuck_unread' });
+    write([pair]);
+    await pass(62, items);
+    expect(fires.live()).toHaveLength(0);
+    write([]);
+    await pass(63, items);
+    write([pair]);
+    await pass(64, items);
+    expect(fires.live()).toHaveLength(1);
+    end(65);
+    write([{ ...pair, state: 'review', urgent: false }]);
+    await pass(65 + 1439, items);
+    expect(fires.live()).toHaveLength(0);
+    await pass(65 + 1440, items);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'daily', item: null },
+      { reason: 'stuck', item: 'example/strategy#1 (review)' }]);
+    end(65 + 1441);
+    rmSync(path);
+    expect(await pass(65 + 1461, [...items, sub(2)])).toBe(true);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'added', item: 'example/strategy#2' }]);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a manual run resets the standing track’s gap and daily clock', async () => {
+  const { pass, end, proposals } = await watch();
+  try {
+    leads.gap_minutes = 5;
+    expect(await pass(2, [sub(1)])).toBe(true);
+    expect(fires.begin('manual', 'example/strategy#7', 1439 * MIN, 1)).toBe('ok');
+    fires.move('manual', ['delivery_unknown'], 'running');
+    end(1440);
+    expect(await pass(1441, [sub(1)])).toBe(true);
+    expect(await pass(1444, [sub(1), sub(2)])).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    expect(await pass(1445, [sub(1), sub(2)])).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'added', item: 'example/strategy#2' }]);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a live limit refusal during overlapping checks cannot consume an approved run or strand its pending reasons', async () => {
+  const { pass, proposals } = await watch();
+  try {
+    expect(await pass(2, [sub(1, 2)], changes(null, ['person', 'reply', 2]))).toBe(true);
+    const grant = proposals.latestStart('example/strategy#7')!;
+    expect(fires.begin('other', 'example/strategy#8', 21 * MIN, 1)).toBe('ok');
+    expect(fires.begin('refused', 'example/strategy#7', 21 * MIN, 1, grant.id)).toBe('limit');
+    fires.move('other', ['delivery_unknown'], 'failed', { ended_at: 22 * MIN });
+    expect(await pass(23, [sub(1, 2)])).toBe(true);
+    expect(fires.get('refused')?.status).toBe('refused');
+    expect(fires.ofProposal(grant.id)).toHaveLength(2);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'answered', item: 'example/strategy#1' }]);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
 });

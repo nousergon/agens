@@ -7,6 +7,7 @@ import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 
 const nonempty = z.string().trim().min(1);
+export const defaultLeadGap = 20;
 export const leadModelChain = z.array(nonempty).min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
@@ -158,6 +159,9 @@ const schema = z.object({
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
       out_path: absolute, workdir: absolute, models: leadModelChain, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
+    builders: z.array(login).default([]).optional(),
+    stuck_path: absolute.optional(),
+    gap_minutes: z.int().min(1).max(1440).default(defaultLeadGap).optional(),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
     max_live: z.int().min(1).max(10).default(1),

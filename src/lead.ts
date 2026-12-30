@@ -1,10 +1,10 @@
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import type { SandboxDetail } from './bash.js';
-import { loadConfig, repoName } from './config.js';
+import { defaultLeadGap, loadConfig, repoName } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import type { Attempt } from './errors.js';
@@ -29,13 +29,19 @@ export type Fire = { fire_id: string; track: string; status: Status; session_url
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
   outcome: string | null; posted: string | null; silenced_at: number | null;
   stopped: string | null; action_count: number | null; run_claimed_at?: number | null;
+  reasons?: string | null; watch?: string | null;
   open_items?: number | null; newest_item_at?: string | null; served?: string | null; tried?: string | null };
-export type Comment = { body: string; author: string; at: number };
+export type Comment = { body: string; author: string; at: number; edit?: boolean; bot?: boolean };
 
 // The outside calls, injected so tests need no network.
 export type Routine = (text: string, signal: AbortSignal) => Promise<{ session_url: string }>;
 export type Comments = (track: Track, since: number, signal: AbortSignal) => Promise<Comment[]>;
-type ItemSummary = { open_items: number; newest_item_at: string | null };
+type ItemSummary = { open_items: number; newest_item_at: string | null; items: z.infer<typeof SubIssues> };
+type Reason = { reason: 'closed' | 'added' | 'sent_back' | 'answered' | 'stuck' | 'empty' | 'daily'; item: string | null };
+type Watch = { known: Record<string, string>; pending: Reason[]; given: string[]; empty: boolean };
+type Cap = { runs: number; within_ms: number; last?: string; reasons?: Reason[]; watch?: Watch };
+
+export const runReasons = (run: Fire): Reason[] => JSON.parse(run.reasons ?? '[]') as Reason[];
 export type OpenItems = (track: Track, signal: AbortSignal) => Promise<number | ItemSummary>;
 export type Reach = (signal: AbortSignal) => Promise<void>;
 
@@ -81,6 +87,7 @@ export class Fires {
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['served', 'TEXT'], ['tried', 'TEXT'], ['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
       ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT'],
+      ['reasons', 'TEXT'], ['watch', 'TEXT'],
       ['stopped', 'TEXT'], ['action_count', 'INTEGER'], ['open_items', 'INTEGER'], ['newest_item_at', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
@@ -104,7 +111,7 @@ export class Fires {
   // 'capped': a continuation of the approved start `proposal` that may not run: it ran `cap` times already, or one of
   // its runs did not end in time with a successful host outcome (`cap.within_ms`), checked in the same transaction.
   begin(fire: string, track: string, now: number, max: number, proposal: string | null = null,
-        cap?: { runs: number; within_ms: number }):
+        cap?: Cap):
     'ok' | 'running' | 'limit' | 'capped' {
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -112,6 +119,7 @@ export class Fires {
       let result: 'ok' | 'running' | 'limit' | 'capped' = 'ok';
       const capped = () => {
         if (cap === undefined) return false;
+        if (cap.last && this.lastEnded(track)?.fire_id !== cap.last) return true;
         const seen = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(status != 'ended' OR outcome IS NULL
           -- A plan the host only recorded applied nothing: its items are still open, so the next run waits for a person.
           OR outcome = 'planned'
@@ -126,8 +134,12 @@ export class Fires {
         this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error, proposal)
           VALUES (?, ?, 'refused', ?, ?, 'lead_limit', ?)`).run(fire, track, now, now, proposal);
       } else {
-        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, proposal)
-          VALUES (?, ?, 'delivery_unknown', ?, ?)`).run(fire, track, now, proposal);
+        // A manual run or a new grant resets the clock too. Keep one-shot deliveries across grants.
+        const previous = cap ? null : this.lastEnded(track)?.watch;
+        const watch = cap?.watch ?? (previous ? { ...JSON.parse(previous) as Watch, pending: [] } : null);
+        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, proposal, reasons, watch)
+          VALUES (?, ?, 'delivery_unknown', ?, ?, ?, ?)`).run(fire, track, now, proposal,
+          JSON.stringify(cap?.reasons ?? []), watch ? JSON.stringify(watch) : null);
       }
       this.db.exec('COMMIT');
       return result;
@@ -178,9 +190,15 @@ export class Fires {
     return this.db.prepare('SELECT * FROM lead_fires WHERE fire_id = ?').get(fire) as Fire | undefined;
   }
 
+  lastEnded(track: string): Fire | undefined {
+    return this.db.prepare(`SELECT * FROM lead_fires WHERE track = ? AND status = 'ended'
+      ORDER BY ended_at DESC, rowid DESC LIMIT 1`).get(track) as Fire | undefined;
+  }
+
   // The fires one approved start ran, oldest first.
   ofProposal(proposal: string): Fire[] {
-    return this.db.prepare('SELECT * FROM lead_fires WHERE proposal = ? ORDER BY fired_at, rowid').all(proposal) as Fire[];
+    return this.db.prepare(`SELECT * FROM lead_fires WHERE proposal = ? AND status != 'refused'
+      ORDER BY fired_at, rowid`).all(proposal) as Fire[];
   }
 
   // A proposal identifies an api run even if its track has since changed or disappeared.
@@ -197,11 +215,11 @@ export class Fires {
       .run(outcome, fire).changes === 1;
   }
 
-  // Only the first successful read after settlement sets the baseline, even across overlapping checks.
-  recordItems(fire: string, items: ItemSummary): void {
-    this.db.prepare(`UPDATE lead_fires SET open_items = ?, newest_item_at = ?
-      WHERE fire_id = ? AND open_items IS NULL AND outcome IS NOT NULL`)
-      .run(items.open_items, items.newest_item_at, fire);
+  // A check that waited on GitHub must not overwrite another check's observations.
+  recordItems(last: Fire, items: ItemSummary, watch: Watch): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET open_items = ?, newest_item_at = ?, watch = ?
+      WHERE fire_id = ? AND watch IS ? AND status = 'ended' AND outcome IS NOT NULL`)
+      .run(items.open_items, items.newest_item_at, JSON.stringify(watch), last.fire_id, last.watch ?? null).changes === 1;
   }
 
   failOutcome(fire: string, error: string, now: number): boolean {
@@ -268,7 +286,7 @@ export const inTime = (leads: Leads, run: Fire) =>
 
 // Takes the track's lease or refuses the start, logging a busy track or a full limit.
 function lease(leads: Leads, fires: Fires, id: string, track: string, now: number,
-               proposal: string | null = null, cap?: { runs: number; within_ms: number }): void {
+               proposal: string | null = null, cap?: Cap): void {
   const begun = fires.begin(id, track, now, leads.max_live, proposal, cap);
   if (begun === 'capped') throw new FixedError('lead_capped');
   if (begun === 'running') {
@@ -317,7 +335,7 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
 // writes `start-<fire>.json` for the host, which starts `agens lead run --fire <id>` in its own container. A start
 // file that cannot be written frees the lease again.
 export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>, now: number,
-                      proposal: string | null = null, runs = 1, cap?: { runs: number; within_ms: number }): Fire {
+                      proposal: string | null = null, runs = 1, cap?: Cap): Fire {
   const id = randomBytes(8).toString('hex');
   const track = trackKey(target);
   const start = join(leads.run!.out_path, `start-${id}.json`);
@@ -461,28 +479,34 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   // The last line, for the host: each listed track, whether a lead holds it, and its open sub-issues. A track with open
   // items and no lead is idle. An unreadable count or time fails the check.
   const held = new Set(fires.live().map((run) => run.track));
-  const tracks: { track: string; live: boolean; waiting: boolean; open_items: number | null; newest_item_at: string | null }[] = [];
+  const stuck = readStuck(leads.stuck_path, now);
+  const tracks = [];
   for (const target of leads.tracks) {
     const track = trackKey(target);
     let live = held.has(track);
-    // A run settled during the request must wait for a fresh read.
     const next = proposals && !live && target.runner === 'api' ? standing(leads, fires, proposals, track) : undefined;
     let items: ItemSummary | null = null;
+    let reasons: Reason[] = [];
     try {
       const result = await openItems(target, AbortSignal.timeout(30_000));
-      items = typeof result === 'number' ? { open_items: result, newest_item_at: null } : result;
+      items = typeof result === 'number' ? { open_items: result, newest_item_at: null, items: [] } : result;
+      if (next && target.runner === 'api') {
+        if (items.items.filter((item) => item.state === 'open').length !== items.open_items) throw new FixedError('github_unconfirmed');
+        const due = await observe(leads, target, next.last, items, comments, stuck, now);
+        reasons = due.reasons;
+        if (fires.recordItems(next.last, items, due.watch)) {
+          const continued = proceed(leads, fires, target, next, due, now);
+          if (continued === 'started') live = true;
+          if (continued === 'failed') ok = false;
+        }
+      }
     } catch (error) {
       ok = false;
-      log.warn({ event: 'lead_items_unread', track: trackKey(target), ...failure(error) });
+      items = null;
+      log.warn({ event: 'lead_items_unread', track, ...failure(error) });
     }
-    let waiting = false;
-    if (next && items && target.runner === 'api') {
-      const continued = proceed(leads, fires, target, next, items, now);
-      waiting = continued === 'waiting';
-      if (continued === 'started') live = true;
-      if (continued === 'failed') ok = false;
-    }
-    tracks.push({ track, live, waiting, open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
+    tracks.push({ track, live, waiting: !!next && !live, reasons: items ? reasons : null,
+      open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
   }
   log.info({ event: 'lead_tracks', tracks, idle: tracks.filter((row) => !row.live && !!row.open_items).length });
   return ok;
@@ -560,25 +584,102 @@ function standing(leads: Leads, fires: Fires, proposals: Proposals, track: strin
   if (done.length === 0 || done.length >= runs) return;
   if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned' && run.silenced_at === null
     && inTime(leads, run))) return;
-  return { proposal: grant.id, last: done.at(-1)!, number: done.length + 1, runs };
+  const last = fires.lastEnded(track);
+  if (!last || last.ended_at === null || last.outcome === null || last.outcome === 'planned') return;
+  return { proposal: grant.id, last, number: done.length + 1, runs };
+}
+
+const Stuck = z.object({ stuck: z.array(z.object({
+  item: z.string().refine((item) => {
+    const [repo, number, ...rest] = item.split('#');
+    return !rest.length && repoName.safeParse(repo).success && /^[1-9]\d*$/.test(number ?? '');
+  }),
+  state: z.string().trim().min(1).max(100).regex(/^[^<>\r\n]+$/), hours: z.number().nonnegative(), urgent: z.boolean(),
+})) });
+
+function readStuck(path: string | undefined, now: number) {
+  if (!path) return;
+  try {
+    if (now - statSync(path).mtimeMs <= 60 * MINUTE) {
+      const parsed = Stuck.safeParse(JSON.parse(readFileSync(path, 'utf8')));
+      if (parsed.success) return parsed.data.stuck;
+    }
+  } catch { /* Never log file contents or the operator's path. */ }
+  log.warn({ event: 'lead_stuck_unread' });
+}
+
+async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSummary, comments: Comments,
+                       stuck: ReturnType<typeof readStuck>, now: number) {
+  const since = last.ended_at!;
+  const prior = last.watch ? JSON.parse(last.watch) as Watch : undefined;
+  const pending = prior?.pending ?? [];
+  const add = (reason: Reason['reason'], item: string) => {
+    if (!pending.some((entry) => entry.reason === reason && entry.item === item)) pending.push({ reason, item });
+  };
+  const known: Record<string, string> = {};
+  const open = new Set<string>();
+  const authors = new Set(leads.authors.map((name) => name.toLowerCase()));
+  const builders = new Set(leads.builders?.map((name) => name.toLowerCase()));
+  for (const row of summary.items) {
+    const repo = row.repository_url;
+    const item = trackKey({ repo, number: row.number }).toLowerCase();
+    const previous = prior?.known[item];
+    if (previous && Date.parse(row.updated_at) < Date.parse(previous)) throw new FixedError('github_unconfirmed');
+    const closed = row.state === 'closed';
+    if (closed && Date.parse(row.closed_at) <= since) continue;
+    if (!closed) open.add(item);
+    known[item] = row.updated_at;
+    if (!previous && (prior || Date.parse(row.created_at) > since) && !authors.has(row.user.login.toLowerCase())) {
+      add('added', item);
+    }
+    if (closed && !authors.has(row.closed_by?.login.toLowerCase() ?? '')) add('closed', item);
+    if (Date.parse(row.updated_at) <= since || previous === row.updated_at) continue;
+    const changes = await comments({ ...target, repo, number: row.number }, since, AbortSignal.timeout(30_000));
+    for (const change of changes) {
+      const login = change.author.toLowerCase();
+      // GraphQL Bot logins can lack REST's [bot] suffix.
+      const listed = (names: Set<string>) => names.has(login) || (change.bot && names.has(`${login}[bot]`));
+      if (change.at <= since || listed(authors)) continue;
+      if (listed(builders)) {
+        if (!change.edit && change.body.includes('<!-- shipru stopped-')) add('sent_back', item);
+      } else if (!change.bot && !login.endsWith('[bot]')) add('answered', item);
+    }
+  }
+
+  const reasons = [...pending];
+  const empty = !open.size && !!prior?.empty;
+  if (!open.size && !empty) reasons.push({ reason: 'empty', item: null });
+  if (now - since >= 24 * 60 * MINUTE) reasons.push({ reason: 'daily', item: null });
+  let ready = reasons.length > 0;
+  // An unreadable file cannot prove that a previously delivered pair disappeared.
+  const pairs = new Map<string, z.infer<typeof Stuck>['stuck'][number]>();
+  for (const entry of stuck ?? []) {
+    const key = `${entry.item.toLowerCase()} (${entry.state})`;
+    if (!pairs.has(key) || entry.urgent) pairs.set(key, entry);
+  }
+  const given = (prior?.given ?? []).filter((key) => !stuck || pairs.has(key));
+  for (const [item, entry] of pairs) {
+    if (!open.has(entry.item.toLowerCase()) || given.includes(item)) continue;
+    reasons.push({ reason: 'stuck', item });
+    if (entry.urgent) ready = true;
+  }
+  return { reasons, watch: { known, pending, given, empty }, ready: ready && now - since >= (leads.gap_minutes ?? defaultLeadGap) * MINUTE };
 }
 
 function proceed(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>,
-                 next: NonNullable<ReturnType<typeof standing>>, items: ItemSummary, now: number):
+                 next: NonNullable<ReturnType<typeof standing>>, due: Awaited<ReturnType<typeof observe>>, now: number):
   'started' | 'waiting' | 'none' | 'failed' {
-  const { proposal, last, number, runs } = next;
-  if (last.open_items == null) {
-    fires.recordItems(last.fire_id, items);
-    return 'waiting';
-  }
-  if (!items.open_items || (last.open_items === items.open_items && last.newest_item_at === items.newest_item_at)) {
-    return 'waiting';
-  }
+  const { proposal, number, runs } = next;
+  if (!due.ready) return 'waiting';
+  const { reasons, watch } = due;
+  const given = [...watch.given, ...reasons.flatMap((entry) => entry.reason === 'stuck' ? [entry.item!] : [])];
   // Cap this check at the very next run in case another check already started and settled it.
   if (fires.live().length >= leads.max_live) return 'none';
   try {
     const run = queue(leads, fires, target, now, proposal, runs,
-      { runs: number, within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 });
+      { runs: number, last: next.last.fire_id, reasons,
+        watch: { ...watch, given, pending: [], empty: watch.empty || reasons.some((r) => r.reason === 'empty') },
+        within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 });
     log.info({ event: 'lead_continued', proposal, ...fields(run), run: number, runs });
     if (run.status !== 'running') log.warn({ event: 'lead_continue_failed', proposal, ...fields(run), error: run.error });
     return run.status === 'running' ? 'started' : 'failed';
@@ -643,8 +744,9 @@ function reach(track: RoutineTrack): Reach {
 }
 
 // The track issue's comments since a time, through GitHub's REST API (`since` filters by update time).
-function comments(token: () => Promise<string>): Comments {
+export function comments(token: () => Promise<string>): Comments {
   return async (track, since, signal) => {
+    if (track.runner === 'api') return itemChanges(await token(), track, since, signal);
     const out: Comment[] = [];
     for (let page = 1; page <= 10; page++) {
       const response = await fetch(`${API}/repos/${track.repo}/issues/${track.number}/comments`
@@ -672,15 +774,68 @@ export function trackRepos(track: Track): string[] {
 
 const repoPrefix = `${API}/repos/`;
 const repository = z.string().startsWith(repoPrefix).transform((url) => url.slice(repoPrefix.length)).pipe(repoName);
+const dateTime = z.iso.datetime({ offset: true });
+const actor = z.object({ login: z.string().min(1) });
+const issue = z.object({ repository_url: repository, number: z.int().positive(), updated_at: dateTime,
+  created_at: dateTime, user: actor, pull_request: z.unknown().optional() });
 const SubIssues = z.array(z.discriminatedUnion('state', [
-  z.object({ state: z.literal('open'), repository_url: repository, updated_at: z.iso.datetime({ offset: true }) }),
-  z.object({ state: z.literal('closed') }),
+  issue.extend({ state: z.literal('open') }),
+  issue.extend({ state: z.literal('closed'), closed_at: dateTime, closed_by: actor.nullish() }),
 ]));
+
+// REST's updated_at includes labels and links. GraphQL returns the actual body editor and edit
+// time alongside the comments, so even a bot editing a person's issue is distinguishable.
+const changesQuery = `query($owner:String!, $repo:String!, $number:Int!, $before:String) {
+  repository(owner:$owner, name:$repo) { issue(number:$number) {
+    editor { login __typename } lastEditedAt
+    comments(last:100, before:$before) {
+      nodes { author { login __typename } createdAt body }
+      pageInfo { hasPreviousPage startCursor }
+    }
+  } }
+}`;
+const author = actor.extend({ __typename: z.string() }).nullable();
+const Changes = z.object({ errors: z.never().optional(), data: z.object({ repository: z.object({ issue: z.object({
+  editor: author, lastEditedAt: dateTime.nullable(),
+  comments: z.object({
+    nodes: z.array(z.object({ author, createdAt: dateTime, body: z.string() })),
+    pageInfo: z.object({ hasPreviousPage: z.boolean(), startCursor: z.string().nullable() }),
+  }),
+}) }) }) });
+
+async function itemChanges(token: string, track: Track, since: number, signal: AbortSignal): Promise<Comment[]> {
+  const [owner, repo] = track.repo.split('/');
+  const out: Comment[] = [];
+  let before: string | null = null;
+  for (let page = 0; page < 10; page++) {
+    const response = await fetch(`${API}/graphql`, { method: 'POST', signal, headers: {
+      authorization: `Bearer ${token}`, 'content-type': 'application/json', 'user-agent': 'agens' },
+      body: JSON.stringify({ query: changesQuery, variables: { owner, repo, number: track.number, before } }),
+    }).catch((error: unknown) => { throw new FixedError('github_unconfirmed', error); });
+    const result = Changes.safeParse(response.ok ? await response.json().catch(() => null) : null);
+    if (!result.success) throw new FixedError('github_unconfirmed', response);
+    const { editor, lastEditedAt, comments: { nodes, pageInfo } } = result.data.data.repository.issue;
+    if (!page && lastEditedAt && Date.parse(lastEditedAt) > since) {
+      if (!editor) throw new FixedError('github_unconfirmed');
+      out.push({ edit: true, body: '', at: Date.parse(lastEditedAt), author: editor.login, bot: editor.__typename !== 'User' });
+    }
+    for (const row of nodes) {
+      if (Date.parse(row.createdAt) <= since) continue;
+      if (!row.author) throw new FixedError('github_unconfirmed');
+      out.push({ body: row.body, at: Date.parse(row.createdAt), author: row.author.login, bot: row.author.__typename !== 'User' });
+    }
+    if (!pageInfo.hasPreviousPage || nodes.some((row) => Date.parse(row.createdAt) <= since)) return out;
+    if (!pageInfo.startCursor) break;
+    before = pageInfo.startCursor;
+  }
+  throw new FixedError('github_unconfirmed');
+}
 
 // Count and date the same set of open sub-issues, across all pages.
 export function openItems(token: () => Promise<string>): OpenItems {
   return async (track, signal) => {
     const repos = new Set(trackRepos(track).map((repo) => repo.toLowerCase()));
+    const items: ItemSummary['items'] = [];
     let count = 0;
     let newest: string | null = null;
     for (let page = 1; page <= 10; page++) {
@@ -693,11 +848,13 @@ export function openItems(token: () => Promise<string>): OpenItems {
       const rows = SubIssues.safeParse(response.ok ? await response.json().catch(() => null) : null);
       if (!rows.success) throw new FixedError('github_unconfirmed', response);
       for (const row of rows.data) {
-        if (row.state === 'closed' || !repos.has(row.repository_url.toLowerCase())) continue;
+        if (row.pull_request || !repos.has(row.repository_url.toLowerCase())) continue;
+        items.push(row);
+        if (row.state === 'closed') continue;
         count++;
         if (newest === null || Date.parse(row.updated_at) > Date.parse(newest)) newest = row.updated_at;
       }
-      if (rows.data.length < 100) return { open_items: count, newest_item_at: newest };
+      if (rows.data.length < 100) return { items, open_items: count, newest_item_at: newest };
     }
     throw new FixedError('github_unconfirmed');
   };

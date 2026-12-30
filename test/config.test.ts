@@ -127,6 +127,21 @@ it("keeps the agent's token target at its original path when a job overrides it"
   });
 });
 
+it('standing leads default to a twenty minute gap and reject malformed watch settings', () => {
+  const github_app = { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example', permissions: { issues: 'read' } };
+  const track = { runner: 'routine', repo: 'example/repo', number: 1, fire_url: 'https://example.org', token_file: 'token' };
+  const config = (settings: object) => ({ ...base(), bash: { workdir: '/w', github_app },
+    leads: { tracks: [track], authors: ['example'], ...settings } });
+  writeFileSync(path, JSON.stringify(config({})));
+  expect(loadConfig(path).leads).toMatchObject({ gap_minutes: 20, builders: [] });
+  const settings = { gap_minutes: 5, builders: ['example[bot]'], stuck_path: join(folder, 'stuck.json') };
+  writeFileSync(path, JSON.stringify(config(settings)));
+  expect(loadConfig(path).leads).toMatchObject(settings);
+  for (const bad of [{ gap_minutes: -1 }, { builders: ['bad login'] }, { stuck_path: 'relative' }]) {
+    expect(failed(config(bad))).toMatchObject({ error: 'invalid_config' });
+  }
+});
+
 it('names the issues permission required by leads', () => {
   const github_app = { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example', permissions: { contents: 'read' } };
   const track = { runner: 'routine', repo: 'example/repo', number: 1, fire_url: 'https://example.org', token_file: 'token' };
