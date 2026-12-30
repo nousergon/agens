@@ -1,6 +1,6 @@
-// Whether a reply carries a source: a footnote marker or a line that starts with "Sources:".
+// A source is an inline Markdown link with an HTTP or HTTPS address.
 export function cites(reply: string): boolean {
-  return /[¹²³⁴⁵⁶⁷⁸⁹⁰]/.test(reply) || /^Sources:/m.test(reply);
+  return /\[[^[\]\r\n]+\]\(https?:\/\/[^\s<>"|\\)]+\)/i.test(reply);
 }
 
 export function uncited(reply: string, usedTool: boolean): boolean {
