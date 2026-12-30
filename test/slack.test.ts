@@ -73,7 +73,7 @@ function config(dir: string, port: number) {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     context_path: join(dir, 'role.md'), context_sha256: createHash('sha256').update(role).digest('hex'),
     state_path: ':memory:',
-    router: { base_url: `http://127.0.0.1:${port}/v1`, key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: `http://127.0.0.1:${port}/v1`, key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' },
   } satisfies Config;
 }
@@ -188,7 +188,7 @@ it('Home publishes lead tracks only for a listed user in the configured Slack wo
   const settings = { ...config(dir, 0), leads: { tracks: [{ runner: 'api', repo: 'example/project', number: 7 }],
     authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
     run: { brief_path: join(dir, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 600,
-      out_path: join(dir, 'out'), workdir: join(dir, 'work'), max_steps: 50 } } } satisfies Config;
+      out_path: join(dir, 'out'), workdir: join(dir, 'work'), models: ['lead-model'], max_steps: 50 } } } satisfies Config;
   const state = new State(settings);
   vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
   vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
@@ -216,8 +216,8 @@ it('Home publishes lead tracks only for a listed user in the configured Slack wo
     await open(settings.workspace, settings.app, 'UREADER');
     expect(call.mock.calls.filter(([method]) => method === 'views.publish')).toEqual([
       ['views.publish', expect.objectContaining({ user_id: 'UREADER', view: { type: 'home', blocks: [
-        expect.objectContaining({ text: { type: 'mrkdwn', text: 'Agent: example-model (settings)' } }),
-        expect.objectContaining({ text: { type: 'mrkdwn', text: 'example/project#7: example-model (settings)' } }),
+        expect.objectContaining({ text: { type: 'plain_text', text: 'Lead models (default): lead-model' } }),
+        expect.objectContaining({ text: { type: 'plain_text', text: 'example/project#7 (default)' } }),
       ] } })],
     ]);
   } finally {
@@ -230,7 +230,7 @@ describe('slack app manifest', () => {
   const base: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     context_path: 'role.md', context_sha256: '0'.repeat(64), state_path: ':memory:',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
   };
   const scopes = (output: string) => output.split('\n')
     .filter((line) => line.startsWith('      - ') && line.includes(':'))
@@ -284,6 +284,7 @@ describe('slack app manifest', () => {
 
   it('thread_history adds the history scopes once each and keeps them sorted', () => {
     const output = slackManifest({ ...base, thread_history: { max_messages: 20, max_chars: 4000 } }, 'Example');
+    expect(events(output)).toEqual(['app_mention', 'message.im', 'message.channels', 'message.groups']);
     expect(scopes(output)).toEqual(['app_mentions:read', 'channels:history', 'chat:write',
       'groups:history', 'im:history', 'im:read']);
   });
@@ -406,6 +407,39 @@ describe('thread history reader', () => {
       turns: 3, dropped: 0 });
   });
 
+  it('a mention of a person does not take the thread from a bot outside the context limit', async () => {
+    const { client: fake } = client([[message(1, 'UBOT', 'Answer'), message(2, 'UREADER', 'Ask <@UVISITOR>')],
+      [message(3, 'UVISITOR', 'Here'), message(4, 'UREADER', 'More')]]);
+    const history = threadHistory(settings({ max_messages: 1, max_chars: 1000 }), fake);
+    expect(await history({ ...event, implicit: true }, signal)).toEqual([{ role: 'user', content: 'More' }]);
+  });
+
+  it('a broadcast or file share can redirect a thread without entering model history', async () => {
+    const messages = [message(1, 'UBOT', 'Answer'),
+      message(2, 'UREADER', 'Ask <@UOTHER>', { subtype: 'thread_broadcast' })];
+    const read = () => threadHistory(settings(), client([messages]).client)({ ...event, implicit: true }, signal);
+    expect(await read()).toBeNull();
+    messages.push(message(3, 'UREADER', 'Ask <@UBOT>', { subtype: 'file_share' }));
+    expect(await read()).toEqual([]);
+  });
+
+  it.each([{}, { subtype: 'file_share' }])('a missing author cannot leave the previous agent in charge (%j)', async (extra) => {
+    const { client: fake } = client([[message(1, 'UBOT', 'Answer'), { ts: '100.000002', text: '<@UOTHER>', ...extra }]]);
+    await expect(threadHistory(settings(), fake)({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
+  });
+
+  it('an older page cannot give the thread back to a previous bot', async () => {
+    const { client: fake } = client([[message(1, 'UREADER', 'Question'),
+      message(3, 'UOTHER', 'Latest', { bot_id: 'BOTHER' })], [message(2, 'UBOT', 'Earlier')]]);
+    await expect(threadHistory(settings(), fake)({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
+  });
+
+  it('a missing cursor cannot route a reply from a partial thread', async () => {
+    const replies = async () => ({ messages: [message(1, 'UBOT', 'Answer')], has_more: true });
+    const history = threadHistory(settings(), { conversations: { replies } });
+    await expect(history({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
+  });
+
   it('a long thread keeps its newest turns within both caps, which count only earlier messages', async () => {
     vi.spyOn(log, 'info').mockImplementation(() => log);
     const history = [1, 2, 3, 4, 5, 6].map((n) =>
@@ -413,10 +447,10 @@ describe('thread history reader', () => {
     const read = (caps: { max_messages: number; max_chars: number }) =>
       threadHistory(settings(caps), client([history]).client)(event, signal);
     // Count cap: the newest three are 4 (bot), 5 and 6; the leading bot turn is dropped.
-    expect((await read({ max_messages: 3, max_chars: 200_000 })).map((turn) => turn.content[0]))
+    expect((await read({ max_messages: 3, max_chars: 200_000 }))!.map((turn) => turn.content[0]))
       .toEqual(['5', '6']);
     // Character cap: 3 x 300 fits in 1000; a fourth turn would pass it.
-    expect((await read({ max_messages: 200, max_chars: 1000 })).map((turn) => turn.content[0]))
+    expect((await read({ max_messages: 200, max_chars: 1000 }))!.map((turn) => turn.content[0]))
       .toEqual(['5', '6']);
     // 4 x 300 = 1200: the cap counts earlier turns only, never the current message.
     expect(await read({ max_messages: 200, max_chars: 1200 })).toHaveLength(4);

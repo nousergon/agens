@@ -71,7 +71,7 @@ beforeEach(() => {
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     wiki: { repo_path: repo, inbox_path: join(folder, 'inbox'), prompt_path: join(folder, 'prompt.md'),
       prompt_sha256: '', author: 'gen', secret_scan_config: join(folder, 'gitleaks.toml'), notes_bytes: 8192 },
   };
@@ -119,7 +119,6 @@ it('check names each broken rule by a fixed code, so a bad page never reaches th
 });
 
 it('merges each inbox with one model call into one pushed commit, keeps provenance, flags a disagreement, and deletes only merged notes', async () => {
-  state.setPick('picked', 'UREADER', 'then');
   note('gen', 'a1', 'Deploys run at 10:00 UTC [see](x.md).');
   note('gen', 'a2', 'Brian owns the wiki.', 'Brian in a DM', '2026-12-23');
   note('gen', 'a3', 'Not placed.');
@@ -136,8 +135,6 @@ it('merges each inbox with one model call into one pushed commit, keeps provenan
   const seen = lines();
   expect(await consolidate(config.wiki, state, answer, 'run-1')).toBe(false);
   expect(answer).toHaveBeenCalledTimes(2);
-  expect(answer).toHaveBeenCalledWith(expect.any(Array), expect.any(AbortSignal), ['wiki', 'gen'],
-    expect.any(String), undefined, 'picked');
   expect(JSON.parse(answer.mock.calls[0]![0][0]!.content)).toEqual({ author: 'gen', today, page_limit_bytes: 4096,
     pages: [{ name: 'deploys', description: 'How deploys run.', bytes: Buffer.byteLength(seed.deploys), facts: [owner] }],
     notes: [
@@ -466,7 +463,7 @@ it('a teammate writes only its own inbox, and a bash workdir that overlaps the i
   const file = join(folder, 'config.json');
   const base = { workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: 'a'.repeat(64),
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     wiki: { ...config.wiki, prompt_sha256: 'a'.repeat(64) } };
   for (const workdir of [join(folder, 'inbox'), folder, join(folder, 'inbox', 'gen', 'work')]) {
     writeFileSync(file, JSON.stringify({ ...base, bash: { workdir } }));

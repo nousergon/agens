@@ -27,11 +27,14 @@ const envelope = z.object({
 export type Kind = 'dm' | 'mention';
 // ts is the admitted message's own timestamp. threaded is true when it was posted inside a thread.
 export type Event = { event_id: string; kind: Kind; text: string; channel: string; thread: string; ts: string;
-  threaded: boolean; user?: string };
+  threaded: boolean; implicit?: boolean; user?: string };
 
 export function listedSlackUser(config: Config, workspace: string, app: string, user: string): boolean {
   return workspace === config.workspace && app === config.app && config.users.includes(user) && user !== config.bot_user;
 }
+
+// Slack user mentions, including the older form with a display label.
+export const userMentions = (text: string) => Array.from(text.matchAll(/<@([UW][A-Z0-9]+)(?:\|[^<>]*)?>/g), (match) => match[1]!);
 
 export function admit(config: Config, input: unknown): Event | undefined {
   const parsed = envelope.safeParse(input);
@@ -41,20 +44,21 @@ export function admit(config: Config, input: unknown): Event | undefined {
   if (!listedSlackUser(config, data.team_id, data.api_app_id, event.user) ||
       event.bot_id || event.subtype || data.is_ext_shared_channel || event.is_ext_shared_channel ||
       Buffer.byteLength(event.text) > 20_000) return;
-  const dm = event.type === 'message';
-  if (dm ? !(event.channel_type === 'im' && event.channel.startsWith('D')) :
-      !config.channels.includes(event.channel)) return;
+  const dm = event.type === 'message' && event.channel_type === 'im';
+  if (dm ? !event.channel.startsWith('D') : !config.channels.includes(event.channel)) return;
+  const implicit = event.type === 'message' && !dm;
+  if (implicit && (!config.thread_history || (event.channel_type !== 'channel' && event.channel_type !== 'group') ||
+      !event.thread_ts || event.thread_ts === event.ts || userMentions(event.text).length)) return;
   const mention = `<@${config.bot_user}>`;
   const text = (event.text.startsWith(mention) ? event.text.slice(mention.length) : event.text).trim();
   if (text) {
     return { event_id: data.event_id, kind: dm ? 'dm' : 'mention', text,
       channel: event.channel, thread: event.thread_ts ?? event.ts, ts: event.ts,
-      threaded: event.thread_ts !== undefined, user: event.user };
+      threaded: event.thread_ts !== undefined, user: event.user, ...implicit ? { implicit } : {} };
   }
 }
 
-export function slackReply(event: Event, reply: string, formatted = false) {
-  if (formatted) return { ...plainPost(event.channel, '', event.thread), text: reply, mrkdwn: true, parse: 'none' as const };
+export function slackReply(event: Event, reply: string) {
   return slackPost(event.channel, reply, event.thread);
 }
 
