@@ -307,7 +307,7 @@ it('an overlong reply goes back to the model once and the second is sent; a fail
 
 it('uncited_fact_is_sent_back_once', async () => {
   const first = 'There were 12 merged.';
-  const second = 'There were 12 merged.¹\nSources: ¹ GitHub search';
+  const second = '[GitHub search](https://example.com/search) shows 12 merged.';
   const answer = vi.fn()
     .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
     .mockResolvedValueOnce({ reply: second, served: 'example-served', steps: 1 });
@@ -321,7 +321,7 @@ it('uncited_fact_is_sent_back_once', async () => {
     expect(answer).toHaveBeenNthCalledWith(2, [
       { role: 'user', content: 'Hello' },
       { role: 'assistant', content: first },
-      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add one line at the end starting with "Sources:" naming where you read the facts. List each source once.' },
+      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and turn the words that name each source into a Markdown link to where you read it, as in: the [alert sorter\'s track](https://example.com/issue) has nine open items. Add no numbers and no list of sources.' },
     ], expect.any(AbortSignal), ['reply', envelope.event.thread_ts], envelope.event_id, envelope.event.user);
     expect(texts(send)).toEqual([second]);
     expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'reply_uncited_repaired'))
@@ -332,7 +332,7 @@ it('uncited_fact_is_sent_back_once', async () => {
 });
 
 it.each([
-  '12 merged.¹\nSources: ¹ x', "I can't read that repository.", 'Done, see above.',
+  'The [search results](https://example.com/search) show 12.', "I can't read that repository.", 'Done, see above.',
 ])('cited_or_unknown_reply_is_posted_as_is: %s', async (reply) => {
   const answer = vi.fn().mockResolvedValueOnce({ reply, served: 'example-served', steps: 2 });
   const send = vi.fn();
@@ -387,16 +387,15 @@ it('uncited_repair_runs_once and requests shortening in the same turn', async ()
     await new Runtime(config, state, answer, send, none).receive(envelope, signal);
     expect(answer).toHaveBeenCalledTimes(2);
     const note = answer.mock.calls[1]![0].at(-1).content;
-    expect(note).toContain('"Sources:"');
-    expect(note).toContain('each source once');
-    expect(note).not.toContain('each fact');
+    expect(note).toContain('Markdown link');
+    expect(note).not.toMatch(/Sources:|[¹²³⁴⁵⁶⁷⁸⁹⁰]/);
     expect(note).toContain('Your reply has 64 words; replies here are at most 50.');
     expect(info).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened' }));
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shorten_failed', error: 'rewrite_unsourced' }));
     expect(texts(send)).toEqual([first]);
     expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
     // A shorter rewrite with its source replaces it.
-    const cited = '12 merged.¹\nSources: ¹ x';
+    const cited = 'The [search results](https://example.com/search) show 12.';
     answer = vi.fn()
       .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 2 })
       .mockResolvedValueOnce({ reply: cited, served: 'example-served', steps: 1 });
