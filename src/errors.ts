@@ -138,7 +138,7 @@ export class ModelError extends FixedError {
 }
 
 // A sign-in or setup failure (401, 403, or a model the router does not have) needs the operator; another model may
-// sit on another account or key. A 400, or any other 4xx, is the request itself, which the next model would refuse
+// sit on another account or key. An unclassified 4xx is the request itself, which the next model would refuse
 // too. A 408 or any 5xx is the router or its upstream failing: the model is down for this call (decision 0030).
 const statusClasses = new Map<number, ModelClass>([
   [429, 'model_limit'], [402, 'model_credit'], [503, 'model_down'], [408, 'model_down'],
@@ -159,8 +159,9 @@ export function classify(error: unknown): ModelClass {
   if (error instanceof RequestError) return planClasses.get(error.code) ?? 'model_setup';
   if (!APICallError.isInstance(error) || error.statusCode === undefined) return 'model_down';
   const status = error.statusCode;
-  // A router before its fixed statuses says a spent budget as 422 with LiteLLM's budget_exceeded. Only a 422 counts,
-  // so a 400 still stops and a 401 or 403 still raises the setup alarm.
+  // Anthropic reports an empty account as a 400.
+  if (status === 400 && /credit balance is too low/i.test(error.message)) return 'model_credit';
+  // A router before its fixed statuses says a spent budget as 422 with LiteLLM's budget_exceeded.
   if (status === 422 && (error.data as { error?: { type?: unknown } } | undefined)?.error?.type === 'budget_exceeded') {
     return 'model_credit';
   }
