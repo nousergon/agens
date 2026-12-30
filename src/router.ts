@@ -101,7 +101,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     const chain = lead?.models ?? models(config, pick(listed), listed).chain;
     const shared = context();
     // One reply has one step budget across the chain: each model request counts once, where it is made (the AI SDK's
-    // per-call hook, or the plan connector's report). A model that made more than one request had tool calls, run
+    // per-step hook, or the plan connector's report). A model that made more than one request had tool calls, run
     // or not, whose effects can be neither undone nor safely repeated, so no other model follows it.
     const tools = toolbox?.tools(event_id, requester);
     let used = 0;
@@ -144,7 +144,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           maxRetries: isLead ? 7 : 0,
           telemetry: { isEnabled: false },
           onWarning: () => {},
-          onLanguageModelCallStart: requested,
+          onStepStart: requested,
         });
         if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
         const reply = { reply: result.text.trim() || null, served: result.response.modelId || null };

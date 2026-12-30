@@ -592,6 +592,37 @@ it('router_restart_failed_lead_run: a lead retries only the failed request after
 });
 
 it.each([
+  [503, 'model_down', 8], [429, 'model_limit', 2],
+] as const)('lead_retries_blocked_fallback: retries ending in HTTP %i spend one step', async (status, error, calls) => {
+  const models = ['example-first', 'example-second'];
+  const config = loadConfig(configFile(models));
+  const requests: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    const model = String(JSON.parse(String(init.body)).model);
+    requests.push(model);
+    if (model === models[0]) return Response.json({ error: { message: 'failed' } }, { status: requests.length === 1 ? 503 : status });
+    return Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
+  });
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const { toolbox } = countingToolbox(2);
+  const [turns, signal] = hello();
+  const lead = { models, tried: [] };
+  vi.useFakeTimers();
+  try {
+    const run = router(config, 'Role', undefined, undefined, toolbox)(turns, signal, ['lead', 'track'],
+      undefined, undefined, lead);
+    const result = expect(run).resolves.toMatchObject({ reply: 'Hi', served: models[1], fallback: { from: models[0], error } });
+    await vi.advanceTimersByTimeAsync(254_000);
+    await result;
+    expect(lead.tried).toEqual([{ model: models[0], error, requests: 1 }]);
+    expect(requests).toEqual([...Array(calls).fill(models[0]), models[1]]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
   [429, 'model_limit'], [402, 'model_credit'], [503, 'model_down'], [401, 'model_setup'],
 ] as const)('retry_error_lost_its_class: the final HTTP %i determines the failure', (statusCode, code) => {
   const last = new APICallError({ message: 'failed', url: 'https://example.com', requestBodyValues: {}, statusCode });
