@@ -71,7 +71,7 @@ beforeEach(() => {
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     wiki: { repo_path: repo, inbox_path: join(folder, 'inbox'), prompt_path: join(folder, 'prompt.md'),
       prompt_sha256: '', author: 'gen', secret_scan_config: join(folder, 'gitleaks.toml'), notes_bytes: 8192 },
   };
@@ -463,7 +463,7 @@ it('a teammate writes only its own inbox, and a bash workdir that overlaps the i
   const file = join(folder, 'config.json');
   const base = { workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: 'a'.repeat(64),
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     wiki: { ...config.wiki, prompt_sha256: 'a'.repeat(64) } };
   for (const workdir of [join(folder, 'inbox'), folder, join(folder, 'inbox', 'gen', 'work')]) {
     writeFileSync(file, JSON.stringify({ ...base, bash: { workdir } }));

@@ -32,7 +32,7 @@ beforeEach(() => {
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UAPPROVER'], channels: ['CWORK'],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '0'.repeat(64),
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' },
     approvals: { approvers: ['UAPPROVER'], repos: ['example/queue'], outbox_path: join(folder, 'outbox'),
       expire_minutes: 60, github_token_file: join(folder, 'github-token'), github_api_url: 'https://api.github.example' },
@@ -299,7 +299,7 @@ it.each([
   const runs = join(folder, 'runs');
   const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1,
     run: { brief_path: join(folder, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: runs,
-      workdir: join(folder, 'work'), max_steps: 50 } };
+      workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -365,7 +365,7 @@ it('approved runs still settle or time out after their track is removed', async 
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -391,7 +391,7 @@ function handFiredRun(runner: 'api' | 'routine' = 'api') {
   const routine = { ...track, runner: 'routine' as const, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
   const leads = { tracks: runner === 'api' ? [api] : [routine, { ...api, number: 13 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -449,7 +449,7 @@ it('a recorded plan settles its run as planned and ends its start, and a bad out
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -481,7 +481,7 @@ it('a host outcome that carries its whole plan settles its run, and its one URL 
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -505,7 +505,7 @@ it('a run that outlived its deadline never continues a standing start, even when
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -541,7 +541,7 @@ it('a continuation whose start file cannot be written fails the check and says w
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -568,7 +568,7 @@ it('an api start that no run takes within the wait fails, frees its lease and it
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
     silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
-      out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
+      out_path: runs, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
   vi.spyOn(log, 'warn').mockImplementation(() => log);

@@ -34,7 +34,7 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
-function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update') {
+function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update' | 'draft' | 'no-ids') {
   const path = join(folder, 'krepis-agent');
   const evidence = join(folder, 'record.json');
   writeFileSync(path, `#!${process.execPath}
@@ -106,8 +106,14 @@ createInterface({ input: process.stdin }).on('close', () => writeFileSync(record
         text += ' ' + payload.result.content[0].text;
       }
     }
-    send({ method: 'session/update', params: { sessionId: 'session',
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    if (scenario === 'draft' || scenario === 'no-ids') {
+      for (const [messageId, text] of [['a', 'Dra'], ['a', 'ft'], ['b', 'Ans'], ['b', 'wer']]) {
+        update({ sessionUpdate: 'agent_message_chunk', messageId: scenario === 'draft' ? messageId : undefined,
+          content: { type: 'text', text } });
+      }
+    } else {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
+    }
     send({ id, result: { stopReason: 'end_turn',
       _meta: { workedBy: [{ model: scenario === 'wrong-model' ? 'different' : 'sample', family: 'example' }] } } });
   });
@@ -190,6 +196,18 @@ it('spawn_without_pipes_crashed: a start with no file descriptors is a setup fai
   await expect.poll(servers).toBe(before);
 });
 
+it('draft_joined_to_the_answer: only the last message is the reply', async () => {
+  agent('draft');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'Answer', served: 'sample', steps: 1 });
+});
+
+it('connector_without_message_ids: all chunks belong to one message', async () => {
+  agent('no-ids');
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+    .resolves.toEqual({ reply: 'DraftAnswer', served: 'sample', steps: 1 });
+});
+
 // Every tool_call_update cleared the reply, so a late update to a finished call dropped the answer.
 it('late_tool_update_dropped_reply: only a new tool call clears the text and counts a step', async () => {
   agent('late-update');
@@ -222,7 +240,7 @@ it('trailing_slash_doubled_path: every router URL has one slash before its path'
   const config: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: 'https://router.example/v1//', key_env: 'EXAMPLE_KEY', model: 'example-api' },
+    router: { base_url: 'https://router.example/v1//', key_env: 'EXAMPLE_KEY', models: ['example-api'] },
   };
   const urls: string[] = [];
   vi.stubGlobal('fetch', async (url: string) => {
@@ -261,14 +279,14 @@ it('sends session/cancel before the child sees EOF', async () => {
   expect(calls()).toEqual(['initialize', 'session/new', 'session/prompt', 'session/cancel']);
 });
 
-it('an ACP limit keeps the reset time and sends nothing to the API', async () => {
+it('advances from an ACP plan limit to the next API model in the same list', async () => {
   agent('limit');
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_limit');
   vi.stubEnv('EXAMPLE_KEY', 'invented');
   const config: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', model: base.model },
+    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', models: [base.model, 'example-api'] },
   };
   const attempts: Array<Record<string, unknown>> = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -277,8 +295,10 @@ it('an ACP limit keeps the reset time and sends nothing to the API', async () =>
     return Response.json({ model: 'example-api', choices: [{ message: { content: 'API answered.' } }] });
   });
   await expect(router(config, base.system)(base.turns, AbortSignal.timeout(5000), ['reply', '1.000'], 'event', 'UREADER'))
-    .rejects.toMatchObject({ message: 'model_limit', attempt: { model: base.model, resetsAt: Date.parse('2027-01-04T00:00:00Z') / 1000 } });
-  expect(attempts).toEqual([]);
+    .resolves.toMatchObject({ reply: 'API answered.', served: 'example-api' });
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0]).toHaveProperty('model', 'example-api');
+  expect(attempts[0]).not.toHaveProperty('fallbacks');
 }, 10_000);
 
 // Modes were taken from the named list when every row there had one, so a plan model it left out went to the API.
@@ -288,7 +308,7 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
   const config: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', model: base.model },
+    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', models: [base.model, 'example-api'] },
     model_picker: { choosers: ['UREADER'] },
   };
   const attempts: unknown[] = [];
@@ -302,7 +322,7 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
       : [{ id: base.model, mode: 'claude-plan' }, { id: 'example-api', mode: 'chat' }] });
   });
   const inventory = catalog(config, true);
-  await expect(router(config, base.system, undefined, undefined, inventory)(
+  await expect(router(config, base.system, undefined, undefined, undefined, undefined, inventory)(
     base.turns, AbortSignal.timeout(5000), ['reply', 'a\n☃' + 'x'.repeat(90)], 'event', 'UREADER')).resolves.toMatchObject({ reply: 'Hi back', served: base.model });
   expect(attempts).toEqual([]);
   const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;

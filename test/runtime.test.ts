@@ -8,6 +8,7 @@ import { admit } from '../src/events.js';
 import type { Config } from '../src/config.js';
 import { Health } from '../src/health.js';
 import { FixedError } from '../src/errors.js';
+import { job } from '../src/job.js';
 import { Catalog } from '../src/catalog.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
@@ -31,7 +32,7 @@ beforeEach(() => {
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
   };
   state = new State(config);
 });
@@ -77,7 +78,7 @@ describe('thread history', () => {
     const result = await new Runtime(config, state, answer, vi.fn(), history, undefined, true)
       .receive({ ...envelope, event: { ...envelope.event, thread_ts: undefined, type: 'app_mention', channel: 'CEXAMPLE', text: '<@UBOT> Hello' } }, signal);
     expect(history).not.toHaveBeenCalled();
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), ['reply', '123.456789'], 'example-event', 'UREADER', undefined);
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), ['reply', '123.456789'], 'example-event', 'UREADER');
     expect(result).toMatchObject({ status: 'delivered' });
 
     const threadState = new State({ ...config, state_path: join(folder, 'thread.db') });
@@ -88,7 +89,7 @@ describe('thread history', () => {
       expect(threadHistory).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
         threaded: true }), expect.any(AbortSignal));
       expect(threadAnswer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], expect.any(AbortSignal),
-        ['reply', '120.456789'], 'example-event', 'UREADER', undefined);
+        ['reply', '120.456789'], 'example-event', 'UREADER');
     } finally {
       threadState.close();
     }
@@ -320,8 +321,8 @@ it('uncited_fact_is_sent_back_once', async () => {
     expect(answer).toHaveBeenNthCalledWith(2, [
       { role: 'user', content: 'Hello' },
       { role: 'assistant', content: first },
-      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add a footnote ¹ to each fact you read, with a Sources line naming where you read it.' },
-    ], expect.any(AbortSignal), ['reply', envelope.event.thread_ts], envelope.event_id, envelope.event.user, undefined);
+      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add one line at the end starting with "Sources:" naming where you read the facts. List each source once.' },
+    ], expect.any(AbortSignal), ['reply', envelope.event.thread_ts], envelope.event_id, envelope.event.user);
     expect(texts(send)).toEqual([second]);
     expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'reply_uncited_repaired'))
       .toEqual([[{ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: true }]]);
@@ -386,7 +387,9 @@ it('uncited_repair_runs_once and requests shortening in the same turn', async ()
     await new Runtime(config, state, answer, send, none).receive(envelope, signal);
     expect(answer).toHaveBeenCalledTimes(2);
     const note = answer.mock.calls[1]![0].at(-1).content;
-    expect(note).toContain('add a footnote ¹ to each fact you read, with a Sources line');
+    expect(note).toContain('"Sources:"');
+    expect(note).toContain('each source once');
+    expect(note).not.toContain('each fact');
     expect(note).toContain('Your reply has 64 words; replies here are at most 50.');
     expect(info).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened' }));
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shorten_failed', error: 'rewrite_unsourced' }));
@@ -432,4 +435,48 @@ it.each([
     warn.mockRestore();
     info.mockRestore();
   }
+});
+
+// A person once could not tell that a reply came from a fallback model rather than the one they picked.
+it('fallback_reply_says_which_model_answered', async () => {
+  const line = '\n\n_Answered by example-second because example-first is not set up correctly._';
+  const fallback = { from: 'example-first', error: 'model_setup' as const };
+  const info = vi.spyOn(log, 'info');
+  const send = vi.fn();
+  await new Runtime(config, state, vi.fn(async () => ({ reply: 'Hello back.', served: 'example-second', fallback })), send, none)
+    .receive(envelope, signal);
+  expect(texts(send)).toEqual(['Hello back.' + line]);
+  expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_finished', served: 'example-second', fallback }));
+
+  // The first model answered: no line.
+  const plain = vi.fn();
+  await new Runtime(config, state, vi.fn(async () => ({ reply: 'Hello back.', served: 'example-first', fallback: null })), plain, none)
+    .receive({ ...envelope, event_id: 'plain-event' }, signal);
+  expect(texts(plain)).toEqual(['Hello back.']);
+
+  // After the shorten pass the second answer's fallback wins, whichever way it goes.
+  config.reply_max_words = 5;
+  const long = 'word '.repeat(10).trim();
+  const shortened = vi.fn();
+  await new Runtime(config, state, vi.fn()
+    .mockResolvedValueOnce({ reply: long, served: 'example-first', fallback: null })
+    .mockResolvedValueOnce({ reply: 'Short.', served: 'example-third', fallback: { from: 'example-first', error: 'model_limit' } }),
+  shortened, none).receive({ ...envelope, event_id: 'shortened-event' }, signal);
+  expect(texts(shortened)).toEqual(['Short.\n\n_Answered by example-third because example-first reached its limit._']);
+  const cleared = vi.fn();
+  await new Runtime(config, state, vi.fn()
+    .mockResolvedValueOnce({ reply: long, served: 'example-second', fallback })
+    .mockResolvedValueOnce({ reply: 'Short.', served: 'example-first', fallback: null }),
+  cleared, none).receive({ ...envelope, event_id: 'cleared-event' }, signal);
+  expect(texts(cleared)).toEqual(['Short.']);
+  delete config.reply_max_words;
+
+  // A scheduled job's post carries the same line.
+  const posted: string[] = [];
+  await job(config, state, vi.fn(async () => ({ reply: 'Report.', served: 'example-second',
+    fallback: { from: 'example-first', error: 'model_down' as const } })),
+  { members: async () => ['UBOT', 'UREADER'], post: async (_channel, reply) => { posted.push(reply); return '100.000001'; } },
+  { name: 'weekly', runId: 'run-1', channel: 'CREPORT', prompt: 'Report', timeout_s: 60 }, signal);
+  expect(posted).toEqual(['Report.\n\n_Answered by example-second because example-first is down._']);
+  info.mockRestore();
 });

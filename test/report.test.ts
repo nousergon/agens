@@ -11,7 +11,7 @@ let folder: string;
 let repo: string;
 let outbox: string;
 const reports = () => ({ rules_path: join(folder, 'rules.md'), rules_sha256: createHash('sha256').update('Rules.\n').digest('hex'),
-  outbox_path: outbox, link_base: 'https://wiki.example/reports', max_words: 100 });
+  outbox_path: outbox, link_base: 'https://wiki.example/reports', max_words: 100, publish_wait_s: 0 });
 const scan = () => join(folder, 'gitleaks.toml');
 
 beforeEach(() => {
@@ -23,6 +23,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   rmSync(folder, { recursive: true });
 });
@@ -36,6 +37,30 @@ it('the rules reach the model only when it starts a report, and a changed rules 
     .toMatch(/^https:\/\/wiki\.example\/reports\/neo\/2026-12-26-console-review-[0-9a-f]{8}\.md$/);
   writeFileSync(join(folder, 'rules.md'), 'Edited.\n');
   expect(await call({})).toEqual({ error: 'prompt_pin_mismatch' });
+});
+
+it('link_before_the_report_is_there: only a file removed by the deadline gets the published note', async () => {
+  vi.useFakeTimers();
+  const config = { reports: { ...reports(), publish_wait_s: 8 },
+    wiki: { author: 'neo', secret_scan_config: scan() } } as unknown as Config;
+  const { report } = reportTool(config, () => []);
+  const save = () => report!.execute!({ title: 'Review', body: 'Short.' }, { toolCallId: 'x', messages: [], context: {} });
+  const start = Date.now();
+  setTimeout(() => unlinkSync(join(outbox, readdirSync(outbox)[0]!)), 5000);
+  const published = Promise.resolve(save()).then((result) => ({ result, elapsed: Date.now() - start }));
+  await vi.runAllTimersAsync();
+  expect((await published).elapsed).toBe(5000);
+  expect((await published).result).toMatchObject({ link: expect.stringContaining('/neo/'),
+    note: 'It is published. Reply with a short summary and this link.' });
+  const waiting = save();
+  await vi.runAllTimersAsync();
+  expect(Date.now() - start).toBe(13000);
+  expect(await waiting).toMatchObject({ link: expect.stringContaining('/neo/'),
+    note: 'It opens within the hour. Say so beside the link.' });
+  const missing = save();
+  rmSync(outbox, { recursive: true });
+  await vi.runAllTimersAsync();
+  expect(await missing).toEqual({ error: 'unexpected_error' });
 });
 
 it('a report past the word limit needs a stated reason, a held secret or a scan finding is never saved, and no two share a name', () => {

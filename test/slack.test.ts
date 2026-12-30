@@ -73,7 +73,7 @@ function config(dir: string, port: number) {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     context_path: join(dir, 'role.md'), context_sha256: createHash('sha256').update(role).digest('hex'),
     state_path: ':memory:',
-    router: { base_url: `http://127.0.0.1:${port}/v1`, key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: `http://127.0.0.1:${port}/v1`, key_env: 'EXAMPLE_KEY', models: ['example-model'] },
     slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' },
   } satisfies Config;
 }
@@ -188,7 +188,7 @@ it('Home publishes lead tracks only for a listed user in the configured Slack wo
   const settings = { ...config(dir, 0), leads: { tracks: [{ runner: 'api', repo: 'example/project', number: 7 }],
     authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
     run: { brief_path: join(dir, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 600,
-      out_path: join(dir, 'out'), workdir: join(dir, 'work'), max_steps: 50 } } } satisfies Config;
+      out_path: join(dir, 'out'), workdir: join(dir, 'work'), models: ['lead-model'], max_steps: 50 } } } satisfies Config;
   const state = new State(settings);
   vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
   vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
@@ -216,8 +216,8 @@ it('Home publishes lead tracks only for a listed user in the configured Slack wo
     await open(settings.workspace, settings.app, 'UREADER');
     expect(call.mock.calls.filter(([method]) => method === 'views.publish')).toEqual([
       ['views.publish', expect.objectContaining({ user_id: 'UREADER', view: { type: 'home', blocks: [
-        expect.objectContaining({ text: { type: 'mrkdwn', text: 'Agent: example-model (settings)' } }),
-        expect.objectContaining({ text: { type: 'mrkdwn', text: 'example/project#7: example-model (settings)' } }),
+        expect.objectContaining({ text: { type: 'plain_text', text: 'Lead models (default): lead-model' } }),
+        expect.objectContaining({ text: { type: 'plain_text', text: 'example/project#7 (default)' } }),
       ] } })],
     ]);
   } finally {
@@ -230,7 +230,7 @@ describe('slack app manifest', () => {
   const base: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     context_path: 'role.md', context_sha256: '0'.repeat(64), state_path: ':memory:',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
   };
   const scopes = (output: string) => output.split('\n')
     .filter((line) => line.startsWith('      - ') && line.includes(':'))

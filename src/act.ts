@@ -2,14 +2,14 @@ import { readFileSync } from 'node:fs';
 import { allowedUnattended, card, header, outcome } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
-import { attempt, failure, FixedError } from './errors.js';
-import { slackPost } from './events.js';
-import { parse, Proposals, UNATTENDED } from './proposal.js';
+import { failure, FixedError } from './errors.js';
+import { plainPost } from './events.js';
+import { parse, Proposals, reposAllowed, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
 import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
-import { log, modelNotice } from './runtime.js';
+import { log } from './runtime.js';
 import { webClient } from './slack.js';
 import { State } from './state.js';
 
@@ -87,6 +87,7 @@ export function github(apiUrl: string, token: string): GitHub {
 // A comment goes only to the type of item it was proposed for. Undefined means the check passed;
 // a failed read leaves the row approved for the next run, unsent.
 async function targetRefusal(gh: GitHub, action: GitHubAction): Promise<string | undefined> {
+  if ('milestone' in action || 'parent' in action || 'state' in action || 'reason' in action) return 'host_required';
   if (action.kind === 'github_issue_create') return undefined;
   const found = await gh.target(action.repo, action.number, AbortSignal.timeout(30_000));
   const wanted = targetType(action);
@@ -135,7 +136,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
     const action = parse(row.content);
     if (action.kind === 'lead_start') continue;
     const dir = config.leads?.run?.out_path;
-    let refusal = !gh && !dir ? 'github_token_missing' : !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
+    let refusal = !gh && !dir ? 'github_token_missing' : !reposAllowed(action, config.approvals!.repos) ? 'repo_not_allowed'
       : row.decided_by === UNATTENDED && !allowedUnattended(config, action) ? 'unattended_not_allowed' : undefined;
     if (!refusal && !gh && dir) {
       try {
@@ -217,8 +218,8 @@ async function showCard(client: CardClient, row: Row): Promise<boolean> {
 // Posts one line in a card's thread. False, logged, when Slack refused it.
 async function post(client: CardClient, row: Row, text: string, extra: Record<string, unknown>, plain = false): Promise<boolean> {
   try {
-    // slackPost escapes explicit links; Slack's parse: 'none' also disables bare URL autolinking.
-    await client.chat.postMessage(plain ? { ...slackPost(row.channel, text, row.card_ts!), parse: 'none' }
+    // plainPost escapes explicit links; Slack's parse: 'none' also disables bare URL autolinking.
+    await client.chat.postMessage(plain ? { ...plainPost(row.channel, text, row.card_ts!), parse: 'none' }
       : { channel: row.channel, thread_ts: row.card_ts!, text });
     return true;
   } catch (error) {
@@ -305,17 +306,6 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
     case 'failed': {
-      if (run.tried) {
-        // Older fires may have several attempts. Only the final one can explain this failure.
-        let tried: unknown;
-        try {
-          tried = JSON.parse(run.tried);
-        } catch {
-          log.warn({ event: 'lead_models_invalid', fire: run.fire_id });
-        }
-        const failed = attempt.safeParse(Array.isArray(tried) ? tried.at(-1) : undefined);
-        if (failed.success && failed.data.error === run.error) return `${which} failed. ${modelNotice(failed.data)}`;
-      }
       const detail = run.error_detail ? `: ${run.error_detail}` : '';
       return `${which} failed (${run.error ?? 'unknown'}${detail}). No further run starts until a new approval.`;
     }

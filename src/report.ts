@@ -57,7 +57,7 @@ export function reportTool(config: Config, held: () => string[], clock = () => n
     report: tool({
       description: 'Save a long answer as a report and get its link. Call it first with no arguments to get the rules.',
       inputSchema: z.object({ title: z.string().optional(), body: z.string().optional() }),
-      execute: ({ title, body }) => {
+      execute: async ({ title, body }) => {
         try {
           if (title === undefined && body === undefined) {
             const rules = pinnedFile(reports.rules_path, reports.rules_sha256, 'prompt_pin_mismatch');
@@ -67,8 +67,15 @@ export function reportTool(config: Config, held: () => string[], clock = () => n
           const name = saveReport(reports, wiki.secret_scan_config, wiki.author, held(),
             { title: title ?? '', body: body ?? '' }, clock().toISOString().slice(0, 10));
           log.info({ event: 'report_saved', author: wiki.author, words: words(body ?? '') });
-          return { link: `${reports.link_base.replace(/\/+$/, '')}/${wiki.author}/${name}.md`,
-            note: 'It is published within the hour. Reply with a short summary and this link.' };
+          const link = `${reports.link_base.replace(/\/+$/, '')}/${wiki.author}/${name}.md`;
+          // Only the publisher removes the file after pushing. A missing outbox must fail the check.
+          for (let left = reports.publish_wait_s; left > 0; left--) {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            if (!readdirSync(reports.outbox_path).includes(`${name}.md`)) {
+              return { link, note: 'It is published. Reply with a short summary and this link.' };
+            }
+          }
+          return { link, note: 'It opens within the hour. Say so beside the link.' };
         } catch (error) {
           const { error: code } = failure(error);
           log.warn({ event: 'report_refused', author: wiki.author, error: code });

@@ -7,9 +7,7 @@ import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
 
 const nonempty = z.string().trim().min(1);
-export const modelId = nonempty.regex(/^[^\r\n]+$/);
-// A catalog or stored ID must already be normalized. Trimming it could select a different model.
-export const exactModelId = z.string().refine((id) => modelId.safeParse(id).data === id);
+export const leadModelChain = z.array(nonempty).min(1);
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const envName = z.string().regex(/^[A-Z_][A-Z0-9_]*$/);
 const id = z.string().regex(/^[A-Z0-9]+$/);
@@ -71,7 +69,7 @@ const schema = z.object({
   router: z.strictObject({
     base_url: endpoint,
     key_env: envName,
-    model: modelId,
+    models: z.tuple([nonempty], nonempty),
   }),
   model_picker: z.strictObject({ choosers: z.tuple([id], id) }).optional(),
   // Opt-in: reading a thread needs the bot's history scopes, which an existing install may lack.
@@ -155,9 +153,10 @@ const schema = z.object({
     ])).min(1).max(50),
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
     // to for the host, which starts each run and applies its plan through the operator's bot.
-    // The run has its own max_steps in place of bash.max_steps.
+    // `models` is the default chain for tracks without an override. `max_steps` is the run's tool-call
+    // limit in place of `bash.max_steps`.
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
-      out_path: absolute, workdir: absolute, max_steps: z.int().min(1).max(50).default(50) }).optional(),
+      out_path: absolute, workdir: absolute, models: leadModelChain, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
@@ -181,7 +180,7 @@ const schema = z.object({
   // `wiki publish-reports` commits them to reports/<author>/ in the wiki. link_base + /<author>/<name>.md is the
   // address a reply links.
   reports: z.strictObject({ rules_path: nonempty, rules_sha256: digest, outbox_path: absolute, link_base: endpoint,
-    max_words: z.int().min(100).max(5000).default(900) }).optional(),
+    max_words: z.int().min(100).max(5000).default(900), publish_wait_s: z.int().min(0).max(120).default(0) }).optional(),
 }).superRefine((config, ctx) => {
   if (!isRecord(config)) return;
   const path = config.policy_context_path;
