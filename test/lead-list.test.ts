@@ -2,7 +2,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import process from 'node:process';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { leadList } from '../src/lead-list.js';
 import { Fires } from '../src/lead.js';
 import { cli } from './child.js';
 
@@ -33,6 +35,13 @@ const run = async () => {
 };
 
 it('lists an empty database and mixed statuses newest first without session links, sanitizes legacy pull request outcomes, and leaves the database bytes unchanged', async () => {
+  const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+  try {
+    await expect(leadList(['--config', configPath])).resolves.toBe(true);
+    expect(write).toHaveBeenCalledExactlyOnceWith('{"event":"lead_list","fires":0}\n');
+  } finally {
+    write.mockRestore();
+  }
   new Fires(state).close();
   const empty = await run();
   expect(empty).toMatchObject({ code: 0, stderr: '' });

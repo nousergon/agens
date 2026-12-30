@@ -63,9 +63,25 @@ function serving(answer: Router = async () => ({ reply: 'As promised.', served: 
   return { state, runtime, model, send, history, remind, ask, sent, pass: (ms: number) => runtime.followUp(start + ms) };
 }
 
-it.each(['CEXAMPLE', 'DEXAMPLE'])('a follow-up promised in %s before a restart arrives once, in its thread, with the note and the thread as they are then', async (channel) => {
+it('after restart only still-authorized channel and DM reminders arrive once with current thread history', async () => {
+  for (const list of ['users', 'channels'] as const) {
+    const allowed = config;
+    await serving().ask(list === 'users' ? '101' : '102', { at: at(HOUR), note: 'Report.' });
+    config = { ...allowed, [list]: ['OTHER'] };
+    const next = serving();
+    await next.pass(HOUR);
+    await next.runtime.recover();
+    expect(next.model).not.toHaveBeenCalled();
+    expect(next.send).not.toHaveBeenCalled();
+    config = allowed;
+  }
+  await checkRestart('CEXAMPLE', '100');
+  await checkRestart('DEXAMPLE', '200');
+});
+
+async function checkRestart(channel: string, id: string) {
   const before = serving();
-  expect(await before.ask('100', { at: '2026-12-28T11:00:00-08:00', note: 'Report the build.' }, channel)).toEqual({ promised_for: at(HOUR) });
+  expect(await before.ask(id, { at: '2026-12-28T11:00:00-08:00', note: 'Report the build.' }, channel)).toEqual({ promised_for: at(HOUR) });
   await before.runtime.stop();
 
   const after = serving();
@@ -75,41 +91,32 @@ it.each(['CEXAMPLE', 'DEXAMPLE'])('a follow-up promised in %s before a restart a
   await Promise.all([after.pass(3 * HOUR + 700), after.pass(3 * HOUR + 700)]);
   await after.pass(4 * HOUR);
   await after.runtime.recover();
-  expect(after.sent()).toEqual([[channel, '100.0', 'As promised.']]);
+  expect(after.sent()).toEqual([[channel, id + '.0', 'As promised.']]);
   expect(after.history).toHaveBeenCalledWith(expect.objectContaining({ ts: `${(start + 3 * HOUR) / 1000}.700000` }), expect.any(AbortSignal));
   const [turns, , , , requester] = after.model.mock.calls[0]!;
   expect(turns[0]!.content).toBe('Tell me at 3 PM');
   expect(turns[1]!.content).toContain(`for ${at(HOUR)}. It is now ${at(3 * HOUR + 700)}.`);
   expect(turns[1]!.content).toMatch(/\n\nReport the build\.$/);
   expect(requester).toBe('UREADER');
-});
+}
 
-it('a stop while a follow-up is answered tells the person, and the next process does not answer it again', async () => {
+it('a stop notifies the interrupted thread and leaves only the later reminder for the next process', async () => {
   const stopped = serving((_turns, signal) => new Promise((_done, fail) => {
     signal.addEventListener('abort', () => { fail(new Error('aborted')); });
   }));
   await stopped.ask('100', { at: at(HOUR), note: 'Report.' });
+  await stopped.ask('200', { at: at(2 * HOUR), note: 'Later.' });
   const passing = stopped.pass(HOUR);
   await vi.waitFor(() => { expect(stopped.model).toHaveBeenCalled(); });
   await stopped.runtime.stop();
   await passing;
+  await stopped.pass(2 * HOUR);
   expect(stopped.sent()).toEqual([['CEXAMPLE', '100.0', NOTICES.restart]]);
 
   const next = serving();
   await next.runtime.recover();
-  await next.pass(HOUR);
-  expect(next.send).not.toHaveBeenCalled();
-});
-
-it('a follow-up that falls due while the process stops is left for the next one', async () => {
-  const stopped = serving();
-  await stopped.ask('100', { at: at(HOUR), note: 'Report.' });
-  await stopped.runtime.stop();
-  await stopped.pass(HOUR);
-  expect(stopped.send).not.toHaveBeenCalled();
-  const next = serving();
-  await next.pass(HOUR);
-  expect(next.sent()).toEqual([['CEXAMPLE', '100.0', 'As promised.']]);
+  await next.pass(2 * HOUR);
+  expect(next.sent()).toEqual([['CEXAMPLE', '200.0', 'As promised.']]);
 });
 
 it('a kill while a follow-up is answered is told by the next process', async () => {
@@ -123,39 +130,6 @@ it('a kill while a follow-up is answered is told by the next process', async () 
   expect(next.sent()).toEqual([['CEXAMPLE', '100.0', NOTICES.unfinished]]);
 });
 
-it('follow-ups due together are each answered in their own thread, also when one gets no model answer', async () => {
-  const process = serving(async (turns) => {
-    if (turns.at(-1)!.content.endsWith('First.')) throw new Error('model down');
-    return { reply: 'Second answer.', served: 'example-served' };
-  });
-  await process.ask('100', { at: at(HOUR), note: 'First.' });
-  await process.ask('200', { at: at(HOUR), note: 'Second.' });
-  await process.pass(HOUR);
-  expect(process.sent().sort()).toEqual([['CEXAMPLE', '100.0', NOTICES.model], ['CEXAMPLE', '200.0', 'Second answer.']]);
-});
-
-it.each([['person', 'users'], ['channel', 'channels']] as const)('a follow-up whose %s is no longer allowed is dropped, without a notice', async (_what, list) => {
-  await serving().ask('100', { at: at(HOUR), note: 'Report.' });
-  config[list] = ['OTHER'];
-  const next = serving();
-  await next.pass(HOUR);
-  await next.runtime.recover();
-  expect(next.model).not.toHaveBeenCalled();
-  expect(next.send).not.toHaveBeenCalled();
-});
-
-it('a follow-up can promise the next one in the same thread', async () => {
-  const process = serving();
-  await process.ask('100', { at: at(HOUR), note: 'Report.' });
-  process.model.mockImplementationOnce(async (_turns, _signal, _site, event) => {
-    process.remind(event!, { at: at(2 * HOUR), note: 'Again.' }, HOUR);
-    return { reply: 'Not yet.', served: 'example-served' };
-  });
-  await process.pass(HOUR);
-  await process.pass(2 * HOUR);
-  expect(process.sent()).toEqual([['CEXAMPLE', '100.0', 'Not yet.'], ['CEXAMPLE', '100.0', 'As promised.']]);
-});
-
 it('a time that has passed or has no offset, and one follow-up too many, are refused, and nothing is stored', async () => {
   const process = serving();
   expect(await process.ask('1', { at: at(0), note: 'x' })).toHaveProperty('error');
@@ -165,10 +139,22 @@ it('a time that has passed or has no offset, and one follow-up too many, are ref
   expect(process.state.dueReminders(Infinity)).toHaveLength(3);
 });
 
-it('a follow-up is not acknowledged like a new request, and no log line carries its note', async () => {
-  const process = serving();
-  await process.ask('100', { at: at(HOUR), note: 'private words' });
+it('concurrent follow-ups fail or reschedule in their own threads without acknowledgments or logged notes', async () => {
+  const process = serving(async (turns, _signal, _site, event) => {
+    const text = turns.at(-1)!.content;
+    if (text.endsWith('First.')) throw new Error('model down');
+    if (text.endsWith('private words')) {
+      process.remind(event!, { at: at(2 * HOUR), note: 'Again.' }, HOUR);
+      return { reply: 'Not yet.', served: 'example-served' };
+    }
+    return { reply: 'As promised.', served: 'example-served' };
+  });
+  await process.ask('100', { at: at(HOUR), note: 'First.' });
+  await process.ask('200', { at: at(HOUR), note: 'private words' });
   await process.pass(HOUR);
+  expect(process.sent().sort()).toEqual([['CEXAMPLE', '100.0', NOTICES.model], ['CEXAMPLE', '200.0', 'Not yet.']]);
+  await process.pass(2 * HOUR);
+  expect(process.sent().slice(2)).toEqual([['CEXAMPLE', '200.0', 'As promised.']]);
   expect(process.sent().map(([, , text]) => text)).not.toContain(ACKNOWLEDGED);
   const lines = JSON.stringify([log.info, log.warn, log.error].flatMap((level) => vi.mocked(level).mock.calls));
   expect(lines).toContain('reminder_set');

@@ -260,7 +260,7 @@ it('a hand-merged page pushed to the remote reaches the clone after wiki sync an
   expect(readFileSync(join(repo, 'decisions.md'), 'utf8')).toBe(updated);
 });
 
-it('sync respects the lock, giving wiki_locked and leaving the clone unchanged', () => {
+it('sync and consolidation respect the same lock and leave the clone unchanged', async () => {
   const other = join(folder, 'other');
   git(folder, 'clone', '-q', bare(), 'other');
   writeFileSync(join(other, 'decisions.md'), page('decisions', 'Decisions.', '# Decisions\n'));
@@ -268,27 +268,21 @@ it('sync respects the lock, giving wiki_locked and leaving the clone unchanged',
   git(other, 'commit', '-q', '-m', 'Hand merge decisions');
   git(other, 'push', '-q', 'origin', 'HEAD:main');
   const before = git(repo, 'rev-parse', 'HEAD');
+  note('gen', 'a1', 'Fact.');
+  const answer = model({ gen: { placements: [{ note: 'gen/a1', page: 'deploys' }] } });
   const held = new DatabaseSync(join(repo, '.git', 'agens-wiki.lock'));
   held.exec('BEGIN EXCLUSIVE');
   const seen = lines();
   try {
     expect(() => sync(config.wiki)).toThrow('wiki_locked');
+    await expect(consolidate(config.wiki, state, answer, 'locked')).rejects.toThrow('wiki_locked');
+    expect(answer).not.toHaveBeenCalled();
   } finally {
     held.close();
   }
   expect(git(repo, 'rev-parse', 'HEAD')).toBe(before);
   expect(existsSync(join(repo, 'decisions.md'))).toBe(false);
   expect(seen).toContainEqual({ event: 'wiki_sync_failed', error: 'wiki_locked' });
-});
-
-it('refuses while another consolidation holds the lock, so two writers never edit the wiki at once', async () => {
-  note('gen', 'a1', 'Fact.');
-  const other = new DatabaseSync(join(repo, '.git', 'agens-wiki.lock'));
-  other.exec('BEGIN EXCLUSIVE');
-  const answer = model({ gen: { placements: [{ note: 'gen/a1', page: 'deploys' }] } });
-  await expect(consolidate(config.wiki, state, answer, 'locked')).rejects.toThrow('wiki_locked');
-  other.close();
-  expect(answer).not.toHaveBeenCalled();
   expect(await consolidate(config.wiki, state, answer, 'free')).toBe(true);
   expect(inbox('gen')).toEqual([]);
 });
