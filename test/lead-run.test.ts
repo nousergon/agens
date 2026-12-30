@@ -92,11 +92,9 @@ it('lead_run_without_its_number', async () => {
       expect(JSON.parse(readFileSync(join(out(), `start-${fire}.json`), 'utf8'))).toEqual(
         { fire, track: 'example/strategy#7', run, runs: 20 });
       if (run === 3) break;
-      fires.move(fire, ['running'], 'ended', { ended_at: run * 3 });
+      fires.move(fire, ['running'], 'ended', { ended_at: (run - 1) * 86_400_000 });
       writeFileSync(join(out(), `outcome-${fire}.json`), JSON.stringify({ fire, outcome: 'applied' }));
-      for (const count of [1, 2]) {
-        expect(await check(config.leads!, fires, async () => [], async () => count, run * 3 + count, proposals)).toBe(true);
-      }
+      expect(await check(config.leads!, fires, async () => [], async () => 0, run * 86_400_000, proposals)).toBe(true);
     }
   } finally {
     proposals.close();
@@ -216,14 +214,21 @@ it('a track can plan actions and blockers across its repositories and wakes only
     writeFileSync(join(out(), `outcome-${fire}.json`), JSON.stringify({ fire, outcome: 'applied' }));
 
     const item = (repo: string, day: number) => ({ state: 'open', repository_url: `https://api.github.com/repos/example/${repo}`,
-      updated_at: `2026-01-0${day}T00:00:00Z` });
+      number: 8, user: { login: 'lead-bot' }, created_at: new Date(now).toISOString(),
+      updated_at: new Date(now + (day - 1) * 60_000).toISOString() });
     const fetch = vi.spyOn(globalThis, 'fetch');
     for (const [app, other, runs] of [[1, 1, 1], [1, 2, 1], [2, 2, 2]] as const) {
       fetch.mockResolvedValueOnce(Response.json([item('plan', 1), item('app', app), item('other', other)]));
-      expect(await check(leads, fires, async () => [], openItems(async () => 'token'), Date.now(), proposals)).toBe(true);
+      const comments = vi.fn(async () => [{ author: 'person', at: now + 60_000, body: 'Ready.' }]);
+      expect(await check(leads, fires, comments, openItems(async () => 'token'), now + 21 * 60_000, proposals)).toBe(true);
+      expect(comments).toHaveBeenCalledTimes(app - 1);
       expect(fires.get(fire)!.open_items).toBe(2);
       expect(fires.ofProposal(row.id)).toHaveLength(runs);
     }
+    const next = fires.ofProposal(row.id)[1]!;
+    const continuation = answer(plan());
+    expect(await leadRun(config, fires, state, continuation, sandbox(), next.fire_id)).toBe(true);
+    expect(continuation.mock.calls[0]![0][0]!.content).toContain('"reasons":[{"reason":"answered","item":"example/app#8"}]');
   } finally {
     proposals.close();
   }

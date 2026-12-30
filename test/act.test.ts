@@ -292,7 +292,7 @@ it('a lead start for a listed track is tapped, started by the lead unit alone, a
 });
 
 it.each([
-  { change: 'a newer update', count: 3, day: 3 },
+  { change: 'an item added', count: 4, day: 3 },
   { change: 'an item closing', count: 2, day: 2 },
 ])('a standing start ignores its own edits and unchanged checks, continues once on $change and stops on failure', async ({ count, day }) => {
   const track = { runner: 'api' as const, repo: 'example/queue', number: 12 };
@@ -307,16 +307,25 @@ it.each([
   const row = await proposeLead('Ev-3', track, 3);
   const blocks = JSON.stringify(card(row!).blocks);
   expect(blocks).toContain('Runs: up to 3. Each run returns a plan of issue changes.');
-  expect(blocks).toContain('After the host applies the plan, the next run waits for a change to open items.');
+  expect(blocks).toContain('After the host applies the plan, the next run waits for a reason or the daily check.');
   approve(row!);
   const fires = new Fires(config.state_path);
   const threadLines = () => (slack.chat.postMessage.mock.calls as unknown as [{ thread_ts?: string; text: string }][])
     .map(([args]) => args)
     .filter((args) => args.thread_ts === row!.card_ts && args.text.startsWith('Run ')).map((args) => args.text);
-  const summary = (open_items: number, date: number) => ({ open_items, newest_item_at: `2026-01-0${date}T00:00:00Z` });
+  const summary = (open_items: number, date: number) => {
+    const newest_item_at = `2026-01-0${date}T00:00:00Z`;
+    const items = Array.from({ length: Math.max(open_items, 3) }, (_, i) => ({
+      repository_url: track.repo, number: i + 1, created_at: new Date(0).toISOString(), user: { login: 'person' },
+      updated_at: newest_item_at, ...i < open_items ? { state: 'open' as const }
+        : { state: 'closed' as const, closed_at: newest_item_at },
+    }));
+    return { open_items, newest_item_at, items };
+  };
   let current = summary(3, 1);
   const items: OpenItems = async () => current;
-  const T = 1_000_000;
+  const T = Date.parse('2026-01-01T00:00:00Z');
+  const later = T + 21 * 60_000;
   expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, T)).toBe(true);
   const [first] = fires.ofProposal(row!.id);
   expect(fires.claimRun(first!.fire_id, T)).toBe(true);
@@ -328,11 +337,11 @@ it.each([
   writeFileSync(join(runs, `outcome-${first!.fire_id}.json`),
     JSON.stringify({ fire: first!.fire_id, outcome: 'applied' }));
   current = summary(3, 2);
-  const pass = (read = items) => check(leads, fires, async () => [], read, T + 3, store);
+  const pass = (read = items) => check(leads, fires, async () => [], read, later + 3, store);
   expect(await pass(async () => { throw new FixedError('github_unconfirmed'); })).toBe(false);
   expect(fires.get(first!.fire_id)).toMatchObject({ outcome: 'applied', open_items: null, newest_item_at: null });
   expect(await pass()).toBe(true);
-  expect(fires.get(first!.fire_id)).toMatchObject(current);
+  expect(fires.get(first!.fire_id)).toMatchObject({ open_items: current.open_items, newest_item_at: current.newest_item_at });
   for (let i = 0; i < 3; i++) expect(await pass()).toBe(true);
   expect(fires.ofProposal(row!.id)).toHaveLength(1);
   expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ event: 'lead_tracks', tracks: [{ waiting: true, live: false }] });
@@ -341,20 +350,21 @@ it.each([
   expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ event: 'lead_tracks', tracks: [{ waiting: false, live: true }] });
   const [, second] = fires.ofProposal(row!.id);
   expect(second).toMatchObject({ status: 'running', proposal: row!.id });
-  expect(fires.claimRun(second!.fire_id, T + 3)).toBe(true);
-  fires.move(second!.fire_id, ['running'], 'ended', { ended_at: T + 4 });
+  expect(fires.claimRun(second!.fire_id, later + 3)).toBe(true);
+  fires.move(second!.fire_id, ['running'], 'ended', { ended_at: later + 4 });
   writeFileSync(join(runs, `outcome-${second!.fire_id}.json`),
     JSON.stringify({ fire: second!.fire_id, outcome: 'failed', reason: 'plan_apply_failed' }));
   // A host refusal fails the run and stops the standing start, though runs and open items remain.
-  expect(await check(leads, fires, async () => [], items, T + 5, store)).toBe(true);
+  expect(await check(leads, fires, async () => [], items, later + 5, store)).toBe(true);
   expect(fires.ofProposal(row!.id).map((run) => run.status)).toEqual(['ended', 'failed']);
-  expect(await showAll(config, store, slack, T + 6, fires)).toBe(true);
-  expect(await showAll(config, store, slack, T + 7, fires)).toBe(true);
+  expect(await showAll(config, store, slack, later + 6, fires)).toBe(true);
+  expect(await showAll(config, store, slack, later + 7, fires)).toBe(true);
   expect(threadLines()).toEqual([
     'Run 1 of 3 on example/queue#12 started.',
     'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. '
-      + 'The next run waits for a change to open items. Updated one issue.',
-    'Run 2 of 3 on example/queue#12 started.',
+      + 'The next run waits for a reason or the daily check. Updated one issue.',
+    count === 4 ? 'Run 2 of 3 on example/queue#12 started because example/queue#4 was added.'
+      : 'Run 2 of 3 on example/queue#12 started because example/queue#3 closed.',
     'Run 2 of 3 on example/queue#12 failed (plan_apply_failed). No further run starts until a new approval.',
   ]);
   fires.close();
@@ -556,7 +566,7 @@ it('a continuation whose start file cannot be written fails the check and says w
   // The run folder is gone and a file stands in its place: the next start cannot be written.
   rmSync(runs, { recursive: true });
   writeFileSync(runs, '');
-  expect(await check(leads, fires, async () => [], async () => 3, 3, store)).toBe(false);
+  expect(await check(leads, fires, async () => [], async () => 0, 21 * 60_000, store)).toBe(false);
   const posted = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
   expect(await showAll(config, store, { chat: { postMessage: posted, update } }, 4, fires)).toBe(true);
   expect(posted.mock.calls.map(([args]) => args.text).at(-1))

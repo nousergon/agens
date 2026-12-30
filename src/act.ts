@@ -7,7 +7,7 @@ import { plainPost } from './events.js';
 import { parse, Proposals, reposAllowed, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
-import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
+import { Fires, inTime, runReasons, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
 import { log } from './runtime.js';
 import { webClient } from './slack.js';
@@ -288,7 +288,20 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
   const which = `Run ${n} of ${runs} on ${run.track}`;
   const [kind] = step.split(':', 1);
   switch (kind) {
-    case 'started': return `${which} started.`;
+    case 'started': {
+      const reasons = runReasons(run).map(({ reason, item }) => {
+        switch (reason) {
+          case 'daily': return '24 hours since the last run';
+          case 'empty': return 'no open items left';
+          case 'stuck': return `${item} is stuck`;
+          case 'closed': return `${item} closed`;
+          case 'added': return `${item} was added`;
+          case 'sent_back': return `${item} was sent back`;
+          case 'answered': return `a person answered on ${item}`;
+        }
+      });
+      return `${which} started${reasons.length ? ' because ' + reasons.join(', ') : ''}.`;
+    }
     case 'applied':
     case 'planned':
     case 'opened': {
@@ -299,7 +312,7 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
           : 'finished. The host recorded its issue plan and wrote nothing (record mode)';
       const next = kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
         : n >= runs ? 'That was the last approved run.'
-        : !late ? 'The next run waits for a change to open items.'
+        : !late ? 'The next run waits for a reason or the daily check.'
           : 'It ran past its deadline, so no further run starts until a new approval.';
       return `${which} ${result}. ${next}${kind !== 'opened' && run.stopped ? ` ${run.stopped}` : ''}`;
     }
