@@ -147,7 +147,9 @@ const schema = z.object({
     tracks: z.array(z.discriminatedUnion('runner', [
       z.strictObject({ runner: z.literal('routine'), repo: repoName, number: z.int().min(1), fire_url: endpoint,
         token_file: nonempty }),
-      z.strictObject({ runner: z.literal('api'), repo: repoName, number: z.int().min(1) }),
+      z.strictObject({ runner: z.literal('api'), repo: repoName, number: z.int().min(1),
+        repos: z.array(repoName).min(1).max(10).optional() }).refine(({ repo, repos = [] }) =>
+        new Set([repo, ...repos].map((name) => name.toLowerCase())).size === repos.length + 1, { path: ['repos'] }),
     ])).min(1).max(50),
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
     // to for the host, which starts each run and applies its plan through the operator's bot.
@@ -202,7 +204,7 @@ const schema = z.object({
     fail(ctx, [['leads'], ['bash', 'github_app', 'permissions', 'issues']]);
   }
 }, whenInvalid)
-// A start is proposed like any other write, so each track's repository must be one the approvals allow.
+// A start is proposed like any other write, so approvals must cover every repository a track can plan for.
 .superRefine((config, ctx) => {
   if (!isRecord(config)) return;
   const leads = isRecord(config.leads) ? config.leads : undefined;
@@ -213,6 +215,7 @@ const schema = z.object({
   for (const track of leads.tracks) {
     if (!isRecord(track) || typeof track.repo !== 'string') return;
     repoNames.push(track.repo);
+    if (track.runner === 'api' && Array.isArray(track.repos)) repoNames.push(...track.repos);
   }
   if (!repoNames.every((repo) => repos.includes(repo))) {
     fail(ctx, [['leads', 'tracks'], ['approvals', 'repos']]);

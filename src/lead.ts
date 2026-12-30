@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { parseArgs } from 'node:util';
 import type { SandboxDetail } from './bash.js';
-import { loadConfig } from './config.js';
+import { loadConfig, repoName } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import type { Attempt } from './errors.js';
@@ -664,14 +664,21 @@ function comments(token: () => Promise<string>): Comments {
   };
 }
 
+export function trackRepos(track: Track): string[] {
+  return [track.repo, ...(track.runner === 'api' ? track.repos ?? [] : [])];
+}
+
+const repoPrefix = `${API}/repos/`;
+const repository = z.string().startsWith(repoPrefix).transform((url) => url.slice(repoPrefix.length)).pipe(repoName);
 const SubIssues = z.array(z.discriminatedUnion('state', [
-  z.object({ state: z.literal('open'), updated_at: z.iso.datetime({ offset: true }) }),
+  z.object({ state: z.literal('open'), repository_url: repository, updated_at: z.iso.datetime({ offset: true }) }),
   z.object({ state: z.literal('closed') }),
 ]));
 
 // Count and date the same set of open sub-issues, across all pages.
 export function openItems(token: () => Promise<string>): OpenItems {
   return async (track, signal) => {
+    const repos = new Set(trackRepos(track).map((repo) => repo.toLowerCase()));
     let count = 0;
     let newest: string | null = null;
     for (let page = 1; page <= 10; page++) {
@@ -684,7 +691,7 @@ export function openItems(token: () => Promise<string>): OpenItems {
       const rows = SubIssues.safeParse(response.ok ? await response.json().catch(() => null) : null);
       if (!rows.success) throw new FixedError('github_unconfirmed', response);
       for (const row of rows.data) {
-        if (row.state === 'closed') continue;
+        if (row.state === 'closed' || !repos.has(row.repository_url.toLowerCase())) continue;
         count++;
         if (newest === null || Date.parse(row.updated_at) > Date.parse(newest)) newest = row.updated_at;
       }

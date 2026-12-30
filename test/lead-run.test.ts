@@ -14,7 +14,7 @@ import { withLeadModels } from '../src/tools/lead-model.js';
 import { homeView } from '../src/home.js';
 import { loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
-import { check, Fires, notices, queue, settle, start } from '../src/lead.js';
+import { check, Fires, notices, openItems, queue, settle, start } from '../src/lead.js';
 import { leadRun, leadRunCommand, plan as planSchema } from '../src/lead-run.js';
 import { Proposals } from '../src/proposal.js';
 import type { Router } from '../src/router.js';
@@ -167,6 +167,58 @@ it('a run writes only its plan for the host, copies no planted bundle, runs no g
   expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', action_count: actions.length, stopped: 'Done after one item.' });
 });
 
+const multi = { ...track, repo: 'example/plan', repos: ['example/app'] };
+const blocked = { kind: 'blocked_by', number: 12, by: 13 };
+
+it('a track can plan actions and blockers across its repositories and wakes only for changes there', async () => {
+  const leads = config.leads!;
+  leads.tracks = [multi];
+  const proposals = new Proposals(config.state_path);
+  try {
+    const now = Date.now();
+    const row = proposals.add('Ev-multi', JSON.stringify({ kind: 'lead_start', repo: multi.repo, number: 7, runs: 2 }),
+      { channel: 'C', thread: '1' }, now, now + 60_000)!;
+    proposals.setCard(row.id, '100.000001');
+    proposals.decide(row.id, 'approved', 'UAPPROVER', now);
+    expect(await start(leads, fires, proposals, () => { throw new Error('api runs need no routine'); }, now)).toBe(true);
+    const fire = fires.ofProposal(row.id)[0]!.fire_id;
+    expect(fires.claimRun(fire, now)).toBe(true);
+    const actions = [{ ...create, repo: 'example/app' }, { ...blocked, by_repo: 'example/app' },
+      { ...blocked, repo: 'example/app' }, { ...blocked, repo: 'example/app', by_repo: multi.repo }];
+    const model = answer(plan(actions, { repo: multi.repo }));
+    expect(await leadRun(config, fires, state, model, sandbox(), fire)).toBe(true);
+    expect(model.mock.calls[0]![0][0]!.content).toContain('"repos":["example/app"]');
+    expect(JSON.parse(readFileSync(join(out(), `${fire}.json`), 'utf8')).actions).toEqual(actions);
+    writeFileSync(join(out(), `outcome-${fire}.json`), JSON.stringify({ fire, outcome: 'applied' }));
+
+    const item = (repo: string, day: number) => ({ state: 'open', repository_url: `https://api.github.com/repos/example/${repo}`,
+      updated_at: `2026-01-0${day}T00:00:00Z` });
+    const fetch = vi.spyOn(globalThis, 'fetch');
+    for (const [app, other, runs] of [[1, 1, 1], [1, 2, 1], [2, 2, 2]] as const) {
+      fetch.mockResolvedValueOnce(Response.json([item('plan', 1), item('app', app), item('other', other)]));
+      expect(await check(leads, fires, async () => [], openItems(async () => 'token'), Date.now(), proposals)).toBe(true);
+      expect(fires.get(fire)!.open_items).toBe(2);
+      expect(fires.ofProposal(row.id)).toHaveLength(runs);
+    }
+  } finally {
+    proposals.close();
+  }
+});
+
+it('extra repositories never widen the plan repo or allow unlisted actions and blockers', async () => {
+  config.leads!.tracks = [multi];
+  const warn = vi.spyOn(log, 'warn');
+  for (const [text, issue] of [
+    [plan([create], { repo: 'example/app' }), 'repo: other_repo'],
+    [plan([{ ...create, repo: 'example/other' }]), 'actions.0.repo: other_repo'],
+    [plan([{ ...blocked, by_repo: 'example/other' }]), 'actions.0.by_repo: other_repo'],
+  ] as const) {
+    const run = queue(config.leads!, fires, multi, 0);
+    expect(await leadRun(config, fires, state, answer(text), sandbox(), run.fire_id)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ fire: run.fire_id, issues: [issue] }));
+  }
+});
+
 it('a run whose reply is not a valid plan for its track, or names another repository, hands the host nothing and fails its fire', async () => {
   const cases: [string, string, string][] = [
     ['an action on another repository', plan([create, { ...create, repo: 'example/other' }]), 'actions.1.repo: other_repo'],
@@ -311,17 +363,37 @@ it('a run that finishes after the check called it stopped still settles and free
   expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['ended', []]);
 });
 
+function leadConfig() {
+  const github_app = { app_id_env: 'EXAMPLE_APP_ID', private_key_env: 'EXAMPLE_APP_KEY',
+    owner: 'example-org', permissions: { issues: 'read' } };
+  return { ...config, context_sha256: '0'.repeat(64), bash: { workdir: join(folder, 'work'), github_app } };
+}
+
+it('extra track repositories must be distinct, bounded and covered by approvals when configured', () => {
+  const path = join(folder, 'config.json');
+  const read = (repos: string[], allowed?: string[]) => {
+    const approvals = allowed && { approvers: config.users, repos: allowed, outbox_path: folder, expire_minutes: 60 };
+    writeFileSync(path, JSON.stringify({ ...leadConfig(), approvals, leads: { ...config.leads, tracks: [{ ...multi, repos }] } }));
+    return loadConfig(path).leads!.tracks;
+  };
+  expect(read(multi.repos, [multi.repo, ...multi.repos])).toEqual([multi]);
+  expect(() => read(multi.repos, [multi.repo])).toThrow();
+  const ten = Array.from({ length: 10 }, (_, i) => `example/app${i}`);
+  expect(read(ten)).toEqual([{ ...multi, repos: ten }]);
+  for (const repos of [[], [multi.repo], ['bad'], [...multi.repos, ...multi.repos], [...ten, ...multi.repos]]) {
+    expect(() => read(repos)).toThrow();
+  }
+});
+
 it('lead settings require separate folders and a nonempty models list without the old model key', () => {
   const path = join(folder, 'config.json');
-  const base = { ...config, context_sha256: '0'.repeat(64) };
-  const bash = { workdir: join(folder, 'work'), github_app: { app_id_env: 'EXAMPLE_APP_ID', private_key_env: 'EXAMPLE_APP_KEY',
-    owner: 'example-org', permissions: { issues: 'read' } } };
+  const base = leadConfig();
   for (const run of [{ workdir: join(folder, 'work', 'leads') }, { out_path: join(folder, 'work', 'out') },
     { models: [] }, { model: 'example-flash' }]) {
-    writeFileSync(path, JSON.stringify({ ...base, bash, leads: { ...config.leads, run: { ...config.leads!.run, ...run } } }));
+    writeFileSync(path, JSON.stringify({ ...base, leads: { ...config.leads, run: { ...config.leads!.run, ...run } } }));
     expect(() => loadConfig(path)).toThrow();
   }
-  writeFileSync(path, JSON.stringify({ ...base, bash, leads: config.leads }));
+  writeFileSync(path, JSON.stringify({ ...base, leads: config.leads }));
   expect(loadConfig(path).leads!.run!.workdir).toBe(join(folder, 'leads'));
 });
 
