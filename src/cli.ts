@@ -16,7 +16,7 @@ import { catalog } from './catalog.js';
 import { withLeadModels } from './tools/lead-model.js';
 import { withReminders } from './remind.js';
 import { Proposals } from './proposal.js';
-import { pickFor, router } from './router.js';
+import { router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
 import { jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
@@ -110,14 +110,12 @@ async function main() {
     const models = catalog(config, command === 'serve');
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
-    const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
     let tools = toolbox;
     if (command === 'serve' && tools) {
       if (config.reminders) tools = withReminders(tools, config.reminders, state);
       if (config.leads?.run) tools = withLeadModels(tools, config, state, models);
     }
-    const answer = router(config, role, pick, pickable, tools,
+    const answer = router(config, role, tools,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
       // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
