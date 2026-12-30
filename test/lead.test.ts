@@ -180,7 +180,7 @@ it('a process that calls the model refuses to start while it can read a lead tok
   const write = (issues: string) => writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE',
     bot_user: 'UBOT', users: ['UREADER'], channels: [], state_path: join(folder, 'state.db'),
     context_path: join(folder, 'role.md'), context_sha256: 'a'.repeat(64), router: { base_url:
-      'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' }, leads,
+      'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] }, leads,
     bash: { workdir: join(folder, 'work'), github_app: { app_id_env: 'APP_ID', private_key_env: 'APP_KEY',
       owner: 'example', permissions: { [issues]: 'read' } } } }));
   // The lead reads track comments with the App's token, so an App without issues read is refused at load.
