@@ -50,7 +50,7 @@ beforeEach(() => {
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CREPORT'],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
     jobs: { weekly: { channel: 'CREPORT', prompt_path: join(folder, 'report.md'),
       prompt_sha256: createHash('sha256').update(prompt).digest('hex'), timeout_s: 120 } },
   };
@@ -312,7 +312,7 @@ it('posts the reply top-level, escaped, to the job channel, so a report never la
   const { slack, postMessage } = client();
   const answer = model();
   await job(config, state, answer, slack, spec(), signal);
-  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, ['job', 'weekly'], 'job:weekly:2026-12-23T09:00:00Z', undefined);
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, ['job', 'weekly'], 'job:weekly:2026-12-23T09:00:00Z', undefined, undefined);
   expect(postMessage).toHaveBeenCalledWith({ channel: 'CREPORT', text: 'Weekly &lt;report&gt; &amp; notes.',
     mrkdwn: false, unfurl_links: false, unfurl_media: false });
 });

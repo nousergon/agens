@@ -77,7 +77,7 @@ function fake(run: (command: string, signal: AbortSignal) => Partial<Run> | Prom
 function config(routerUrl: string, extra: object = {}): Config {
   return { workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: routerUrl, key_env: 'EXAMPLE_KEY', models: ['example-primary-id', 'example-second-id'] },
+    router: { base_url: routerUrl, key_env: 'EXAMPLE_KEY', model: 'example-primary-id' },
     ...extra } as Config;
 }
 
@@ -88,7 +88,7 @@ async function reply(settings: Config, executor?: Executor, max_steps = 5, signa
   const store = state = new State(settings);
   const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
   const tools = executor ? toolbox(executor, max_steps) : undefined;
-  const result = await new Runtime(settings, store, router(settings, 'Example role', undefined, undefined, tools),
+  const result = await new Runtime(settings, store, router(settings, 'Example role', tools),
     send, async () => [], undefined, true).receive(envelope, signal);
   return { result, send };
 }
@@ -160,11 +160,11 @@ it('a model that keeps calling bash stops at max_steps with tool_step_limit and 
   const { result, send } = await reply(config(fakeRouterServer.url), fake().executor, 3);
   expect(fakeRouterServer.bodies).toHaveLength(3);
   expect(result).toMatchObject({ status: 'failed', error: 'tool_step_limit' });
-  expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', NOTICES.step_limit]);
+  expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', 'example-primary-id: ' + NOTICES.step_limit]);
   // A scheduled job takes the same path: its bash calls run and are logged under the job's run, and the limit holds.
   const settings = config(fakeRouterServer.url);
   const post = vi.fn(async () => '100.000001');
-  const ran = await job(settings, state!, router(settings, 'Example role', undefined, undefined, toolbox(fake().executor, 2)),
+  const ran = await job(settings, state!, router(settings, 'Example role', toolbox(fake().executor, 2)),
     { members: async () => ['UBOT', 'UREADER'], post }, { name: 'weekly', runId: 'r1', channel: 'CREPORT', prompt: 'Report', timeout_s: 120 },
     new AbortController().signal);
   expect(ran).toMatchObject({ status: 'failed', error: 'tool_step_limit' });
