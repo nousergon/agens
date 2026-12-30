@@ -4,7 +4,7 @@ import type { BlockAction } from '@slack/bolt';
 import { card, collect, decide, keepCards } from './approve.js';
 import { REPLY_DEADLINE_S, slackBotToken, slackTokens } from './config.js';
 import type { Config } from './config.js';
-import { listedSlackUser, slackPost, slackReply } from './events.js';
+import { listedSlackUser, slackPost, slackReply, userMentions } from './events.js';
 import { Fires, notices } from './lead.js';
 import { failure, FixedError } from './errors.js';
 import type { Code } from './errors.js';
@@ -34,6 +34,7 @@ function botScopes(config: Config): string[] {
 // The Slack app manifest for this config: only the events, scopes and settings the config uses.
 export function slackManifest(config: Config, name: string): string {
   const events = ['app_mention', 'message.im'];
+  if (config.thread_history) events.push('message.channels', 'message.groups');
   const home = Boolean(config.model_picker || config.approvals || config.leads?.run);
   if (home) events.push('app_home_opened');
   const lines = [
@@ -98,8 +99,8 @@ async function boundary<T>(code: Code, call: () => Promise<T>): Promise<T> {
   }
 }
 
-type Message = { ts?: string; user?: string; text?: string; subtype?: string };
-type Page = { messages?: Message[]; response_metadata?: { next_cursor?: string } };
+type Message = { ts?: string; bot_id?: string; user?: string; text?: string; subtype?: string };
+type Page = { messages?: Message[]; has_more?: boolean; response_metadata?: { next_cursor?: string } };
 // The one Web API method the history reader calls, so a test can supply it without a network.
 export type RepliesClient = {
   conversations: { replies: (args: { channel: string; ts: string; limit: number; cursor?: string }) => Promise<Page> };
@@ -125,20 +126,38 @@ export function threadHistory(config: Config, client: RepliesClient): History {
     const before = instant(event.ts);
     if (!caps || before === undefined) throw new FixedError('slack_history_failed');
     const turns: Turn[] = [];
+    const people = new Set(config.users);
+    const targets: string[] = [];
     let cursor: string | undefined;
     let reached = false;
     for (let page = 0; page < pageLimit && !reached; page++) {
       if (signal.aborted) throw new FixedError('slack_history_failed', signal.reason);
       const response = await boundary('slack_history_failed', () =>
         client.conversations.replies({ channel: event.channel, ts: event.thread, limit: 200, ...(cursor ? { cursor } : {}) }));
-      for (const message of response.messages ?? []) {
+      if (!Array.isArray(response.messages)) throw new FixedError('slack_history_failed');
+      for (const message of response.messages) {
         const at = instant(message.ts);
-        if (at === undefined || at >= before) {
-          reached ||= at !== undefined;
-          continue;
+        if (at === undefined) throw new FixedError('slack_history_failed');
+        if (at >= before) {
+          reached = true;
+          break;
         }
         const role = message.user === config.bot_user ? 'assistant'
           : message.user !== undefined && config.users.includes(message.user) ? 'user' : undefined;
+        // Oldest first, so the last bot post or request wins, even outside the model's caps.
+        if (event.implicit) {
+          if (role === 'assistant' || message.bot_id || message.subtype === 'bot_message') {
+            if (message.user) people.delete(message.user);
+            targets.length = 0;
+            if (role === 'assistant') targets.push(config.bot_user);
+          } else if (message.subtype === undefined) {
+            if (!message.user) throw new FixedError('slack_history_failed');
+            people.add(message.user);
+            if (role !== 'user') continue;
+            if (typeof message.text !== 'string') throw new FixedError('slack_history_failed');
+            for (const user of userMentions(message.text)) targets.push(user);
+          }
+        }
         if (!role || message.subtype !== undefined || typeof message.text !== 'string') continue;
         // The program's own acknowledgement is not part of the conversation.
         if (role === 'assistant' && message.text === ACKNOWLEDGED) continue;
@@ -147,10 +166,16 @@ export function threadHistory(config: Config, client: RepliesClient): History {
         if (content) turns.push({ role, content });
       }
       cursor = response.response_metadata?.next_cursor || undefined;
-      if (!cursor) reached = true;
+      if (!cursor) {
+        reached ||= !response.has_more;
+        break;
+      }
     }
     // Replies arrive oldest first. A thread longer than the pages read would lose its newest turns.
     if (!reached) throw new FixedError('slack_history_failed');
+
+    // A mentioned person may first speak on a later page. An unidentified target could be another agent.
+    if (event.implicit && targets.findLast((user) => user === config.bot_user || !people.has(user)) !== config.bot_user) return null;
 
     // max_chars bounds the earlier turns. The current message is bounded by admission (20,000 bytes).
     let chars = 0;
