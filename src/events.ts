@@ -58,7 +58,8 @@ export function admit(config: Config, input: unknown): Event | undefined {
   }
 }
 
-export function slackReply(event: Event, reply: string) {
+export function slackReply(event: Event, reply: string, formatted = false) {
+  if (formatted) return { ...plainPost(event.channel, '', event.thread), text: reply, mrkdwn: true, parse: 'none' as const };
   return slackPost(event.channel, reply, event.thread);
 }
 

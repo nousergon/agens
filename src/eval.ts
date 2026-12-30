@@ -65,14 +65,13 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
       let passed = 0;
       let errors = 0;
       let totalSeconds = 0;
-      const answer = router({ ...config, router: { ...config.router, models: [model] } }, role,
-        undefined, undefined, toolbox, undefined, inventory);
+      const answer = router(config, role, toolbox, undefined, inventory);
       for (const { id, question, check: expected } of parsed.data) {
         const started = performance.now();
         const row = { model, id, pass: false, steps: null as number | null, seconds: 0, error: null as string | null };
         try {
           const { reply, steps } = await answer([{ role: 'user', content: question }],
-            AbortSignal.timeout(QUESTION_SECONDS * 1000), ['eval', id], `eval:${id}`);
+            AbortSignal.timeout(QUESTION_SECONDS * 1000), ['eval', id], `eval:${id}`, undefined, model);
           row.pass = reply !== null && passes(expected, reply);
           row.steps = steps ?? null;
         } catch (error) {
