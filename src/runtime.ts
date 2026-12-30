@@ -54,7 +54,7 @@ export type Work = {
 };
 
 // Asks for the sources of what was read, not for a new answer: a rewrite that drops the facts is worse than none.
-const CITE_NOTE = 'Your answer states facts without a source. Keep the answer and add one line at the end starting with "Sources:" naming where you read the facts. List each source once.';
+const CITE_NOTE = 'Your answer states facts without a source. Keep the answer and turn the words that name each source into a Markdown link to where you read it, as in: the [alert sorter\'s track](https://example.com/issue) has nine open items. Add no numbers and no list of sources.';
 
 // What the model is told when its reply runs over the limit. Fixed text; only the two numbers vary.
 function shortenNote(words: number, max: number, reports: boolean): string {
