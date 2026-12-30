@@ -36,10 +36,10 @@ function envelope(config: Config, event: ScriptEvent) {
 }
 
 export function outbox(path: string): Send {
-  return async (event, reply) => {
+  return async (event, reply, formatted) => {
     const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
     try {
-      appendFileSync(fd, JSON.stringify(slackReply(event, reply)) + '\n');
+      appendFileSync(fd, JSON.stringify(slackReply(event, reply, formatted)) + '\n');
     } finally {
       closeSync(fd);
     }

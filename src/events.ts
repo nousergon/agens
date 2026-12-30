@@ -53,8 +53,9 @@ export function admit(config: Config, input: unknown): Event | undefined {
   }
 }
 
-export function slackReply(event: Event, reply: string) {
-  return slackPost(event.channel, reply, event.thread);
+export function slackReply(event: Event, reply: string, formatted = false) {
+  const post = slackPost(event.channel, reply, event.thread);
+  return formatted ? { ...post, text: reply, mrkdwn: true } : post;
 }
 
 // Slack's three escapes, so text can never mention or link.
