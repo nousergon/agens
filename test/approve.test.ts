@@ -357,13 +357,58 @@ it('only a serving model is told its proposal folder, ahead of the person\'s wor
   await new Runtime(config, state, model, async () => {}, async () => []).receive(envelope('Ev-2'), new AbortController().signal);
   state.close();
   expect(seen[0]).toMatch(new RegExp(`^\\[Program note.*${proposalDir(config, 'Ev-1')}.*\\]\\n\\n.*hi$`, 's'));
-  expect(seen[0]).toContain('github_issue_create {repo, title, body, labels?}');
+  expect(seen[0]).toContain('github_issue_create {repo, title, body, labels?, milestone?, parent?}');
+  expect(seen[0]).toContain('github_issue_edit {repo, number, body?, labels_add?, labels_remove?, milestone?, parent?, state?, reason?}');
   expect(seen[0]).not.toContain('lead_start');
   expect(seen[1]).not.toContain('Program note');
   const { github_token_file: _file, ...rest } = config.approvals!;
   void _file;
   expect(proposalNote({ ...config, approvals: rest }, 'Ev-1')).toBe('');
   expect(proposalNote({ ...config, bash: { workdir: join(folder, 'elsewhere') } as Config['bash'] }, 'Ev-1')).toBe('');
+});
+
+const issueEdit = { kind: 'github_issue_edit', repo: comment.repo, number: 7 };
+const create = { kind: 'github_issue_create', repo: comment.repo, title: 'T', body: '' };
+
+it('existing issue writes keep their stored bytes and proposal ids', async () => {
+  await offered({ 'a.json': create, 'b.json': { labels_add: ['ready'], ...issueEdit } });
+  expect(rows().map((row) => row.content)).toEqual([
+    JSON.stringify({ ...create, labels: [] }), JSON.stringify({ ...issueEdit, labels_add: ['ready'] })]);
+});
+
+it('parent_in_a_foreign_repository', async () => {
+  const slack = await offered({ 'a.json': { ...create, parent: 'example/other#1' } });
+  expect(rows()).toEqual([]);
+  expect(slack.postMessage.mock.calls[0]![0].text).toBe('Proposal refused: repo_not_allowed');
+});
+
+it('reason_without_a_close', async () => {
+  await offered({ 'a.json': { ...issueEdit, reason: 'completed' },
+    'b.json': { ...issueEdit, state: 'open', reason: 'not_planned' } });
+  expect(rows()).toEqual([]);
+});
+
+it('invalid parents and milestones cannot reach approval', async () => {
+  await offered({ 'a.json': { ...create, milestone: '' }, 'b.json': { ...issueEdit, milestone: 'x'.repeat(101) },
+    'c.json': { ...issueEdit, parent: 'example/queue#0' }, 'd.json': { ...create, parent: 'example/queue#1#2' } });
+  expect(rows()).toEqual([]);
+});
+
+it('approved_text_hides_a_close', async () => {
+  await offered({ 'a.json': { ...issueEdit, state: 'closed', reason: 'completed' } });
+  const rendered = card(pending());
+  for (const text of [rendered.text, shown(rendered.blocks)]) expect(text).toContain('State: closed (completed)');
+});
+
+it('a token cannot silently drop host fields or send a partial edit', async () => {
+  const slack = await offered({ 'a.json': { ...create, parent: 'example/queue#1' },
+    'b.json': { ...issueEdit, milestone: '' }, 'c.json': { ...issueEdit, body: 'new', state: 'open' } });
+  for (const row of rows()) decide(config, store, click(row));
+  const github = { target: vi.fn(), post: vi.fn() };
+  expect(await act(config, store, github, slack.client)).toBe(false);
+  expect(rows().map((row) => row.error)).toEqual(['host_required', 'host_required', 'host_required']);
+  expect(github.target).not.toHaveBeenCalled();
+  expect(github.post).not.toHaveBeenCalled();
 });
 
 describe('host GitHub writes', () => {
@@ -379,6 +424,40 @@ describe('host GitHub writes', () => {
     config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 12 }], authors: ['lead-bot'],
       silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
         out_path: folder, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+  });
+
+  it('close_is_dropped_on_the_way', async () => {
+    const change = { state: 'closed', reason: 'not_planned' };
+    const slack = await offered({ 'edit.json': { ...issueEdit, ...change } });
+    const row = pending();
+    decide(config, store, click(row));
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(JSON.parse(readFileSync(request(row), 'utf8')).action).toEqual({ kind: 'edit_issue', number: 7, ...change });
+  });
+
+  it('a new issue keeps its milestone and parent and an empty milestone clears it', async () => {
+    config.approvals!.repos.push('example/tracks');
+    const fields = { milestone: 'Week & team', parent: 'example/tracks#1' };
+    const slack = await offered({ 'a.json': { ...create, ...fields }, 'b.json': { ...issueEdit, milestone: '' } });
+    const [opened, cleared] = rows();
+    expect(shown(card(opened!).blocks)).toContain('Milestone: Week &amp; team');
+    expect(shown(card(opened!).blocks)).toContain('Parent: example/tracks#1');
+    expect(shown(card(cleared!).blocks)).toContain('Remove milestone');
+    decide(config, store, click(cleared!));
+    expect(await act(config, store, undefined, slack.client)).toBe(true);
+    expect(JSON.parse(readFileSync(request(opened!), 'utf8')).action).toMatchObject(fields);
+    expect(JSON.parse(readFileSync(request(cleared!), 'utf8')).action.milestone).toBe('');
+  });
+
+  it('a parent repository removed after approval prevents host publication', async () => {
+    config.approvals!.repos.push('example/tracks');
+    const slack = await offered({ 'edit.json': { ...issueEdit, parent: 'example/tracks#1' } });
+    const row = pending();
+    decide(config, store, click(row));
+    config.approvals!.repos.pop();
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)?.error).toBe('repo_not_allowed');
+    expect(existsSync(request(row))).toBe(false);
   });
 
   it('unattended_issue_runs_without_tap', async () => {

@@ -71,10 +71,15 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   } else {
     lines.push(`Number: ${action.number}`);
   }
+  const changes: string[] = [];
+  if ('milestone' in action) changes.push(action.milestone === '' ? 'Remove milestone' : `Milestone: ${action.milestone}`);
+  if ('parent' in action) changes.push(`Parent: ${action.parent}`);
   if (action.kind === 'github_issue_edit') {
+    if (action.state) changes.push(`State: ${action.state}${action.reason ? ` (${action.reason})` : ''}`);
     for (const label of action.labels_add ?? []) lines.push(`Add label: ${label}`);
     for (const label of action.labels_remove ?? []) lines.push(`Remove label: ${label}`);
   }
+  lines.push(...changes);
   // A lead start carries no text: the card names the track, and the run reads its own instructions.
   if (action.kind === 'lead_start' && (action.runs ?? 1) > 1) {
     lines.push(`Runs: up to ${action.runs}. Each run returns a plan of issue changes.`,
@@ -96,7 +101,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   } else {
     blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: outcome(row) }] });
   }
-  return { text: `${titles[action.kind]} in ${action.repo}`, blocks };
+  return { text: [`${titles[action.kind]} in ${action.repo}`, ...changes.map(escape)].join('\n'), blocks };
 }
 
 // Whether Slack accepts the card as rendered. Sections are split to fit; a body too long to fit in
