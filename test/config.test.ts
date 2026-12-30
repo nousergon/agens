@@ -1,9 +1,11 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Ajv from 'ajv';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { forJob, loadConfig } from '../src/config.js';
 import { failure } from '../src/errors.js';
+import { cli } from './child.js';
 
 let folder: string;
 let path: string;
@@ -145,6 +147,20 @@ it('names the App private key field when the agent or a job reads it', () => {
     error: 'invalid_config', fields: ['jobs.daily.bash.env', 'bash.github_app.private_key_env'],
   });
 });
+
+it('prints the schema without a config file and rejects unknown bash keys', async () => {
+  const run = await cli(folder, 0, ['config', 'schema'], {});
+  expect(run).toMatchObject({ code: 0, stderr: '' });
+  const validate = new Ajv().compile(JSON.parse(run.stdout));
+  expect(validate(base())).toBe(true);
+  expect(validate({ ...base(), bash: { workdir: '/w' } })).toBe(true);
+  expect(validate({ ...base(), bash: { workdir: '/w', workdirs: '/x' } })).toBe(false);
+}, 60_000);
+
+it('rejects flags on config schema', async () => {
+  const run = await cli(folder, 0, ['config', 'schema', '--config', path], {});
+  expect(run.code).toBe(1);
+}, 60_000);
 
 it('refuses reminders without bash, because the model would have no tool loop to use them in', () => {
   expect(failed({ ...base(), reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });

@@ -36,6 +36,8 @@ export const commands = {
     does: 'Run one queued api lead fire.' },
   'lead list': { flags: { config: text },
     does: 'List recent lead fires and their state.' },
+  'config schema': { flags: {},
+    does: 'Print the JSON Schema for config files.' },
 } as const;
 
 // Whether the arguments begin with a command's words.

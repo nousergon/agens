@@ -21,7 +21,7 @@ const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
 });
 // A hostname the sandbox's proxy may reach, optionally a `*.` wildcard: no scheme, port or path.
 const host = z.string().regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/);
-const absolute = z.string().startsWith('/');
+const absolute = z.string().regex(/^\//);
 // The real path, or the resolved one while it does not exist yet, so a symlink cannot hide nesting.
 function real(path: string): string {
   try {
@@ -387,6 +387,11 @@ const schema = z.object({
 }, whenInvalid);
 
 export type Config = z.infer<typeof schema>;
+
+export function configJsonSchema() {
+  return z.toJSONSchema(schema, { io: 'input', target: 'draft-7' });
+}
+
 // A Slack request's deadline when `reply_deadline_s` is not set.
 export const REPLY_DEADLINE_S = 120;
 

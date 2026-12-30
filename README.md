@@ -93,6 +93,10 @@ needs it.
 
 Relative file paths resolve from the process's working directory. The `invalid_config` log line lists up to ten distinct field paths in `fields` (for example, `jobs.daily.bash.env`) and omits their values.
 
+### Config schema
+
+Run `node dist/cli.js config schema` with your pinned Agens version to print the draft 7 JSON Schema to stdout. The command needs no config file or credentials. Agens still checks rules the schema omits, including pinned file hashes, job channel membership and sandbox path separation.
+
 ### Scheduled posts
 
 The agent posts unasked when an operator's scheduler runs the one-shot job command. Agens holds no schedule.
