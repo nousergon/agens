@@ -34,8 +34,7 @@ const platformErrors = new Set<unknown>([
   'invalid_auth', 'not_authed', 'account_inactive', 'token_revoked', 'token_expired', 'ratelimited',
   'missing_scope', 'not_allowed_token_type', 'channel_not_found', 'not_in_channel', 'is_archived',
   'msg_too_long', 'no_text', 'invalid_arguments', 'request_timeout', 'service_unavailable', 'internal_error',
-  'fatal_error', 'already_reacted', 'no_reaction', 'invalid_name', 'message_not_found', 'too_many_reactions',
-  'too_many_emoji', 'bad_timestamp', 'cant_react_to_message', 'external_channel_migrating',
+  'fatal_error',
   // The model router's error type when this key's budget is spent (LiteLLM's `budget_exceeded`).
   'budget_exceeded',
 ]);

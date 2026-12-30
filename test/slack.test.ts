@@ -16,7 +16,7 @@ import type { Event } from '../src/events.js';
 import { Health } from '../src/health.js';
 import { check, fire, Fires } from '../src/lead.js';
 import { Catalog } from '../src/catalog.js';
-import { ACKNOWLEDGED, log, Runtime } from '../src/runtime.js';
+import { log, Runtime } from '../src/runtime.js';
 import { keepNotices, slack, slackManifest, slackScopeCheck, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
 import { State } from '../src/state.js';
@@ -128,45 +128,6 @@ async function serve(mode: 'reset' | 'drop', dir: string) {
   }
 }
 
-it('missing_right_leaves_silence', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agens-reactions-'));
-  const settings = config(dir, 0);
-  const state = new State(settings);
-  vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
-  vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
-  const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
-  let refused = false;
-  const call = vi.spyOn(WebClient.prototype, 'apiCall').mockImplementation(async (method) => {
-    if (method === 'chat.postMessage') return { ok: true };
-    const error = refused ? 'missing_scope' : method === 'reactions.add' ? 'already_reacted' : 'no_reaction';
-    throw Object.assign(new Error(token), { data: { ok: false, error } });
-  });
-  try {
-    const transport = slack(settings, state, new Catalog(async () => []));
-    const runtime = new Runtime(settings, state, async () => ({ reply: 'Hello back.', served: 'example-model' }),
-      transport.send, transport.history, undefined, true, transport.react);
-    const ask = (event_id: string) => runtime.receive({ event_id, team_id: settings.workspace, api_app_id: settings.app,
-      event: { type: 'message', channel: 'DREADER', channel_type: 'im', user: 'UREADER',
-        ts: '2.000', thread_ts: '1.000', text: 'Hello' } }, new AbortController().signal);
-    await ask('already');
-    const reaction = { channel: 'DREADER', timestamp: '2.000', name: 'eyes' };
-    expect(call.mock.calls).toEqual([['reactions.add', reaction], ['chat.postMessage', expect.objectContaining({
-      thread_ts: '1.000', text: 'Hello back.' })], ['reactions.remove', reaction]]);
-    expect(warn).not.toHaveBeenCalled();
-    refused = true;
-    call.mockClear();
-    for (const id of ['first', 'second']) expect(await ask(id)).toMatchObject({ status: 'delivered' });
-    expect(call.mock.calls.filter(([method]) => method === 'chat.postMessage').map(([, args]) => args?.text))
-      .toEqual([ACKNOWLEDGED, 'Hello back.', ACKNOWLEDGED, 'Hello back.']);
-    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      event: 'slack_reaction_refused', platform: 'missing_scope' }));
-    expect(JSON.stringify(warn.mock.calls)).not.toContain(token);
-  } finally {
-    state.close();
-    rmSync(dir, { recursive: true });
-  }
-});
-
 it('a failed Slack call surfaces only a fixed code and its diagnosis', async () => {
   const { port, close } = await endpoint('reset');
   vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
@@ -209,7 +170,7 @@ it('slack failures at start or after connecting never log a credential', async (
     ]);
     expect(drop.code).toBe(1);
     const [scopes, first, ...rest] = lines(drop.output);
-    expect(scopes).toEqual(expect.objectContaining({ event: 'slack_scopes_missing', scopes: ['chat:write', 'reactions:write'] }));
+    expect(scopes).toEqual(expect.objectContaining({ event: 'slack_scopes_missing', scopes: ['chat:write'] }));
     expect(first).toEqual(expect.objectContaining({ event: 'socket_mode_started' }));
     // The SDK's error line and the rejection are written in the same tick; either may come first.
     expect(rest).toHaveLength(2);
@@ -281,7 +242,7 @@ describe('slack app manifest', () => {
   it('the base manifest omits identifiers and enables Home for the picker or approvals', async () => {
     const output = slackManifest(base, 'Example Agent');
     expect(output).toContain('display_information:\n  name: Example Agent\n');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read', 'reactions:write']);
+    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
     expect(events(output)).toEqual(['app_mention', 'message.im']);
     expect(output).toContain('socket_mode_enabled: true');
     expect(output).not.toContain('app_home');
@@ -323,15 +284,16 @@ describe('slack app manifest', () => {
 
   it('thread_history adds the history scopes once each and keeps them sorted', () => {
     const output = slackManifest({ ...base, thread_history: { max_messages: 20, max_chars: 4000 } }, 'Example');
+    expect(events(output)).toEqual(['app_mention', 'message.im', 'message.channels', 'message.groups']);
     expect(scopes(output)).toEqual(['app_mentions:read', 'channels:history', 'chat:write',
-      'groups:history', 'im:history', 'im:read', 'reactions:write']);
+      'groups:history', 'im:history', 'im:read']);
   });
 
   it('jobs add the channel read scopes', () => {
     const output = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
       prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
     expect(scopes(output)).toEqual(['app_mentions:read', 'channels:read', 'chat:write',
-      'groups:read', 'im:history', 'im:read', 'reactions:write']);
+      'groups:read', 'im:history', 'im:read']);
   });
 });
 
@@ -361,7 +323,7 @@ async function scopeHealth(run: (beat: () => Promise<unknown>, scopes: (header?:
   }
 }
 
-const jobsGrant = 'app_mentions:read, channels:read, chat:write, im:history, im:read, reactions:write';
+const jobsGrant = 'app_mentions:read, channels:read, chat:write, im:history, im:read';
 
 it('slack_scope_missing_unseen_until_job', async () => {
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
@@ -372,9 +334,9 @@ it('slack_scope_missing_unseen_until_job', async () => {
     expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'slack_scopes_missing', scopes: ['groups:read'] });
 
     scopes('im:history,chat:write,im:read,app_mentions:read');
-    expect(await beat()).toEqual(['channels:read', 'groups:read', 'reactions:write']);
+    expect(await beat()).toEqual(['channels:read', 'groups:read']);
     expect(error).toHaveBeenCalledTimes(2);
-    expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['channels:read', 'groups:read', 'reactions:write'] });
+    expect(error).toHaveBeenLastCalledWith({ event: 'slack_scopes_missing', scopes: ['channels:read', 'groups:read'] });
 
     scopes(`${jobsGrant}, groups:read`);
     expect(await beat()).toEqual([]);
@@ -445,6 +407,39 @@ describe('thread history reader', () => {
       turns: 3, dropped: 0 });
   });
 
+  it('a mention of a person does not take the thread from a bot outside the context limit', async () => {
+    const { client: fake } = client([[message(1, 'UBOT', 'Answer'), message(2, 'UREADER', 'Ask <@UVISITOR>')],
+      [message(3, 'UVISITOR', 'Here'), message(4, 'UREADER', 'More')]]);
+    const history = threadHistory(settings({ max_messages: 1, max_chars: 1000 }), fake);
+    expect(await history({ ...event, implicit: true }, signal)).toEqual([{ role: 'user', content: 'More' }]);
+  });
+
+  it('a broadcast or file share can redirect a thread without entering model history', async () => {
+    const messages = [message(1, 'UBOT', 'Answer'),
+      message(2, 'UREADER', 'Ask <@UOTHER>', { subtype: 'thread_broadcast' })];
+    const read = () => threadHistory(settings(), client([messages]).client)({ ...event, implicit: true }, signal);
+    expect(await read()).toBeNull();
+    messages.push(message(3, 'UREADER', 'Ask <@UBOT>', { subtype: 'file_share' }));
+    expect(await read()).toEqual([]);
+  });
+
+  it.each([{}, { subtype: 'file_share' }])('a missing author cannot leave the previous agent in charge (%j)', async (extra) => {
+    const { client: fake } = client([[message(1, 'UBOT', 'Answer'), { ts: '100.000002', text: '<@UOTHER>', ...extra }]]);
+    await expect(threadHistory(settings(), fake)({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
+  });
+
+  it('an older page cannot give the thread back to a previous bot', async () => {
+    const { client: fake } = client([[message(1, 'UREADER', 'Question'),
+      message(3, 'UOTHER', 'Latest', { bot_id: 'BOTHER' })], [message(2, 'UBOT', 'Earlier')]]);
+    await expect(threadHistory(settings(), fake)({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
+  });
+
+  it('a missing cursor cannot route a reply from a partial thread', async () => {
+    const replies = async () => ({ messages: [message(1, 'UBOT', 'Answer')], has_more: true });
+    const history = threadHistory(settings(), { conversations: { replies } });
+    await expect(history({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
+  });
+
   it('a long thread keeps its newest turns within both caps, which count only earlier messages', async () => {
     vi.spyOn(log, 'info').mockImplementation(() => log);
     const history = [1, 2, 3, 4, 5, 6].map((n) =>
@@ -452,10 +447,10 @@ describe('thread history reader', () => {
     const read = (caps: { max_messages: number; max_chars: number }) =>
       threadHistory(settings(caps), client([history]).client)(event, signal);
     // Count cap: the newest three are 4 (bot), 5 and 6; the leading bot turn is dropped.
-    expect((await read({ max_messages: 3, max_chars: 200_000 })).map((turn) => turn.content[0]))
+    expect((await read({ max_messages: 3, max_chars: 200_000 }))!.map((turn) => turn.content[0]))
       .toEqual(['5', '6']);
     // Character cap: 3 x 300 fits in 1000; a fourth turn would pass it.
-    expect((await read({ max_messages: 200, max_chars: 1000 })).map((turn) => turn.content[0]))
+    expect((await read({ max_messages: 200, max_chars: 1000 }))!.map((turn) => turn.content[0]))
       .toEqual(['5', '6']);
     // 4 x 300 = 1200: the cap counts earlier turns only, never the current message.
     expect(await read({ max_messages: 200, max_chars: 1200 })).toHaveLength(4);

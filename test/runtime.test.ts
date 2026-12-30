@@ -11,6 +11,7 @@ import { FixedError } from '../src/errors.js';
 import { job } from '../src/job.js';
 import { Catalog } from '../src/catalog.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
+import { threadHistory } from '../src/slack.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -165,76 +166,6 @@ it('a stop ends a running request with the restart notice, and tells a request t
   // A request arriving while the process stops is told so, not dropped.
   expect(await runtime.receive({ ...envelope, event_id: 'after-stop' }, signal)).toBeUndefined();
   expect(texts(send).at(-1)).toBe(NOTICES.restart);
-});
-
-it('working_agent_posts_a_message', async () => {
-  const react = vi.fn(async () => true);
-  const send = vi.fn();
-  const answer = model();
-  const runtime = new Runtime(config, state, answer, send, none, undefined, true, react);
-  await Promise.all([runtime.receive(envelope, signal), runtime.receive(envelope, signal)]);
-  expect(react.mock.calls).toEqual([['add', 'DREADER', '123.456789'], ['remove', 'DREADER', '123.456789']]);
-  expect(texts(send)).toEqual(['Hello back.']);
-  expect(react.mock.invocationCallOrder[0]).toBeLessThan(answer.mock.invocationCallOrder[0]!);
-  expect(react.mock.invocationCallOrder[1]).toBeGreaterThan(send.mock.invocationCallOrder[0]!);
-});
-
-it('a slow reaction cannot delay the answer or arrive after cleanup', async () => {
-  const added = Promise.withResolvers<boolean>();
-  const react = vi.fn(async (method: string) => method === 'add' ? added.promise : true);
-  const send = vi.fn();
-  const task = new Runtime(config, state, model(), send, none, undefined, true, react).receive(envelope, signal);
-  await vi.waitFor(() => expect(texts(send)).toEqual(['Hello back.']));
-  expect(react).toHaveBeenCalledTimes(1);
-  added.resolve(true);
-  await task;
-  expect(react).toHaveBeenLastCalledWith('remove', 'DREADER', '123.456789');
-});
-
-it('sign_outlives_its_work', async () => {
-  const react = vi.fn(async () => true);
-  const send = vi.fn();
-  const stop = new AbortController();
-  const runtime = new Runtime(config, state, async () => { throw new Error('model'); }, send, none, undefined, true, react);
-  await runtime.receive(envelope, signal);
-  const timed = runtime.receive({ ...envelope, event_id: 'late' }, stop.signal);
-  stop.abort();
-  await timed;
-  state.hold('killed', 'DREADER', '120.456789');
-  state.trackReaction('killed', '125.000001');
-  const reopened = new State(config);
-  try {
-    const restarted = new Runtime(config, reopened, model(), send, none, undefined, true, react);
-    await Promise.all([restarted.recover(), restarted.recover()]);
-  } finally {
-    reopened.close();
-  }
-  expect(texts(send)).toEqual([NOTICES.model, NOTICES.deadline, NOTICES.unfinished]);
-  expect(react.mock.calls).toEqual([
-    ['add', 'DREADER', '123.456789'], ['remove', 'DREADER', '123.456789'],
-    ['add', 'DREADER', '123.456789'], ['remove', 'DREADER', '123.456789'],
-    ['remove', 'DREADER', '125.000001'],
-  ]);
-  for (const [i, index] of [1, 3, 4].entries()) {
-    expect(react.mock.invocationCallOrder[index]).toBeGreaterThan(send.mock.invocationCallOrder[i]!);
-  }
-});
-
-it('a refused removal retries after restart without repeating the failure notice', async () => {
-  const send = vi.fn();
-  const react = vi.fn(async (method: string) => method === 'add');
-  const runtime = new Runtime(config, state, async () => { throw new Error('model'); }, send, none, undefined, true, react);
-  await runtime.receive(envelope, signal);
-  const reopened = new State(config);
-  try {
-    react.mockResolvedValue(true);
-    await new Runtime(config, reopened, model(), send, none, undefined, true, react).recover();
-    expect(texts(send)).toEqual([NOTICES.model]);
-    expect(react.mock.calls.map(([method]) => method)).toEqual(['add', 'remove', 'remove']);
-    expect(reopened.orphans()).toEqual([]);
-  } finally {
-    reopened.close();
-  }
 });
 
 it('a held request is answered later, once, only after its notice is sent; a delivered or day-old one is let go', async () => {
@@ -549,4 +480,115 @@ it('fallback_reply_says_which_model_answered', async () => {
   { name: 'weekly', runId: 'run-1', channel: 'CREPORT', prompt: 'Report', timeout_s: 60 }, signal);
   expect(posted).toEqual(['Report.\n\n_Answered by example-second because example-first is down._']);
   info.mockRestore();
+});
+
+describe('channel thread replies', () => {
+  const event = { ...envelope.event, channel: 'CEXAMPLE', channel_type: 'channel' };
+  const question = { ts: event.thread_ts, user: event.user, text: 'Question' };
+  const bot = (user: string, ts: string) => ({ user, ts, bot_id: 'B' + user, text: 'Answer' });
+
+  function setup(messages: typeof question[] | null) {
+    config.thread_history = { max_messages: 2, max_chars: 1000 };
+    const answer = model();
+    const send = vi.fn();
+    const replies = vi.fn(async () => {
+      if (!messages) throw new Error('private');
+      return { messages };
+    });
+    const history = threadHistory(config, { conversations: { replies } });
+    const runtime = new Runtime(config, state, answer, send, history, undefined, true);
+    return { runtime, answer, send, replies };
+  }
+
+  it.each(['channel', 'group'])('thread_reply_needs_no_name in a %s', async (channel_type) => {
+    const { runtime, answer, send, replies } = setup([question, bot('UBOT', '121.0'), event, bot('UOTHER', '124.0')]);
+    expect(await runtime.receive({ ...envelope, event: { ...event, channel_type } }, signal))
+      .toMatchObject({ status: 'delivered', kind: 'mention' });
+    expect(replies).toHaveBeenCalledExactlyOnceWith({ channel: event.channel, ts: event.thread_ts, limit: 200 });
+    expect(replies).toHaveBeenCalledBefore(send);
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Question' }, { role: 'assistant', content: 'Answer' },
+      { role: 'user', content: 'Hello' }], expect.any(AbortSignal), ['reply', event.thread_ts], envelope.event_id, event.user);
+    expect(texts(send)).toEqual([ACK, 'Hello back.']);
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ thread: event.thread_ts, channel: event.channel }), 'Hello back.');
+  });
+
+  it.each(['UBOT', 'UOTHER'])('two_agents_answer_one_message when %s wrote or was named last', async (last) => {
+    const first = last === 'UBOT' ? 'UOTHER' : 'UBOT';
+    const posts = [question, bot(first, '121.0'), bot(last, '122.0')];
+    for (const named of [false, true]) {
+      const messages = named ? [...posts, { ...question, ts: '123.0', text: `Ask <@${first}>` }] : posts;
+      const { runtime, send, answer } = setup(messages);
+      await runtime.receive({ ...envelope, event_id: String(named), event }, signal);
+      const ours = (named ? first : last) === config.bot_user;
+      expect(texts(send)).toEqual(ours ? [ACK, 'Hello back.'] : []);
+      expect(answer).toHaveBeenCalledTimes(ours ? 1 : 0);
+    }
+  });
+
+  it('overlapping thread reads and a retry produce only one acknowledgement and answer', async () => {
+    const { runtime, answer, send } = setup([question, bot('UBOT', '121.0')]);
+    const receive = () => runtime.receive({ ...envelope, event }, signal);
+    await Promise.all([receive(), receive()]);
+    await receive();
+    expect(answer).toHaveBeenCalledTimes(1);
+    expect(texts(send)).toEqual([ACK, 'Hello back.']);
+  });
+
+  it('without thread history a channel reply still needs a mention', () => {
+    expect(admit(config, { ...envelope, event })).toBeUndefined();
+  });
+
+  it('named_message_answered_twice', async () => {
+    const { runtime, answer, send } = setup([question, bot('UBOT', '121.0')]);
+    const named = { ...event, text: 'Hello <@UBOT>' };
+    await runtime.receive({ ...envelope, event: named }, signal);
+    await runtime.receive({ ...envelope, event_id: 'mention', event: { ...named, type: 'app_mention' } }, signal);
+    expect(answer).toHaveBeenCalledTimes(1);
+    expect(texts(send)).toEqual([ACK, 'Hello back.']);
+    expect(state.result('mention')?.status).toBe('delivered');
+  });
+
+  it('channel_talk_is_answered', async () => {
+    const { runtime, answer, send, replies } = setup([question, { ts: '121.0', user: 'UOTHER', text: '<@UBOT>' }]);
+    for (const change of [{ thread_ts: undefined }, { thread_ts: event.ts }, { text: 'Ask <@UOTHER|other>' },
+      { user: 'UOTHER' }, { channel: 'COTHER' }, { channel_type: 'mpim' }, { bot_id: 'BBOT' },
+      { subtype: 'thread_broadcast' }, { is_ext_shared_channel: true }, { text: 'x'.repeat(20_001) }]) {
+      expect(await runtime.receive({ ...envelope, event: { ...event, ...change } }, signal)).toBeUndefined();
+    }
+    const info = vi.spyOn(log, 'info');
+    try {
+      expect(await runtime.receive({ ...envelope, event }, signal)).toBeUndefined();
+      expect(info).toHaveBeenCalledExactlyOnceWith({ event: 'thread_not_ours', event_id: envelope.event_id });
+    } finally {
+      info.mockRestore();
+    }
+    expect(replies).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    expect(answer).not.toHaveBeenCalled();
+    expect(state.result(envelope.event_id)).toBeUndefined();
+    expect(state.orphans()).toEqual([]);
+  });
+
+  it('a stopped agent never sends a restart notice to an unverified thread', async () => {
+    const { runtime, send, replies } = setup([question]);
+    await runtime.stop();
+    await runtime.receive({ ...envelope, event }, signal);
+    expect(replies).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('unread_thread_guesses', async () => {
+    const { runtime, answer, send } = setup(null);
+    const warn = vi.spyOn(log, 'warn');
+    try {
+      expect(await runtime.receive({ ...envelope, event }, signal)).toBeUndefined();
+      expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'thread_unread', event_id: envelope.event_id });
+      expect(send).not.toHaveBeenCalled();
+      expect(answer).not.toHaveBeenCalled();
+      expect(state.result(envelope.event_id)).toBeUndefined();
+      expect(state.orphans()).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });
