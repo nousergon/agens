@@ -147,18 +147,6 @@ it('records an unknown serving model as a failure and sends a notice, never the 
   expect(texts(send)).toEqual([ACK, NOTICES.model]);
 });
 
-it('a request past its deadline is acknowledged at once and then ended with a plain notice, never in silence', async () => {
-  const cancel = new AbortController();
-  const send = vi.fn();
-  const runtime = new Runtime(config, state, async () => {
-    cancel.abort();
-    return { reply: 'Hello', served: 'example-served' };
-  }, send, none, undefined, true);
-  expect(await runtime.receive(envelope, cancel.signal)).toMatchObject({ status: 'unfinished', error: 'deadline' });
-  expect(texts(send)).toEqual([ACK, NOTICES.deadline]);
-  expect(state.orphans()).toEqual([]);
-});
-
 it('a stop ends a running request with the restart notice, and tells a request that arrives during the stop', async () => {
   const send = vi.fn();
   let started = () => {};
@@ -213,10 +201,14 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
   const failing = vi.fn(async () => { throw new Error('down'); });
   const next = (id: string) => ({ ...envelope, event_id: id });
   await new Runtime(config, state, failing, vi.fn(), none, undefined, true).receive(envelope, signal);
-  await new Runtime(config, state, model(), vi.fn(async () => { throw new Error('slack'); }), none, undefined, true).receive(next('undelivered'), signal);
   const late = new AbortController();
-  await new Runtime(config, state, async () => { late.abort(); return { reply: 'Hi', served: 'x' }; }, vi.fn(), none, undefined, true)
+  const send = vi.fn();
+  const result = await new Runtime(config, state, async () => { late.abort(); return { reply: 'Hi', served: 'x' }; }, send, none, undefined, true)
     .receive(next('late'), late.signal);
+  expect(result).toMatchObject({ status: 'unfinished', error: 'deadline' });
+  expect(texts(send)).toEqual([ACK, NOTICES.deadline]);
+  expect(state.orphans()).toEqual([]);
+  await new Runtime(config, state, model(), vi.fn(async () => { throw new Error('slack'); }), none, undefined, true).receive(next('undelivered'), signal);
   state.claim(admit(config, next('in-flight'))!);
   let release = () => {};
   const held = new Promise<void>((resolve) => { release = resolve; });

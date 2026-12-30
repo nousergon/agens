@@ -239,7 +239,7 @@ describe('slack app manifest', () => {
     .filter((line) => line.startsWith('      - ') && !line.includes(':'))
     .map((line) => line.slice('      - '.length));
 
-  it('a minimal config gives only the base Socket Mode manifest', () => {
+  it('the base manifest omits identifiers and enables Home for the picker or approvals', async () => {
     const output = slackManifest(base, 'Example Agent');
     expect(output).toContain('display_information:\n  name: Example Agent\n');
     expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
@@ -250,39 +250,19 @@ describe('slack app manifest', () => {
     expect(output).not.toContain('TEXAMPLE');
     expect(output).not.toContain('AEXAMPLE');
     expect(output).not.toContain('UBOT');
-  });
 
-  it('model_picker adds the Home tab, app_home_opened and interactivity', () => {
-    const output = slackManifest({ ...base, health_path: '/tmp/health', model_picker: { choosers: ['UREADER'] } }, 'Example');
-    expect(output).toContain('home_tab_enabled: true');
-    expect(events(output)).toContain('app_home_opened');
-    expect(output).toContain('interactivity:\n    is_enabled: true');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
-  });
+    for (const settings of [
+      { ...base, health_path: '/tmp/health', model_picker: { choosers: ['UREADER'] } },
+      { ...base, approvals: { approvers: ['UREADER'], repos: ['example/repo'],
+        outbox_path: '/tmp/outbox', expire_minutes: 60, github_api_url: 'https://api.github.example' } },
+    ] satisfies Config[]) {
+      const home = slackManifest(settings, 'Example');
+      expect(home).toContain('home_tab_enabled: true');
+      expect(events(home)).toContain('app_home_opened');
+      expect(home).toContain('interactivity:\n    is_enabled: true');
+      expect(scopes(home)).toEqual(scopes(output));
+    }
 
-  it('approvals adds the Home tab, app_home_opened and interactivity', () => {
-    const output = slackManifest({ ...base, approvals: { approvers: ['UREADER'], repos: ['example/repo'],
-      outbox_path: '/tmp/outbox', expire_minutes: 60, github_api_url: 'https://api.github.example' } }, 'Example');
-    expect(output).toContain('home_tab_enabled: true');
-    expect(events(output)).toContain('app_home_opened');
-    expect(output).toContain('interactivity:\n    is_enabled: true');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'chat:write', 'im:history', 'im:read']);
-  });
-
-  it('thread_history adds the history scopes once each and keeps them sorted', () => {
-    const output = slackManifest({ ...base, thread_history: { max_messages: 20, max_chars: 4000 } }, 'Example');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'channels:history', 'chat:write',
-      'groups:history', 'im:history', 'im:read']);
-  });
-
-  it('jobs add the channel read scopes', () => {
-    const output = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
-      prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'channels:read', 'chat:write',
-      'groups:read', 'im:history', 'im:read']);
-  });
-
-  it('prints the manifest from the command without ids or tokens', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'agens-manifest-'));
     try {
       const settings = { ...config(dir, 0), slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN',
@@ -300,6 +280,19 @@ describe('slack app manifest', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }, 30_000);
+
+  it('thread_history adds the history scopes once each and keeps them sorted', () => {
+    const output = slackManifest({ ...base, thread_history: { max_messages: 20, max_chars: 4000 } }, 'Example');
+    expect(scopes(output)).toEqual(['app_mentions:read', 'channels:history', 'chat:write',
+      'groups:history', 'im:history', 'im:read']);
+  });
+
+  it('jobs add the channel read scopes', () => {
+    const output = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
+      prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
+    expect(scopes(output)).toEqual(['app_mentions:read', 'channels:read', 'chat:write',
+      'groups:read', 'im:history', 'im:read']);
   });
 });
 

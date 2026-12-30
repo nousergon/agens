@@ -2,7 +2,7 @@ import { RequestError } from '@agentclientprotocol/sdk';
 import { ErrorCode as BoltErrorCode } from '@slack/bolt';
 import { ErrorCode as SocketModeErrorCode } from '@slack/socket-mode';
 import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
-import { APICallError, RetryError } from 'ai';
+import { APICallError } from 'ai';
 
 // Every fixed code this program raises.
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
@@ -118,7 +118,7 @@ export class FixedError extends Error {
 // The one outcome of a model call that did not answer. Every failure maps to exactly one, in `classify`.
 export type ModelClass = 'model_limit' | 'model_credit' | 'model_down' | 'model_setup' | 'model_invalid'
   | 'model_requester_refused' | 'tool_step_limit';
-// One model the chain tried, the class of its failure, and its model steps, excluding retries within a step.
+// One model the chain tried, the class of its failure, and the model requests it made (more than one: it had tool calls).
 export type Attempt = { model: string; error: ModelClass; requests: number };
 
 // How a chain ended without a reply. Its message is the last model's class; `chain` holds every model tried, in order.
@@ -152,7 +152,6 @@ const planClasses = new Map<number, ModelClass>([
 // The one mapping from a failed model call to its class. A failure with no status, such as a refused connection, a
 // timeout or an error nothing here names, is the model being down for this call.
 export function classify(error: unknown): ModelClass {
-  if (RetryError.isInstance(error)) return classify(error.lastError);
   if (error instanceof ModelError) return error.message;
   if (error instanceof FixedError && error.message === 'tool_step_limit') return 'tool_step_limit';
   if (error instanceof RequestError) return planClasses.get(error.code) ?? 'model_setup';
