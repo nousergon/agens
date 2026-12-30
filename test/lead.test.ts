@@ -247,11 +247,12 @@ it('the check reports the newest open item per track across pages and null when 
   const first = '2026-01-01T01:00:00Z';
   const second = '2026-01-02T01:00:00Z';
   const closed = { state: 'closed', updated_at: '2026-01-03T01:00:00Z' };
-  const open = (updated_at: string) => ({ state: 'open', updated_at });
+  const open = (updated_at: string, repo = 'strategy') => ({ state: 'open', updated_at,
+    repository_url: `https://api.github.com/repos/example/${repo}` });
   vi.spyOn(globalThis, 'fetch')
     .mockResolvedValueOnce(Response.json([open(first), ...Array(99).fill(closed)]))
     .mockResolvedValueOnce(Response.json([open(second), open(first)]))
-    .mockResolvedValueOnce(Response.json([open(first)]))
+    .mockResolvedValueOnce(Response.json([open(first), open(second, 'other')]))
     .mockResolvedValueOnce(Response.json([closed]));
   try {
     await fire(leads, fires, ok, t(7), 0, up);
@@ -265,13 +266,13 @@ it('the check reports the newest open item per track across pages and null when 
   }
 });
 
-it('an unreadable item time or count fails the check and leaves the track unread', async () => {
+it('an unreadable item repository, time or count fails the check and leaves the track unread', async () => {
   const lines: unknown[] = [];
   vi.spyOn(log, 'info').mockImplementation(((line: unknown) => { lines.push(line); }) as never);
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   vi.spyOn(globalThis, 'fetch')
-    .mockResolvedValueOnce(Response.json([{ state: 'open', updated_at: 'invalid' }]))
-    .mockResolvedValueOnce(Response.json([{ state: 'open' }]))
+    .mockResolvedValueOnce(Response.json([{ state: 'open', repository_url: 'https://api.github.com/repos/example/strategy', updated_at: 'invalid' }]))
+    .mockResolvedValueOnce(Response.json([{ state: 'open', updated_at: '2026-01-01T01:00:00Z' }]))
     .mockResolvedValueOnce(new Response(null, { status: 503 }));
   try {
     expect(await check(leads, fires, async () => [], openItems(async () => 'token'), MIN)).toBe(false);
