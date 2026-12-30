@@ -19,7 +19,7 @@ RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
 # sha512, which npm ci then enforces on the bytes it installs. Bump the tag, the sha256 and the lockfile together
 # (README.md "Run the image").
 FROM node AS connector
-ARG KREPIS_AGENT_SHA256=5647941cd97e41d5776c820a824c50b00413415dfcc7f82f84b84469d46d4f43
+ARG KREPIS_AGENT_SHA256=659f7bb2bed7362f8ee2cc6ff44d946d409b68d18b285b83ac60d1041c74cf41
 WORKDIR /opt/krepis-agent
 COPY connector/package.json connector/package-lock.json ./
 RUN node -e "const {createHash} = require('node:crypto'); \
