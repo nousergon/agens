@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BlockAction } from '@slack/bolt';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, showAll } from '../src/act.js';
+import { act, keepShowing, showAll } from '../src/act.js';
 import type { GitHub } from '../src/act.js';
 import { card, collect, decide, keepCards } from '../src/approve.js';
 import { loadConfig } from '../src/config.js';
@@ -392,6 +392,22 @@ describe('host GitHub writes', () => {
       action: { kind: 'create_issue', title: 'T', body, labels: [] },
       attribution: `agent ${row.id} · hash ${row.sha256} · agent text` });
     expect(store.get(row.id)?.status).toBe('approved');
+  });
+
+  it('the serving process hands an approved write to the host and shows its outcome, with nobody running act', async () => {
+    const slack = await offered({ 'a.json': comment });
+    const row = pending();
+    const stop = keepShowing(config, slack.client, 5);
+    try {
+      await vi.waitFor(() => expect(existsSync(request(row))).toBe(true));
+      const url = 'https://github.example/example/queue/issues/7';
+      result(row, { outcome: 'done', url });
+      await vi.waitFor(() => expect(store.get(row.id)).toMatchObject({ status: 'done', url }));
+      await vi.waitFor(() => expect(slack.postMessage).toHaveBeenLastCalledWith(
+        expect.objectContaining({ thread_ts: row.card_ts, text: expect.stringContaining(url) })));
+    } finally {
+      await stop();
+    }
   });
 
   it('unattended_kind_backstop', async () => {

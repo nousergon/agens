@@ -324,15 +324,22 @@ function token(path: string): string {
 }
 
 // `serve` shows cards and threads on its own, every `every` ms after the last pass ended, so passes never overlap and
-// retries do not depend on conversation traffic. Returns a function that stops the loop.
+// retries do not depend on conversation traffic. Where the lead host performs approved writes (`leads.run`, no write
+// token), each pass first hands them over and reads their outcomes, so such a deployment needs no schedule for `act`.
+// Returns a function that stops the loop.
 export function keepShowing(config: Config, client: CardClient, every = 60_000): () => Promise<void> {
   const store = new Proposals(config.state_path);
   const fires = config.leads ? new Fires(config.state_path) : undefined;
+  const host = !!config.leads?.run && !!config.approvals && !config.approvals.github_token_file;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pass: Promise<void> = Promise.resolve();
+  const once = async () => {
+    if (host) await act(config, store, undefined, client);
+    await showAll(config, store, client, Date.now(), fires);
+  };
   const tick = () => {
-    pass = showAll(config, store, client, Date.now(), fires).then(() => undefined, (error: unknown) => {
+    pass = once().then(() => undefined, (error: unknown) => {
       log.warn({ event: 'show_failed', ...failure(error) });
     }).then(() => {
       if (!stopped) timer = setTimeout(tick, every).unref();
