@@ -32,7 +32,7 @@ cat > "$work/config.json" <<JSON
 {"workspace":"TEXAMPLE","app":"AEXAMPLE","bot_user":"UBOT","users":["UREADER"],"channels":[],
  "context_path":"/etc/agent/role/role.md","context_sha256":"$sha",
  "state_path":"/var/lib/agent/state.db","health_path":"/var/lib/agent/health.json",
- "router":{"base_url":"http://127.0.0.1:8787/v1","key_env":"ROUTER_KEY","model":"example-model"},
+ "router":{"base_url":"http://127.0.0.1:8787/v1","key_env":"ROUTER_KEY","models":["example-model"]},
  "slack":{"bot_token_env":"SLACK_BOT_TOKEN","app_token_env":"SLACK_APP_TOKEN"}}
 JSON
 printf '%s\n' '[{"event_id":"smoke-1","kind":"dm","text":"Hello!"}]' > "$work/events.json"

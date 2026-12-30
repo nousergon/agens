@@ -2,14 +2,14 @@ import { readFileSync } from 'node:fs';
 import { allowedUnattended, card, header, outcome } from './approve.js';
 import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
-import { attempt, failure, FixedError } from './errors.js';
+import { failure, FixedError } from './errors.js';
 import { plainPost } from './events.js';
 import { parse, Proposals, reposAllowed, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
 import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
-import { log, modelNotice } from './runtime.js';
+import { log } from './runtime.js';
 import { webClient } from './slack.js';
 import { State } from './state.js';
 
@@ -306,20 +306,8 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
     case 'failed': {
-      const next = 'No further run starts until a new approval.';
-      if (run.tried) {
-        // Older fires may have several attempts. Only the final one can explain this failure.
-        let tried: unknown;
-        try {
-          tried = JSON.parse(run.tried);
-        } catch {
-          log.warn({ event: 'lead_models_invalid', fire: run.fire_id });
-        }
-        const failed = attempt.safeParse(Array.isArray(tried) ? tried.at(-1) : undefined);
-        if (failed.success && failed.data.error === run.error) return `${which} failed. ${modelNotice(failed.data)} ${next}`;
-      }
       const detail = run.error_detail ? `: ${run.error_detail}` : '';
-      return `${which} failed (${run.error ?? 'unknown'}${detail}). ${next}`;
+      return `${which} failed (${run.error ?? 'unknown'}${detail}). No further run starts until a new approval.`;
     }
     default: return `${which} stopped reporting (deadline passed). No further run starts until a new approval.`;
   }

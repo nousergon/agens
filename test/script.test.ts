@@ -15,7 +15,7 @@ afterEach(() => vi.unstubAllEnvs());
 const config: Config = {
   workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
   state_path: ':memory:', context_path: 'role.md', context_sha256: 'unused',
-  router: { base_url: 'https://router.example/v1', model: 'example-model', key_env: 'EXAMPLE_KEY' },
+  router: { base_url: 'https://router.example/v1', models: ['example-model'], key_env: 'EXAMPLE_KEY' },
   slack: { bot_token_env: 'MISSING_BOT_TOKEN', app_token_env: 'MISSING_APP_TOKEN' },
 };
 
@@ -28,7 +28,6 @@ it('runs the script contract through the same runtime without reading Slack cred
   vi.stubEnv('MISSING_APP_TOKEN', undefined);
   const state = new State(config);
   try {
-    state.setPick('picked', 'UREADER', 'then');
     writeFileSync(events, JSON.stringify([
       { event_id: 'example-dm', kind: 'dm', text: 'Hello' },
       { event_id: 'example-mention', kind: 'mention', text: 'Hello in channel' },
@@ -48,9 +47,9 @@ it('runs the script contract through the same runtime without reading Slack cred
     await script(new Runtime(config, state, answer, outbox(output), async () => []), config, events, results, 1);
     expect(most).toBe(2);
     expect(answer.mock.calls).toEqual([
-      [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), ['script', 'example-dm'], 'example-dm', 'UREADER', 'picked'],
-      [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal), ['script', 'example-mention'], 'example-mention', 'UREADER', 'picked'],
-      [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal), ['script', 'example-command'], 'example-command', 'UREADER', 'picked'],
+      [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), ['script', 'example-dm'], 'example-dm', 'UREADER'],
+      [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal), ['script', 'example-mention'], 'example-mention', 'UREADER'],
+      [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal), ['script', 'example-command'], 'example-command', 'UREADER'],
     ]);
     expect(JSON.parse(readFileSync(results, 'utf8'))).toMatchObject([
       { event_id: 'example-dm', kind: 'dm', status: 'delivered', reply: 'Hello', served: 'example-model', error: null, steps: null },
@@ -86,7 +85,7 @@ function scriptFixture(count: number, send: Send = async () => {}) {
   });
   const eventIds = Array.from({ length: count }, (_, index) => `event-${index + 1}`);
   writeFileSync(events, JSON.stringify(eventIds.map((event_id) => ({ event_id, kind: 'dm', text: 'Hello' }))));
-  const answer = async () => ({ reply: 'Hello', served: config.router.model });
+  const answer = async () => ({ reply: 'Hello', served: config.router.models[0]! });
   const runtime = new Runtime(config, state, answer, send, async () => []);
   const receive = vi.spyOn(runtime, 'receive');
   return { eventIds, state, receive, run: () => script(runtime, config, events, results, 1),

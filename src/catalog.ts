@@ -1,6 +1,6 @@
 import { once } from 'node:events';
 import { z } from 'zod';
-import { exactModelId, routerUrl, secret } from './config.js';
+import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { log } from './runtime.js';
@@ -15,7 +15,8 @@ const READ_MS = 30_000;
 const RETRY_MS = 60_000;
 
 // The router's model list: which models are plan models, and for the App Home picker their names and versions.
-// Health and App Home share the last good list. Before the first successful refresh every model is unclassified.
+// Health and App Home share the last good list. Before the first successful refresh every model is unclassified,
+// and a stored pick waits until it can be checked.
 export class Catalog {
   private ids: readonly string[] | null = null;
   private names = new Map<string, Model>();
@@ -23,7 +24,8 @@ export class Catalog {
   // Each listed model's mode, null for a listed model without one. A model missing here is unclassified.
   private modeOf = new Map<string, string | null>();
   private retryAt = 0;
-  // Models whose last call failed for a sign-in or setup reason, until one of their calls answers. The health file lists them.
+  // Models whose last call failed for a sign-in or setup reason, until one of their calls answers (decision 0030:
+  // a broken setup alerts, even while the next model answers). The health file lists them.
   private broken = new Set<string>();
   private loading: Promise<void> | undefined;
 
@@ -121,11 +123,10 @@ export class Catalog {
     return this.ids?.length ?? 0;
   }
 
-  // Slack's static_select limits apply to new picks only.
+  // Only options that fit Slack's static_select can be picked or kept as a pick.
   get pickable(): readonly string[] | null {
     if (!this.picker || !this.ids) return null;
-    return this.ids.filter((id) => this.name(id).length <= 75 && id.length <= 150 && exactModelId.safeParse(id).success)
-      .slice(0, 100);
+    return this.ids.filter((id) => this.name(id).length <= 75 && id.length <= 150).slice(0, 100);
   }
 }
 
