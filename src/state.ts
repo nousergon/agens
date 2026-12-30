@@ -1,10 +1,10 @@
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { leadModelChain } from './config.js';
+import { z } from 'zod';
+import { exactModelId } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
-import { log } from './runtime.js';
 import type { Kind } from './events.js';
 
 type Status = 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
@@ -25,9 +25,13 @@ type Orphan = Post & { event_id: string; ts: string | null; answered: number | n
 export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
   set_at: number; due_at: number };
 
-type LeadModels = { models: string[]; set_by: string; set_at: string; reason: string };
+type LeadModel = { model: string; set_by: string; set_at: string; reason: string };
 
 export type Pick = { model: string; picked_by: string; picked_at: string };
+
+export function activeModel(config: Config, pick: Pick | null): string {
+  return pick?.model ?? config.router.model;
+}
 
 export class State {
   private readonly db: DatabaseSync;
@@ -129,7 +133,7 @@ export class State {
       FROM events WHERE kind != 'job'`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
   }
 
-  leadModels(track: string): LeadModels | null {
+  leadModel(track: string): LeadModel | null {
     const row = this.db.prepare('SELECT models, set_by, set_at, reason FROM lead_models WHERE track = ?').get(track);
     if (!row) return null;
     let models: unknown;
@@ -138,30 +142,24 @@ export class State {
     } catch (error) {
       throw new FixedError('lead_models_invalid', error);
     }
-    const parsed = leadModelChain.safeParse(models);
-    // Stored IDs were already normalized and checked against the catalog when set; do not repair them on read.
-    if (!parsed.success || !Array.isArray(models) || parsed.data.some((id, i) => id !== models[i])) {
-      throw new FixedError('lead_models_invalid');
-    }
-    return { models: parsed.data, set_by: String(row.set_by), set_at: String(row.set_at), reason: String(row.reason) };
+    const parsed = z.array(exactModelId).min(1).safeParse(models);
+    if (!parsed.success) throw new FixedError('lead_models_invalid');
+    return { model: parsed.data[0]!, set_by: String(row.set_by), set_at: String(row.set_at), reason: String(row.reason) };
   }
 
-  setLeadModels(track: string, settings: LeadModels): void {
+  setLeadModel(track: string, settings: LeadModel): void {
     this.db.prepare('INSERT OR REPLACE INTO lead_models VALUES (?, ?, ?, ?, ?)')
-      .run(track, JSON.stringify(settings.models), settings.set_by, settings.set_at, settings.reason);
+      .run(track, JSON.stringify([settings.model]), settings.set_by, settings.set_at, settings.reason);
   }
 
-  clearLeadModels(track: string): void {
+  clearLeadModel(track: string): void {
     this.db.prepare('DELETE FROM lead_models WHERE track = ?').run(track);
   }
 
-  getPick(listed: readonly string[] | null = null): Pick | null {
+  getPick(): Pick | null {
     const pick = this.db.prepare('SELECT model, picked_by, picked_at FROM model_pick').get() as Pick | undefined;
-    if (!pick || listed === null || listed.includes(pick.model)) return pick ?? null;
-    if (this.db.prepare('DELETE FROM model_pick WHERE model = ?').run(pick.model).changes) {
-      log.warn({ event: 'model_pick_cleared', model: pick.model });
-    }
-    return null;
+    if (pick && !exactModelId.safeParse(pick.model).success) throw new FixedError('model_pick_invalid');
+    return pick ?? null;
   }
 
   setPick(model: string, by: string, at: string): void {

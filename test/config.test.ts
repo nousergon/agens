@@ -13,7 +13,7 @@ let path: string;
 const base = () => ({
   workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
   state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-  router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+  router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
 });
 
 const job = () => ({
@@ -57,9 +57,11 @@ it('checks each key separately, names an unknown key by its place and an unsafe 
 });
 
 it('names a wrong value and a missing field, and the fields of a rule across fields', () => {
+  const { base_url, key_env } = base().router;
+  expect(failed({ ...base(), router: { base_url, key_env, models: ['a'] } }).fields).toContain('router.models');
   const wrong = base();
-  wrong.router.models = [];
-  expect(failed(wrong)).toStrictEqual({ error: 'invalid_config', fields: ['router.models'] });
+  wrong.router.model = '';
+  expect(failed(wrong)).toStrictEqual({ error: 'invalid_config', fields: ['router.model'] });
 
   const missing: Partial<ReturnType<typeof base>> = base();
   delete missing.context_path;
