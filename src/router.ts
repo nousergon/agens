@@ -15,7 +15,13 @@ type RouterHeaders = Record<string, string>;
 
 export type Turn = { role: 'user' | 'assistant'; content: string };
 
-export type Router = (turns: readonly Turn[], signal: AbortSignal, event_id?: string, requester?: string,
+export type CallSite = readonly [part: 'reply' | 'job' | 'lead' | 'wiki' | 'eval' | 'script', task: string];
+
+function callSite([part, task]: CallSite): string {
+  return `${part} ${task.trim() || '_'}`.replace(/[^a-zA-Z0-9 ./_#:-]/g, '_').slice(0, 80).trimEnd();
+}
+
+export type Router = (turns: readonly Turn[], signal: AbortSignal, site: CallSite, event_id?: string, requester?: string,
                       lead?: { models: string[]; tried: Attempt[] }) => Promise<{
   reply: string | null;
   served: string | null;
@@ -69,7 +75,8 @@ export function router(config: Config, role: string, pick: (listed: readonly str
   const answered = (model: string, { reply, served }: { reply: string | null; served: string | null }) => {
     if (reply !== null && served !== null) inventory.setup(model, true);
   };
-  return async (turns, signal, event_id, requester, lead) => {
+  return async (turns, signal, site, event_id, requester, lead) => {
+    const label = callSite(site);
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
     await inventory.load(signal, event_id);
@@ -98,7 +105,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         }
         if (kind === 'plan') {
           const planned = await planReply({ model, baseUrl: routerUrl(config), key, turns, signal, requested,
-            statePath: config.state_path,
+            callSite: label, statePath: config.state_path,
             system: shared ? role + '\n\n' + shared : role,
             ...(tools ? { tools, maxSteps: left } : {}) });
           answered(model, planned);
@@ -106,6 +113,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         }
         const viaResponses = inventory.responses(model);
         const result = await generateText({
+          headers: { 'krepis-call-site': label },
           model: viaResponses ? responses.responses(model) : provider(model),
           // `store: false` asks for the response not to be stored for later retrieval, and `forceReasoning` (the SDK does not know the
           // router's model names) asks for the encrypted reasoning that each tool step must then send back.

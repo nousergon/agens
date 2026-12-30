@@ -78,7 +78,7 @@ describe('thread history', () => {
     const result = await new Runtime(config, state, answer, vi.fn(), history, undefined, true)
       .receive({ ...envelope, event: { ...envelope.event, thread_ts: undefined, type: 'app_mention', channel: 'CEXAMPLE', text: '<@UBOT> Hello' } }, signal);
     expect(history).not.toHaveBeenCalled();
-    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), 'example-event', 'UREADER');
+    expect(answer).toHaveBeenCalledWith([{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), ['reply', '123.456789'], 'example-event', 'UREADER');
     expect(result).toMatchObject({ status: 'delivered' });
 
     const threadState = new State({ ...config, state_path: join(folder, 'thread.db') });
@@ -89,7 +89,7 @@ describe('thread history', () => {
       expect(threadHistory).toHaveBeenCalledWith(expect.objectContaining({ thread: '120.456789', ts: '123.456789',
         threaded: true }), expect.any(AbortSignal));
       expect(threadAnswer).toHaveBeenCalledWith([...earlier, { role: 'user', content: 'Hello' }], expect.any(AbortSignal),
-        'example-event', 'UREADER');
+        ['reply', '120.456789'], 'example-event', 'UREADER');
     } finally {
       threadState.close();
     }
@@ -330,7 +330,7 @@ it('uncited_fact_is_sent_back_once', async () => {
       { role: 'user', content: 'Hello' },
       { role: 'assistant', content: first },
       { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add a footnote ¹ to each fact you read, with a Sources line naming where you read it.' },
-    ], expect.any(AbortSignal), envelope.event_id, envelope.event.user);
+    ], expect.any(AbortSignal), ['reply', envelope.event.thread_ts], envelope.event_id, envelope.event.user);
     expect(texts(send)).toEqual([second]);
     expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'reply_uncited_repaired'))
       .toEqual([[{ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: true }]]);

@@ -72,7 +72,7 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
         const row = { model, id, pass: false, steps: null as number | null, seconds: 0, error: null as string | null };
         try {
           const { reply, steps } = await answer([{ role: 'user', content: question }],
-            AbortSignal.timeout(QUESTION_SECONDS * 1000), `eval:${id}`);
+            AbortSignal.timeout(QUESTION_SECONDS * 1000), ['eval', id], `eval:${id}`);
           row.pass = reply !== null && passes(expected, reply);
           row.steps = steps ?? null;
         } catch (error) {

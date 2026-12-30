@@ -83,7 +83,7 @@ function prompt(turns: readonly Turn[]) {
 
 export async function planReply(options: {
   model: string; baseUrl: string; key: string; system: string; turns: readonly Turn[]; signal: AbortSignal;
-  statePath?: string; state_path?: string; tools?: ToolSet; maxSteps?: number;
+  callSite: string; statePath?: string; state_path?: string; tools?: ToolSet; maxSteps?: number;
   // Called once for each model request: the prompt, and the request after each run of tool calls.
   requested?: () => void;
 }) {
@@ -133,7 +133,7 @@ export async function planReply(options: {
       'exec krepis-agent "$1"',
     ].join('\n'), 'krepis-agent', model], {
       stdio: ['pipe', 'pipe', 'ignore', 'pipe'],
-      env: { ...process.env, CODEX_HOME: codexHome },
+      env: { ...process.env, CODEX_HOME: codexHome, KREPIS_CALL_SITE: options.callSite },
     });
     // A start that fails (no shell, no permission) surfaces as a closed transport below, never as an unhandled 'error'.
     child.on('error', () => {});
