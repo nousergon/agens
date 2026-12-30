@@ -321,7 +321,7 @@ it('uncited_fact_is_sent_back_once', async () => {
     expect(answer).toHaveBeenNthCalledWith(2, [
       { role: 'user', content: 'Hello' },
       { role: 'assistant', content: first },
-      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add a footnote ¹ to each fact you read, with a Sources line naming where you read it.' },
+      { role: 'user', content: 'Your answer states facts without a source. Keep the answer and add one line at the end starting with "Sources:" naming where you read the facts. List each source once.' },
     ], expect.any(AbortSignal), ['reply', envelope.event.thread_ts], envelope.event_id, envelope.event.user);
     expect(texts(send)).toEqual([second]);
     expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'reply_uncited_repaired'))
@@ -387,7 +387,9 @@ it('uncited_repair_runs_once and requests shortening in the same turn', async ()
     await new Runtime(config, state, answer, send, none).receive(envelope, signal);
     expect(answer).toHaveBeenCalledTimes(2);
     const note = answer.mock.calls[1]![0].at(-1).content;
-    expect(note).toContain('add a footnote ¹ to each fact you read, with a Sources line');
+    expect(note).toContain('"Sources:"');
+    expect(note).toContain('each source once');
+    expect(note).not.toContain('each fact');
     expect(note).toContain('Your reply has 64 words; replies here are at most 50.');
     expect(info).not.toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shortened' }));
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_shorten_failed', error: 'rewrite_unsourced' }));
