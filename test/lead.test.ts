@@ -447,6 +447,22 @@ it('a manual run resets the standing track’s gap and daily clock', async () =>
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
+it.each(['overdue', 'silenced'])('an applied but %s manual run cannot continue a standing start', async (condition) => {
+  const { pass, proposals } = await watch();
+  try {
+    expect(fires.begin('manual', 'example/strategy#7', 2 * MIN, 1)).toBe('ok');
+    fires.move('manual', ['delivery_unknown'], 'running');
+    if (condition === 'silenced') {
+      expect(await pass(23, [sub(1)])).toBe(false);
+      leads.run!.timeout_s = 1800; // A longer deadline cannot undo a recorded silence.
+    }
+    expect(fires.move('manual', ['running', 'silent'], 'ended', { ended_at: 24 * MIN })).toBe(true);
+    expect(fires.setOutcome('manual', 'applied')).toBe(true);
+    expect(await pass(24 + 1440, [sub(1)])).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
 it('a live limit refusal during overlapping checks cannot consume an approved run or strand its pending reasons', async () => {
   const { pass, proposals } = await watch();
   try {

@@ -582,10 +582,11 @@ function standing(leads: Leads, fires: Fires, proposals: Proposals, track: strin
   const runs = approvedRuns(parse(grant.content));
   const done = fires.ofProposal(grant.id);
   if (done.length === 0 || done.length >= runs) return;
-  if (!done.every((run) => run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned' && run.silenced_at === null
-    && inTime(leads, run))) return;
+  const successful = (run: Fire) => run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned'
+    && run.silenced_at === null && inTime(leads, run);
+  if (!done.every(successful)) return;
   const last = fires.lastEnded(track);
-  if (!last || last.ended_at === null || last.outcome === null || last.outcome === 'planned') return;
+  if (!last || !successful(last)) return;
   return { proposal: grant.id, last, number: done.length + 1, runs };
 }
 
