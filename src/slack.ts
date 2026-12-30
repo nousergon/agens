@@ -312,8 +312,8 @@ export function slack(config: Config, state: State, catalog: Catalog,
     logLevel: LogLevel.ERROR,
     logger,
   });
-  const send: Send = (event, reply) =>
-    boundary('slack_send_failed', async () => { await app.client.chat.postMessage(slackReply(event, reply)); });
+  const send: Send = (event, reply, formatted) =>
+    boundary('slack_send_failed', async () => { await app.client.chat.postMessage(slackReply(event, reply, formatted)); });
   const proposals = config.approvals ? new Proposals(config.state_path) : undefined;
   const offer: Offer | undefined = proposals && ((event) => collect(config, proposals, app.client, event));
   return {

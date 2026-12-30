@@ -21,7 +21,7 @@ beforeEach(() => {
     state_path: state, context_path: join(folder, 'role.md'), context_sha256: '0'.repeat(64),
     approvals: { approvers: ['UREADER'], repos: ['example/two'], outbox_path: join(folder, 'outbox'),
       expire_minutes: 30, github_api_url: 'https://github.example/api/v3' },
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
   }));
 });
 
