@@ -20,6 +20,8 @@ export type Result = {
 
 export type Post = { channel: string; thread: string };
 
+type Orphan = Post & { event_id: string; ts: string | null; answered: number | null; held_at: number; status: string | null };
+
 export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
   set_at: number; due_at: number };
 
@@ -48,6 +50,10 @@ export class State {
         ) STRICT;
         CREATE TABLE IF NOT EXISTS pending (
           event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS pending_reactions (
+          event_id TEXT PRIMARY KEY REFERENCES pending(event_id) ON DELETE CASCADE,
+          ts TEXT NOT NULL, answered INTEGER NOT NULL DEFAULT 0
         ) STRICT;
         CREATE TABLE IF NOT EXISTS reminders (
           id INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, thread TEXT NOT NULL, user TEXT NOT NULL,
@@ -169,17 +175,26 @@ export class State {
     return this.db.prepare('INSERT OR IGNORE INTO pending VALUES (?, ?, ?, ?)').run(eventId, channel, thread, now).changes === 1;
   }
 
+  trackReaction(eventId: string, ts: string): void {
+    this.db.prepare('INSERT INTO pending_reactions (event_id, ts) VALUES (?, ?)').run(eventId, ts);
+  }
+
+  // A crash during removal must not turn an already posted notice into another notice on restart.
+  answered(eventId: string): void {
+    this.db.prepare('UPDATE pending_reactions SET answered = 1 WHERE event_id = ?').run(eventId);
+  }
+
   release(eventId: string): void {
     this.db.prepare('DELETE FROM pending WHERE event_id = ?').run(eventId);
   }
 
   // Held requests no running handler of this process owns, with the recorded outcome of each.
-  orphans(): { event_id: string; channel: string; thread: string; held_at: number; status: string | null }[] {
-    return this.db.prepare(`SELECT p.event_id, p.channel, p.thread, p.held_at, e.status FROM pending p
+  orphans(): Orphan[] {
+    return this.db.prepare(`SELECT p.event_id, p.channel, p.thread, r.ts, r.answered, p.held_at, e.status FROM pending p
+      LEFT JOIN pending_reactions r ON r.event_id = p.event_id
       LEFT JOIN events e ON e.event_id = p.event_id
       WHERE p.event_id NOT IN (SELECT value FROM json_each(?)) ORDER BY p.held_at`)
-      .all(JSON.stringify([...this.active])) as
-      { event_id: string; channel: string; thread: string; held_at: number; status: string | null }[];
+      .all(JSON.stringify([...this.active])) as Orphan[];
   }
 
   // A follow-up in the thread of the held request that makes the promise. False when `max` are open already.
