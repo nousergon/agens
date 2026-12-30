@@ -380,8 +380,10 @@ export class Runtime {
       // The model run has ended, but recovery must not race a slow add or removal.
       this.reacting.add(event.event_id);
       try {
-        const cleared = await reaction === false || await this.react('remove', event.channel, event.ts);
-        if (answered && cleared) this.state.release(event.event_id);
+        const added = await reaction;
+        if (answered && (added === false || await this.react('remove', event.channel, event.ts))) {
+          this.state.release(event.event_id);
+        }
       } finally {
         this.reacting.delete(event.event_id);
       }

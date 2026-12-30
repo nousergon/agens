@@ -223,6 +223,21 @@ it('sign_outlives_its_work', async () => {
   }
 });
 
+it.each(['reply', 'notice'])('a failed %s keeps the reaction until recovery posts the notice', async (post) => {
+  const send = vi.fn().mockRejectedValueOnce(new Error('slack'));
+  const react = vi.fn(async () => true);
+  const answer = model();
+  if (post === 'notice') answer.mockRejectedValueOnce(new Error('model'));
+  const runtime = new Runtime(config, state, answer, send, none, undefined, true, react);
+  await runtime.receive(envelope, signal);
+  expect(react).toHaveBeenCalledTimes(1);
+  await runtime.recover();
+  expect(texts(send)).toEqual([post === 'reply' ? 'Hello back.' : NOTICES.model, NOTICES.unfinished]);
+  expect(react).toHaveBeenLastCalledWith('remove', 'DREADER', '123.456789');
+  expect(react.mock.invocationCallOrder[1]).toBeGreaterThan(send.mock.invocationCallOrder[1]!);
+  expect(state.orphans()).toEqual([]);
+});
+
 it('a refused removal retries after restart without repeating the failure notice', async () => {
   const send = vi.fn();
   const react = vi.fn(async (method: string) => method === 'add');
