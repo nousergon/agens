@@ -79,6 +79,30 @@ it('an api start takes the lease and leaves a start file for the host; an unwrit
   expect([lost.status, lost.error, fires.live()]).toEqual(['failed', 'start_unwritten', []]);
 });
 
+it('lead_run_without_its_number', async () => {
+  const proposals = new Proposals(config.state_path);
+  try {
+    const row = proposals.add('Ev-runs', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: track.number, runs: 20 }),
+      { channel: 'C', thread: '1' }, 0, 60_000)!;
+    proposals.setCard(row.id, '100.000001');
+    proposals.decide(row.id, 'approved', 'UAPPROVER', 0);
+    expect(await start(config.leads!, fires, proposals, () => { throw new Error('api runs need no routine'); }, 0)).toBe(true);
+    for (const run of [1, 2, 3]) {
+      const fire = fires.ofProposal(row.id)[run - 1]!.fire_id;
+      expect(JSON.parse(readFileSync(join(out(), `start-${fire}.json`), 'utf8'))).toEqual(
+        { fire, track: 'example/strategy#7', run, runs: 20 });
+      if (run === 3) break;
+      fires.move(fire, ['running'], 'ended', { ended_at: run * 3 });
+      writeFileSync(join(out(), `outcome-${fire}.json`), JSON.stringify({ fire, outcome: 'applied' }));
+      for (const count of [1, 2]) {
+        expect(await check(config.leads!, fires, async () => [], async () => count, run * 3 + count, proposals)).toBe(true);
+      }
+    }
+  } finally {
+    proposals.close();
+  }
+});
+
 it.each([
   ['Needs an operator decision on private details.', 12],
   ['needs_decision #13: private details', 13],
@@ -163,7 +187,7 @@ it('a run writes only its plan for the host, copies no planted bundle, runs no g
   expect(box.exec).not.toHaveBeenCalled();
   expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
   expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject(
-    { fire: run.fire_id, track: 'example/strategy#7', actions, stopped: 'Done after one item.' });
+    { fire: run.fire_id, track: 'example/strategy#7', served: 'example-served', actions, stopped: 'Done after one item.' });
   expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', action_count: actions.length, stopped: 'Done after one item.' });
 });
 

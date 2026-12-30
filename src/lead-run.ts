@@ -33,7 +33,7 @@ export const plan = z.strictObject({
   actions: z.array(z.union([actions('kind'), actions('action')])).max(20),
   stopped: z.string().min(1).max(500),
 });
-type LeadResult = z.infer<typeof plan> & { fire: string; track: string };
+type LeadResult = z.infer<typeof plan> & { fire: string; track: string; served: string | null };
 const replyFormat = '\n\n## Reply format\nReply with one JSON object matching this schema. Each action is flat and tagged by `kind`.\n'
   + JSON.stringify(z.toJSONSchema(plan));
 
@@ -163,7 +163,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
       if (!['running', 'silent'].includes(fires.get(fireId)?.status ?? '')) throw new FixedError('lead_fire_settled');
       const name = `${fireId}.json`;
       writeFileSync(join(settings.out_path, name),
-        JSON.stringify({ ...result, fire: fireId, track: fire.track } satisfies LeadResult) + '\n',
+        JSON.stringify({ ...result, fire: fireId, track: fire.track, served: outcome.served } satisfies LeadResult) + '\n',
         { flag: 'wx', mode: 0o600 });
       written.push(name);
     } catch (refused) {
