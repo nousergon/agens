@@ -118,7 +118,7 @@ export class FixedError extends Error {
 // The one outcome of a model call that did not answer. Every failure maps to exactly one, in `classify`.
 export type ModelClass = 'model_limit' | 'model_credit' | 'model_down' | 'model_setup' | 'model_invalid'
   | 'model_requester_refused' | 'tool_step_limit';
-// One model the chain tried, the class of its failure, and the model requests it made (more than one: it had tool calls).
+// One model the chain tried, the class of its failure, and its model steps, excluding retries within a step.
 export type Attempt = { model: string; error: ModelClass; requests: number };
 
 // How a chain ended without a reply. Its message is the last model's class; `chain` holds every model tried, in order.

@@ -7,6 +7,7 @@ import { z } from 'zod';
 import type { Toolbox } from '../src/bash.js';
 import { loadConfig } from '../src/config.js';
 import { classify, ModelError } from '../src/errors.js';
+import type { Attempt } from '../src/errors.js';
 import { Catalog, catalog } from '../src/catalog.js';
 import { job } from '../src/job.js';
 import { evaluate } from '../src/eval.js';
@@ -739,11 +740,12 @@ const toolCall = (model: string) => Response.json({ model, choices: [{ finish_re
 it('router_restart_failed_lead_run: a lead retries only the failed request after a tool call', async () => {
   const models = ['example-first', 'example-second'];
   const config = loadConfig(configFile(models));
-  const requests: string[] = [];
+  const requests: Array<{ model: string; messages: unknown[] }> = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     if (url.endsWith('/models')) return Response.json({ data: [] });
-    const model = String(JSON.parse(String(init.body)).model);
-    requests.push(model);
+    const request = JSON.parse(String(init.body));
+    const { model } = request;
+    requests.push(request);
     if (requests.length === 1) return toolCall(model);
     if (requests.length <= 3) return Response.json({ error: { message: 'down' } }, { status: 503 });
     return Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
@@ -757,7 +759,9 @@ it('router_restart_failed_lead_run: a lead retries only the failed request after
     await vi.advanceTimersByTimeAsync(6000);
     await expect(run).resolves.toMatchObject({ reply: 'Hi', steps: 2 });
     expect(ran).toEqual(['x']);
-    expect(requests).toEqual(Array(4).fill(models[0]));
+    expect(requests.map(({ model }) => model)).toEqual(Array(4).fill(models[0]));
+    expect(requests[1]?.messages).toContainEqual(expect.objectContaining({ role: 'tool', content: 'done' }));
+    expect(requests.slice(2)).toEqual([requests[1], requests[1]]);
   } finally {
     vi.useRealTimers();
   }
@@ -769,6 +773,70 @@ it.each([
   const last = new APICallError({ message: 'failed', url: 'https://example.com', requestBodyValues: {}, statusCode });
   expect(classify(new RetryError({ message: 'failed', reason: 'maxRetriesExceeded', errors: [new Error(), last] })))
     .toBe(code);
+});
+
+it.each([
+  [[503], [0, 2, 6, 14, 30, 62, 126, 254], 'model_down'],
+  [[503, 429], [0, 2], 'model_limit'],
+  [[429], [0], 'model_limit'],
+  [[409], [0], 'model_invalid'],
+] as const)('lead retries HTTP %j only while the model is down, without spending another step', async (statuses, waits, error) => {
+  const models = ['example-first', 'example-second'];
+  const config = loadConfig(configFile(models));
+  const asked: string[] = [];
+  const times: number[] = [];
+  const { toolbox } = countingToolbox(2);
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  vi.useFakeTimers();
+  try {
+    const start = Date.now();
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      if (url.endsWith('/models')) return Response.json({ data: [] });
+      const { model } = JSON.parse(String(init.body));
+      asked.push(model);
+      if (model === models[0]) {
+        const status = statuses[times.length] ?? statuses[0];
+        times.push((Date.now() - start) / 1000);
+        return Response.json({ error: { message: 'failed' } }, { status });
+      }
+      return Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
+    });
+    const tried: Attempt[] = [];
+    const [turns, signal] = hello();
+    const run = router(config, 'Role', undefined, undefined, toolbox)(turns, signal, ['lead', 'track'],
+      undefined, undefined, { models, tried }).catch((failure: unknown) => failure);
+    await vi.runAllTimersAsync();
+    expect(times).toEqual(waits);
+    expect(tried).toEqual([{ model: models[0], error, requests: 1 }]);
+    if (error === 'model_invalid') {
+      expect(asked).toEqual([models[0]]);
+      expect(await run).toMatchObject({ message: error });
+    } else {
+      expect(asked).toEqual([...waits.map(() => models[0]), models[1]]);
+      expect(await run).toMatchObject({ reply: 'Hi', fallback: { from: models[0], error } });
+    }
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('a lead deadline interrupts outage backoff without another request or fallback', async () => {
+  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const post = vi.fn(async () => Response.json({ error: { message: 'down' } }, { status: 503 }));
+  vi.stubGlobal('fetch', async (url: string) => url.endsWith('/models') ? Response.json({ data: [] }) : post());
+  const controller = new AbortController();
+  const [turns, signal] = hello(controller.signal);
+  vi.useFakeTimers();
+  try {
+    const run = router(config, 'Role')(turns, signal, ['lead', 'track']).catch((error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(1000);
+    controller.abort(new DOMException('Deadline', 'TimeoutError'));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await run).toBe(signal.reason);
+    expect(post).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 // Each fallback model started with the whole step allowance again, so one reply could spend it twice.
@@ -790,7 +858,7 @@ it('fallback_reset_step_budget: the next model gets only the steps the chain has
 });
 
 // A model that ran a tool and then failed was followed by another model, or a rerun, that ran its tools again.
-it('fallback_after_tools_repeated_effects: a model that ran a tool ends the chain, and the turn is not retried', async () => {
+it.each(['reply', 'lead'] as const)('fallback_after_tools_repeated_effects (%s): a model that ran a tool ends the chain', async (part) => {
   const config = loadConfig(configFile(['example-first', 'example-second']));
   const requests: string[] = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -801,13 +869,21 @@ it('fallback_after_tools_repeated_effects: a model that ran a tool ends the chai
   });
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const { toolbox, ran } = countingToolbox(5);
-  const failed = await router(config, 'Role', undefined, undefined, toolbox)(...hello())
-    .catch((error: unknown) => error);
-  expect(failed).toBeInstanceOf(ModelError);
-  expect(failed).toMatchObject({ message: 'model_down', retry: false,
-    chain: [{ model: 'example-first', error: 'model_down', requests: 2 }] });
-  expect(requests).toEqual(['example-first', 'example-first']);
-  expect(ran).toEqual(['x']);
+  const [turns, signal] = hello();
+  vi.useFakeTimers();
+  try {
+    const run = router(config, 'Role', undefined, undefined, toolbox)(turns, signal, [part, 'example'])
+      .catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    const failed = await run;
+    expect(failed).toBeInstanceOf(ModelError);
+    expect(failed).toMatchObject({ message: 'model_down', retry: false,
+      chain: [{ model: 'example-first', error: 'model_down', requests: 2 }] });
+    expect(requests).toEqual(Array(part === 'lead' ? 9 : 2).fill('example-first'));
+    expect(ran).toEqual(['x']);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 // A failed model was charged one step although the SDK had made two requests (an unknown tool call, then a 503), so

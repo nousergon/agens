@@ -1,6 +1,8 @@
 import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
-import { generateText, isStepCount } from 'ai';
+import { retryWithExponentialBackoff } from '@ai-sdk/provider-utils';
+import { APICallError, generateText, isStepCount, RetryError, wrapLanguageModel } from 'ai';
+import type { LanguageModelMiddleware } from 'ai';
 import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
@@ -63,6 +65,17 @@ export function models(config: Config, pick: string | null, pickable: readonly s
   return { chain: [pick, ...config.router.models.filter((model) => model !== pick)], source: 'pick' as const };
 }
 
+// generateText's retry policy also retries rate limits and conflicts. Retry only outages, inside one model step.
+const leadRetries: LanguageModelMiddleware = {
+  specificationVersion: 'v4',
+  wrapGenerate: ({ doGenerate, params: { abortSignal } }) => retryWithExponentialBackoff({
+    maxRetries: 7,
+    ...(abortSignal ? { abortSignal } : {}),
+    shouldRetry: (error) => APICallError.isInstance(error) && error.isRetryable && classify(error) === 'model_down',
+    createRetryError: (details) => new RetryError(details),
+  })(doGenerate),
+};
+
 // Model selection is local. Both transports attempt one model and report the same failures.
 export function router(config: Config, role: string, pick: (listed: readonly string[] | null) => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
@@ -83,8 +96,8 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     const listed = lead ? null : pickable();
     const chain = lead?.models ?? models(config, pick(listed), listed).chain;
     const shared = context();
-    // One reply has one step budget across the chain: each model request counts once, where it is made (the AI SDK's
-    // per-call hook, or the plan connector's report). A model that made more than one request had tool calls, run
+    // One reply has one step budget across the chain: each model step counts once (the AI SDK's per-call hook,
+    // outside lead retries, or the plan connector's report). A model that took more than one step had tool calls, run
     // or not, whose effects can be neither undone nor safely repeated, so no other model follows it.
     const tools = toolbox?.tools(event_id, requester);
     let used = 0;
@@ -112,9 +125,10 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           return { ...planned, fallback };
         }
         const viaResponses = inventory.responses(model);
+        const languageModel = viaResponses ? responses.responses(model) : provider(model);
         const result = await generateText({
           headers: { 'krepis-call-site': label },
-          model: viaResponses ? responses.responses(model) : provider(model),
+          model: site[0] === 'lead' ? wrapLanguageModel({ model: languageModel, middleware: leadRetries }) : languageModel,
           // `store: false` asks for the response not to be stored for later retrieval, and `forceReasoning` (the SDK does not know the
           // router's model names) asks for the encrypted reasoning that each tool step must then send back.
           ...(viaResponses ? { providerOptions: { openai: { store: false, forceReasoning: true } } } : {}),
@@ -122,7 +136,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           messages: turns.map(({ role, content }) => ({ role, content })),
           ...(tools ? { tools, stopWhen: isStepCount(left) } : {}),
           abortSignal: signal,
-          maxRetries: site[0] === 'lead' ? 7 : 0,
+          maxRetries: 0,
           telemetry: { isEnabled: false },
           onWarning: () => {},
           onLanguageModelCallStart: requested,
