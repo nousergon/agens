@@ -4,7 +4,7 @@ import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { slackPost } from './events.js';
-import { parse, Proposals, UNATTENDED } from './proposal.js';
+import { parse, Proposals, reposAllowed, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
 import { Fires, inTime, START_WAIT_MS, steps } from './lead.js';
@@ -87,6 +87,7 @@ export function github(apiUrl: string, token: string): GitHub {
 // A comment goes only to the type of item it was proposed for. Undefined means the check passed;
 // a failed read leaves the row approved for the next run, unsent.
 async function targetRefusal(gh: GitHub, action: GitHubAction): Promise<string | undefined> {
+  if ('milestone' in action || 'parent' in action || 'state' in action || 'reason' in action) return 'host_required';
   if (action.kind === 'github_issue_create') return undefined;
   const found = await gh.target(action.repo, action.number, AbortSignal.timeout(30_000));
   const wanted = targetType(action);
@@ -135,7 +136,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
     const action = parse(row.content);
     if (action.kind === 'lead_start') continue;
     const dir = config.leads?.run?.out_path;
-    let refusal = !gh && !dir ? 'github_token_missing' : !config.approvals!.repos.includes(action.repo) ? 'repo_not_allowed'
+    let refusal = !gh && !dir ? 'github_token_missing' : !reposAllowed(action, config.approvals!.repos) ? 'repo_not_allowed'
       : row.decided_by === UNATTENDED && !allowedUnattended(config, action) ? 'unattended_not_allowed' : undefined;
     if (!refusal && !gh && dir) {
       try {

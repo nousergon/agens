@@ -12,6 +12,7 @@ const body = z.string().max(60_000);
 const number = z.int().min(1);
 export const createIssue = { title: text(256), body, labels };
 export const editIssue = { number, body: body.optional(), labels_add: labels.optional(), labels_remove: labels.optional() };
+export const milestone = text(100);
 export const comment = { number, body: body.regex(/\S/) };
 
 export function targetType(action: GitHubAction) {

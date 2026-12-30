@@ -3,17 +3,25 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdi
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { comment, createIssue, editIssue } from './lead-files.js';
+import { comment, createIssue, editIssue, milestone } from './lead-files.js';
 import { repoName } from './config.js';
 import type { Config } from './config.js';
+
+const parentParts = z.tuple([repoName, z.string().regex(/^[1-9]\d*$/).refine((n) => Number.isSafeInteger(Number(n)))]);
+const parent = z.string().refine((value) => parentParts.safeParse(value.split('#')).success).optional();
 
 // The closed set of actions a model may propose. Anything else in a proposal file is refused.
 const schema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('github_issue_comment'), repo: repoName, ...comment }),
   z.strictObject({ kind: z.literal('github_pr_comment'), repo: repoName, ...comment }),
-  z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, ...createIssue, labels: createIssue.labels.optional() }),
-  z.strictObject({ kind: z.literal('github_issue_edit'), repo: repoName, ...editIssue })
-    .refine((edit) => edit.body !== undefined || edit.labels_add?.length || edit.labels_remove?.length),
+  z.strictObject({ kind: z.literal('github_issue_create'), repo: repoName, ...createIssue,
+    labels: createIssue.labels.optional(), milestone: milestone.optional(), parent }),
+  z.strictObject({ kind: z.literal('github_issue_edit'), repo: repoName, ...editIssue,
+    milestone: milestone.or(z.literal('')).optional(), parent, state: z.enum(['open', 'closed']).optional(),
+    reason: z.enum(['completed', 'not_planned']).optional() })
+    .refine((edit) => edit.reason === undefined || edit.state === 'closed')
+    .refine((edit) => edit.body !== undefined || edit.labels_add?.length || edit.labels_remove?.length
+      || edit.milestone !== undefined || edit.parent || edit.state),
   // Start one run of a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
   // `runs`: a standing start. After each successful run, `agens lead check` starts the next while the
   // track has open items, up to this many runs; a failed or silent run stops it.
@@ -29,7 +37,7 @@ const sha256 = (value: string) => createHash('sha256').update(value).digest('hex
 function canonical(action: Action): string {
   if (action.kind === 'github_issue_create') {
     return JSON.stringify({ kind: action.kind, repo: action.repo, title: action.title, body: action.body,
-      labels: action.labels ?? [] });
+      labels: action.labels ?? [], milestone: action.milestone, parent: action.parent });
   }
   if (action.kind === 'github_issue_edit') return JSON.stringify(action);
   if (action.kind === 'lead_start') {
@@ -40,6 +48,11 @@ function canonical(action: Action): string {
 }
 
 export const parse = (content: string): Action => schema.parse(JSON.parse(content));
+
+export function reposAllowed(action: Action, repos: readonly string[]): boolean {
+  if (!repos.includes(action.repo)) return false;
+  return !('parent' in action && action.parent) || repos.includes(action.parent.split('#')[0]!);
+}
 
 // Whether GitHub writes may be proposed: either act has a token or the host takes files.
 export const writesEnabled = (config: Config): boolean => !!config.approvals?.github_token_file || !!config.leads?.run;
@@ -104,7 +117,7 @@ function readOne(path: string, repos: readonly string[], tracks: readonly string
   }
   if (!parsed.success) return { refused: 'proposal_invalid' };
   if (!writes && parsed.data.kind !== 'lead_start') return { refused: 'kind_not_enabled' };
-  if (!repos.includes(parsed.data.repo)) return { refused: 'repo_not_allowed' };
+  if (!reposAllowed(parsed.data, repos)) return { refused: 'repo_not_allowed' };
   if (parsed.data.kind === 'lead_start' && !tracks.includes(trackKey(parsed.data))) return { refused: 'track_not_listed' };
   return { content: canonical(parsed.data), action: parsed.data };
 }
