@@ -150,7 +150,7 @@ export function threadHistory(config: Config, client: RepliesClient): History {
             if (message.user) people.delete(message.user);
             targets.length = 0;
             if (role === 'assistant') targets.push(config.bot_user);
-          } else if (message.subtype === undefined) {
+          } else {
             if (!message.user) throw new FixedError('slack_history_failed');
             people.add(message.user);
             if (role !== 'user') continue;

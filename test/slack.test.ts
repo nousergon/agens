@@ -414,8 +414,17 @@ describe('thread history reader', () => {
     expect(await history({ ...event, implicit: true }, signal)).toEqual([{ role: 'user', content: 'More' }]);
   });
 
-  it('a missing author cannot leave the previous agent in charge', async () => {
-    const { client: fake } = client([[message(1, 'UBOT', 'Answer'), { ts: '100.000002', text: '<@UOTHER>' }]]);
+  it('a broadcast or file share can redirect a thread without entering model history', async () => {
+    const messages = [message(1, 'UBOT', 'Answer'),
+      message(2, 'UREADER', 'Ask <@UOTHER>', { subtype: 'thread_broadcast' })];
+    const read = () => threadHistory(settings(), client([messages]).client)({ ...event, implicit: true }, signal);
+    expect(await read()).toBeNull();
+    messages.push(message(3, 'UREADER', 'Ask <@UBOT>', { subtype: 'file_share' }));
+    expect(await read()).toEqual([]);
+  });
+
+  it.each([{}, { subtype: 'file_share' }])('a missing author cannot leave the previous agent in charge (%j)', async (extra) => {
+    const { client: fake } = client([[message(1, 'UBOT', 'Answer'), { ts: '100.000002', text: '<@UOTHER>', ...extra }]]);
     await expect(threadHistory(settings(), fake)({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
   });
 
