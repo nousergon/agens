@@ -105,6 +105,10 @@ it('serve posts a decision once across restarts, skips a repeat, then posts agai
     expect(postMessage).toHaveBeenCalledTimes(1);
     await end('done');
     await end('needs_decision');
+    await keepNotices({ ...settings, leads: { ...leads, notices: 'agent' } }, { chat: { postMessage } })();
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    await end('done');
+    await end('needs_decision');
     await pass();
     expect(postMessage).toHaveBeenCalledTimes(2);
     expect(info.mock.calls.map(([line]) => (line as { event: string }).event)

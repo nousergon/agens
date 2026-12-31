@@ -106,8 +106,9 @@ const schema = z.object({
   // A job may add hosts and credentials to the sandbox and raise its own step and time limits; the live agent never
   // gets them, because only `forJob` merges them in.
   // `teammates`: other agents' bots that may also be in the job's channel, and so may read its post.
+  // `quiet`: the job posts only what a person must read. The reply NOTHING posts nothing, and its unattended writes get no card.
   jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), prompt_path: nonempty,
-    prompt_sha256: digest,
+    prompt_sha256: digest, quiet: z.boolean().optional(),
     timeout_s: z.int().min(10).max(3600).default(120),
     bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
       max_steps: z.int().min(1).max(50).optional() }).optional() })).optional(),
@@ -165,6 +166,8 @@ const schema = z.object({
     stuck_path: absolute.optional(),
     gap_minutes: z.int().min(1).max(1440).default(defaultLeadGap).optional(),
     silent_minutes: z.int().min(10).max(2880).default(240),
+    // `agent`: the program posts no question or failure of a lead; the agent reads them in `lead list` and tells the person.
+    notices: z.enum(['channel', 'agent']).optional(),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
     max_live: z.int().min(1).max(10).default(1),
   }).superRefine(({ tracks }, ctx) => {

@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { showAll } from '../src/act.js';
 import { collect } from '../src/approve.js';
 import type { CardClient } from '../src/approve.js';
 import { forJob, loadConfig } from '../src/config.js';
@@ -118,6 +119,31 @@ it.each([false, true])('stores the sandbox proposal and replies under the job po
     expect(await run()).toMatchObject({ status: 'delivered' });
     expect(answer).toHaveBeenCalledOnce();
     expect(postMessage).toHaveBeenCalledTimes(2);
+  } finally {
+    store.close();
+  }
+});
+
+it('a quiet job with nothing to say stays out of the channel and still hands on its unattended write', async () => {
+  const { dir, eventId, run, store, postMessage, answer } = proposingJob();
+  config.jobs!.weekly!.quiet = true;
+  config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], inboxes: [], max_per_hour: 9, tag: 'agent', attribution: 'agent text' };
+  answer.mockImplementation(async () => {
+    propose(dir);
+    writeFileSync(join(dir, 'pull.json'), JSON.stringify({ ...comment, kind: 'github_pr_comment' }));
+    return { reply: 'NOTHING', served: 'example-served' };
+  });
+  try {
+    expect(await run()).toMatchObject({ status: 'delivered' });
+    expect(store.approved('act')).toMatchObject([{ kind: 'github_issue_comment', card_ts: '' }]);
+    const [row] = store.approved('act');
+    expect(store.claim(row!.id)).toBe(true);
+    store.finish(row!.id, 'done', 'https://example.com/7', null);
+    const slack = { chat: { postMessage, update: vi.fn() } };
+    expect(await showAll(config, store, slack)).toBe(true);
+    await collect(config, store, slack, { event_id: eventId, channel: 'CREPORT', thread: '' });
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(existsSync(join(dir, 'pull.json'))).toBe(false);
   } finally {
     store.close();
   }

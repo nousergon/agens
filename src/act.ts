@@ -4,7 +4,7 @@ import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError, lastAttempt } from './errors.js';
 import { plainPost } from './events.js';
-import { approvedDeadline, parse, permissionRefusal, Proposals, UNATTENDED } from './proposal.js';
+import { approvedDeadline, NO_CARD, parse, permissionRefusal, Proposals, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
 import { Fires, inTime, runReasons, START_WAIT_MS, steps } from './lead.js';
@@ -121,7 +121,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
                           unitsOnly = false): Promise<boolean> {
   let ok = true;
   const show = async (row: Row) => {
-    if (!client) return;
+    if (!client || row.card_ts === NO_CARD) return;
     if (!await showCard(client, row)) ok = false;
     else if (row.kind === 'unit_start') store.setShown(row);
   };

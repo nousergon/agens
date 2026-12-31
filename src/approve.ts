@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { escape, slackPost } from './events.js';
-import { parse, proposalDir, readProposals, UNATTENDED } from './proposal.js';
+import { NO_CARD, parse, proposalDir, readProposals, UNATTENDED } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -154,6 +154,7 @@ async function intake(config: Config, store: Proposals, client: CardClient,
                       event: Parameters<typeof collect>[3], now: number) {
   const approvals = config.approvals!;
   const expires = now + approvals.expire_minutes * 60_000;
+  const quiet = !!config.jobs?.[/^job:([^:]+):/.exec(event.event_id)?.[1] ?? '']?.quiet;
   for (const { path, intake } of readProposals(proposalDir(config, event.event_id), config, now)) {
     if ('refused' in intake || !fits(card(draft(intake.content, expires)))) {
       const refused = 'refused' in intake ? intake.refused : 'proposal_too_large_for_card';
@@ -167,7 +168,14 @@ async function intake(config: Config, store: Proposals, client: CardClient,
       continue;
     }
     const limit = allowedUnattended(config, intake.action) ? approvals.unattended!.max_per_hour : undefined;
+    // A quiet job never asks a person to approve a text on GitHub.
+    if (quiet && limit === undefined && intake.action.kind.startsWith('github_')) {
+      log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: 'tap_in_quiet_job' });
+      rmSync(path, { force: true });
+      continue;
+    }
     const added = store.add(event.event_id, intake.content, event, now, expires, limit);
+    if (quiet && added?.status === 'approved') store.setCard(added.id, NO_CARD);
     if (added?.status === 'pending' && limit !== undefined) {
       log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit, ...fields(added) });
     }
@@ -185,7 +193,7 @@ async function reconcile(store: Proposals, client: CardClient, now: number): Pro
     const claimedAt = Date.now();
     if (!store.takeCard(row.id, claimedAt)) continue;
     try {
-      const posted = await client.chat.postMessage({ channel: row.channel, thread_ts: row.thread, ...card(row) });
+      const posted = await client.chat.postMessage({ channel: row.channel, ...(row.thread ? { thread_ts: row.thread } : {}), ...card(row) });
       if (!posted.ts) throw new FixedError('slack_send_failed');
       store.setCard(row.id, posted.ts);
       log.info({ event: 'proposal_offered', ...fields(row), outcome: row.status === 'approved' ? 'unattended' : 'awaiting_tap' });

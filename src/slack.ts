@@ -254,7 +254,7 @@ export function keepNotices(config: Config, client: Pick<JobClient, 'chat'>, eve
   let pass: Promise<void>;
   const tick = () => {
     pass = modelNotices(state, (text) => confirmedPost(client, channel, text)).then(async () => {
-      if (leads && fires) await notices(leads, fires, post);
+      if (leads && fires && leads.notices !== 'agent') await notices(leads, fires, post);
     }).catch((error: unknown) => {
       log.warn({ event: 'lead_notice_failed', ...failure(error) });
     }).then(() => {
