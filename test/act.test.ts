@@ -12,6 +12,7 @@ import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
 import { proposalDir, Proposals, trackKey } from '../src/proposal.js';
 import type { Row } from '../src/proposal.js';
+import { publishWrite } from '../src/lead-files.js';
 import { check, Fires, settle, start } from '../src/lead.js';
 import type { OpenItems } from '../src/lead.js';
 import { log } from '../src/runtime.js';
@@ -122,6 +123,25 @@ async function approved(...bodies: string[]): Promise<Row[]> {
   vi.restoreAllMocks();
   return pendingRows().map((row) => approve(row));
 }
+
+it('a write that waits for an update reads as a failure', async () => {
+  const [row] = await approved(comment.body);
+  publishWrite(store, folder, row!.id, { ...comment, kind: 'github_pr_comment' });
+  const postMessage = vi.fn(async () => ({ ts: '1' }));
+  const client = { chat: { postMessage, update } };
+  expect(await showAll(config, store, client, row!.decided_at! + 11 * 60_000)).toBe(true);
+  expect(postMessage).toHaveBeenNthCalledWith(1, expect.objectContaining({
+    thread_ts: row!.card_ts,
+    text: "This hasn't been posted on GitHub yet. The server is probably busy with an update; "
+      + 'it goes out by itself, and the result will appear here.',
+  }));
+  const url = 'https://github.example/example/queue/pull/7#issuecomment-123';
+  writeFileSync(join(folder, `outcome-${row!.id}.json`), JSON.stringify({ proposal: row!.id, outcome: 'done', url }));
+  expect(await act(config, store, undefined, client)).toBe(true);
+  expect(postMessage).toHaveBeenNthCalledWith(2, expect.objectContaining({
+    thread_ts: row!.card_ts, text: expect.stringContaining(url),
+  }));
+});
 
 it('an executor crash mid-send leaves delivery unknown, and no later run sends it again', async () => {
   const [claimed, dropped] = await approved('First', 'Second');
