@@ -33,7 +33,7 @@ export type Toolbox = { tools(event_id?: string, requester?: string): ToolSet; m
 type ToolFailures = { failed: number; window_s: number; last?: string };
 export const FAILURE_WINDOW_S = 3600;
 
-// The one tool. Its output is untrusted text that goes back to the model and nowhere else. The log line
+// Tool output is untrusted text sent to the model and recorded in lead traces. The log line
 // carries the exit code, duration and truncation, never the command or its output.
 export function toolbox(executor: Executor, max_steps: number, extra: ToolSet = {}, clock = () => Date.now()): Toolbox {
   const failed: { at: number; reason: string }[] = [];
@@ -158,7 +158,8 @@ const refusal = (line: string) => {
 // sandbox's HTTPS_PROXY is the runtime's proxy in this process, its only way out: it admits only allow_hosts on
 // port 443, dials them directly, and refuses a name that resolves to loopback, link-local, this host or a private
 // range. Each refusal is logged under the event whose call made it.
-export async function sandbox(config: Config, settings: Settings, configPath: string): Promise<Executor> {
+export async function sandbox(config: Config, settings: Settings, configPath: string,
+                              hide?: (value: string) => void): Promise<Executor> {
   mkdirSync(settings.workdir, { recursive: true, mode: 0o700 });
   const workdir = realpathSync(settings.workdir);
   // The seccomp helper runs inside the namespace, so its directory must stay readable there.
@@ -166,8 +167,9 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   const denied = runtimeFiles(config, configPath);
   const run = async (command: string, signal: AbortSignal, event_id?: string, record = true,
     minted: Record<string, string> = {}): Promise<Run> => {
-    const env = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: workdir, LANG: 'C.UTF-8',
-      ...Object.fromEntries(Object.entries(settings.env).map(([name, from]) => [name, secret(from)])), ...minted };
+    const credentials = { ...Object.fromEntries(Object.entries(settings.env).map(([name, from]) => [name, secret(from)])), ...minted };
+    if (hide) Object.values(credentials).forEach(hide);
+    const env = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: workdir, LANG: 'C.UTF-8', ...credentials };
     const script = `ulimit -v ${settings.memory_mb * 1024} || exit 125\n${command}`;
     // The runtime records each refused connection under this call's key.
     const commandId = randomBytes(16).toString('base64url');
@@ -259,10 +261,10 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   return { run: call, close: () => SandboxManager.reset() };
 }
 
-export async function connect(config: Config, configPath: string): Promise<Toolbox | undefined> {
+export async function connect(config: Config, configPath: string, hide?: (value: string) => void): Promise<Toolbox | undefined> {
   if (!config.bash) return undefined;
   const held = () => Object.values(config.bash!.env).map((from) => secret(from));
-  return toolbox(await sandbox(config, config.bash, configPath), config.bash.max_steps, {
+  return toolbox(await sandbox(config, config.bash, configPath, hide), config.bash.max_steps, {
     ...config.wiki ? noteTool(config.wiki, held) : {},
     ...config.reports ? reportTool(config, held) : {},
   });
