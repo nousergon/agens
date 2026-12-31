@@ -316,9 +316,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
   });
   const send: Send = (event, reply, dated) =>
     boundary('slack_send_failed', async () => {
-      await app.client.chat.postMessage(dated
-        ? { channel: event.channel, thread_ts: event.thread, text: reply }
-        : slackReply(event, reply));
+      await app.client.chat.postMessage(slackReply(event, reply, dated));
     });
   const react: React = async (method, channel, timestamp) => {
     try {

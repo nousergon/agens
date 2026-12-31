@@ -2,8 +2,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
+import { RequestError } from '@agentclientprotocol/sdk';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import type { Config } from '../src/config.js';
+import { ModelError } from '../src/errors.js';
 import type { Turn } from '../src/router.js';
 import { Runtime } from '../src/runtime.js';
 import type { Send } from '../src/runtime.js';
@@ -19,7 +21,7 @@ const config: Config = {
   slack: { bot_token_env: 'MISSING_BOT_TOKEN', app_token_env: 'MISSING_APP_TOKEN' },
 };
 
-it('runs the script contract through the same runtime without reading Slack credentials, counting each reply\'s model steps', async () => {
+it('keeps reset dates renderable in the script outbox and internal attempts out of results', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agens-script-'));
   const events = join(dir, 'events.json');
   const output = join(dir, 'outbox.jsonl');
@@ -32,15 +34,20 @@ it('runs the script contract through the same runtime without reading Slack cred
       { event_id: 'example-dm', kind: 'dm', text: 'Hello' },
       { event_id: 'example-mention', kind: 'mention', text: 'Hello in channel' },
       { event_id: 'example-command', kind: 'dm', text: 'settle unknown' },
+      { event_id: 'example-limit', kind: 'dm', text: 'Limited' },
     ]));
     // A reply that used a tool took more than one model step, so a bench can see it; one without steps records null.
     // All events at once would be a burst that a router's rate limit refuses: the bench then fails by its own pace.
     let open = 0;
     let most = 0;
+    const resetsAt = new Date(Date.now() + 60000).toISOString();
     const answer = vi.fn(async (turns: readonly Turn[]) => {
       most = Math.max(most, open += 1);
       await setTimeout(5);
       open -= 1;
+      if (turns[0]!.content === 'Limited') {
+        throw new ModelError('model_limit', new RequestError(-32003, 'private', { resetsAt }), 'example-model', 1);
+      }
       return { reply: turns[0]!.content, served: 'example-model',
         ...(turns[0]!.content === 'Hello in channel' ? { steps: 2 } : {}) };
     });
@@ -50,11 +57,13 @@ it('runs the script contract through the same runtime without reading Slack cred
       [[{ role: 'user', content: 'Hello' }], expect.any(AbortSignal), ['script', 'example-dm'], 'example-dm', 'UREADER'],
       [[{ role: 'user', content: 'Hello in channel' }], expect.any(AbortSignal), ['script', 'example-mention'], 'example-mention', 'UREADER'],
       [[{ role: 'user', content: 'settle unknown' }], expect.any(AbortSignal), ['script', 'example-command'], 'example-command', 'UREADER'],
+      [[{ role: 'user', content: 'Limited' }], expect.any(AbortSignal), ['script', 'example-limit'], 'example-limit', 'UREADER'],
     ]);
     expect(JSON.parse(readFileSync(results, 'utf8'))).toMatchObject([
       { event_id: 'example-dm', kind: 'dm', status: 'delivered', reply: 'Hello', served: 'example-model', error: null, steps: null },
       { event_id: 'example-mention', kind: 'mention', status: 'delivered', reply: 'Hello in channel', served: 'example-model', steps: 2 },
       { event_id: 'example-command', kind: 'dm', status: 'delivered', reply: 'settle unknown', served: 'example-model' },
+      { event_id: 'example-limit', kind: 'dm', status: 'failed', error: 'model_limit', reply: null, steps: null },
     ]);
     // Results carry the outcome record only, never the admitted event's text or Slack metadata.
     for (const result of JSON.parse(readFileSync(results, 'utf8'))) {
@@ -65,9 +74,10 @@ it('runs the script contract through the same runtime without reading Slack cred
       expect.objectContaining({ channel: 'DUREADER', text: 'Hello' }),
       expect.objectContaining({ channel: 'CEXAMPLE', text: 'Hello in channel' }),
       expect.objectContaining({ channel: 'DUREADER', text: 'settle unknown' }),
+      { channel: 'DUREADER', thread_ts: expect.any(String), text: expect.stringContaining('example-model is at its limit. It works again at the earliest at <!date^') },
     ]));
     // Script mode writes only the replies: no acknowledgement line per event.
-    expect(sent).toHaveLength(3);
+    expect(sent).toHaveLength(4);
   } finally {
     state.close();
     rmSync(dir, { recursive: true });
