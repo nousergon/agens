@@ -156,10 +156,10 @@ const schema = z.object({
     ])).min(1).max(50),
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
     // to for the host, which starts each run and applies its plan through the operator's bot.
-    // `models` is accepted for older configurations and ignored. `max_steps` is the run's tool-call
+    // `models` is the default chain for tracks without an override. `max_steps` is the run's tool-call
     // limit in place of `bash.max_steps`.
     run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
-      out_path: absolute, workdir: absolute, models: leadModelChain.optional(), max_steps: z.int().min(1).max(50).default(50) }).optional(),
+      out_path: absolute, workdir: absolute, models: leadModelChain, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     builders: z.array(login).default([]).optional(),
     stuck_path: absolute.optional(),

@@ -40,17 +40,36 @@ export function homeView(config: Config, state: State, catalog: Catalog): types.
   const leads = config.leads;
   if (!leads?.run) return view;
 
-  // Use IDs even when two models share a name and version.
-  const section = (line: string) => {
-    const text = line.length <= 3000 ? line : line.slice(0, 2999) + '…';
+  // Use IDs even when two models share a name and version. Reserve a section for every track before
+  // spending any of Home's remaining 100 blocks on long chains.
+  const tracks = leads.tracks.filter(({ runner }) => runner === 'api');
+  let spare = 100 - view.blocks.length - tracks.length - 1;
+  const section = (text: string) => {
     view.blocks.push({ type: 'section', text: { type: 'plain_text', text } });
   };
-  section(`Lead model (default): ${state.agentModel(config)}`);
-  for (const track of leads.tracks) {
-    if (track.runner !== 'api') continue;
+  const chain = (label: string, ids: string[]) => {
+    let line = label;
+    for (const [index, id] of ids.entries()) {
+      const next = (index ? ' → ' : ': ') + id;
+      if (line.length + next.length <= 3000) {
+        line += next;
+      } else if (spare > 0 && id.length <= 3000) {
+        section(line);
+        spare -= 1;
+        line = id;
+      } else {
+        line = line.slice(0, 2999) + '…';
+        break;
+      }
+    }
+    section(line);
+  };
+  chain('Lead models (default)', leads.run.models);
+  for (const track of tracks) {
     const key = trackKey(track);
-    const saved = state.leadModel(key);
-    section(saved ? `${key} (set): ${saved.model}` : `${key} (default)`);
+    const saved = state.leadModels(key);
+    if (saved) chain(`${key} (set)`, saved.models);
+    else section(`${key} (default)`);
   }
   return view;
 }

@@ -25,7 +25,7 @@ type Orphan = Post & { event_id: string; ts: string | null; answered: number | n
 export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
   set_at: number; due_at: number };
 
-type LeadModel = { model: string; set_by: string; set_at: string; reason: string };
+type LeadModels = { models: string[]; set_by: string; set_at: string; reason: string };
 
 export type Pick = { model: string; picked_by: string; picked_at: string };
 
@@ -129,12 +129,7 @@ export class State {
       FROM events WHERE kind != 'job'`).get(JSON.stringify([...this.active])) as { delivered: number; failed: number };
   }
 
-  // Only serve checks the pick against the live Slack options. Lead runs read its last saved choice.
-  agentModel(config: Config): string {
-    return (config.model_picker && this.getPick()?.model) ?? config.router.models[0];
-  }
-
-  leadModel(track: string): LeadModel | null {
+  leadModels(track: string): LeadModels | null {
     const row = this.db.prepare('SELECT models, set_by, set_at, reason FROM lead_models WHERE track = ?').get(track);
     if (!row) return null;
     let models: unknown;
@@ -148,15 +143,15 @@ export class State {
     if (!parsed.success || !Array.isArray(models) || parsed.data.some((id, i) => id !== models[i])) {
       throw new FixedError('lead_models_invalid');
     }
-    return { model: parsed.data[0]!, set_by: String(row.set_by), set_at: String(row.set_at), reason: String(row.reason) };
+    return { models: parsed.data, set_by: String(row.set_by), set_at: String(row.set_at), reason: String(row.reason) };
   }
 
-  setLeadModel(track: string, settings: LeadModel): void {
+  setLeadModels(track: string, settings: LeadModels): void {
     this.db.prepare('INSERT OR REPLACE INTO lead_models VALUES (?, ?, ?, ?, ?)')
-      .run(track, JSON.stringify([settings.model]), settings.set_by, settings.set_at, settings.reason);
+      .run(track, JSON.stringify(settings.models), settings.set_by, settings.set_at, settings.reason);
   }
 
-  clearLeadModel(track: string): void {
+  clearLeadModels(track: string): void {
     this.db.prepare('DELETE FROM lead_models WHERE track = ?').run(track);
   }
 

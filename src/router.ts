@@ -38,8 +38,8 @@ function routerHeaders(headers: Record<string, string> | undefined): RouterHeade
   return picked;
 }
 
-// Conversations check the pick against the live options. Lead runs pass their selection directly.
-// A job or a script runs on `router.models` and never reads or clears a stored pick.
+// What a router reads for the App Home pick. A pick covers conversations only: a job or a script runs on
+// `router.models`, so neither the pick nor the router's list reaches it, and it never clears a stored pick.
 export function pickFor(conversation: boolean, pick: (listed: readonly string[] | null) => string | null,
                         inventory: Pick<Catalog, 'pickable'>) {
   return conversation

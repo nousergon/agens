@@ -418,7 +418,7 @@ it('extra track repositories must be distinct, bounded and covered by approvals 
   }
 });
 
-it('lead settings require separate folders and accept an optional legacy models list', () => {
+it('lead settings require separate folders and a nonempty models list without the old model key', () => {
   const path = join(folder, 'config.json');
   const base = leadConfig();
   for (const run of [{ workdir: join(folder, 'work', 'leads') }, { out_path: join(folder, 'work', 'out') },
@@ -426,7 +426,6 @@ it('lead settings require separate folders and accept an optional legacy models 
     writeFileSync(path, JSON.stringify({ ...base, leads: { ...config.leads, run: { ...config.leads!.run, ...run } } }));
     expect(() => loadConfig(path)).toThrow();
   }
-  delete config.leads!.run!.models;
   writeFileSync(path, JSON.stringify({ ...base, leads: config.leads }));
   expect(loadConfig(path).leads!.run!.workdir).toBe(join(folder, 'leads'));
 });
@@ -444,8 +443,8 @@ it('a fire is run at most once: a second start is refused and settles nothing, a
 
 
 const key = 'example/strategy#7';
-const set = { action: 'set', track: key, model: 'b', reason: 'Use b' };
-const rows = [{ id: 'a' }, { id: 'b' }, { id: 'c' }];
+const set = { action: 'set', track: key, models: ['b', 'a'], reason: 'Try b first' };
+const rows = [{ id: 'a' }, { id: 'b' }];
 
 function conversation(catalog = new Catalog(async () => rows)) {
   state.claim({ event_id: 'Ev1', kind: 'dm' });
@@ -473,50 +472,34 @@ function requests(failure?: 'limit' | 'empty', beforeAnswer?: () => void) {
   return asked;
 }
 
-it('one track’s model never moves another track off the agent’s pick at run start', async () => {
-  config.model_picker = { choosers: ['UREADER'] };
+it('lead_model_set_reaches_next_run', async () => {
   const other = { ...track, number: 8 };
   config.leads!.tracks.push(other);
   const { call } = conversation();
   const asked = requests();
-  expect(await call({ ...set, model: 'c' })).toMatchObject({ source: 'set', model: 'c', set_by: 'UREADER', reason: set.reason });
+  state.setPick('a', 'UREADER', 'then');
+  expect(await call(set)).toMatchObject({ source: 'set', models: ['b', 'a'], set_by: 'UREADER', reason: set.reason });
   expect(await call({ action: 'show' })).toMatchObject({ tracks: [
-    { track: key, source: 'set', model: 'c' }, { track: 'example/strategy#8', source: 'default', model: 'example-model' },
+    { track: key, source: 'set' }, { track: 'example/strategy#8', source: 'default' },
   ] });
   for (const target of [track, other]) {
     const run = queue(config.leads!, fires, target, 0);
-    if (target === other) state.setPick('a', 'UREADER', 'then');
     expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(true);
   }
-  expect(asked).toEqual(['c', 'a']);
-  expect(await call({ ...set, model: null })).toMatchObject({ source: 'default', model: 'a' });
-  expect(state.leadModel(key)).toBeNull();
-});
-
-it('an old list asks only its first model even at its limit', async () => {
-  const db = new DatabaseSync(config.state_path);
-  try {
-    db.prepare('INSERT INTO lead_models VALUES (?, ?, ?, ?, ?)').run(key, '["b","a"]', 'UREADER', 'then', '');
-  } finally {
-    db.close();
-  }
-  const asked = requests('limit');
-  const run = queue(config.leads!, fires, track, 0);
-  expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(false);
-  expect(asked).toEqual(['b']);
+  expect(asked).toEqual(['b', 'example-flash']);
 });
 
 it('lead_model_unknown_refused', async () => {
   const read = vi.fn(async () => rows);
   const { call } = conversation(new Catalog(read));
-  expect(await call({ ...set, model: 'missing' })).toEqual({ error: 'lead_model_unknown' });
-  expect(state.leadModel(key)).toBeNull();
+  expect(await call({ ...set, models: ['a', 'missing'] })).toEqual({ error: 'lead_model_unknown' });
+  expect(state.leadModels(key)).toBeNull();
   await call(set);
-  const saved = state.leadModel(key);
-  expect(saved?.model).toBe(set.model);
+  const saved = state.leadModels(key);
+  expect(saved?.models).toEqual(set.models);
   read.mockRejectedValueOnce(new Error('unavailable'));
-  expect(await call({ ...set, model: 'a' })).toEqual({ error: 'lead_model_unknown' });
-  expect(state.leadModel(key)).toEqual(saved);
+  expect(await call({ ...set, models: ['a'] })).toEqual({ error: 'lead_model_unknown' });
+  expect(state.leadModels(key)).toEqual(saved);
 });
 
 it('a cancelled catalog refresh cannot set lead models, even if the read completes', async () => {
@@ -526,7 +509,7 @@ it('a cancelled catalog refresh cannot set lead models, even if the read complet
     return rows;
   }));
   await expect(call(set, controller.signal)).rejects.toThrow();
-  expect(state.leadModel(key)).toBeNull();
+  expect(state.leadModels(key)).toBeNull();
 });
 
 it('clear requires an explicit track and leaves every other setting alone', async () => {
@@ -536,14 +519,11 @@ it('clear requires an explicit track and leaves every other setting alone', asyn
   const other = 'example/strategy#8';
   await call({ ...set, track: other });
   expect((tool.inputSchema as import('zod').ZodObject).safeParse({ action: 'clear', trak: key }).success).toBe(false);
-  expect((tool.inputSchema as z.ZodObject).safeParse({ action: 'set', track: key, models: ['a'] }).success).toBe(false);
-  expect(await call({ action: 'set', track: key })).toEqual({ error: 'model_required' });
   expect(await call({ action: 'clear' })).toEqual({ error: 'track_required' });
-  expect(await call({ ...set, action: 'clear' })).toEqual({ error: 'model_unexpected' });
-  expect(state.leadModel(key)?.model).toBe(set.model);
-  expect(await call({ action: 'clear', track: key })).toMatchObject({ source: 'default', model: 'example-model' });
-  expect(state.leadModel(key)).toBeNull();
-  expect(state.leadModel(other)?.model).toBe(set.model);
+  expect(state.leadModels(key)?.models).toEqual(set.models);
+  expect(await call({ action: 'clear', track: key })).toMatchObject({ source: 'default', models: ['example-flash'] });
+  expect(state.leadModels(key)).toBeNull();
+  expect(state.leadModels(other)?.models).toEqual(set.models);
 });
 
 it('lead_model_not_from_job', () => {
@@ -575,12 +555,12 @@ it.each([
     const saved = fires.get(run.fire_id)!;
     expect(saved.served).toBeNull();
     expect(saved.error).toBe(error);
-    expect(JSON.parse(saved.tried!)).toEqual([{ model: 'b', error, requests: 1, leadOverride: true }]);
+    expect(JSON.parse(saved.tried!)).toEqual([{ model: 'b', error, requests: 1 }]);
     const posted = vi.fn(async () => ({ ts: '2' }));
     const client = { chat: { postMessage: posted, update: async () => ({ ok: true }) } };
     expect(await showAll(config, proposals, client, 1, fires)).toBe(true);
     expect(posted).toHaveBeenCalledWith(expect.objectContaining({ thread_ts: '100.000001',
-      text: `Run 1 of 1 on ${key} failed. ${notice} Tell me which model the lead of #7 should use, or to use mine. No further run starts until a new approval.` }));
+      text: `Run 1 of 1 on ${key} failed. ${notice} No further run starts until a new approval.` }));
   } finally {
     proposals.close();
   }
@@ -625,5 +605,22 @@ it.each([
     expect(db.prepare('SELECT models FROM lead_models WHERE track = ?').get(key)?.models).toBe(models);
   } finally {
     db.close();
+  }
+});
+
+it('Home distinguishes identical names and shows all 50 tracks with long chains', async () => {
+  const named = rows.map(({ id }) => ({ id, display_name: 'Same', description: 'Same' }));
+  const catalog = new Catalog(async () => rows, async () => named);
+  config.leads!.tracks = Array.from({ length: 50 }, (_, i) => ({ ...track, number: i + 1 }));
+  config.leads!.run!.models = Array.from({ length: 20 }, (_, i) => String(i).padStart(75, 'x'));
+  await conversation(catalog).call(set);
+  for (const model_picker of [undefined, { choosers: ['UREADER'] as [string] }]) {
+    config.model_picker = model_picker;
+    const view = homeView(config, state, catalog);
+    expect(view.blocks.length).toBeLessThanOrEqual(100);
+    const text = JSON.stringify(view);
+    expect(text).toContain(key + ' (set): b → a');
+    expect(text).toContain(config.leads!.run!.models.join(' → '));
+    expect(text).toContain('example/strategy#50 (default)');
   }
 });

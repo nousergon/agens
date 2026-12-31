@@ -550,32 +550,6 @@ it('a host outcome that carries its whole plan settles its run, and its one URL 
   fires.close();
 });
 
-it.each([
-  [false, 'model_limit', 'Pick another model in my Home tab.'],
-  [false, 'model_credit', 'Top it up, or pick another model in my Home tab.'],
-  [true, 'model_credit', 'Tell me which model the lead of #12 should use, or to use mine.'],
-] as const)('failure advice changes the wrong model (override %s, %s)', async (leadOverride, error, advice) => {
-  const track = { runner: 'api' as const, repo: comment.repo, number: 12 };
-  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
-    run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 600,
-      out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
-  const row = await proposeLead('Ev-failed', track);
-  approve(row);
-  const fires = new Fires(config.state_path);
-  try {
-    fires.begin('f1', trackKey(track), 0, 1, row.id);
-    fires.recordModels('f1', null, [{ model: 'b', error, requests: 1, leadOverride }]);
-    fires.move('f1', ['delivery_unknown'], 'failed', { ended_at: 1, error });
-    const posted = vi.fn(async (args: { text: string }) => ({ ts: args.text ? '1' : '0' }));
-    expect(await showAll(config, store, { chat: { postMessage: posted, update } }, 2, fires)).toBe(true);
-    const line = posted.mock.calls.at(-1)![0].text;
-    expect(line).toContain(advice);
-    if (leadOverride) expect(line).not.toContain('Home tab');
-  } finally {
-    fires.close();
-  }
-});
-
 it('a run that outlived its deadline never continues a standing start, even when it later opens a pull request', async () => {
   const runs = join(folder, 'runs');
   mkdirSync(runs);

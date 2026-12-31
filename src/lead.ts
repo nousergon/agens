@@ -39,6 +39,7 @@ export type Comments = (track: Track, since: number, signal: AbortSignal) => Pro
 type ItemSummary = { open_items: number; newest_item_at: string | null; items: z.infer<typeof SubIssues> };
 type Reason = { reason: 'closed' | 'added' | 'sent_back' | 'answered' | 'stuck' | 'empty' | 'daily'; item: string | null };
 type Watch = { known: Record<string, string>; pending: Reason[]; given: string[]; empty: boolean };
+type Begun = 'ok' | 'running' | 'limit' | 'capped' | 'taken';
 type Cap = { runs: number; within_ms: number; last?: string; reasons?: Reason[]; watch?: Watch };
 
 export const runReasons = (run: Fire): Reason[] => JSON.parse(run.reasons ?? '[]') as Reason[];
@@ -47,6 +48,8 @@ export type Reach = (signal: AbortSignal) => Promise<void>;
 
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
 const MINUTE = 60_000;
+const PROBE_MS = 15_000;
+const SEND_MS = MINUTE;
 // How long past its deadline an api run may still be settling before the check calls it stopped.
 const RUN_MARGIN_S = 600;
 // How long an api start may wait for its run to take it: six host dispatches, each five minutes apart.
@@ -105,18 +108,17 @@ export class Fires {
       AND run_claimed_at IS NULL`).run(now, fire).changes === 1;
   }
 
-  // Takes the track's lease and records the fire before any request, in one statement, so two processes can never
+  // Takes the track's lease and records the fire before any request, in one transaction, so two processes can never
   // pass the limit together. 'running': a fire already holds this track. 'limit': `max` runs are live already; the
-  // refusal is recorded as its own row, so every hit is counted.
+  // refusal is recorded unless an approved start can wait. Claim that start only when taking its lease.
   // 'capped': a continuation of the approved start `proposal` that may not run: it ran `cap` times already, or one of
   // its runs did not end in time with a successful host outcome (`cap.within_ms`), checked in the same transaction.
   begin(fire: string, track: string, now: number, max: number, proposal: string | null = null,
-        cap?: Cap):
-    'ok' | 'running' | 'limit' | 'capped' {
+        cap?: Cap, claim?: (db: DatabaseSync) => boolean): Begun {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const live = this.db.prepare(`SELECT track FROM lead_fires WHERE status IN ${LIVE}`).all() as { track: string }[];
-      let result: 'ok' | 'running' | 'limit' | 'capped' = 'ok';
+      let result: Begun = 'ok';
       const capped = () => {
         if (cap === undefined) return false;
         if (cap.last && this.lastEnded(track)?.fire_id !== cap.last) return true;
@@ -131,14 +133,16 @@ export class Fires {
       else if (capped()) result = 'capped';
       else if (live.length >= max) {
         result = 'limit';
-        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error, proposal)
+        if (!claim) this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error, proposal)
           VALUES (?, ?, 'refused', ?, ?, 'lead_limit', ?)`).run(fire, track, now, now, proposal);
-      } else {
+      } else if (claim && !claim(this.db)) result = 'taken';
+      else {
         // A manual run or a new grant resets the clock too. Keep one-shot deliveries across grants.
         const previous = cap ? null : this.lastEnded(track)?.watch;
         const watch = cap?.watch ?? (previous ? { ...JSON.parse(previous) as Watch, pending: [] } : null);
-        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, proposal, reasons, watch)
-          VALUES (?, ?, 'delivery_unknown', ?, ?, ?, ?)`).run(fire, track, now, proposal,
+        const pending = claim && proposal === null ? 'send_pending' : null;
+        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, error, proposal, reasons, watch)
+          VALUES (?, ?, 'delivery_unknown', ?, ?, ?, ?, ?)`).run(fire, track, now, pending, proposal,
           JSON.stringify(cap?.reasons ?? []), watch ? JSON.stringify(watch) : null);
       }
       this.db.exec('COMMIT');
@@ -306,16 +310,24 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
                            reach: Reach): Promise<Fire> {
   const id = randomBytes(8).toString('hex');
   const track = trackKey(target);
+  await reachable(track, reach);
+  lease(leads, fires, id, track, now);
+  return sendRoutine(fires, routine, id, track, now);
+}
+
+async function reachable(track: string, reach: Reach): Promise<void> {
   try {
-    await reach(AbortSignal.timeout(15_000));
+    await reach(AbortSignal.timeout(PROBE_MS));
   } catch (error) {
     log.warn({ event: 'lead_unreachable', track, ...failure(error) });
     throw new FixedError('routine_unreachable');
   }
-  lease(leads, fires, id, track, now);
+}
+
+async function sendRoutine(fires: Fires, routine: Routine, id: string, track: string, now: number): Promise<Fire> {
   try {
     const { session_url } = await routine(JSON.stringify({ track, fire: id }),
-      AbortSignal.timeout(60_000));
+      AbortSignal.timeout(SEND_MS));
     // A settle that landed during the request wins; the log says only what was stored.
     if (fires.move(id, ['delivery_unknown'], 'running', { session_url })) log.info({ event: 'lead_fired', fire: id, track });
   } catch (error) {
@@ -338,8 +350,13 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
                       proposal: string | null = null, runs = 1, cap?: Cap): Fire {
   const id = randomBytes(8).toString('hex');
   const track = trackKey(target);
-  const start = join(leads.run!.out_path, `start-${id}.json`);
   lease(leads, fires, id, track, now, proposal, cap);
+  return writeStart(leads, fires, id, track, now, proposal, runs, cap);
+}
+
+function writeStart(leads: Leads, fires: Fires, id: string, track: string, now: number,
+                    proposal: string | null, runs: number, cap?: Cap): Fire {
+  const start = join(leads.run!.out_path, `start-${id}.json`);
   try {
     mkdirSync(leads.run!.out_path, { recursive: true, mode: 0o700 });
     try {
@@ -451,6 +468,9 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       log.warn({ event: 'lead_never_started', ...fields(run) });
       continue;
     }
+    // Another check may still be probing or sending an approved routine. A lost answer replaces send_pending.
+    if (run.status === 'delivery_unknown' && run.error === 'send_pending'
+      && now - run.fired_at < PROBE_MS + SEND_MS) continue;
     if (run.status !== 'running') {
       ok = false;
       log.warn({ event: run.status === 'silent' ? 'lead_silent' : 'lead_fire_unsettled', ...fields(run) });
@@ -886,41 +906,62 @@ export function openItems(token: () => Promise<string>): OpenItems {
   };
 }
 
-// Performs each approved `lead_start` once: claimed before the start (its proposal id is the idempotency key), then
-// fired under the lease and the live-lead limit. The outcome goes on the proposal; `agens act` shows it on the card.
-// Returns false when any start did not end with a running lead.
+// Only the check that claims the start and takes the lease may probe or send.
 export async function start(leads: Leads, fires: Fires, proposals: Proposals,
                             runner: (track: RoutineTrack) => { routine: Routine; reach: Reach }, now = Date.now()):
   Promise<boolean> {
   let ok = true;
   for (const row of proposals.approved('lead_start')) {
-    if (!proposals.claim(row.id)) continue;
     const action = parse(row.content);
-    // The config may have changed since the tap: a track no longer listed is refused unstarted.
     const target = action.kind === 'lead_start'
       ? leads.tracks.find((listed) => trackKey(listed) === trackKey(action)) : undefined;
-    let outcome: 'done' | 'failed' | 'delivery_unknown' = 'failed';
-    let url: string | null = null;
-    let error: string | null = 'track_not_listed';
-    if (target) {
-      try {
-        let run: Fire;
-        if (target.runner === 'api') {
-          run = queue(leads, fires, target, now, row.id, approvedRuns(action));
-        } else {
-          const { routine: send, reach: route } = runner(target);
-          run = await fire(leads, fires, send, target, now, route);
-        }
-        outcome = run.status === 'running' ? 'done' : run.status === 'delivery_unknown' ? 'delivery_unknown' : 'failed';
-        url = run.session_url;
-        error = outcome === 'done' ? null : run.error ?? run.status;
-      } catch (cause) {
-        error = failure(cause).error;
+    const track = target ? trackKey(target) : null;
+    const refuse = (error: string) => {
+      if (proposals.refuse(row.id, error)) {
+        log.info({ event: 'lead_start_finished', proposal: row.id, track, outcome: 'failed', error });
       }
+    };
+    if (!target || !track) {
+      refuse('track_not_listed');
+      continue;
     }
-    proposals.finish(row.id, outcome, url, error);
-    log.info({ event: 'lead_start_finished', proposal: row.id, track: target ? trackKey(target) : null, outcome, error });
-    if (outcome !== 'done') ok = false;
+    if (row.decided_at === null) throw new FixedError('lead_state_outdated');
+    const expired = now - row.decided_at >= 24 * 60 * MINUTE;
+    if (expired && row.lead_checked_at != null) {
+      refuse('lead_limit');
+      continue;
+    }
+    const id = randomBytes(8).toString('hex');
+    const begun = fires.begin(id, track, now, leads.max_live, target.runner === 'api' ? row.id : null,
+      undefined, (db) => proposals.claim(row.id, db, now));
+    if (begun === 'limit') {
+      if (expired) refuse('lead_limit');
+      else proposals.waitForLead(row.id, now);
+      continue;
+    }
+    if (begun === 'running') refuse('lead_running');
+    if (begun !== 'ok') continue;
+    let run: Fire;
+    if (target.runner === 'routine') {
+      let send: Routine | undefined;
+      try {
+        const route = runner(target);
+        await reachable(track, route.reach);
+        send = route.routine;
+      } catch (cause) {
+        // Nothing was sent, so the next approved start can use this place.
+        fires.move(id, ['delivery_unknown'], 'failed', { ended_at: now, error: failure(cause).error });
+      }
+      run = fires.get(id)!;
+      if (send && run.status === 'delivery_unknown') run = await sendRoutine(fires, send, id, track, now);
+    } else {
+      run = writeStart(leads, fires, id, track, now, row.id, approvedRuns(action));
+    }
+    const outcome = run.status === 'running' ? 'done' : run.status === 'delivery_unknown' ? 'delivery_unknown' : 'failed';
+    const error = outcome === 'done' ? null : run.error ?? run.status;
+    proposals.finish(row.id, outcome, run.session_url, error);
+    log.info({ event: 'lead_start_finished', proposal: row.id, track, outcome, error });
+    if (outcome !== 'done' && error !== 'routine_refused' && error !== 'routine_limited') ok = false;
   }
   return ok;
 }
