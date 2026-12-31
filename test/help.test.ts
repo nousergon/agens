@@ -17,6 +17,7 @@ it('help_lists_every_command_on_stdout_prints_help_for_an_unknown_command_on_std
     'wiki publish-reports', 'wiki publish-expert', 'lead fire', 'lead check', 'lead settle', 'lead run', 'lead list', 'config schema'];
   expect(helpText().trimEnd().split('\n').map((line) => line.split(/ --| {2}/)[0])).toEqual(names);
   expect(helpText()).toContain('wiki check --dir <dir>  ');
+  expect(helpText()).toContain('[--models <models>] [--replies]  ');
   for (const first of ['--help', '-h', 'help']) {
     // The named config does not exist, so reading it would fail.
     const run = await cli(folder, 0, [first, '--config', join(folder, 'missing.json')], {});

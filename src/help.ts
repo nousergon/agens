@@ -10,8 +10,8 @@ export const commands = {
     does: 'Run events from a file and write replies to a local outbox.' },
   job: { flags: { config: text, job: text, 'run-id': text },
     does: 'Run one configured job and post its reply.' },
-  eval: { flags: { config: text, questions: text, results: text, models: text },
-    optional: ['models'], does: 'Ask each question once per model and write a result table.' },
+  eval: { flags: { config: text, questions: text, results: text, models: text, replies: { type: 'boolean' } },
+    optional: ['models', 'replies'], does: 'Ask each question once per model and write a result table.' },
   act: { flags: { config: text },
     does: 'Perform approved actions.' },
   'wiki check': { flags: { dir: text },
@@ -49,8 +49,10 @@ export function known(args: readonly string[]): boolean {
 export function helpText(): string {
   return Object.entries(commands).map(([name, command]) => {
     const optional: readonly string[] = 'optional' in command ? command.optional : [];
-    const flags = Object.keys(command.flags)
-      .map((flag) => optional.includes(flag) ? `[--${flag} <${flag}>]` : `--${flag} <${flag}>`);
+    const flags = Object.entries(command.flags).map(([flag, option]) => {
+      const usage = option.type === 'boolean' ? `--${flag}` : `--${flag} <${flag}>`;
+      return optional.includes(flag) ? `[${usage}]` : usage;
+    });
     return `${[name, ...flags].join(' ')}  ${command.does}\n`;
   }).join('');
 }

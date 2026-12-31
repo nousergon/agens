@@ -96,7 +96,7 @@ async function main() {
     const toolbox = await connect(config, configPath);
     try {
       await evaluate(config, role, toolbox, required(values.questions), required(values.results),
-        typeof values.models === 'string' ? values.models.split(',') : undefined);
+        typeof values.models === 'string' ? values.models.split(',') : undefined, values.replies === true);
     } finally {
       await toolbox?.close();
     }
