@@ -57,7 +57,7 @@ export const START_WAIT_MS = 30 * 60_000;
 export class Fires {
   private readonly db: DatabaseSync;
 
-  constructor(path: string) {
+  constructor(readonly path: string) {
     this.db = new DatabaseSync(path);
     this.db.exec(`
       PRAGMA busy_timeout = 5000;
@@ -230,10 +230,10 @@ export class Fires {
   // A success resets every reason, even if another fire ended before serve looked. An approved api run
   // isn't successful until the host confirms its outcome.
   sinceSuccess(track: string) {
-    return this.db.prepare(`SELECT fire_id, status, error, item, decision, notice FROM lead_fires
+    return this.db.prepare(`SELECT fire_id, status, error, item, decision, notice, stopped, proposal, outcome FROM lead_fires
       WHERE track = ? AND rowid > COALESCE((SELECT MAX(rowid) FROM lead_fires WHERE track = ?
         AND status = 'ended' AND decision IS NULL AND error IS NULL AND (proposal IS NULL OR outcome IS NOT NULL)), 0)
-      ORDER BY rowid`).all(track, track) as (Pick<Fire, 'fire_id' | 'status' | 'error'> &
+      ORDER BY rowid`).all(track, track) as (Pick<Fire, 'fire_id' | 'status' | 'error' | 'stopped' | 'proposal' | 'outcome'> &
         { item: number | null; decision: string | null; notice: string | null })[];
   }
 
@@ -362,13 +362,35 @@ export function queue(leads: Leads, fires: Fires, target: Extract<Track, { runne
 // A run's line names its fire: "stopped at · fire <id> · ...". Only lines by a configured author count.
 const stopLine = (id: string) => new RegExp(`^stopped at · fire ${id}(?: ·(.*))?$`, 'm');
 
-// Keep the short decision code separate from the explanation so notices need not include it.
+const decisionPrefix = /^([a-z][a-z0-9_]{0,63})(?:$|:|\s+#\d+\b\s*:?)/i;
 function decisionCode(stopped = ''): string | null {
   const text = stopped.trim().toLowerCase();
-  const code = /^([a-z][a-z0-9_]{0,63})(?:$|:|\s+#\d+\b)/.exec(text)?.[1];
+  const code = decisionPrefix.exec(text)?.[1];
   if (code && /^(?:(?:needs?|awaiting|requires?)_)?(?:operator_)?decision(?:_|$)/.test(code)) return code;
   return /\b(?:needs?|requires?|awaiting|waiting for) (?:an? |the )?(?:operator['’]s |operator )?decision\b/.test(text)
     || /\boperator decision (?:needed|required)\b/.test(text) ? 'needs_decision' : null;
+}
+
+function questionNotice(leads: Leads, fires: Fires, target: Track, reason: string,
+                        run: Pick<Fire, 'stopped' | 'proposal'>, issue: string) {
+  const track = trackKey(target);
+  const text = run.stopped?.trim() ?? '';
+  const prefix = decisionPrefix.exec(text);
+  const words = prefix?.[1]?.toLowerCase() === reason ? text.slice(prefix[0].length).trim() : text;
+  const question = Array.from(words).slice(0, 300).join('');
+  let continues = false;
+  if (target.runner === 'api') {
+    const proposals = new Proposals(fires.path);
+    try {
+      // The check may already have started the next run before the notice goes out.
+      continues = !!standing(leads, fires, proposals, track) || (run.proposal !== null
+        && fires.live().some((next) => next.proposal === run.proposal && next.status === 'running'));
+    } finally {
+      proposals.close();
+    }
+  }
+  return `The lead of ${track} has a question: ${question ? question + ' ' : ''}${issue}`
+    + (continues ? ' The lead goes on with the rest by itself.' : ' It starts again with a new approval.');
 }
 
 // Each fire gets one post or skip. A failed delivery stays due for the next pass.
@@ -386,13 +408,16 @@ export async function notices(leads: Leads, fires: Fires, post: (text: string) =
       }
       const reason = twice ? run.error ?? 'failed' : run.decision;
       if (!reason) continue;
+      if (run.status === 'ended' && run.proposal !== null && run.outcome === null) continue;
       const item = run.item === null ? 'unknown' : `#${run.item}`;
       const info = { fire: run.fire_id, track, item, reason };
       const repeat = seen.has(reason);
       if (!repeat) {
         const issue = `https://github.com/${target.repo}/issues/${target.number}`;
         try {
-          await post(`Track ${track} ${twice ? 'failed twice' : 'stopped'} on item ${item} (${reason}). ${issue}`);
+          await post(run.status === 'ended'
+            ? questionNotice(leads, fires, target, reason, run, issue)
+            : `Track ${track} ${twice ? 'failed twice' : 'stopped'} on item ${item} (${reason}). ${issue}`);
         } catch (error) {
           log.warn({ event: 'lead_notice_failed', ...info, ...failure(error) });
           break;

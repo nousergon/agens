@@ -97,7 +97,8 @@ it('serve posts a decision once across restarts, skips a repeat, then posts agai
     await end('needs_decision');
     await pass();
     expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ channel: 'CEXAMPLE',
-      text: 'Track example/strategy#7 stopped on item #3 (needs_decision). https://github.com/example/strategy/issues/7' }));
+      text: 'The lead of example/strategy#7 has a question: https://github.com/example/strategy/issues/7'
+        + ' It starts again with a new approval.' }));
     await end('needs_decision');
     await pass();
     await pass();
