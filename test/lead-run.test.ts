@@ -102,16 +102,19 @@ it('lead_run_without_its_number', async () => {
 });
 
 it.each([
-  ['Needs an operator decision on private details.', 12],
-  ['needs_decision #13: private details', 13],
-] as const)('an api decision notice keeps the item and code for %s', async (stopped, item) => {
+  ['Needs an operator decision on mail.', 12, 'Needs an operator decision on mail.'],
+  ['needs_decision #3: Keep the old mail?', 3, 'Keep the old mail?'],
+  ['decision: ' + 'a'.repeat(301), 12, 'a'.repeat(300)],
+] as const)('an api question keeps its words and records its item for %s', async (stopped, item, question) => {
   const run = queue(config.leads!, fires, track, 0);
   const model = answer(plan([{ kind: 'comment', number: 12, body: 'Waiting.' }], { stopped }));
   expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(true);
   const post = vi.fn(async () => {});
   await notices(config.leads!, fires, post);
   expect(post).toHaveBeenCalledExactlyOnceWith(
-    `Track example/strategy#7 stopped on item #${item} (needs_decision). https://github.com/example/strategy/issues/7`);
+    `The lead of example/strategy#7 has a question: ${question} https://github.com/example/strategy/issues/7`
+    + ' It starts again with a new approval.');
+  expect(fires.sinceSuccess('example/strategy#7')[0]).toMatchObject({ item });
 });
 
 it.each(['applied', 'planned'] as const)('an empty %s plan says why it changed nothing in its card thread', async (outcome) => {

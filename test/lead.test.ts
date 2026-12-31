@@ -84,7 +84,8 @@ it('two consecutive failures on one track notify once, retrying an unsuccessful 
   expect(post).not.toHaveBeenCalled();
   await fire(leads, fires, fail, t(7), 2 * MIN, up);
   await notices(leads, fires, post);
-  expect(post).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('example/strategy#7 failed twice on item unknown (routine_refused)'));
+  expect(post).toHaveBeenCalledExactlyOnceWith(
+    'Track example/strategy#7 failed twice on item unknown (routine_refused). https://github.com/example/strategy/issues/7');
   await notices(leads, fires, post);
   expect(post).toHaveBeenCalledTimes(2);
   await fire(leads, fires, fail, t(7), 3 * MIN, up);
@@ -317,20 +318,20 @@ const time = (minute: number) => new Date(minute * MIN).toISOString();
 const sub = (number: number, minute = 0) => ({ number, state: 'open', created_at: time(0), updated_at: time(minute),
   repository_url: 'https://api.github.com/repos/example/strategy', user: { login: 'person' } });
 
-async function watch() {
+async function watch(runs = 10, stopped = 'done') {
   const track = { repo: 'example/strategy', number: 7, runner: 'api' as const };
   leads.tracks = [track];
   leads.builders = ['Builder[bot]'];
   leads.run = { out_path: folder, workdir: join(folder, 'work'), timeout_s: 600, brief_path: 'brief',
     brief_sha256: '0'.repeat(64), models: ['example-model'], max_steps: 50 };
   const proposals = new Proposals(join(folder, 'state.db'));
-  const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, runs: 10 }),
+  const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, runs }),
     { channel: 'C', thread: '1' }, 0, 60_000)!;
   proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
   await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), 2);
   const end = (minute: number) => {
     const id = fires.live()[0]!.fire_id;
-    fires.move(id, ['running'], 'ended', { ended_at: minute * MIN });
+    fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped });
     fires.setOutcome(id, 'applied');
   };
   end(1);
@@ -345,6 +346,27 @@ async function watch() {
   };
   return { pass, end, fetch, info, warn, proposals };
 }
+
+it.each([
+  [20, false, 'The lead goes on with the rest by itself.'],
+  [20, true, 'The lead goes on with the rest by itself.'],
+  [1, false, 'It starts again with a new approval.'],
+] as const)('a person knows whether to restart after a question in run 1 of %i (next running %s)', async (runs, running, next) => {
+  const { proposals, pass } = await watch(runs, 'needs_decision #3: Keep the old mail?');
+  try {
+    if (running) {
+      expect(await pass(21, [])).toBe(true);
+      expect(fires.live()).toHaveLength(1);
+    }
+    const post = vi.fn(async () => {});
+    await notices(leads, fires, post);
+    expect(post).toHaveBeenCalledExactlyOnceWith(
+      `The lead of example/strategy#7 has a question: Keep the old mail? https://github.com/example/strategy/issues/7 ${next}`);
+  } finally {
+    proposals.close();
+    vi.restoreAllMocks();
+  }
+});
 
 const changes = (editor: string | null, ...nodes: [string, string, number][]) => Response.json({
   data: { repository: { issue: {
