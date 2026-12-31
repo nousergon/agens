@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { z } from 'zod';
@@ -178,7 +179,7 @@ it.each(['Plan the next issue changes.', 'Plan. '.repeat(1_667).slice(0, 10_000)
     expect(prompt.endsWith(planJson)).toBe(true);
   });
 
-it('a run writes only its plan for the host, copies no planted bundle, runs no git command, then ends its fire', async () => {
+it('a run writes its plan for the host, copies no planted bundle, runs no git command, then ends its fire', async () => {
   const run = queue(config.leads!, fires, track, 0);
   writeFileSync(join(config.bash!.workdir, `${run.fire_id}.bundle`), 'not a bundle');
   const box = sandbox();
@@ -327,6 +328,60 @@ it('dependency, initialization, probe and proxy failures reach the fire and its 
   }
 });
 
+const tracePath = (fire: string) => join(out(), `trace-${fire}.jsonl.gz`);
+const traceText = (fire: string) => gunzipSync(readFileSync(tracePath(fire))).toString();
+
+it('a model failure after two calls keeps both tools and links every request to the redacted trace', async () => {
+  config.context_path = config.leads!.run!.brief_path;
+  config.context_sha256 = config.leads!.run!.brief_sha256;
+  vi.stubEnv('EXAMPLE_KEY', 'invented-key');
+  config.bash!.env = { SAMPLE: 'SAMPLE_VALUE' };
+  vi.stubEnv('SAMPLE_VALUE', 'sample-secret');
+  vi.spyOn(bash, 'connect').mockImplementation(async (_config, _path, hide) => {
+    hide!('minted-example');
+    return bash.toolbox({ close: async () => {}, run: async () => ({
+      exit: 0, truncated: false, timed_out: false, stdout: 'sample-secret minted-example invented-key', stderr: '',
+    }) }, 5);
+  });
+  const headers: (string | null)[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: rows });
+    headers.push(new Headers(init.headers).get('traceparent'));
+    if (headers.length > 2) return new Response('private refusal', { status: 401 });
+    return Response.json({ model: config.router.model, usage: { prompt_tokens: 12 },
+      choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [
+        { id: 'call-' + headers.length, type: 'function', function: { name: 'bash', arguments: '{"command":"read"}' } },
+      ] } }] });
+  });
+  const { fire_id } = queue(config.leads!, fires, track, 0);
+  expect(await leadRunCommand(config, 'config.json', fire_id)).toBe(false);
+  const text = traceText(fire_id);
+  expect(text).not.toMatch(/sample-secret|minted-example|invented-key|private refusal/);
+  const spans = text.trim().split('\n').map((line) => JSON.parse(line).scopeSpans[0].spans[0]);
+  const root = spans[0];
+  expect(root.traceId).toBe(createHash('sha256').update('agens-lead:' + fire_id).digest('hex').slice(0, 32));
+  expect(headers).toEqual(Array(3).fill(`00-${root.traceId}-${root.spanId}-01`));
+  expect(root.attributes).toContainEqual({ key: 'agens.router_trace', value: { boolValue: true } });
+  expect(root.attributes).toContainEqual({ key: 'error.type', value: { stringValue: 'model_setup' } });
+  expect(spans.filter((span) => span.name === 'execute_tool')).toHaveLength(2);
+  const chats = spans.filter((span) => span.name === 'chat');
+  expect(chats).toHaveLength(2);
+  expect(chats[1].attributes).toContainEqual({ key: 'gen_ai.usage.input_tokens', value: { intValue: '12' } });
+  expect(text).not.toContain('gen_ai.usage.output_tokens');
+  expect(JSON.stringify(chats[1])).toContain('*** *** ***');
+});
+
+it('an occupied trace name preserves the earlier file and the new plan and warns once', async () => {
+  const { fire_id } = queue(config.leads!, fires, track, 0);
+  writeFileSync(tracePath(fire_id), 'earlier');
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+  expect(await leadRun(config, fires, state, answer(plan()), sandbox(), fire_id)).toBe(true);
+  expect(fires.get(fire_id)?.status).toBe('ended');
+  expect(JSON.parse(readFileSync(join(out(), fire_id + '.json'), 'utf8')).actions).toEqual([create]);
+  expect(readFileSync(tracePath(fire_id), 'utf8')).toBe('earlier');
+  expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'lead_trace_failed', fire: fire_id, error: 'lead_trace_unwritten' });
+});
+
 it('each lead run reads the catalog and identifies its track on the model request', async () => {
   config.context_path = config.leads!.run!.brief_path;
   config.context_sha256 = config.leads!.run!.brief_sha256;
@@ -387,6 +442,9 @@ it('a brief that is missing or changed fails the run closed and frees the track,
   const model = answer(plan());
   expect(await leadRun(config, fires, state, model, sandbox(), run.fire_id)).toBe(false);
   expect(model).not.toHaveBeenCalled();
+  const root = JSON.parse(traceText(run.fire_id)).scopeSpans[0].spans[0];
+  expect(root.name).toBe('invoke_agent');
+  expect(root.attributes).toContainEqual({ key: 'agens.router_trace', value: { boolValue: false } });
   expect([fires.get(run.fire_id)!.status, fires.live()]).toEqual(['failed', []]);
 });
 
@@ -508,6 +566,7 @@ it('an old list asks only its first model even at its limit', async () => {
   const run = queue(config.leads!, fires, track, 0);
   expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(true);
   expect(fires.get(run.fire_id)).toMatchObject({ status: 'waiting', error: 'model_limit' });
+  expect(traceText(run.fire_id)).toContain('model_limit');
   expect(asked).toEqual(['b']);
 });
 

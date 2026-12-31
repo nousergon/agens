@@ -1,12 +1,14 @@
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { tool } from 'ai';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import type { Config } from '../src/config.js';
 import { codexFolder } from '../src/config.js';
 import { catalog } from '../src/catalog.js';
+import { start } from '../src/trace.js';
 import { router } from '../src/router.js';
 import { planReply, serveTools } from '../src/plan.js';
 
@@ -127,8 +129,14 @@ it('plan_signin_from_file: the sign-in comes from the mounted file, in the envir
   const file = join(folder, 'signin');
   writeFileSync(file, 'file-signin\n');
   vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN_FILE', file);
-  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
+  const trace = start({ fire_id: 'signin', track: 'test' });
+  await expect(planReply({ ...base, key: 'sk-' + base.key, trace, signal: AbortSignal.timeout(5000),
+    turns: [{ role: 'user', content: 'Echo invented and file-signin' }] }))
     .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
+  trace.write(folder, 'ended');
+  const text = gunzipSync(readFileSync(join(folder, 'trace-signin.jsonl.gz'))).toString();
+  expect(text).toContain('Echo *** and ***');
+  expect(text).not.toMatch(/invented|file-signin/);
   const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
   const args = JSON.parse(readFileSync(join(folder, 'record.json.args'), 'utf8')) as string[];
   expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('file-signin');
@@ -263,9 +271,18 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
   agent('tools');
   const make = (result: string) => tool({ inputSchema: z.object({ value: z.string() }),
     execute: async ({ value }) => result + ' ' + value });
-  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools: {
-    bash: make('ran'), report: make('saved'),
-  } })).resolves.toEqual({ reply: 'Hi back ran bash saved report', served: 'sample', steps: 3 });
+  const trace = start({ fire_id: 'example', track: 'sample' });
+  const tools = trace.tools({ bash: make('ran'), report: make('saved') });
+  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools, trace }))
+    .resolves.toEqual({ reply: 'Hi back ran bash saved report', served: 'sample', steps: 3 });
+  trace.write(folder, 'ended');
+  const lines = gunzipSync(readFileSync(join(folder, 'trace-example.jsonl.gz'))).toString().trim().split('\n');
+  const spans = lines.map((line) => JSON.parse(line).scopeSpans[0].spans[0]);
+  expect(spans.map((span) => span.name)).toEqual(['invoke_agent', 'execute_tool', 'execute_tool', 'chat']);
+  expect(spans[0].attributes).toContainEqual({ key: 'agens.router_trace', value: { boolValue: false } });
+  expect(lines[3]).toContain(base.system);
+  expect(lines[3]).toContain('Hi back ran bash saved report');
+  expect(lines[3]).not.toMatch(/gen_ai.usage|Let me check/);
 });
 
 it('sends session/cancel before the child sees EOF', async () => {
@@ -320,8 +337,15 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
       : [{ id: base.model, mode: 'claude-plan' }, { id: 'example-api', mode: 'chat' }] });
   });
   const inventory = catalog(config, true);
+  const trace = start({ fire_id: 'plan', track: 'test' }, config);
   await expect(router(config, base.system, undefined, undefined, undefined, undefined, inventory)(
-    base.turns, AbortSignal.timeout(5000), ['reply', 'a\n☃' + 'x'.repeat(90)], 'event', 'UREADER')).resolves.toMatchObject({ reply: 'Hi back', served: base.model });
+    base.turns, AbortSignal.timeout(5000), ['reply', 'a\n☃' + 'x'.repeat(90)], 'event', 'UREADER', undefined, trace))
+    .resolves.toMatchObject({ reply: 'Hi back', served: base.model });
+  trace.write(folder, 'ended');
+  const text = gunzipSync(readFileSync(join(folder, 'trace-plan.jsonl.gz'))).toString();
+  expect(text).toContain('Hi back');
+  expect(text).toContain(base.system);
+  expect(text).not.toContain('gen_ai.usage');
   expect(attempts).toEqual([]);
   const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
   expect(env.KREPIS_CALL_SITE).toBe('reply a__' + 'x'.repeat(71));

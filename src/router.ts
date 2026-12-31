@@ -10,6 +10,7 @@ import type { Catalog } from './catalog.js';
 import { classify, FixedError, ModelError } from './errors.js';
 import { planReply } from './plan.js';
 import { log } from './runtime.js';
+import type { Trace } from './trace.js';
 
 type RouterHeaders = Record<string, string>;
 
@@ -22,7 +23,7 @@ function callSite([part, task]: CallSite): string {
 }
 
 export type Router = (turns: readonly Turn[], signal: AbortSignal, site: CallSite, event_id?: string, requester?: string,
-                      selected?: string) => Promise<{
+                      selected?: string, trace?: Trace) => Promise<{
   reply: string | null;
   served: string | null;
   selected?: string;
@@ -82,7 +83,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
   const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
   // A model the router lists with mode `responses` takes the Responses API through the same router and key.
   const responses = createOpenAI({ baseURL: routerUrl(config), apiKey: key });
-  return async (turns, signal, site, event_id, requester, selected) => {
+  return async (turns, signal, site, event_id, requester, selected, trace) => {
     const label = callSite(site);
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
@@ -90,7 +91,12 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     const listed = selected ? null : pickable();
     const model = selected ?? activeModel(config, pick(listed), listed).active;
     const shared = context();
-    const tools = toolbox?.tools(event_id, requester);
+    const definitions = toolbox?.tools(event_id, requester);
+    const tools = definitions && trace ? trace.tools(definitions) : definitions;
+    if (trace) {
+      trace.model = model;
+      trace.hide(key);
+    }
     let requests = 0;
     const requested = () => { requests += 1; };
     signal.throwIfAborted();
@@ -102,7 +108,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       }
       if (kind === 'plan') {
         const planned = await planReply({ model, baseUrl: routerUrl(config), key, turns, signal, requested,
-          callSite: label, statePath: config.state_path,
+          callSite: label, ...trace && { trace }, statePath: config.state_path,
           system: shared ? role + '\n\n' + shared : role,
           ...(tools && toolbox ? { tools, maxSteps: toolbox.max_steps } : {}) });
         inventory.setup(model, true);
@@ -111,8 +117,10 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       const viaResponses = inventory.responses(model);
       const languageModel = viaResponses ? responses.responses(model) : provider(model);
       const isLead = site[0] === 'lead';
+      let started: number;
+      let input: unknown;
       const result = await generateText({
-        headers: { 'krepis-call-site': label },
+        headers: { 'krepis-call-site': label, ...trace && { traceparent: trace.traceparent } },
         model: wrapLanguageModel({ model: languageModel, middleware: checked }),
         // `store: false` asks for the response not to be stored for later retrieval, and `forceReasoning` (the SDK does not know the
         // router's model names) asks for the encrypted reasoning that each tool step must then send back.
@@ -124,7 +132,16 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         maxRetries: isLead ? 7 : 0,
         telemetry: { isEnabled: false },
         onWarning: () => {},
-        onStepStart: requested,
+        onStepStart: (step) => {
+          requested();
+          if (trace) {
+            trace.routerTrace = true;
+            started = Date.now();
+            const system = step.instructions;
+            input = [typeof system === 'string' ? { role: 'system', content: system } : system, ...step.messages].flat();
+          }
+        },
+        ...trace && { onStepFinish: (step) => trace.chat(started, input, step.text, step.usage.raw) },
       });
       if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
       const reply = result.text.trim();

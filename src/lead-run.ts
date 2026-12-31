@@ -13,6 +13,7 @@ import { router } from './router.js';
 import type { Router } from './router.js';
 import { log, run } from './runtime.js';
 import { State } from './state.js';
+import { start, type Trace } from './trace.js';
 
 function tagged<K extends 'kind' | 'action', N extends string>(key: K, name: N): { [P in K]: z.ZodLiteral<N> } {
   return { [key]: z.literal(name) } as { [P in K]: z.ZodLiteral<N> };
@@ -81,6 +82,14 @@ function leaves(issues: readonly z.core.$ZodIssue[], base: PropertyKey[]): strin
   });
 }
 
+function writeTrace(trace: Trace, folder: string, fire: string, status: string, error?: string) {
+  try {
+    trace.write(folder, status, error);
+  } catch {
+    log.warn({ event: 'lead_trace_failed', fire, error: 'lead_trace_unwritten' });
+  }
+}
+
 // `agens lead run --fire ID`: takes the fire for its one run before anything else, so a second start of the same
 // fire is refused (`lead_run_held`) and settles nothing. Any failure after that, setup included, fails the fire with
 // its code, so the track's lease is freed rather than held until a person settles it.
@@ -88,19 +97,21 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
   const fires = new Fires(config.state_path);
   try {
     if (!fires.claimRun(fireId, Date.now())) throw new FixedError('lead_run_held');
+    const trace = start(fires.get(fireId)!, config);
     let state: State | undefined;
     let toolbox: Toolbox | undefined;
     try {
       refuseReadableWriteToken(config);
       const role = loadRole(config);
       state = new State(config);
-      toolbox = await connect(config, configPath);
+      toolbox = await connect(config, configPath, trace.hide);
       if (!toolbox) throw new FixedError('leads_not_configured');
       // The router reads the model list on its first call, inside the run's deadline.
-      const written = await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId);
+      const written = await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId, trace);
       return written || fires.get(fireId)?.status === 'waiting';
     } catch (error) {
       const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
+      if (config.leads?.run) writeTrace(trace, config.leads.run.out_path, fireId, 'failed', code);
       const detail: { error_detail?: SandboxDetail } = error instanceof SandboxUnavailable
         ? { error_detail: `${error.step}, ${error.reason}` } : {};
       if (fires.move(fireId, ['running', 'silent'], 'failed',
@@ -122,7 +133,7 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
 // folder under `leads.run.workdir`, outside the teammate's sandbox folder. Settles the fire: `ended` when the result
 // is written, `waiting` for a temporary model failure, otherwise `failed`. Returns whether it was written.
 export async function leadRun(config: Config, fires: Fires, state: State, answer: Router, toolbox: Toolbox | undefined,
-                              fireId: string): Promise<boolean> {
+                              fireId: string, recorder?: Trace): Promise<boolean> {
   void toolbox;
   const leads = config.leads;
   const settings = leads?.run;
@@ -130,11 +141,13 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const fire = fires.get(fireId);
   const target = fire && leads.tracks.find((listed) => trackKey(listed) === fire.track);
   if (!fire || fire.status !== 'running' || target?.runner !== 'api') throw new FixedError('unknown_fire');
+  const trace = recorder ?? start(fire, config);
   const signal = AbortSignal.timeout(settings.timeout_s * 1000);
   // The reply is kept, not sent: the host applies the plan only after the checks below pass.
   const saved = state.leadModel(fire.track);
   const model = saved?.model ?? state.agentModel(config);
-  const lead: Router = (turns, signal, site, id) => answer(turns, signal, site, id, undefined, model);
+  trace.model = model;
+  const lead: Router = (turns, signal, site, id) => answer(turns, signal, site, id, undefined, model, trace);
   const outcome = await run(state, lead, {
     model,
     site: ['lead', fire.track],
@@ -181,6 +194,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const status = outcome.status === 'waiting' ? 'waiting' : error ? 'failed' : 'ended';
   const moved = fires.move(fireId, ['running', 'silent'], status,
     { ended_at: Date.now(), ...details, ...error ? { error } : {} });
+  writeTrace(trace, settings.out_path, fireId, moved ? status : 'failed', error ?? (moved ? undefined : 'lead_fire_settled'));
   if (!moved) {
     // Settled elsewhere meanwhile: the host must find nothing to apply for it.
     for (const name of written) rmSync(join(settings.out_path, name), { force: true });
