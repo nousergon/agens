@@ -51,7 +51,7 @@ node dist/cli.js slack manifest --config /path/to/config.json --name "Example Ag
 
 With `thread_history` set, add `message.channels` and `message.groups` under **Event Subscriptions → Subscribe to bot events** in the Slack app. Without these events, keep mentioning the agent as before. With them, allowed users in allowed channels can reply in a thread without naming anyone. The agent checks the thread before acknowledging. It answers if it was the last bot to post or be named by an allowed user. Slack mentions carry no bot flag. If a named account is neither listed nor identifiable as a person from earlier messages, the agent treats it as a possible other bot. If it cannot read the thread or determine that the reply is for it, it posts nothing.
 
-The manifest enables Socket Mode and adds the events, scopes and settings the config uses; it prints no ids or tokens. Supply the bot token and the app-level token through the configured environment variables. Invite the bot to each allowed channel. After changing `model_picker`, `approvals`, `thread_history`, `leads` or `jobs`, print the manifest again and update the app. Run `node dist/cli.js serve --config /path/to/config.json`.
+The manifest enables Socket Mode and adds the events, scopes and settings the config uses; it prints no ids or tokens. Supply the bot token and the app-level token through the configured environment variables. Invite the bot to each allowed channel. After changing `model_picker`, `approvals`, `thread_history`, `leads`, `todo` or `jobs`, print the manifest again and update the app. Run `node dist/cli.js serve --config /path/to/config.json`.
 
 | Config field | Value |
 | --- | --- |
@@ -96,6 +96,47 @@ Relative file paths resolve from the process's working directory. The `invalid_c
 ### Config schema
 
 Run `node dist/cli.js config schema` with your pinned Agens version to print the draft 7 JSON Schema to stdout. The command needs no config file or credentials. Agens still checks rules the schema omits, including pinned file hashes, job channel membership and sandbox path separation.
+
+### Channel to-do list
+
+Set `todo.channel` to a listed channel and `todo.items_path` to a JSON file supplied by the host.
+Set `todo.tell.users` to a nonempty list of listed users, `timezone` to a time zone such as `UTC`,
+`from_hour` and `to_hour` to the start and exclusive end of a local window (for example 9 and 17),
+and `every_minutes` to the minimum interval between mentions. Reinstall the app with
+`canvases:read`, `canvases:write`, `channels:read` and `groups:read` for canvas access and channel lookup.
+
+`serve` reads the file at start and every five minutes after a pass finishes. Supply a fresh
+`generated_utc` timestamp and one row per item. For example,
+
+```json
+{
+  "generated_utc": "2026-03-02T08:00:00Z",
+  "rows": [
+    {"kind": "ask", "item": "widgets#12", "title": "Confirm release", "url": "https://github.com/example/widgets/issues/12", "command": null}
+  ]
+}
+```
+
+Missing or malformed files leave the canvas alone. Agens also skips future timestamps, files older than
+an hour and snapshots older than the latest accepted one. Only HTTPS rows count.
+A fresh empty list completes all tracked items. Agens adds checkboxes to **To do**, collects
+single-line commands in **All merges in one command** and moves vanished items to **Done this week**
+with the UTC date. It removes completed lines older than seven days. A checked `merge` reopens
+if a file generated at least ten minutes after the tick was seen still lists it.
+
+Anyone who can tick an `ask` can request its closure. Restrict canvas editing accordingly.
+The displayed issue URL must match the file, GitHub host, item and a repository in `approvals.repos`. Enable
+`approvals.unattended` with `github_issue_edit` in `kinds` and run the usual approved-actions executor.
+The hourly approval limit still applies. The box stays checked until the row goes away.
+Only the new-item notice mentions the configured users. Agens records the batch before sending,
+so a failed send can lose a notice.
+
+The SQLite table `todo_pass` records the latest `status` and `at` (epoch milliseconds) per channel.
+A pass starts as `running` and ends as `finished`, `partial`, `failed` or `skipped`.
+Alert on a missing record, a record older than five minutes plus scheduling slack, or a partial,
+failed or skipped pass. A pass still running after five minutes logs `todo_pass_overdue`.
+Monitor `todo_record_failed` for storage failures and `todo_skipped`, `todo_failed`,
+`todo_section_unresolved` and `todo_close_refused` for the cause of a missed update.
 
 ### Scheduled posts
 

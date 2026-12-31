@@ -12,7 +12,7 @@ const modelClasses = ['model_limit', 'model_credit', 'model_down', 'model_setup'
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
   ...modelClasses,
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
-  'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed',
+  'todo_file_invalid', 'todo_pass_failed', 'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed',
   'bash_sandbox_unavailable', 'bash_proxy_set', 'bash_run_failed', 'github_token_failed', 'invalid_questions', 'unknown_job',
   'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private', 'approvals_not_configured',
   'write_token_readable', 'write_conflict', 'github_refused', 'github_unconfirmed', 'invalid_note',
@@ -35,7 +35,7 @@ const sdkCodes = new Set<unknown>([
 ]);
 // Error strings that Slack's Web API documents.
 const platformErrors = new Set<unknown>([
-  'invalid_auth', 'not_authed', 'account_inactive', 'token_revoked', 'token_expired', 'ratelimited',
+  'canvas_editing_locked', 'invalid_auth', 'not_authed', 'account_inactive', 'token_revoked', 'token_expired', 'ratelimited',
   'missing_scope', 'not_allowed_token_type', 'channel_not_found', 'not_in_channel', 'is_archived',
   'msg_too_long', 'no_text', 'invalid_arguments', 'request_timeout', 'service_unavailable', 'internal_error',
   'fatal_error', 'already_reacted', 'no_reaction', 'invalid_name', 'message_not_found', 'too_many_reactions',

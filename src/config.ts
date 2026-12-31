@@ -102,6 +102,16 @@ const schema = z.object({
     read_paths: z.array(absolute).default(['/usr', '/etc/ssl', '/etc/ca-certificates', '/etc/resolv.conf',
       '/etc/nsswitch.conf', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives']),
   }).optional(),
+  todo: z.strictObject({
+    channel: id, items_path: nonempty,
+    tell: z.strictObject({
+      users: z.tuple([id], id),
+      timezone: nonempty.refine((timeZone) => {
+        try { new Intl.DateTimeFormat('en', { timeZone }); return true; } catch { return false; }
+      }),
+      from_hour: z.int().min(0).max(23), to_hour: z.int().min(1).max(24), every_minutes: z.int().positive(),
+    }).refine(({ from_hour, to_hour }) => from_hour < to_hour),
+  }).optional(),
   // Scheduled posts. An operator's timer runs the job command; each prompt is pinned like the role.
   // A job may add hosts and credentials to the sandbox and raise its own step and time limits; the live agent never
   // gets them, because only `forJob` merges them in.
@@ -187,6 +197,10 @@ const schema = z.object({
   // address a reply links.
   reports: z.strictObject({ rules_path: nonempty, rules_sha256: digest, outbox_path: absolute, link_base: endpoint,
     max_words: z.int().min(100).max(5000).default(900), publish_wait_s: z.int().min(0).max(120).default(0) }).optional(),
+}).superRefine((config, ctx) => {
+  if (!config.todo) return;
+  if (!config.channels.includes(config.todo.channel)) fail(ctx, [['todo', 'channel']]);
+  if (!config.todo.tell.users.every((user) => config.users.includes(user))) fail(ctx, [['todo', 'tell', 'users']]);
 }).superRefine((config, ctx) => {
   if (!isRecord(config)) return;
   const path = config.policy_context_path;

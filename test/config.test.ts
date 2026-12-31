@@ -238,3 +238,15 @@ it('a unit start would have no host to take it', () => {
     expect(failed(settings(unit))).toStrictEqual({ error: 'invalid_config', fields: ['approvals.units'] });
   }
 });
+
+it('limits todo to listed channels, recipients and a valid local time window', () => {
+  const tell = { users: ['UREADER'], timezone: 'UTC', from_hour: 8, to_hour: 24, every_minutes: 10 };
+  const todo = { channel: 'CEXAMPLE', items_path: 'items.json', tell };
+  writeFileSync(path, JSON.stringify({ ...base(), todo }));
+  expect(loadConfig(path).todo).toEqual(todo);
+  expect(failed({ ...base(), todo: { ...todo, channel: 'COTHER' } }).fields).toContain('todo.channel');
+  for (const change of [{ users: ['UOTHER'] }, { users: [] }, { timezone: 'Bad/Zone' },
+    { from_hour: 24 }, { to_hour: 8 }, { every_minutes: 0 }]) {
+    expect(failed({ ...base(), todo: { ...todo, tell: { ...tell, ...change } } }).error).toBe('invalid_config');
+  }
+});

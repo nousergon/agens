@@ -14,6 +14,7 @@ import { ACKNOWLEDGED, log, modelNotices } from './runtime.js';
 import type { History, Offer, React, Runtime, Send } from './runtime.js';
 import { Proposals } from './proposal.js';
 import type { JobSlack } from './job.js';
+import { todoInterval, todoPass } from './todo.js';
 import { State } from './state.js';
 import type { Turn } from './router.js';
 
@@ -27,7 +28,8 @@ function scalar(value: string): string {
 function botScopes(config: Config): string[] {
   const scopes = ['app_mentions:read', 'chat:write', 'im:read', 'im:history', 'reactions:write'];
   if (config.thread_history) scopes.push('channels:history', 'groups:history');
-  if (config.jobs) scopes.push('channels:read', 'groups:read');
+  if (config.todo) scopes.push('canvases:read', 'canvases:write');
+  if (config.jobs || config.todo) scopes.push('channels:read', 'groups:read');
   return scopes.sort();
 }
 
@@ -389,6 +391,13 @@ export function slack(config: Config, state: State, catalog: Catalog,
       // Cards whose post failed are posted at start and on an interval, with or without new events.
       if (proposals) keepCards(proposals, app.client);
       keepNotices(config, app.client);
+      if (config.todo) {
+        const tick = async () => {
+          await todoPass(config, state, app.client, proposals);
+          setTimeout(() => void tick(), todoInterval).unref();
+        };
+        void tick();
+      }
     },
   };
 }

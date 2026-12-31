@@ -344,6 +344,19 @@ describe('slack app manifest', () => {
       'groups:history', 'im:history', 'im:read', 'reactions:write']);
   });
 
+  it('todo adds the same canvas and channel grants to the manifest and the scope check', async () => {
+    const settings: Config = { ...base, channels: ['CEXAMPLE'], todo: { channel: 'CEXAMPLE', items_path: 'items.json',
+      tell: { users: ['UREADER'], timezone: 'UTC', from_hour: 8, to_hour: 18, every_minutes: 60 } } };
+    const granted = scopes(slackManifest(base, 'Example'));
+    const extra = ['canvases:read', 'canvases:write', 'channels:read', 'groups:read'];
+    expect(granted).not.toContain('canvases:read');
+    expect(scopes(slackManifest(settings, 'Example'))).toEqual([...granted, ...extra].sort());
+    vi.spyOn(log, 'error').mockImplementation(() => {});
+    const client = new WebClient(token);
+    vi.spyOn(client.auth, 'test').mockResolvedValue({ ok: true, response_metadata: { scopes: granted } });
+    expect(await slackScopeCheck(settings, client)()).toEqual(extra);
+  });
+
   it('jobs add the channel read scopes', () => {
     const output = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
       prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
