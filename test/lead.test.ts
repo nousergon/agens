@@ -545,7 +545,8 @@ const time = (minute: number) => new Date(minute * MIN).toISOString();
 const sub = (number: number, minute = 0) => ({ number, state: 'open', created_at: time(0), updated_at: time(minute),
   repository_url: 'https://api.github.com/repos/example/strategy', user: { login: 'person' } });
 
-async function watch(runs = 10, stopped = 'done') {
+type PlanDetails = { more?: boolean; action_count?: number };
+async function watch(runs = 10, stopped = 'done', first: PlanDetails = {}) {
   const track = { repo: 'example/strategy', number: 7, runner: 'api' as const };
   leads.tracks = [track];
   leads.builders = ['Builder[bot]'];
@@ -556,12 +557,12 @@ async function watch(runs = 10, stopped = 'done') {
     { channel: 'C', thread: '1' }, 0, 60_000)!;
   proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
   await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), 2);
-  const end = (minute: number) => {
+  const end = (minute: number, details: PlanDetails = {}) => {
     const id = fires.live()[0]!.fire_id;
-    fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped });
+    fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped, ...details });
     fires.setOutcome(id, 'applied');
   };
-  end(1);
+  end(1, first);
   const fetch = vi.spyOn(globalThis, 'fetch');
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -704,6 +705,102 @@ it('a partial comments read cannot consume a human edit or reply while the gap b
     expect(runReasons(fires.live()[0]!).map(({ reason }) => reason)).toEqual(['answered', 'answered', 'closed', 'closed', 'empty']);
     end(22);
     expect(await pass(45, closed)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('more waits for the gap, starts once across overlapping checks and cannot repeat with no actions', async () => {
+  const { pass, end, proposals } = await watch(5, 'done', { more: true, action_count: 1 });
+  try {
+    leads.gap_minutes = 5;
+    expect(await pass(5, [sub(1)])).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    expect(await Promise.all([pass(6, [sub(1)]), pass(6, [sub(1)])])).toEqual([true, true]);
+    expect(fires.live()).toHaveLength(1);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'more', item: null }]);
+    end(7, { more: true, action_count: 0 });
+    expect(await pass(12, [sub(1)])).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+const closedItem = (number: number, minute: number) =>
+  ({ ...sub(number, minute), state: 'closed', closed_at: time(minute) });
+
+it('a last closure waits across another run for every product of every row and gives live once', async () => {
+  const { pass, end, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    const issues = ['Example/Strategy#1'];
+    const write = (live_since: string | null) => writeFileSync(path, JSON.stringify({ rows: [
+      { issues, products: [{ product: 'a', live_since: time(3) }, { product: 'b', live_since }] },
+      { issues, products: [{ product: 'c', live_since: time(4) }] },
+    ] }));
+    const items = [closedItem(1, 2)];
+    write(null);
+    expect(await pass(21, items, changes(null))).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    items[0]!.updated_at = time(22);
+    expect(await pass(22, items, changes('person', ['person', 'reply', 22]))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'answered', item: 'example/strategy#1' }]);
+    end(23);
+    expect(await pass(43, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write(time(44));
+    expect(await pass(44, items)).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([
+      { reason: 'live', item: 'example/strategy#1' }, { reason: 'empty', item: null }]);
+    end(45);
+    expect(await pass(65, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('only mapped products change a closure reason and the lead’s own closure stays quiet', async () => {
+  const { pass, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    writeFileSync(path, JSON.stringify({ rows: [
+      { issues: ['example/strategy#1'], products: [] },
+      { issues: ['example/strategy#2', 'example/strategy#3'], products: [{ product: 'a', live_since: time(4) }] },
+    ] }));
+    const own = { ...closedItem(3, 2), closed_by: { login: 'Lead-Bot' } };
+    expect(await pass(21, [closedItem(1, 2), closedItem(2, 2), own, sub(4)],
+      changes(null), changes(null), changes(null))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([
+      { reason: 'closed', item: 'example/strategy#1' }, { reason: 'live', item: 'example/strategy#2' }]);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('bad live data releases new closures only and a stale file cannot hold an item beyond 48 hours', async () => {
+  const { pass, end, warn, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    const write = (live_since: string | null) => writeFileSync(path, JSON.stringify({ rows: [
+      { issues: ['example/strategy#1', 'example/strategy#2'], products: [{ product: 'a', live_since }] },
+    ] }));
+    write(null);
+    expect(await pass(21, [closedItem(1, 2), sub(2), sub(3)], changes(null))).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write('invalid');
+    const items = [closedItem(1, 2), closedItem(2, 22), sub(3)];
+    expect(await pass(22, items, changes(null))).toBe(true);
+    expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'lead_live_unread' });
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'closed', item: 'example/strategy#2' }]);
+    end(23);
+    write(time(24));
+    utimesSync(path, 0, 0);
+    const expiry = 21 + 48 * 60;
+    expect(await pass(expiry - 22, items)).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'daily', item: null }]);
+    end(expiry - 21);
+    expect(await pass(expiry - 1, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    expect(await pass(expiry, items)).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'closed', item: 'example/strategy#1' }]);
+    end(expiry + 1);
+    write(time(24));
+    expect(await pass(expiry + 21, items)).toBe(true);
     expect(fires.live()).toHaveLength(0);
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });

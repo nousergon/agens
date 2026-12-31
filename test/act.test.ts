@@ -429,6 +429,26 @@ it.each([
   fires.close();
 });
 
+it('the start line explains a deployment and unfinished planning together', async () => {
+  const track = { runner: 'api' as const, repo: 'example/queue', number: 12 };
+  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+    run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 600,
+      out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
+  const row = await proposeLead('Ev-live', track, 2);
+  approve(row);
+  const fires = new Fires(config.state_path);
+  try {
+    fires.begin('f1', trackKey(track), 0, 1, row.id, { runs: 2, within_ms: 600_000,
+      reasons: [{ reason: 'live', item: 'example/queue#1' }, { reason: 'more', item: null }] });
+    fires.move('f1', ['delivery_unknown'], 'running');
+    fires.claimRun('f1', 1);
+    expect(await showAll(config, store, slack, 2, fires)).toBe(true);
+    expect(slack.chat.postMessage).toHaveBeenCalledWith(expect.objectContaining({
+      text: 'The lead of example/queue#12 is at work: example/queue#1 is live and there was more to plan.',
+    }));
+  } finally { fires.close(); }
+});
+
 it('approved runs still settle or time out after their track is removed', async () => {
   const runs = join(folder, 'runs');
   mkdirSync(runs);
