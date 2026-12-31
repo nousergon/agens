@@ -263,7 +263,7 @@ it('Home publishes lead tracks only for a listed user in the configured Slack wo
     await open(settings.workspace, settings.app, 'UREADER');
     expect(call.mock.calls.filter(([method]) => method === 'views.publish')).toEqual([
       ['views.publish', expect.objectContaining({ user_id: 'UREADER', view: { type: 'home', blocks: [
-        expect.objectContaining({ text: { type: 'plain_text', text: 'Lead models (default): lead-model' } }),
+        expect.objectContaining({ text: { type: 'plain_text', text: 'Lead model (default): example-model' } }),
         expect.objectContaining({ text: { type: 'plain_text', text: 'example/project#7 (default)' } }),
       ] } })],
     ]);

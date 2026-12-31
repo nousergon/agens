@@ -110,7 +110,7 @@ async function main() {
     const models = catalog(config, command === 'serve');
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
-    // Only `serve` reads the App Home pick, and only it clears a pick the router no longer lists.
+    // Only `serve` clears a saved pick the router no longer lists.
     const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
     let tools = toolbox;
     if (command === 'serve' && tools) {
