@@ -556,9 +556,9 @@ async function watch(runs = 10, stopped = 'done', finishFirst = true) {
     { channel: 'C', thread: '1' }, 0, 60_000)!;
   proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
   await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), 2);
-  const end = (minute: number) => {
+  const end = (minute: number, details: { more?: boolean; action_count?: number } = {}) => {
     const id = fires.live()[0]!.fire_id;
-    fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped });
+    fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped, ...details });
     fires.setOutcome(id, 'applied');
   };
   if (finishFirst) end(1);
@@ -757,6 +757,135 @@ it('a partial comments read cannot consume a human edit or reply while the gap b
     expect(runReasons(fires.live()[0]!).map(({ reason }) => reason)).toEqual(['answered', 'answered', 'closed', 'closed', 'empty']);
     end(22);
     expect(await pass(45, closed)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('more waits for the gap, starts once across overlapping checks and cannot repeat with no actions', async () => {
+  const { pass, end, proposals } = await watch(5, 'done', false);
+  try {
+    end(1, { more: true, action_count: 1 });
+    leads.gap_minutes = 5;
+    expect(await pass(5, [sub(1)])).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    expect(await Promise.all([pass(6, [sub(1)]), pass(6, [sub(1)])])).toEqual([true, true]);
+    expect(fires.live()).toHaveLength(1);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'more', item: null }]);
+    end(7, { more: true, action_count: 0 });
+    expect(await pass(12, [sub(1)])).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+const closedItem = (number: number, minute: number) =>
+  ({ ...sub(number, minute), state: 'closed', closed_at: time(minute) });
+
+it('merges before and during a manual run wait for deployment even if no check saw them close', async () => {
+  const { pass, end, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    const issues = ['example/strategy#1', 'example/strategy#2'];
+    const write = (live_since: string | null) => writeFileSync(path, JSON.stringify({
+      rows: [{ issues, products: [{ product: 'a', live_since }] }],
+    }));
+    write(null);
+    expect(await pass(2, [sub(1), sub(2)])).toBe(true);
+    expect(fires.begin('manual', 'example/strategy#7', 4 * MIN, 1)).toBe('ok');
+    fires.move('manual', ['delivery_unknown'], 'running');
+    end(6);
+    const items = [closedItem(1, 3), closedItem(2, 5)];
+    expect(await pass(26, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write(time(27));
+    expect(await pass(27, items)).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([
+      ...issues.map((item) => ({ reason: 'live', item })), { reason: 'empty', item: null }]);
+    end(28);
+    expect(await pass(48, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a last closure waits across another run for every product of every row and gives live once', async () => {
+  const { pass, end, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    const issues = ['Example/Strategy#1'];
+    const write = (live_since: string | null) => writeFileSync(path, JSON.stringify({ rows: [
+      { issues, products: [{ product: 'a', live_since: time(3) }, { product: 'b', live_since }] },
+      { issues, products: [{ product: 'c', live_since: time(4) }] },
+    ] }));
+    const items = [closedItem(1, 2)];
+    write(null);
+    expect(await pass(21, items, changes(null))).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    items[0]!.updated_at = time(22);
+    expect(await pass(22, items, changes('person', ['person', 'reply', 22]))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'answered', item: 'example/strategy#1' }]);
+    end(23);
+    expect(await pass(43, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write(time(44));
+    expect(await pass(44, items)).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([
+      { reason: 'live', item: 'example/strategy#1' }, { reason: 'empty', item: null }]);
+    end(45);
+    expect(await pass(65, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('only mapped products change a closure reason and the lead’s own closure stays quiet', async () => {
+  const { pass, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    writeFileSync(path, JSON.stringify({ rows: [
+      { issues: ['example/strategy#1'], products: [] },
+      { issues: ['example/strategy#2', 'example/strategy#3'], products: [{ product: 'a', live_since: time(4) }] },
+    ] }));
+    const own = { ...closedItem(3, 2), closed_by: { login: 'Lead-Bot' } };
+    expect(await pass(21, [closedItem(1, 2), closedItem(2, 2), own, sub(4)],
+      changes(null), changes(null), changes(null))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([
+      { reason: 'closed', item: 'example/strategy#1' }, { reason: 'live', item: 'example/strategy#2' }]);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('bad live data releases new closures only and a stale file cannot hold an item beyond 48 hours', async () => {
+  const { pass, end, warn, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    const write = (live_since: string | null) => writeFileSync(path, JSON.stringify({ rows: [
+      { issues: ['example/strategy#1', 'example/strategy#2'], products: [{ product: 'a', live_since }] },
+    ] }));
+    write(null);
+    expect(await pass(2, [sub(2), sub(3)])).toBe(true);
+    // An item first seen already closed must not bypass the hold as an addition.
+    expect(await pass(21, [closedItem(1, 3), sub(2), sub(3)], changes(null))).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write('invalid');
+    const items = [closedItem(1, 3), closedItem(2, 22), sub(3)];
+    expect(await pass(22, items, changes(null))).toBe(true);
+    expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'lead_live_unread' });
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'closed', item: 'example/strategy#2' }]);
+    end(23);
+    write(time(24));
+    utimesSync(path, 0, 0);
+    const expiry = 21 + 48 * 60;
+    expect(await pass(expiry - 22, items)).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'daily', item: null }]);
+    end(expiry - 21);
+    expect(await pass(expiry - 1, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    // The item can leave the sub-issue list while held and return after expiry.
+    expect(await pass(expiry, items.slice(1))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'closed', item: 'example/strategy#1' }]);
+    end(expiry + 1);
+    write(null);
+    expect(await pass(expiry + 21, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write(time(expiry + 22));
+    expect(await pass(expiry + 22, items)).toBe(true);
     expect(fires.live()).toHaveLength(0);
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });

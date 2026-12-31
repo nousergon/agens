@@ -29,7 +29,7 @@ export type Fire = { fire_id: string; track: string; status: Status; session_url
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
   outcome: string | null; posted: string | null; silenced_at: number | null;
   decision: string | null; stopped: string | null; action_count: number | null; run_claimed_at?: number | null;
-  reasons?: string | null; watch?: string | null;
+  more?: number | null; reasons?: string | null; watch?: string | null;
   open_items?: number | null; newest_item_at?: string | null; served?: string | null; tried?: string | null };
 export type Comment = { body: string; author: string; at: number; edit?: boolean; bot?: boolean };
 
@@ -37,8 +37,9 @@ export type Comment = { body: string; author: string; at: number; edit?: boolean
 export type Routine = (text: string, signal: AbortSignal) => Promise<{ session_url: string }>;
 export type Comments = (track: Track, since: number, signal: AbortSignal) => Promise<Comment[]>;
 type ItemSummary = { open_items: number; newest_item_at: string | null; items: z.infer<typeof SubIssues> };
-type Reason = { reason: 'closed' | 'added' | 'sent_back' | 'answered' | 'stuck' | 'empty' | 'daily'; item: string | null };
-type Watch = { known: Record<string, string>; pending: Reason[]; given: string[]; empty: boolean };
+type Reason = { reason: 'more' | 'live' | 'closed' | 'added' | 'sent_back' | 'answered' | 'stuck' | 'empty' | 'daily'; item: string | null };
+type Watch = { known: Record<string, string>; held?: Record<string, number>;
+  closures?: Record<string, string>; pending: Reason[]; given: string[]; empty: boolean };
 type Begun = 'ok' | 'running' | 'limit' | 'capped' | 'taken';
 type Cap = { runs: number; within_ms: number; previous?: string; last?: string; reasons?: Reason[]; watch?: Watch };
 
@@ -90,7 +91,7 @@ export class Fires {
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['served', 'TEXT'], ['tried', 'TEXT'], ['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
       ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT'],
-      ['reasons', 'TEXT'], ['watch', 'TEXT'],
+      ['reasons', 'TEXT'], ['watch', 'TEXT'], ['more', 'INTEGER'],
       ['stopped', 'TEXT'], ['action_count', 'INTEGER'], ['open_items', 'INTEGER'], ['newest_item_at', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
@@ -159,14 +160,14 @@ export class Fires {
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
        fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail;
-         item?: number; stopped?: string; action_count?: number } = {}): boolean {
+         item?: number; stopped?: string; action_count?: number; more?: boolean } = {}): boolean {
     const stopped = status === 'ended' ? fields.stopped : undefined;
     const actionCount = status === 'ended' ? fields.action_count : undefined;
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?, stopped = ?, action_count = ?
+      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?, stopped = ?, action_count = ?, more = ?
       WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
       fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null,
-      fields.item ?? null, decisionCode(stopped), stopped ?? null, actionCount ?? null, fire,
+      fields.item ?? null, decisionCode(stopped), stopped ?? null, actionCount ?? null, status === 'ended' && fields.more ? 1 : null, fire,
       JSON.stringify(from)).changes === 1;
   }
 
@@ -528,6 +529,7 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   // The last line, for the host: each listed track, whether a lead holds it, and its open sub-issues. A track with open
   // items and no lead is idle. An unreadable count or time fails the check.
   const held = new Set(fires.live().map((run) => run.track));
+  const products = readLive(leads.live_path, now);
   const stuck = readStuck(leads.stuck_path, now);
   const tracks = [];
   for (const target of leads.tracks) {
@@ -543,7 +545,7 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       if (next && target.runner === 'api') {
         if (items.items.filter((item) => item.state === 'open').length !== items.open_items) throw new FixedError('github_unconfirmed');
         const due = next.retryAt === undefined
-          ? await observe(leads, target, next.last, items, comments, stuck, now)
+          ? await observe(leads, target, next.last, items, comments, stuck, products, now)
           : { reasons: runReasons(next.last), ready: now >= next.retryAt, watch: null };
         reasons = due.reasons;
         if (!due.watch || fires.recordItems(next.last, items, due.watch)) {
@@ -681,11 +683,49 @@ function standing(leads: Leads, fires: Fires, track: string, series: Series) {
   return { ...position, last, retryAt: undefined };
 }
 
+const itemName = z.string().refine((item) => {
+  const [repo, number, ...rest] = item.split('#');
+  return !rest.length && repoName.safeParse(repo).success && /^[1-9]\d*$/.test(number ?? '');
+});
+
+const dateTime = z.iso.datetime({ offset: true });
+const Live = z.object({ rows: z.array(z.object({
+  issues: z.array(itemName),
+  products: z.array(z.object({ product: z.string().trim().min(1), live_since: dateTime.nullable() })),
+})) });
+
+// A missing key means no products. Only an unreadable snapshot (null) preserves old holds without adding new ones.
+function readLive(path: string | undefined, now: number) {
+  const products = new Map<string, number | null>();
+  if (!path) return products;
+  try {
+    if (now - statSync(path).mtimeMs <= 2 * 60 * MINUTE) {
+      const parsed = Live.safeParse(JSON.parse(readFileSync(path, 'utf8')));
+      if (parsed.success) {
+        for (const row of parsed.data.rows) {
+          if (!row.products.length) continue;
+          // The last deployment across all rows makes the item live. A pending product wins.
+          let latest: number | null = -Infinity;
+          for (const { live_since } of row.products) {
+            if (live_since === null) { latest = null; break; }
+            latest = Math.max(latest, Date.parse(live_since));
+          }
+          for (const issue of row.issues) {
+            const key = issue.toLowerCase();
+            const prior = products.get(key);
+            products.set(key, latest === null || prior === null ? null : Math.max(latest, prior ?? latest));
+          }
+        }
+        return products;
+      }
+    }
+  } catch { /* Never log file contents or the operator's path. */ }
+  log.warn({ event: 'lead_live_unread' });
+  return null;
+}
+
 const Stuck = z.object({ stuck: z.array(z.object({
-  item: z.string().refine((item) => {
-    const [repo, number, ...rest] = item.split('#');
-    return !rest.length && repoName.safeParse(repo).success && /^[1-9]\d*$/.test(number ?? '');
-  }),
+  item: itemName,
   state: z.string().trim().min(1).max(100).regex(/^[^<>\r\n]+$/), hours: z.number().nonnegative(), urgent: z.boolean(),
 })) });
 
@@ -701,9 +741,11 @@ function readStuck(path: string | undefined, now: number) {
 }
 
 async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSummary, comments: Comments,
-                       stuck: ReturnType<typeof readStuck>, now: number) {
+                       stuck: ReturnType<typeof readStuck>, products: ReturnType<typeof readLive>, now: number) {
   const since = last.ended_at!;
   const prior = last.watch ? JSON.parse(last.watch) as Watch : undefined;
+  const held = prior?.held ?? {};
+  const closures = prior?.closures ?? {};
   const pending = prior?.pending ?? [];
   const add = (reason: Reason['reason'], item: string) => {
     if (!pending.some((entry) => entry.reason === reason && entry.item === item)) pending.push({ reason, item });
@@ -718,13 +760,31 @@ async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSum
     const previous = prior?.known[item];
     if (previous && Date.parse(row.updated_at) < Date.parse(previous)) throw new FixedError('github_unconfirmed');
     const closed = row.state === 'closed';
+    const ownClose = closed && authors.has(row.closed_by?.login.toLowerCase() ?? '');
+    if (!closed || ownClose) {
+      delete held[item];
+      delete closures[item];
+    } else {
+      // Check deployments before the run cutoff. A merge may first appear after a run ended.
+      // Remember handled closures so an expired hold cannot start again.
+      const at = Date.parse(row.closed_at);
+      const liveAt = products?.get(item);
+      if (closures[item] !== row.closed_at) {
+        delete held[item];
+        if (leads.live_path && (at > since || liveAt !== undefined)) closures[item] = row.closed_at;
+        if (liveAt === null) held[item] = now;
+        else if (liveAt !== undefined) {
+          if (previous || at >= last.fired_at || liveAt > since) add('live', item);
+        } else if (at > since) add('closed', item);
+      }
+    }
     if (closed && Date.parse(row.closed_at) <= since) continue;
     if (!closed) open.add(item);
     known[item] = row.updated_at;
-    if (!previous && (prior || Date.parse(row.created_at) > since) && !authors.has(row.user.login.toLowerCase())) {
+    if (!previous && held[item] === undefined && (prior || Date.parse(row.created_at) > since)
+        && !authors.has(row.user.login.toLowerCase())) {
       add('added', item);
     }
-    if (closed && !authors.has(row.closed_by?.login.toLowerCase() ?? '')) add('closed', item);
     if (Date.parse(row.updated_at) <= since || previous === row.updated_at) continue;
     const changes = await comments({ ...target, repo, number: row.number }, since, AbortSignal.timeout(30_000));
     for (const change of changes) {
@@ -738,9 +798,18 @@ async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSum
     }
   }
 
+  // A closure can predate the last run or disappear from the sub-issue list while waiting for deployment.
+  for (const [item, start] of Object.entries(held)) {
+    const liveAt = products?.get(item);
+    const expired = now - start >= 48 * 60 * MINUTE;
+    if (!expired && (!products || liveAt === null)) continue;
+    add(!expired && liveAt != null ? 'live' : 'closed', item);
+    delete held[item];
+  }
   const reasons = [...pending];
+  if (last.more && (last.action_count ?? 0) > 0 && last.outcome === 'applied') reasons.push({ reason: 'more', item: null });
   const empty = !open.size && !!prior?.empty;
-  if (!open.size && !empty) reasons.push({ reason: 'empty', item: null });
+  if (!open.size && !empty && !Object.keys(held).length) reasons.push({ reason: 'empty', item: null });
   if (now - since >= 24 * 60 * MINUTE) reasons.push({ reason: 'daily', item: null });
   let ready = reasons.length > 0;
   // An unreadable file cannot prove that a previously delivered pair disappeared.
@@ -755,7 +824,7 @@ async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSum
     reasons.push({ reason: 'stuck', item });
     if (entry.urgent) ready = true;
   }
-  return { reasons, watch: { known, pending, given, empty }, ready: ready && now - since >= (leads.gap_minutes ?? defaultLeadGap) * MINUTE };
+  return { reasons, watch: { known, held, closures, pending, given, empty }, ready: ready && now - since >= (leads.gap_minutes ?? defaultLeadGap) * MINUTE };
 }
 
 function proceed(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>,
@@ -870,7 +939,6 @@ export function trackRepos(track: Track): string[] {
 
 const repoPrefix = `${API}/repos/`;
 const repository = z.string().startsWith(repoPrefix).transform((url) => url.slice(repoPrefix.length)).pipe(repoName);
-const dateTime = z.iso.datetime({ offset: true });
 const actor = z.object({ login: z.string().min(1) });
 const issue = z.object({ repository_url: repository, number: z.int().positive(), updated_at: dateTime,
   created_at: dateTime, user: actor, pull_request: z.unknown().optional() });

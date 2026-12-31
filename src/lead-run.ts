@@ -29,11 +29,13 @@ function actions(key: 'kind' | 'action') {
 // The run's last reply: a plan of issue changes for the track's repositories.
 export const plan = z.strictObject({
   repo: repoName.optional(),
+  more: z.boolean().optional(),
   actions: z.array(z.union([actions('kind'), actions('action')])).max(20),
   stopped: z.string().min(1).max(500),
 });
-type LeadResult = z.infer<typeof plan> & { fire: string; track: string; served: string | null };
+type LeadResult = Omit<z.infer<typeof plan>, 'more'> & { fire: string; track: string; served: string | null };
 const replyFormat = '\n\n## Reply format\nReply with one JSON object matching this schema. Each action is flat and tagged by `kind`.\n'
+  + '`more`: true only if there is work that you could plan now and had no room for.\n'
   + JSON.stringify(z.toJSONSchema(plan));
 
 // The JSON object in a reply, with or without a code fence around it.
@@ -150,16 +152,16 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const tried = outcome.attempt ? [{ ...outcome.attempt, leadOverride: !!saved }] : [];
   fires.recordModels(fireId, outcome.served, tried);
   let error = outcome.status === 'delivered' ? undefined : outcome.error ?? 'lead_run_failed';
-  let details: { item?: number; stopped: string; action_count: number } | undefined;
+  let details: { item?: number; stopped: string; action_count: number; more: boolean } | undefined;
   const written: string[] = [];
   if (!error) {
     try {
       // A retry after a crash finds the reply stored rather than delivered again.
-      const result = parseReply(outcome.reply || '', target);
+      const { more = false, ...result } = parseReply(outcome.reply || '', target);
       const named = Number(/#(\d+)\b/.exec(result.stopped)?.[1]);
       const item = Number.isSafeInteger(named) && named > 0 ? named
         : result.actions.findLast((action) => 'number' in action)?.number;
-      details = { stopped: result.stopped, action_count: result.actions.length, ...item ? { item } : {} };
+      details = { more, stopped: result.stopped, action_count: result.actions.length, ...item ? { item } : {} };
       // A fire a person settled, or one that was called stopped, while the model worked gets nothing to apply.
       if (!['running', 'silent'].includes(fires.get(fireId)?.status ?? '')) throw new FixedError('lead_fire_settled');
       const name = `${fireId}.json`;

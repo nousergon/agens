@@ -159,6 +159,7 @@ it('lead_prompt_carries_plan_schema: the model gets the same schema used to vali
   const prompt = model.mock.calls[0]![0][0]!.content;
   expect(prompt.split(planJson)).toHaveLength(2);
   expect(prompt).toContain(replyHeading);
+  expect(prompt).toContain('`more`: true only if there is work that you could plan now and had no room for');
   expect(prompt.indexOf(replyHeading)).toBeLessThan(prompt.indexOf(planJson));
 });
 
@@ -187,12 +188,12 @@ it('a run writes only its plan for the host, copies no planted bundle, runs no g
     { kind: 'comment', number: 12, body: 'Looks good.' },
     { kind: 'blocked_by', number: 12, by: 13 },
   ];
-  expect(await leadRun(config, fires, state, answer('```json\n' + plan(actions) + '\n```'), box, run.fire_id)).toBe(true);
+  expect(await leadRun(config, fires, state, answer('```json\n' + plan(actions, { more: true }) + '\n```'), box, run.fire_id)).toBe(true);
   expect(box.exec).not.toHaveBeenCalled();
   expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
-  expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject(
+  expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toEqual(
     { fire: run.fire_id, track: 'example/strategy#7', served: 'example-served', actions, stopped: 'Done after one item.' });
-  expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', action_count: actions.length, stopped: 'Done after one item.' });
+  expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', more: 1, action_count: actions.length, stopped: 'Done after one item.' });
 });
 
 const multi = { ...track, repo: 'example/plan', repos: ['example/app'] };
@@ -258,6 +259,7 @@ it('a run whose reply is not a valid plan for its track, or names another reposi
   const cases: [string, string, string][] = [
     ['an action on another repository', plan([create, { ...create, repo: 'example/other' }]), 'actions.1.repo: other_repo'],
     ['a plan naming another repository', plan([create], { repo: 'example/other' }), 'repo: other_repo'],
+    ['a non-boolean continuation', plan([create], { more: 'yes' }), 'more: invalid_type'],
     ['an unknown action', plan([{ kind: 'delete_issue', number: 12 }]), 'actions.0.kind: invalid_union'],
     ['a comment with no body', plan([{ kind: 'comment', number: 12 }]), 'actions.0.body: invalid_type'],
     ['more than 20 actions', plan(Array.from({ length: 21 }, () => ({ kind: 'comment', number: 12, body: 'Hi' }))), 'actions: too_big'],
