@@ -117,14 +117,17 @@ function settleWrite(store: Proposals, row: Row, directory: string): boolean {
 }
 
 // Only GitHub writes can go directly with a token. Unit starts always go through the host.
-export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient,
+export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient | undefined,
                           unitsOnly = false): Promise<boolean> {
   let ok = true;
   const show = async (row: Row) => {
+    if (!client) return;
     if (!await showCard(client, row)) ok = false;
     else if (row.kind === 'unit_start') store.setShown(row);
   };
   for (const row of store.approved('act')) {
+    // lead check has no Slack client. Leave other actions and card updates to serve.
+    if (!client && !row.kind.startsWith('github_issue_')) continue;
     if (unitsOnly && row.kind !== 'unit_start') continue;
     let directory: string | undefined;
     try {
@@ -162,7 +165,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
       continue;
     }
     if (refusal) {
-      if (store.refuse(row.id, refusal)) {
+      if (store.refuse(row.id, refusal, client ? undefined : Date.now())) {
         ok = false;
         log.warn({ event: 'action_refused', ...fields(row), reason: refusal });
         await show(store.get(row.id)!);
@@ -188,7 +191,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
     if (outcome !== 'done') ok = false;
     await show(store.get(row.id)!);
   }
-  return await showWrites(store, client) && ok;
+  return (!client || await showWrites(store, client)) && ok;
 }
 
 // Both act and serve can retry. Claim the card and thread together before either Slack call.

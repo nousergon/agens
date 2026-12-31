@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -9,7 +9,7 @@ import { showAll } from '../src/act.js';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { check, comments, fire, Fires, notices, openItems, routine, runReasons, settle, start } from '../src/lead.js';
+import { check, comments, fire, Fires, lead, notices, openItems, routine, runReasons, settle, start } from '../src/lead.js';
 import type { Comment, OpenItems, Reach, Routine, Track } from '../src/lead.js';
 import { Proposals } from '../src/proposal.js';
 import { log } from '../src/runtime.js';
@@ -177,20 +177,82 @@ it('a routine fire refuses a limit, a refusal, and a server error carrying a ses
   expect(answers).toEqual([]);
 });
 
-it('a process that calls the model refuses to start while it can read a lead token', () => {
-  const file = join(folder, 'config.json');
-  const write = (issues: string) => writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE',
+function leadConfig(issues = 'issues') {
+  return { workspace: 'TEXAMPLE', app: 'AEXAMPLE',
     bot_user: 'UBOT', users: ['UREADER'], channels: [], state_path: join(folder, 'state.db'),
     context_path: join(folder, 'role.md'), context_sha256: 'a'.repeat(64), router: { base_url:
       'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] }, leads,
     bash: { workdir: join(folder, 'work'), github_app: { app_id_env: 'APP_ID', private_key_env: 'APP_KEY',
-      owner: 'example', permissions: { [issues]: 'read' } } } }));
+      owner: 'example', permissions: { [issues]: 'read' } } } };
+}
+
+it('a process that calls the model refuses to start while it can read a lead token', () => {
+  const file = join(folder, 'config.json');
+  const write = (issues: string) => writeFileSync(file, JSON.stringify(leadConfig(issues)));
   // The lead reads track comments with the App's token, so an App without issues read is refused at load.
   write('contents');
   expect(() => loadConfig(file)).toThrow('invalid_config');
   write('issues');
   writeFileSync(t(7).token_file, 'secret-token\n');
   expect(() => refuseReadableWriteToken(loadConfig(file))).toThrow('write_token_readable');
+});
+
+function withoutTracks() {
+  const file = join(folder, 'config.json');
+  const repo = 'example/queue';
+  const out_path = join(folder, 'out');
+  const config = leadConfig();
+  writeFileSync(file, JSON.stringify({ ...config,
+    approvals: { approvers: ['UREADER'], repos: [repo], outbox_path: join(folder, 'work'), expire_minutes: 60,
+      unattended: { enabled: true, kinds: ['github_issue_create'] } },
+    leads: { ...leads, tracks: [], run: { brief_path: 'brief', brief_sha256: '0'.repeat(64),
+      out_path, workdir: join(folder, 'lead') } } }));
+  return { file, out_path, repo, proposals: new Proposals(config.state_path) };
+}
+
+it("an agent without leads can't write an issue", async () => {
+  const { file, out_path, repo, proposals } = withoutTracks();
+  const info = vi.spyOn(log, 'info');
+  try {
+    const now = Date.now();
+    const issue = { kind: 'github_issue_create', repo, title: 'Title', body: 'Body' };
+    const row = proposals.add('Ev', JSON.stringify(issue), { channel: 'C', thread: '1' }, now, now + MIN, 1)!;
+    expect(row.decided_by).toBe('unattended');
+    const manual = proposals.add('Ev2', JSON.stringify(issue), { channel: 'C', thread: '2' }, now, now + MIN)!;
+    proposals.setCard(manual.id, '2');
+    proposals.decide(manual.id, 'approved', 'UREADER', now);
+    expect(await lead(['check', '--config', file])).toBe(true);
+    expect(info.mock.calls.at(-1)?.[0]).toEqual({ event: 'lead_tracks', tracks: [], idle: 0 });
+    expect(JSON.parse(readFileSync(join(out_path, `write-${row.id}.json`), 'utf8'))).toMatchObject({
+      proposal: row.id, repo, target: 'issue', action: { kind: 'create_issue', title: issue.title, body: issue.body },
+      attribution: expect.stringContaining(row.id) });
+    expect(existsSync(join(out_path, `write-${manual.id}.json`))).toBe(true);
+    const request = join(out_path, `write-${row.id}.json`);
+    rmSync(request);
+    expect(await lead(['check', '--config', file])).toBe(true);
+    expect(existsSync(request)).toBe(false);
+  } finally {
+    info.mockRestore();
+    proposals.close();
+  }
+});
+
+it('a refused issue stays approved for the next trackless check', async () => {
+  const { file, out_path, repo, proposals } = withoutTracks();
+  try {
+    const now = Date.now();
+    const issue = { kind: 'github_issue_comment', repo, number: 1, body: 'Body' };
+    const row = proposals.add('Ev', JSON.stringify(issue), { channel: 'C', thread: '1' }, now, now + MIN, 1)!;
+    expect(await lead(['check', '--config', file])).toBe(false);
+    expect(proposals.get(row.id)).toMatchObject({ status: 'failed', error: 'unattended_not_allowed' });
+    expect(proposals.uncarded(now).map((r) => r.id)).toEqual([row.id]);
+    proposals.setCard(row.id, '1');
+    expect(proposals.unshown(now).map((r) => r.id)).toEqual([row.id]);
+    expect(await lead(['check', '--config', file])).toBe(true);
+    expect(existsSync(join(out_path, `write-${row.id}.json`))).toBe(false);
+  } finally {
+    proposals.close();
+  }
 });
 
 it('a missing routine token is refused before any lease is taken', async () => {

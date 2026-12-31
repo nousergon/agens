@@ -223,7 +223,9 @@ export class Proposals {
   // Stored proposals whose card was never posted, so a failed post is retried on the next pass.
   uncarded(now: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NULL
-      AND (status = 'approved' OR id IN (SELECT id FROM host_writes) OR (status = 'pending' AND expires_at > ?)) ORDER BY rowid`).all(now) as Row[];
+      AND (status = 'approved' OR id IN (SELECT id FROM host_writes)
+        OR (status = 'failed' AND lead_checked_at IS NOT NULL AND kind != 'lead_start')
+        OR (status = 'pending' AND expires_at > ?)) ORDER BY rowid`).all(now) as Row[];
   }
 
   // A job and serve can both see the same missing card. Only one may post it; a crashed sender's lease expires.
@@ -257,7 +259,7 @@ export class Proposals {
       ORDER BY decided_at, rowid`).all(kind === 'lead_start' ? 1 : 0) as Row[];
   }
 
-  // Expired cards from the last week, unit starts refused before handoff and lead starts awaiting a card update.
+  // Expired cards from the last week, actions refused before handoff and lead starts awaiting a card update.
   // A lead start claimed and still in flight (`send_pending`) is
   // left alone until the lead unit's run could no longer be going, then shown as unknown. `shown` records the status
   // and error a card showed, so a later outcome still reaches it.
@@ -266,7 +268,7 @@ export class Proposals {
       AND ((kind = 'lead_start' AND (status IN ('done', 'failed')
           OR (status = 'approved' AND lead_checked_at IS NOT NULL AND wait_posted_at IS NULL)
           OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR COALESCE(lead_checked_at, decided_at) < ?))))
-        OR (kind = 'unit_start' AND status = 'failed' AND id NOT IN (SELECT id FROM host_writes))
+        OR ((kind = 'unit_start' OR lead_checked_at IS NOT NULL) AND status = 'failed' AND id NOT IN (SELECT id FROM host_writes))
         OR (status = 'expired' AND expires_at > ?))
       AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS, now - RECENT_MS) as Row[];
   }
@@ -377,10 +379,10 @@ export class Proposals {
   }
 
   // Refused before any claim, so nothing was sent.
-  refuse(id: string, error: string): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?
+  refuse(id: string, error: string, checkedAt?: number): boolean {
+    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?, lead_checked_at = COALESCE(?, lead_checked_at)
       WHERE id = ? AND status = 'approved' AND id NOT IN (SELECT id FROM host_writes)`)
-      .run(error, id).changes === 1;
+      .run(error, checkedAt ?? null, id).changes === 1;
   }
 
   finish(id: string, status: 'done' | 'failed' | 'delivery_unknown', url: string | null, error: string | null): void {

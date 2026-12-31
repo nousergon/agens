@@ -153,7 +153,7 @@ const schema = z.object({
       z.strictObject({ runner: z.literal('api'), repo: repoName, number: z.int().min(1),
         repos: z.array(repoName).min(1).max(10).optional() }).refine(({ repo, repos = [] }) =>
         new Set([repo, ...repos].map((name) => name.toLowerCase())).size === repos.length + 1, { path: ['repos'] }),
-    ])).min(1).max(50),
+    ])).max(50),
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
     // to for the host, which starts each run and applies its plan through the operator's bot.
     // `models` is accepted for older configurations and ignored. `max_steps` is the run's tool-call

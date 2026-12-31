@@ -5,6 +5,8 @@ import Ajv from 'ajv';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { forJob, loadConfig } from '../src/config.js';
 import { failure } from '../src/errors.js';
+import { readProposals } from '../src/proposal.js';
+import { proposalNote } from '../src/runtime.js';
 import { cli } from './child.js';
 
 let folder: string;
@@ -140,6 +142,21 @@ it('standing leads default to a twenty minute gap and reject malformed watch set
   for (const bad of [{ gap_minutes: -1 }, { builders: ['bad login'] }, { stuck_path: 'relative' }]) {
     expect(failed(config(bad))).toMatchObject({ error: 'invalid_config' });
   }
+});
+
+it('an agent without leads offers a start', () => {
+  const repo = 'example/queue';
+  const github_app = { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example', permissions: { issues: 'read' } };
+  writeFileSync(path, JSON.stringify({ ...base(), bash: { workdir: folder, github_app },
+    approvals: { approvers: ['UREADER'], repos: [repo], outbox_path: folder, expire_minutes: 60 },
+    leads: { tracks: [], authors: ['example'], run: { brief_path: 'brief', brief_sha256: '0'.repeat(64),
+      out_path: '/out', workdir: '/lead' } } }));
+  const config = loadConfig(path);
+  const note = proposalNote(config, 'Ev');
+  expect(note).toContain('github_issue_create');
+  expect(note).not.toContain('lead_start');
+  writeFileSync(path, JSON.stringify({ kind: 'lead_start', repo, number: 1 }));
+  expect(readProposals(folder, config)).toEqual([{ path, intake: { refused: 'track_not_listed' } }]);
 });
 
 it('names the issues permission required by leads', () => {
