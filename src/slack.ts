@@ -230,13 +230,16 @@ export function jobSlack(client: JobClient): JobSlack {
       }
       throw new FixedError('slack_members_failed');
     },
-    post: (channel, reply) => confirmedPost(client, channel, reply),
+    post: (channel, reply, dated) => confirmedPost(client, channel, reply, dated),
   };
 }
 
-function confirmedPost(client: Pick<JobClient, 'chat'>, channel: string, reply: string) {
+function confirmedPost(client: Pick<JobClient, 'chat'>, channel: string, reply: string, dated = false) {
   return boundary('slack_send_failed', async () => {
-    const { ts } = await client.chat.postMessage(slackPost(channel, reply));
+    const message = dated
+      ? { channel, text: reply, mrkdwn: true, unfurl_links: false, unfurl_media: false }
+      : slackPost(channel, reply);
+    const { ts } = await client.chat.postMessage(message as ReturnType<typeof slackPost>);
     if (typeof ts !== 'string' || instant(ts) === undefined) throw new FixedError('slack_send_failed');
     return ts;
   });
@@ -255,7 +258,7 @@ export function keepNotices(config: Config, client: Pick<JobClient, 'chat'>, eve
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pass: Promise<void>;
   const tick = () => {
-    pass = modelNotices(state, (text) => confirmedPost(client, channel, text)).then(async () => {
+    pass = modelNotices(state, (text) => confirmedPost(client, channel, text, true)).then(async () => {
       if (leads && fires && leads.notices !== 'agent') await notices(leads, fires, post);
     }).catch((error: unknown) => {
       log.warn({ event: 'lead_notice_failed', ...failure(error) });

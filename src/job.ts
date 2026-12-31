@@ -9,7 +9,7 @@ import type { Result, State } from './state.js';
 // The two Web API reads and writes a job makes, so a test can supply them without a network.
 export type JobSlack = {
   members: (channel: string, signal: AbortSignal) => Promise<string[]>;
-  post: (channel: string, reply: string) => Promise<string>;
+  post: (channel: string, reply: string, dated?: boolean) => Promise<string>;
 };
 export type JobSpec = { name: string; runId: string; channel: string; teammates?: readonly string[]; prompt: string;
   timeout_s: number; quiet?: boolean };
@@ -58,7 +58,7 @@ export async function job(config: Config, state: State, answer: Router, slack: J
       thread: spec.quiet && reply.trim() === 'NOTHING' ? '' : await slack.post(spec.channel, reply) }),
   }, signal);
   const channel = config.channels[0];
-  if (result.status === 'waiting' && channel) await modelNotices(state, (text) => slack.post(channel, text));
+  if (result.status === 'waiting' && channel) await modelNotices(state, (text) => slack.post(channel, text, true));
   if (offer && result.status === 'delivered') {
     await offerProposals(event_id, async () => {
       const post = state.jobPost(event_id);
