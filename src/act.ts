@@ -271,10 +271,12 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     const lead = row.kind === 'lead_start';
     log.warn(lead ? { event: 'lead_start_late', ...fields(row), reason: 'start_not_taken' }
       : { event: 'write_late', ...fields(row) });
-    const target = row.kind === 'unit_start' ? 'unit start' : 'GitHub';
+    const write = row.kind === 'unit_start' ? 'No unit start outcome after 10 minutes. Check the executor and host.'
+      : "This hasn't been posted on GitHub yet. The server is probably busy with an update; "
+        + 'it goes out by itself, and the result will appear here.';
     const late = row.lead_checked_at == null ? LATE_START
       : 'The host has not checked this waiting start for over 10 minutes. Check that lead check is running.';
-    if (await post(client, row, lead ? late : `No ${target} outcome after 10 minutes. Check the executor and host.`, {})) store.markLate(row);
+    if (await post(client, row, lead ? late : write, {})) store.markLate(row);
     else ok = false;
   }
   for (const listed of fires?.recentGranted(now) ?? []) {
