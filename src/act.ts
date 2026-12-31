@@ -329,7 +329,10 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
     case 'failed': {
       const attempt = lastAttempt(run.tried);
       if (attempt && attempt.error === run.error) {
-        return `${which} failed. ${modelNotice(attempt)} No further run starts until a new approval.`;
+        const advice = attempt.leadOverride && action.kind === 'lead_start'
+          ? `Tell me which model the lead of #${action.number} should use, or to use mine.`
+          : attempt.error === 'model_limit' ? 'Pick another model in my Home tab.' : undefined;
+        return `${which} failed. ${modelNotice(attempt, advice)} No further run starts until a new approval.`;
       }
       const detail = run.error_detail ? `: ${run.error_detail}` : '';
       return `${which} failed (${run.error ?? 'unknown'}${detail}). No further run starts until a new approval.`;

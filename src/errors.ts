@@ -125,7 +125,7 @@ type ModelClass = typeof modelClasses[number];
 const resetInstant = z.int().refine((time) => Number.isFinite(new Date(time).getTime()));
 const attempt = z.object({
   model: z.string().trim().min(1), error: z.enum(modelClasses), requests: z.int().nonnegative(),
-  resetsAt: resetInstant.optional(),
+  resetsAt: resetInstant.optional(), leadOverride: z.boolean().optional(),
 });
 export type Attempt = z.infer<typeof attempt>;
 

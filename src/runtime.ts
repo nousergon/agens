@@ -77,7 +77,13 @@ export const NOTICES = {
 } as const;
 
 // Slack renders the date for each reader. Only the program supplies markup, never the model or refusal.
-export function modelNotice({ model, error, resetsAt }: Attempt): string {
+export function modelNotice(attempt: Attempt, advice?: string): string {
+  const notice = modelFailure(attempt);
+  if (advice) return notice + ' ' + advice;
+  return attempt.error === 'model_credit' ? notice + ' Top it up, or pick another model in my Home tab.' : notice;
+}
+
+function modelFailure({ model, error, resetsAt }: Attempt): string {
   const name = escape(model.replace(/\s+/g, ' '));
   switch (error) {
     case 'model_limit': {
@@ -85,7 +91,7 @@ export function modelNotice({ model, error, resetsAt }: Attempt): string {
         : `It works again at the earliest at <!date^${Math.ceil(resetsAt / 1000)}^{date_short} {time_secs}|${new Date(resetsAt).toUTCString()}>.`;
       return `${name} is at its limit. ${when}`;
     }
-    case 'model_credit': return `${name} is out of credit. Top it up, or pick another model in my Home tab.`;
+    case 'model_credit': return `${name} is out of credit.`;
     case 'model_down': return `${name} is not reachable. Please try again in a few minutes.`;
     case 'model_setup': return `${name} is not set up correctly.`;
     case 'model_requester_refused': return `${name} is not allowed for you.`;

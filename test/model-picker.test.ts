@@ -117,6 +117,24 @@ it('Home shows versions and distinguishes a conversation pick from scheduled wor
   expect(JSON.stringify(second)).toContain(`Last pick: <@UCHOOSER> at ${state.getPick()!.picked_at}`);
 });
 
+it('Home follows a new agent pick only for leads without their own model', async () => {
+  const tracks = Array.from({ length: 50 }, (_, i) => ({ runner: 'api' as const, repo: 'example/project', number: i + 1 }));
+  config.leads = { tracks, authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+    run: { brief_path: 'brief', brief_sha256: '0'.repeat(64), timeout_s: 600,
+      out_path: join(folder, 'out'), workdir: join(folder, 'work'), max_steps: 50 } };
+  const rows = listed.map((id) => ({ id, display_name: 'Same', description: 'Same' }));
+  const catalog = new Catalog(async () => rows, async () => rows);
+  await catalog.refresh(new AbortController().signal);
+  state.setLeadModel('example/project#7', { model: 'example-primary-id', set_by: 'UREADER', set_at: 'then', reason: '' });
+  pickModel(config, state, pick('example-second-id'), catalog.pickable);
+  const view = homeView(config, state, catalog);
+  expect(view.blocks.length).toBeLessThanOrEqual(100);
+  const text = JSON.stringify(view);
+  expect(text).toContain('Lead model (default): example-second-id');
+  expect(text).toContain('example/project#7 (set): example-primary-id');
+  expect(text).toContain('example/project#50 (default)');
+});
+
 it('only the described keyword is selectable and its grey version fits Slack', async () => {
   const catalog = new Catalog(async () => [
     { id: 'example', display_name: 'Example (API)', description: 'v'.repeat(76) },
