@@ -36,10 +36,10 @@ function envelope(config: Config, event: ScriptEvent) {
 }
 
 export function outbox(path: string): Send {
-  return async (event, reply) => {
+  return async (event, reply, dated) => {
     const fd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
     try {
-      appendFileSync(fd, JSON.stringify(slackReply(event, reply)) + '\n');
+      appendFileSync(fd, JSON.stringify(slackReply(event, reply, dated)) + '\n');
     } finally {
       closeSync(fd);
     }
@@ -68,5 +68,6 @@ export async function script(runtime: Runtime, config: Config, eventsPath: strin
   await Promise.all(Array.from({ length: AT_ONCE }, async () => {
     for (const entry of queue) await receive(entry);
   }));
-  writeFileSync(resultsPath, JSON.stringify(results) + '\n', { mode: 0o600 });
+  const fields = ['event_id', 'kind', 'status', 'reply', 'seconds', 'served', 'error', 'steps'];
+  writeFileSync(resultsPath, JSON.stringify(results, fields) + '\n', { mode: 0o600 });
 }

@@ -3,13 +3,17 @@ import { ErrorCode as BoltErrorCode } from '@slack/bolt';
 import { ErrorCode as SocketModeErrorCode } from '@slack/socket-mode';
 import { ErrorCode as WebApiErrorCode } from '@slack/web-api';
 import { APICallError, RetryError } from 'ai';
+import { z } from 'zod';
+
+const modelClasses = ['model_limit', 'model_credit', 'model_down', 'model_setup', 'model_invalid',
+  'model_requester_refused', 'incomplete_router_response', 'tool_step_limit'] as const;
 
 // Every fixed code this program raises.
 const codes = ['invalid_command', 'missing_argument', 'invalid_config', 'invalid_slack_config', 'role_pin_mismatch',
-  'model_limit', 'model_credit', 'model_down', 'model_setup', 'model_invalid', 'model_requester_refused',
+  ...modelClasses,
   'missing_credential', 'state_identity_mismatch', 'invalid_deadline', 'script_requires_channel',
   'slack_start_failed', 'slack_send_failed', 'slack_history_failed', 'router_models_failed',
-  'bash_sandbox_unavailable', 'bash_proxy_set', 'bash_run_failed', 'github_token_failed', 'tool_step_limit', 'invalid_questions', 'unknown_job',
+  'bash_sandbox_unavailable', 'bash_proxy_set', 'bash_run_failed', 'github_token_failed', 'invalid_questions', 'unknown_job',
   'invalid_run_id', 'prompt_pin_mismatch', 'slack_members_failed', 'job_channel_not_private', 'approvals_not_configured',
   'write_token_readable', 'write_conflict', 'github_refused', 'github_unconfirmed', 'invalid_note',
   'wiki_not_configured', 'wiki_locked', 'wiki_invalid_reply', 'wiki_check_failed', 'wiki_secret_found', 'wiki_scan_failed', 'wiki_sync_failed',
@@ -117,29 +121,62 @@ export class FixedError extends Error {
 }
 
 // The one outcome of a model call that did not answer. Every failure maps to exactly one, in `classify`.
-export type ModelClass = 'model_limit' | 'model_credit' | 'model_down' | 'model_setup' | 'model_invalid'
-  | 'model_requester_refused' | 'tool_step_limit';
-// One model the chain tried, the class of its failure, and the model requests it made (more than one: it had tool calls).
-export type Attempt = { model: string; error: ModelClass; requests: number };
+type ModelClass = typeof modelClasses[number];
+const resetInstant = z.int().refine((time) => Number.isFinite(new Date(time).getTime()));
+const attempt = z.object({
+  model: z.string().trim().min(1), error: z.enum(modelClasses), requests: z.int().nonnegative(),
+  resetsAt: resetInstant.optional(),
+});
+export type Attempt = z.infer<typeof attempt>;
 
-// How a chain ended without a reply. Its message is the last model's class; `chain` holds every model tried, in order.
-export class ModelError extends FixedError {
-  declare readonly message: ModelClass;
-
-  constructor(code: ModelClass, cause?: unknown, readonly chain: readonly Attempt[] = []) {
-    super(code, cause);
-  }
-
-  // Whether the whole turn may be tried again: only when every model it tried was down and none had tool calls, whose
-  // effects a rerun would repeat.
-  get retry(): boolean {
-    return this.chain.length > 0 && this.chain.every(({ error, requests }) => error === 'model_down' && requests <= 1);
+// Older fires can have several attempts. A damaged record must not stop other threads from updating.
+export function lastAttempt(tried: string | null | undefined): Attempt | undefined {
+  if (!tried) return;
+  try {
+    return z.array(attempt).safeParse(JSON.parse(tried)).data?.at(-1);
+  } catch {
+    return;
   }
 }
 
-// A sign-in or setup failure (401, 403, or a model the router does not have) needs the operator; another model may
-// sit on another account or key. An unclassified 4xx is the request itself, which the next model would refuse
-// too. A 408 or any 5xx is the router or its upstream failing: the model is down for this call (decision 0030).
+// Keep only a validated instant, in epoch milliseconds. Retry-After is delay-seconds or an HTTP date.
+function resetTime(error: unknown): number | undefined {
+  if (RetryError.isInstance(error)) error = error.lastError;
+  if (error instanceof ModelError) return error.resetsAt;
+  if (error instanceof RequestError) {
+    const reset = z.object({ resetsAt: z.iso.datetime({ offset: true }) }).safeParse(error.data);
+    if (reset.success) return Date.parse(reset.data.resetsAt);
+  }
+  if (!APICallError.isInstance(error)) return;
+  const after = error.responseHeaders?.['retry-after'];
+  if (!after) return;
+  if (/^\d+$/.test(after)) {
+    const time = Date.now() + Number(after) * 1000;
+    return resetInstant.safeParse(time).data;
+  } else {
+    const date = new Date(after);
+    if (Number.isFinite(date.getTime()) && date.toUTCString() === after) return date.getTime();
+  }
+}
+
+export class ModelError extends FixedError {
+  declare readonly message: ModelClass;
+  readonly resetsAt?: number;
+  readonly attempt?: Attempt;
+
+  constructor(code: ModelClass, cause?: unknown, model?: string, requests = 0) {
+    super(code, cause);
+    const resetsAt = code === 'model_limit' ? resetTime(cause) : undefined;
+    if (resetsAt !== undefined) this.resetsAt = resetsAt;
+    if (model) this.attempt = { model, error: code, requests, ...resetsAt === undefined ? {} : { resetsAt } };
+  }
+
+  // Repeating the turn after a tool call could repeat its effects.
+  get retry(): boolean {
+    return this.message === 'model_down' && !!this.attempt && this.attempt.requests <= 1;
+  }
+}
+
 const statusClasses = new Map<number, ModelClass>([
   [429, 'model_limit'], [402, 'model_credit'], [503, 'model_down'], [408, 'model_down'],
   [401, 'model_setup'], [403, 'model_setup'], [404, 'model_setup'], [400, 'model_invalid'],
@@ -159,12 +196,9 @@ export function classify(error: unknown): ModelClass {
   if (error instanceof RequestError) return planClasses.get(error.code) ?? 'model_setup';
   if (!APICallError.isInstance(error) || error.statusCode === undefined) return 'model_down';
   const status = error.statusCode;
-  // Anthropic reports an empty account as a 400.
-  if (status === 400 && /credit balance is too low/i.test(error.message)) return 'model_credit';
-  // A router before its fixed statuses says a spent budget as 422 with LiteLLM's budget_exceeded.
-  if (status === 422 && (error.data as { error?: { type?: unknown } } | undefined)?.error?.type === 'budget_exceeded') {
-    return 'model_credit';
-  }
+  const refusal = (error.data as { error?: { type?: unknown; code?: unknown } } | undefined)?.error;
+  if (status === 429 && refusal?.code === 'insufficient_quota') return 'model_credit';
+  if (status === 422 && refusal?.type === 'budget_exceeded') return 'model_credit';
   return statusClasses.get(status) ?? (status >= 400 && status < 500 ? 'model_invalid' : 'model_down');
 }
 

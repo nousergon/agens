@@ -197,10 +197,14 @@ export async function planReply(options: {
     if (result.stopReason === 'max_turn_requests') throw new FixedError('tool_step_limit');
     if (result.stopReason !== 'end_turn') throw new ModelError('model_invalid');
     const authors = z.array(z.object({ model: z.string(), family: z.string() })).safeParse(result._meta?.workedBy);
-    if (!authors.success || authors.data.length !== 1 || authors.data[0]?.model !== model) {
+    const reply = chunks.join('').trim();
+    if (!reply || !authors.success || authors.data.length !== 1 || !authors.data[0]?.model) {
+      throw new ModelError('incomplete_router_response');
+    }
+    if (authors.data[0].model !== model) {
       throw new ModelError('model_setup');
     }
-    return { reply: chunks.join('').trim() || null, served: authors.data[0].model, steps: toolRuns + 1 };
+    return { reply, served: authors.data[0].model, steps: toolRuns + 1 };
   } catch (error) {
     signal.throwIfAborted();
     if (error instanceof FixedError) throw error;
