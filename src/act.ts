@@ -7,7 +7,7 @@ import { plainPost } from './events.js';
 import { parse, permissionRefusal, Proposals, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
-import { approvedDeadline, Fires, inTime, runReasons, START_WAIT_MS, steps } from './lead.js';
+import { Fires, inTime, runReasons, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
 import { log, modelNotice } from './runtime.js';
 import { webClient } from './slack.js';
@@ -290,7 +290,7 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     if (run.status === 'running' && run.run_claimed_at == null && now - run.fired_at > LATE_MS) due.unshift('late');
     for (const step of due.filter((each) => !posted.includes(each))) {
       if (step === 'late') log.warn({ event: 'lead_run_late', ...fields(row), fire: run.fire_id, reason: 'run_not_taken' });
-      const text = runLine(row, run, step, fires!, now, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run));
+      const text = runLine(row, run, step, fires!, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run));
       if (!await post(client, row, text, { fire: run.fire_id, step }, step === 'applied' || step === 'planned')) {
         ok = false;
         break;
@@ -305,15 +305,12 @@ const LATE_START = 'Approved more than 10 minutes ago, but no lead check has tak
   + 'The host\'s lead check may not be running.';
 
 // One line on a run. Plan completions are posted as plain text; older PR outcomes keep their explicit links.
-function runLine(row: Row, run: Fire, step: string, fires: Fires, now: number, late: boolean): string {
+function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean): string {
   const action = parse(row.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
-  const deadline = approvedDeadline(action);
-  const dated = deadline !== undefined;
-  const series = fires.ofProposal(row.id);
-  const n = series.findIndex((each) => each.fire_id === run.fire_id) + 1;
+  const n = fires.ofProposal(row.id).findIndex((each) => each.fire_id === run.fire_id) + 1;
   const lead = `The lead of ${run.track}`;
-  const which = `Run ${n}${dated ? '' : ` of ${runs}`} on ${run.track}`;
+  const which = `Run ${n} of ${runs} on ${run.track}`;
   const [kind] = step.split(':', 1);
   switch (kind) {
     case 'started': {
@@ -322,6 +319,8 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, now: number, l
           case 'daily': return '24 hours since the last run';
           case 'empty': return 'no open items left';
           case 'stuck': return `${item} is stuck`;
+          case 'more': return 'there was more to plan';
+          case 'live': return `${item} is live`;
           case 'closed': return `${item} closed`;
           case 'added': return `${item} was added`;
           case 'sent_back': return `${item} was sent back`;
@@ -341,36 +340,26 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, now: number, l
           : 'finished. Its plan was recorded and nothing was written (record mode)';
       // The lead's own words are the message. The count matters only when no further run follows.
       const said = kind !== 'opened' && run.stopped;
-      const next = !dated && n >= runs ? 'That was the last approved run.'
+      const next = n >= runs ? 'That was the last approved run.'
         : kind === 'planned' ? 'No further run starts until a new approval.'
-        : !dated && late ? 'It ran past its deadline, so no further run starts until a new approval.' : '';
+        : late ? 'It ran past its deadline, so no further run starts until a new approval.' : '';
       return [said && (kind === 'applied' || run.action_count === 0) ? said : `${lead} ${result}.${said ? ` ${said}` : ''}`, next]
         .filter(Boolean).join(' ');
     }
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
     case 'failed': {
-      const previous = series[n - 2];
-      let next = 'No further run starts until a new approval.';
-      if (dated && previous?.status === 'failed') {
-        next = `The series ended after two failures in a row (${previous.error ?? 'unknown'}, ${run.error ?? 'unknown'}).`;
-      } else if (dated && n < series.length) {
-        next = 'The approval continued after this failure.';
-      } else if (dated && now < deadline && !fires.seriesEnd(row.id, deadline)) {
-        next = 'The lead will wait for the next reason to run.';
-      }
       const attempt = lastAttempt(run.tried);
       if (attempt && attempt.error === run.error) {
         const advice = attempt.leadOverride && action.kind === 'lead_start'
           ? `Tell me which model the lead of #${action.number} should use, or to use mine.`
           : attempt.error === 'model_limit' ? 'Pick another model in my Home tab.' : undefined;
-        return `${which} failed. ${modelNotice(attempt, advice)} ${next}`;
+        return `${which} failed. ${modelNotice(attempt, advice)} No further run starts until a new approval.`;
       }
       const detail = run.error_detail ? `: ${run.error_detail}` : '';
-      return `${which} failed (${run.error ?? 'unknown'}${detail}). ${next}`;
+      return `${which} failed (${run.error ?? 'unknown'}${detail}). No further run starts until a new approval.`;
     }
-    default: return `${which} stopped reporting (deadline passed).`
-      + (dated ? '' : ' No further run starts until a new approval.');
+    default: return `${which} stopped reporting (deadline passed). No further run starts until a new approval.`;
   }
 }
 

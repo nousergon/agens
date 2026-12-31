@@ -262,8 +262,8 @@ it('a missing routine token is refused before any lease is taken', async () => {
 
 function starts() {
   const proposals = new Proposals(join(folder, 'state.db'));
-  const approve = (number: number, at = 1, until?: string) => {
-    const row = proposals.add(`Ev-${number}`, JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number, until }),
+  const approve = (number: number, at = 1) => {
+    const row = proposals.add(`Ev-${number}`, JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number }),
       { channel: 'C', thread: '1' }, 0, MIN)!;
     proposals.setCard(row.id, `card-${number}`);
     proposals.decide(row.id, 'approved', 'UAPPROVER', at);
@@ -545,22 +545,20 @@ const time = (minute: number) => new Date(minute * MIN).toISOString();
 const sub = (number: number, minute = 0) => ({ number, state: 'open', created_at: time(0), updated_at: time(minute),
   repository_url: 'https://api.github.com/repos/example/strategy', user: { login: 'person' } });
 
-async function watch(runs: number | string = 10, stopped = 'done', finishFirst = typeof runs === 'number') {
+async function watch(runs = 10, stopped = 'done', finishFirst = true) {
   const track = { repo: 'example/strategy', number: 7, runner: 'api' as const };
   leads.tracks = [track];
   leads.builders = ['Builder[bot]'];
   leads.run = { out_path: folder, workdir: join(folder, 'work'), timeout_s: 600, brief_path: 'brief',
     brief_sha256: '0'.repeat(64), max_steps: 50 };
-  const { proposals, show, postMessage } = starts();
-  const duration = typeof runs === 'string' ? { until: runs } : { runs };
-  const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, ...duration }),
+  const proposals = new Proposals(join(folder, 'state.db'));
+  const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, runs }),
     { channel: 'C', thread: '1' }, 0, 60_000)!;
-  proposals.setCard(row.id, 'card');
   proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
   await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), 2);
-  const end = (minute: number) => {
+  const end = (minute: number, details: { more?: boolean; action_count?: number } = {}) => {
     const id = fires.live()[0]!.fire_id;
-    fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped });
+    fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped, ...details });
     fires.setOutcome(id, 'applied');
   };
   if (finishFirst) end(1);
@@ -573,7 +571,7 @@ async function watch(runs: number | string = 10, stopped = 'done', finishFirst =
     for (const response of changes) fetch.mockResolvedValueOnce(response);
     return check(leads, fires, comments(token), openItems(token), minute * MIN, proposals);
   };
-  return { pass, end, fetch, info, warn, proposals, show, postMessage, id: row.id };
+  return { pass, end, fetch, info, warn, proposals };
 }
 
 it('waiting preserves all ten runs and backs off from settlement to four hours, resetting after success', async () => {
@@ -763,6 +761,135 @@ it('a partial comments read cannot consume a human edit or reply while the gap b
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
+it('more waits for the gap, starts once across overlapping checks and cannot repeat with no actions', async () => {
+  const { pass, end, proposals } = await watch(5, 'done', false);
+  try {
+    end(1, { more: true, action_count: 1 });
+    leads.gap_minutes = 5;
+    expect(await pass(5, [sub(1)])).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    expect(await Promise.all([pass(6, [sub(1)]), pass(6, [sub(1)])])).toEqual([true, true]);
+    expect(fires.live()).toHaveLength(1);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'more', item: null }]);
+    end(7, { more: true, action_count: 0 });
+    expect(await pass(12, [sub(1)])).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+const closedItem = (number: number, minute: number) =>
+  ({ ...sub(number, minute), state: 'closed', closed_at: time(minute) });
+
+it('merges before and during a manual run wait for deployment even if no check saw them close', async () => {
+  const { pass, end, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    const issues = ['example/strategy#1', 'example/strategy#2'];
+    const write = (live_since: string | null) => writeFileSync(path, JSON.stringify({
+      rows: [{ issues, products: [{ product: 'a', live_since }] }],
+    }));
+    write(null);
+    expect(await pass(2, [sub(1), sub(2)])).toBe(true);
+    expect(fires.begin('manual', 'example/strategy#7', 4 * MIN, 1)).toBe('ok');
+    fires.move('manual', ['delivery_unknown'], 'running');
+    end(6);
+    const items = [closedItem(1, 3), closedItem(2, 5)];
+    expect(await pass(26, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write(time(27));
+    expect(await pass(27, items)).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([
+      ...issues.map((item) => ({ reason: 'live', item })), { reason: 'empty', item: null }]);
+    end(28);
+    expect(await pass(48, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a last closure waits across another run for every product of every row and gives live once', async () => {
+  const { pass, end, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    const issues = ['Example/Strategy#1'];
+    const write = (live_since: string | null) => writeFileSync(path, JSON.stringify({ rows: [
+      { issues, products: [{ product: 'a', live_since: time(3) }, { product: 'b', live_since }] },
+      { issues, products: [{ product: 'c', live_since: time(4) }] },
+    ] }));
+    const items = [closedItem(1, 2)];
+    write(null);
+    expect(await pass(21, items, changes(null))).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    items[0]!.updated_at = time(22);
+    expect(await pass(22, items, changes('person', ['person', 'reply', 22]))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'answered', item: 'example/strategy#1' }]);
+    end(23);
+    expect(await pass(43, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write(time(44));
+    expect(await pass(44, items)).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([
+      { reason: 'live', item: 'example/strategy#1' }, { reason: 'empty', item: null }]);
+    end(45);
+    expect(await pass(65, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('only mapped products change a closure reason and the lead’s own closure stays quiet', async () => {
+  const { pass, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    writeFileSync(path, JSON.stringify({ rows: [
+      { issues: ['example/strategy#1'], products: [] },
+      { issues: ['example/strategy#2', 'example/strategy#3'], products: [{ product: 'a', live_since: time(4) }] },
+    ] }));
+    const own = { ...closedItem(3, 2), closed_by: { login: 'Lead-Bot' } };
+    expect(await pass(21, [closedItem(1, 2), closedItem(2, 2), own, sub(4)],
+      changes(null), changes(null), changes(null))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([
+      { reason: 'closed', item: 'example/strategy#1' }, { reason: 'live', item: 'example/strategy#2' }]);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('bad live data releases new closures only and a stale file cannot hold an item beyond 48 hours', async () => {
+  const { pass, end, warn, proposals } = await watch();
+  try {
+    const path = leads.live_path = join(folder, 'live.json');
+    const write = (live_since: string | null) => writeFileSync(path, JSON.stringify({ rows: [
+      { issues: ['example/strategy#1', 'example/strategy#2'], products: [{ product: 'a', live_since }] },
+    ] }));
+    write(null);
+    expect(await pass(2, [sub(2), sub(3)])).toBe(true);
+    // An item first seen already closed must not bypass the hold as an addition.
+    expect(await pass(21, [closedItem(1, 3), sub(2), sub(3)], changes(null))).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write('invalid');
+    const items = [closedItem(1, 3), closedItem(2, 22), sub(3)];
+    expect(await pass(22, items, changes(null))).toBe(true);
+    expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'lead_live_unread' });
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'closed', item: 'example/strategy#2' }]);
+    end(23);
+    write(time(24));
+    utimesSync(path, 0, 0);
+    const expiry = 21 + 48 * 60;
+    expect(await pass(expiry - 22, items)).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'daily', item: null }]);
+    end(expiry - 21);
+    expect(await pass(expiry - 1, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    // The item can leave the sub-issue list while held and return after expiry.
+    expect(await pass(expiry, items.slice(1))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'closed', item: 'example/strategy#1' }]);
+    end(expiry + 1);
+    write(null);
+    expect(await pass(expiry + 21, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    write(time(expiry + 22));
+    expect(await pass(expiry + 22, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
 it('only an urgent stuck pair starts a run and an unreadable file cannot rearm it', async () => {
   const { pass, end, warn, proposals } = await watch();
   try {
@@ -848,142 +975,4 @@ it('a live limit refusal during overlapping checks cannot consume an approved ru
     expect(fires.ofProposal(grant.id)).toHaveLength(2);
     expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'answered', item: 'example/strategy#1' }]);
   } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a time-out on Monday stops the track for the week', async () => {
-  const { proposals, pass, show, postMessage, end } = await watch('1970-01-07');
-  try {
-    const fail = (minute: number) => fires.move(fires.live()[0]!.fire_id, ['running'], 'failed',
-      { ended_at: minute * MIN, error: 'model_timeout' });
-    fail(1);
-    await show(2 * MIN);
-    expect(postMessage.mock.calls.at(-1)![0].text).toContain('next reason');
-    await pass(21, [sub(1)]);
-    expect(fires.live()).toHaveLength(0);
-    await pass(22, [sub(1), sub(2)]);
-    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'added', item: 'example/strategy#2' }]);
-    end(23);
-    await pass(43, []);
-    fail(44);
-    await pass(64, [sub(3)]);
-    expect(fires.live()).toHaveLength(1);
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a broken lead runs for ever', async () => {
-  const { proposals, pass, info, show, postMessage, id } = await watch('1970-01-07');
-  try {
-    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: MIN, error: 'model_timeout' });
-    await pass(21, []);
-    fires.move(fires.live()[0]!.fire_id, ['running'], 'waiting', { ended_at: 22 * MIN, error: 'model_limit' });
-    await pass(51, []);
-    expect(fires.live()).toHaveLength(0);
-    await pass(52, []);
-    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: 53 * MIN, error: 'lead_reply_invalid' });
-    await pass(73, [sub(1)]);
-    await pass(1500, []);
-    expect(fires.live()).toHaveLength(0);
-    expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_series_ended'))
-      .toEqual([[{ event: 'lead_series_ended', proposal: id, cause: 'two_failures' }]]);
-    await show(1500 * MIN);
-    await show(1501 * MIN);
-    expect(postMessage.mock.calls.map(([line]) => line.text).filter((line) => line.includes('two failures')))
-      .toEqual([expect.stringContaining('model_timeout, lead_reply_invalid')]);
-    const post = vi.fn(async () => {});
-    await notices(leads, fires, post);
-    await notices(leads, fires, post);
-    expect(post).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('failed twice'));
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a delayed failure notice promises another run after the approved day', async () => {
-  const { proposals, show, postMessage } = await watch('1970-01-01');
-  try {
-    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: MIN, error: 'model_timeout' });
-    await show(1440 * MIN);
-    expect(postMessage.mock.calls.at(-1)![0].text).toContain('No further run starts until a new approval.');
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('an approval outlives its sprint', async () => {
-  const { proposals, pass, end, id } = await watch('1970-01-01');
-  try {
-    end(1);
-    await pass(1439, []);
-    expect(fires.claimRun(fires.live()[0]!.fire_id, 1440 * MIN)).toBe(false);
-    expect(await pass(1440, [sub(1)])).toBe(true);
-    await pass(3000, []);
-    expect(fires.live()).toHaveLength(0);
-    expect(fires.seriesEnd(id)).toBe('lead_expired');
-    expect(fires.ofProposal(id)).toHaveLength(2);
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a missing series record lets a queued run bypass the approved deadline', async () => {
-  const { proposals, id } = await watch('1970-01-07');
-  const db = new DatabaseSync(fires.path);
-  try {
-    db.prepare('DELETE FROM lead_series WHERE proposal = ?').run(id);
-    expect(fires.claimRun(fires.live()[0]!.fire_id, MIN)).toBe(false);
-    expect(fires.live()[0]!.run_claimed_at).toBeNull();
-  } finally { db.close(); proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a loop of wakes spends the plan', async () => {
-  const { proposals, pass, end, id } = await watch('1970-01-07');
-  try {
-    // At the 41st wake the first queue time is outside the window but its host pickup is still inside.
-    expect(fires.claimRun(fires.live()[0]!.fire_id, 10 * MIN)).toBe(true);
-    end(11);
-    for (let i = 1; i <= 40; i++) {
-      await pass(i === 40 ? 1441 : 11 + i * 21, i === 1 ? [] : [sub(i)]);
-      if (i < 40) end(12 + i * 21);
-    }
-    expect(fires.live()).toHaveLength(0);
-    expect(fires.seriesEnd(id)).toBe('lead_daily_limit');
-    await pass(3000, []);
-    expect(fires.ofProposal(id)).toHaveLength(40);
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a settled series wakes up again after a quiet day', async () => {
-  const { proposals, pass, end, id } = await watch('1970-01-07');
-  try {
-    end(1);
-    settle(fires, fires.ofProposal(id)[0]!.fire_id, 2 * MIN);
-    await pass(1500, []);
-    expect(fires.seriesEnd(id)).toBe('settled');
-    expect(fires.live()).toHaveLength(0);
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a start waiting for capacity gets its first run after the approved day', async () => {
-  const { proposals, approve, runner } = starts();
-  try {
-    leads.tracks.push({ runner: 'api', repo: 'example/strategy', number: 10 });
-    const busy = await fire(leads, fires, ok, t(7), 0, up);
-    const id = approve(10, 1, '1970-01-01');
-    await start(leads, fires, proposals, runner, 2 * MIN);
-    expect(proposals.get(id)?.status).toBe('approved');
-    settle(fires, busy.fire_id, 1439 * MIN);
-    await start(leads, fires, proposals, runner, 1440 * MIN);
-    expect(proposals.get(id)).toMatchObject({ status: 'failed', error: 'lead_expired' });
-    expect(fires.ofProposal(id)).toEqual([]);
-  } finally { proposals.close(); }
-});
-
-it('a rolled-back settlement announces that the series ended', async () => {
-  const { proposals, id, info } = await watch('1970-01-07');
-  const db = new DatabaseSync(fires.path);
-  try {
-    db.exec(`CREATE TRIGGER fail_settle BEFORE UPDATE OF status ON lead_fires
-      BEGIN SELECT RAISE(ABORT, 'write failed'); END`);
-    const fire = fires.live()[0]!.fire_id;
-    expect(() => settle(fires, fire, MIN)).toThrow('write failed');
-    expect(fires.seriesEnd(id)).toBeNull();
-    expect(info).not.toHaveBeenCalled();
-    db.exec('DROP TRIGGER fail_settle');
-    settle(fires, fire, 2 * MIN);
-    expect(fires.seriesEnd(id)).toBe('settled');
-  } finally { db.close(); proposals.close(); vi.restoreAllMocks(); }
 });

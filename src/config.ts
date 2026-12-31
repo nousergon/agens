@@ -161,6 +161,7 @@ const schema = z.object({
       out_path: absolute, workdir: absolute, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     builders: z.array(login).default([]).optional(),
+    live_path: absolute.optional(),
     stuck_path: absolute.optional(),
     gap_minutes: z.int().min(1).max(1440).default(defaultLeadGap).optional(),
     silent_minutes: z.int().min(10).max(2880).default(240),
