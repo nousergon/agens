@@ -39,7 +39,7 @@ The script answers two events at a time, in their order, so that it stays under 
 
 ## Run in Slack
 
-Replies use Slack Block Kit for Markdown links and bare HTTP or HTTPS addresses. Other text stays literal, including mentions. Replies without links and replies over 3,000 characters or 100 text and link elements use escaped plain text. When a reply needs a citation, Agens asks the model to turn each source name into an inline Markdown link.
+Replies use Slack Block Kit for single-line `**bold text**`, Markdown links and bare HTTP or HTTPS addresses. Links inside bold text are bold too. Mentions and text inside backticks stay literal. Slack's `markdown` block would make mentions live. Replies without bold or links and replies over 3,000 characters or 100 text and link elements use escaped plain text with the bold markers removed. When a reply needs a citation, Agens asks the model to turn each source name into an inline Markdown link.
 
 ### Slack app
 

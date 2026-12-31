@@ -78,11 +78,41 @@ export function plainPost(channel: string, reply: string, thread?: string) {
   };
 }
 
-type Part = { type: 'text'; text: string } | { type: 'link'; url: string; text?: string };
+type Part = ({ type: 'text'; text: string } | { type: 'link'; url: string; text?: string }) & { style?: { bold: true } };
 
-function links(reply: string): Part[] | undefined {
-  // Keep the whole reply in one section, including its newlines.
-  if (reply.length > 3000) return;
+function* spans(reply: string) {
+  let from = 0;
+  let open: number | undefined;
+  let ticks = '';
+  for (const { index, 0: token } of reply.matchAll(/`+|\*{2,}|[\r\n]/g)) {
+    if (ticks) {
+      if (token === ticks) {
+        yield { text: reply.slice(from, index + ticks.length), code: true };
+        from = index + ticks.length;
+        ticks = '';
+      }
+    } else if (token.startsWith('`')) {
+      if (index > from) yield { text: reply.slice(from, index) };
+      from = index;
+      ticks = token;
+      open = undefined;
+    } else if (token === '**') {
+      if (open !== undefined && !/\s/.test(reply[index - 1]!)) {
+        if (open > from) yield { text: reply.slice(from, open) };
+        yield { text: reply.slice(open + 2, index), bold: true };
+        from = index + 2;
+        open = undefined;
+      } else if (/\S/.test(reply.charAt(index + 2))) {
+        open = index;
+      }
+    } else if (token === '\n' || token === '\r') {
+      open = undefined;
+    }
+  }
+  if (from < reply.length) yield { text: reply.slice(from), code: !!ticks };
+}
+
+function links(reply: string): Part[] {
   const parts: Part[] = [];
   const start = /(?:\[([^[\]\r\n]+)\]\(|\b)(https?:\/\/)/gi;
   let from = 0;
@@ -108,14 +138,25 @@ function links(reply: string): Part[] | undefined {
     from = at + url.length + (label ? 1 : 0);
     start.lastIndex = from;
   }
-  if (!parts.length) return;
   if (from < reply.length) parts.push({ type: 'text', text: reply.slice(from) });
-  if (parts.length <= 100) return parts;
+  return parts;
 }
 
 export function slackPost(channel: string, reply: string, thread?: string) {
-  const elements = links(reply);
-  if (!elements) return plainPost(channel, reply, thread);
+  const elements: Part[] = [];
+  let plain = '';
+  for (const { text, bold, code } of spans(reply)) {
+    plain += text;
+    if (reply.length > 3000) continue;
+    if (code) elements.push({ type: 'text', text });
+    else for (const part of links(text)) {
+      if (bold) part.style = { bold: true };
+      elements.push(part);
+    }
+  }
+  if (elements.length > 100 || !elements.some((part) => part.style || part.type === 'link')) {
+    return plainPost(channel, plain, thread);
+  }
   const fallback = elements.map((part) => part.type === 'text' ? part.text
     : part.text ? `${part.text} (${part.url})` : part.url).join('');
   return {
