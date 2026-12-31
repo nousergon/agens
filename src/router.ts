@@ -25,6 +25,7 @@ export type Router = (turns: readonly Turn[], signal: AbortSignal, site: CallSit
                       selected?: string) => Promise<{
   reply: string | null;
   served: string | null;
+  selected?: string;
   headers?: RouterHeaders;
   steps?: number;
 }>;
@@ -105,7 +106,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           system: shared ? role + '\n\n' + shared : role,
           ...(tools && toolbox ? { tools, maxSteps: toolbox.max_steps } : {}) });
         inventory.setup(model, true);
-        return planned;
+        return { ...planned, selected: model };
       }
       const viaResponses = inventory.responses(model);
       const languageModel = viaResponses ? responses.responses(model) : provider(model);
@@ -129,7 +130,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       const reply = result.text.trim();
       if (!reply) throw new ModelError('incomplete_router_response');
       inventory.setup(model, true);
-      return { reply, served: result.response.modelId, headers: routerHeaders(result.response.headers), steps: result.steps.length };
+      return { reply, selected: model, served: result.response.modelId, headers: routerHeaders(result.response.headers), steps: result.steps.length };
     } catch (error) {
       signal.throwIfAborted();
       const failed = classify(error);

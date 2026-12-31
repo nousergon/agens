@@ -12,7 +12,7 @@ import { API, installationToken } from './github.js';
 import { z } from 'zod';
 import { readOutcome } from './lead-files.js';
 import { commands } from './help.js';
-import { type Action, leadDeadline, parse, Proposals, storedProposal, trackKey } from './proposal.js';
+import { type Action, parse, Proposals, trackKey } from './proposal.js';
 import { log } from './runtime.js';
 
 type Leads = NonNullable<Config['leads']>;
@@ -21,7 +21,7 @@ type RoutineTrack = Extract<Track, { runner: 'routine' }>;
 // `delivery_unknown`: recorded before the fire request and kept when its answer is lost. The fire call takes no
 // idempotency key, so such a fire is never repeated; a person settles it. `silent`: no "stopped at" line within
 // `silent_minutes` of the run's last line. Both hold the lease, so no second run starts.
-type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 'failed';
+type Status = 'waiting' | 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 'failed';
 // `proposal`: the approved start a fire runs under. `outcome`: `applied` for a plan the host applied, `planned` for one it
 // only recorded (its record mode), or
 // a pull request URL (or `opened` without its address) for older runs. `posted`: the JSON list of steps its card's thread shows.
@@ -39,20 +39,15 @@ export type Comments = (track: Track, since: number, signal: AbortSignal) => Pro
 type ItemSummary = { open_items: number; newest_item_at: string | null; items: z.infer<typeof SubIssues> };
 type Reason = { reason: 'closed' | 'added' | 'sent_back' | 'answered' | 'stuck' | 'empty' | 'daily'; item: string | null };
 type Watch = { known: Record<string, string>; pending: Reason[]; given: string[]; empty: boolean };
-type Begun = 'ok' | 'running' | 'limit' | 'capped' | 'taken' | 'lead_daily_limit' | 'lead_expired';
-type Cap = { runs: number; last?: string; reasons?: Reason[]; watch?: Watch }
-  & ({ deadline: number } | { deadline?: never; within_ms: number });
+type Begun = 'ok' | 'running' | 'limit' | 'capped' | 'taken';
+type Cap = { runs: number; within_ms: number; previous?: string; last?: string; reasons?: Reason[]; watch?: Watch };
 
 export const runReasons = (run: Fire): Reason[] => JSON.parse(run.reasons ?? '[]') as Reason[];
 export type OpenItems = (track: Track, signal: AbortSignal) => Promise<number | ItemSummary>;
 export type Reach = (signal: AbortSignal) => Promise<void>;
 
-const failedTwice = (done: Pick<Fire, 'status'>[]) => done.at(-1)?.status === 'failed' && done.at(-2)?.status === 'failed';
-
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
 const MINUTE = 60_000;
-const DAY = 24 * 60 * MINUTE;
-const DAILY_LIMIT = 40;
 const PROBE_MS = 15_000;
 const SEND_MS = MINUTE;
 // How long past its deadline an api run may still be settling before the check calls it stopped.
@@ -105,131 +100,47 @@ export class Fires {
         if (!String(error).includes('duplicate column')) throw error;
       }
     }
-    this.db.exec(`CREATE INDEX IF NOT EXISTS lead_proposal ON lead_fires (proposal);
-      CREATE TABLE IF NOT EXISTS lead_series (
-        proposal TEXT PRIMARY KEY, track TEXT NOT NULL, deadline REAL NOT NULL, cause TEXT
-      ) STRICT`);
-  }
-
-  seriesEnd(proposal: string, deadline?: number): string | null {
-    const series = this.db.prepare('SELECT deadline, cause FROM lead_series WHERE proposal = ?').get(proposal) as
-      { deadline: number; cause: string | null } | undefined;
-    if (deadline !== undefined && series?.deadline !== deadline) throw new FixedError('lead_state_outdated');
-    return series?.cause ?? null;
-  }
-
-  // A person may stop a dated series between runs using its latest fire.
-  settleSeries(run: Fire, now: number): boolean {
-    if (!run.proposal) return false;
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
-      const ended = this.ofProposal(run.proposal).at(-1)?.fire_id === run.fire_id
-        && this.recordEnd(run.proposal, 'settled');
-      if (ended) this.move(run.fire_id, ['delivery_unknown', 'silent', 'running'], 'ended',
-        { ended_at: now, error: 'lead_settled' });
-      this.db.exec('COMMIT');
-      if (ended) log.info(ended);
-      return !!ended;
-    } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
-      throw error;
-    }
-  }
-
-  // A rolled-back lease or settlement must not announce the end of a still-active series.
-  private recordEnd(proposal: string, cause: string) {
-    if (this.db.prepare('UPDATE lead_series SET cause = ? WHERE proposal = ? AND cause IS NULL')
-      .run(cause, proposal).changes) return { event: 'lead_series_ended', proposal, cause };
-  }
-
-  endSeries(proposal: string, cause: string): void {
-    const ended = this.recordEnd(proposal, cause);
-    if (ended) log.info(ended);
-  }
-
-  // Include quiet and unlisted tracks. Only the first check to close a series logs it.
-  checkSeries(now: number): void {
-    const active = this.db.prepare('SELECT proposal, deadline FROM lead_series WHERE cause IS NULL').all() as
-      { proposal: string; deadline: number }[];
-    for (const { proposal, deadline } of active) {
-      const done = this.db.prepare(`SELECT status, outcome FROM lead_fires WHERE proposal = ? AND status != 'refused'
-        ORDER BY fired_at DESC, rowid DESC LIMIT 2`).all(proposal).reverse() as Pick<Fire, 'status' | 'outcome'>[];
-      const last = done.at(-1);
-      if (!last) throw new FixedError('lead_state_outdated');
-      if (failedTwice(done)) this.endSeries(proposal, 'two_failures');
-      else if (last.outcome === 'planned') this.endSeries(proposal, 'planned');
-      else if (now >= deadline) this.endSeries(proposal, 'lead_expired');
-    }
   }
 
   // Takes a running fire for its one api run. False when it is not running or a run already took it.
   claimRun(fire: string, now: number): boolean {
-    // A missing series row must not turn a dated approval into an unrestricted start.
-    const proposal = this.get(fire)?.proposal;
-    let deadline: number | undefined;
-    if (proposal) {
-      const grant = storedProposal(this.db, proposal);
-      if (!grant) throw new FixedError('lead_state_outdated');
-      deadline = approvedDeadline(parse(grant.content));
-    }
     return this.db.prepare(`UPDATE lead_fires SET run_claimed_at = ? WHERE fire_id = ? AND status = 'running'
-      AND run_claimed_at IS NULL AND (? IS NULL OR EXISTS (SELECT 1 FROM lead_series
-        WHERE proposal = lead_fires.proposal AND cause IS NULL AND deadline = ? AND deadline > ?))`)
-      .run(now, fire, deadline ?? null, deadline ?? null, now).changes === 1;
+      AND run_claimed_at IS NULL`).run(now, fire).changes === 1;
   }
 
   // Takes the track's lease and records the fire before any request, in one transaction, so two processes can never
   // pass the limit together. 'running': a fire already holds this track. 'limit': `max` runs are live already; the
   // refusal is recorded unless an approved start can wait. Claim that start only when taking its lease.
-  // Recheck the last observed fire, the series and its limits under the same lock as the lease.
+  // 'capped': a continuation of the approved start `proposal` that may not run: it ran `cap` times already, or one of
+  // its runs did not end in time with a successful host outcome (`cap.within_ms`), checked in the same transaction.
   begin(fire: string, track: string, now: number, max: number, proposal: string | null = null,
         cap?: Cap, claim?: (db: DatabaseSync) => boolean): Begun {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const live = this.db.prepare(`SELECT track FROM lead_fires WHERE status IN ${LIVE}`).all() as { track: string }[];
       let result: Begun = 'ok';
-      let ended: ReturnType<typeof this.recordEnd>;
       const capped = () => {
         if (cap === undefined) return false;
-        if (cap.deadline !== undefined) {
-          if (!cap.last) return false;
-          const done = this.ofProposal(proposal!);
-          return this.lastEnded(track, true)?.fire_id !== cap.last || this.seriesEnd(proposal!, cap.deadline) !== null
-            || done.length >= cap.runs || failedTwice(done);
-        }
+        // A concurrent check may already have retried the run and hit the limit again.
+        if (cap.previous && proposal && this.ofProposal(proposal, true).at(-1)?.fire_id !== cap.previous) return true;
         if (cap.last && this.lastEnded(track)?.fire_id !== cap.last) return true;
         const seen = this.db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(status != 'ended' OR outcome IS NULL
           -- A plan the host only recorded applied nothing: its items are still open, so the next run waits for a person.
           OR outcome = 'planned'
           OR silenced_at IS NOT NULL OR ended_at - fired_at > ?), 0) AS bad FROM lead_fires
-          WHERE proposal = ? AND status != 'refused'`).get(cap.within_ms, proposal) as { n: number; bad: number };
+          WHERE proposal = ? AND status NOT IN ('refused', 'waiting')`).get(cap.within_ms, proposal) as { n: number; bad: number };
         return seen.n >= cap.runs || seen.bad > 0;
       };
       if (live.some((row) => row.track === track)) result = 'running';
       else if (capped()) result = 'capped';
-      else if (cap?.deadline !== undefined && now >= cap.deadline) result = 'lead_expired';
-      else if (cap?.deadline !== undefined && this.db.prepare(`SELECT COUNT(*) FROM lead_fires
-        WHERE track = ? AND status != 'refused' AND COALESCE(run_claimed_at, fired_at) > ?
-        HAVING COUNT(*) >= ?`).get(track, now - DAY, DAILY_LIMIT)) {
-        result = 'lead_daily_limit';
-        if (cap.last) ended = this.recordEnd(proposal!, result);
-      } else if (live.length >= max) {
+      else if (live.length >= max) {
         result = 'limit';
         if (!claim) this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error, proposal)
           VALUES (?, ?, 'refused', ?, ?, 'lead_limit', ?)`).run(fire, track, now, now, proposal);
       } else if (claim && !claim(this.db)) result = 'taken';
       else {
         // A manual run or a new grant resets the clock too. Keep one-shot deliveries across grants.
-        if (claim && proposal !== null) {
-          const prior = this.db.prepare('SELECT proposal FROM lead_series WHERE track = ? AND cause IS NULL')
-            .get(track) as { proposal: string } | undefined;
-          if (prior) ended = this.recordEnd(prior.proposal, 'superseded');
-          if (cap?.deadline !== undefined) {
-            this.db.prepare('INSERT INTO lead_series (proposal, track, deadline) VALUES (?, ?, ?)')
-              .run(proposal, track, cap.deadline);
-          }
-        }
-        const previous = cap?.last ? null : this.lastEnded(track)?.watch;
+        const previous = cap ? null : this.lastEnded(track)?.watch;
         const watch = cap?.watch ?? (previous ? { ...JSON.parse(previous) as Watch, pending: [] } : null);
         const pending = claim && proposal === null ? 'send_pending' : null;
         this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, error, proposal, reasons, watch)
@@ -237,10 +148,9 @@ export class Fires {
           JSON.stringify(cap?.reasons ?? []), watch ? JSON.stringify(watch) : null);
       }
       this.db.exec('COMMIT');
-      if (ended) log.info(ended);
       return result;
     } catch (error) {
-      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      this.db.exec('ROLLBACK');
       throw error;
     }
   }
@@ -266,11 +176,10 @@ export class Fires {
       .run(served, JSON.stringify(tried), fire);
   }
 
-  // Release an unclaimed api fire unless the host took it meanwhile. Expiry is a normal end.
-  abandon(fire: string, now: number, expired = false): boolean {
-    return this.db.prepare(`UPDATE lead_fires SET status = ?, ended_at = ?, error = ?
-      WHERE fire_id = ? AND status IN ('running', 'silent') AND run_claimed_at IS NULL`)
-      .run(expired ? 'ended' : 'failed', now, expired ? 'lead_expired' : 'run_never_started', fire).changes === 1;
+  // Fails an api fire whose run never took it, in one statement, so a run that takes it meanwhile keeps it.
+  abandon(fire: string, now: number): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET status = 'failed', ended_at = ?, error = 'run_never_started'
+      WHERE fire_id = ? AND status IN ('running', 'silent') AND run_claimed_at IS NULL`).run(now, fire).changes === 1;
   }
 
   // Calls a running fire silent and keeps that it was, whatever state it ends in later.
@@ -287,22 +196,20 @@ export class Fires {
     return this.db.prepare('SELECT * FROM lead_fires WHERE fire_id = ?').get(fire) as Fire | undefined;
   }
 
-  lastEnded(track: string, includeFailed = false): Fire | undefined {
-    return this.db.prepare(`SELECT * FROM lead_fires WHERE track = ?
-      AND (status = 'ended' OR (? AND status = 'failed'))
-      ORDER BY ended_at DESC, rowid DESC LIMIT 1`).get(track, Number(includeFailed)) as Fire | undefined;
+  lastEnded(track: string): Fire | undefined {
+    return this.db.prepare(`SELECT * FROM lead_fires WHERE track = ? AND status = 'ended'
+      ORDER BY ended_at DESC, rowid DESC LIMIT 1`).get(track) as Fire | undefined;
   }
 
-  // The fires one approved start ran, oldest first.
-  ofProposal(proposal: string): Fire[] {
+  // Waiting attempts keep their run number. Include them only when scheduling a retry.
+  ofProposal(proposal: string, includeWaiting = false): Fire[] {
     return this.db.prepare(`SELECT * FROM lead_fires WHERE proposal = ? AND status != 'refused'
-      ORDER BY fired_at, rowid`).all(proposal) as Fire[];
+      AND (? OR status != 'waiting') ORDER BY fired_at, rowid`).all(proposal, Number(includeWaiting)) as Fire[];
   }
 
   // A proposal identifies an api run even if its track has since changed or disappeared.
   awaitingOutcome(tracks: string[]): Fire[] {
     return this.db.prepare(`SELECT * FROM lead_fires WHERE status = 'ended' AND outcome IS NULL
-      AND error IS NOT 'lead_settled' AND error IS NOT 'lead_expired'
       AND (proposal IS NOT NULL OR track IN (SELECT value FROM json_each(?))) ORDER BY fired_at`)
       .all(JSON.stringify(tracks)) as Fire[];
   }
@@ -317,7 +224,7 @@ export class Fires {
   // A check that waited on GitHub must not overwrite another check's observations.
   recordItems(last: Fire, items: ItemSummary, watch: Watch): boolean {
     return this.db.prepare(`UPDATE lead_fires SET open_items = ?, newest_item_at = ?, watch = ?
-      WHERE fire_id = ? AND watch IS ? AND ((status = 'ended' AND outcome IS NOT NULL) OR status = 'failed')`)
+      WHERE fire_id = ? AND watch IS ? AND status = 'ended' AND outcome IS NOT NULL`)
       .run(items.open_items, items.newest_item_at, JSON.stringify(watch), last.fire_id, last.watch ?? null).changes === 1;
   }
 
@@ -365,7 +272,7 @@ const fields = (fire: Fire | { fire_id: string; track: string }) => ({ fire: fir
 // start), and an api run has started only once a run claimed its fire: until then, and when a person settles it
 // unclaimed, its thread shows nothing, and an unclaimed start that failed shows only why.
 export function steps(run: Fire): string[] {
-  if (run.status === 'delivery_unknown' || run.status === 'refused') return [];
+  if (run.status === 'delivery_unknown' || run.status === 'refused' || run.status === 'waiting') return [];
   // A start file that was never written, or one no run took: the run never began, so the thread gets only why.
   if (run.error === 'start_unwritten' || run.error === 'run_never_started') return [`failed:${run.error}`];
   if (run.run_claimed_at == null) return run.status === 'failed' ? [`failed:${run.error ?? ''}`] : [];
@@ -379,7 +286,7 @@ export function steps(run: Fire): string[] {
 }
 
 // Whether an api run ended inside its deadline and margin, the same bound the check calls it silent by: a run that
-// outlived it never continues a counted start, even if it later ended well.
+// outlived it never continues a standing start, even if it later ended well.
 export const inTime = (leads: Leads, run: Fire) =>
   run.ended_at !== null && run.ended_at - run.fired_at <= (leads.run!.timeout_s + RUN_MARGIN_S) * 1000;
 
@@ -387,7 +294,7 @@ export const inTime = (leads: Leads, run: Fire) =>
 function lease(leads: Leads, fires: Fires, id: string, track: string, now: number,
                proposal: string | null = null, cap?: Cap): void {
   const begun = fires.begin(id, track, now, leads.max_live, proposal, cap);
-  if (begun === 'capped' || begun === 'lead_daily_limit' || begun === 'lead_expired') throw new FixedError('lead_capped');
+  if (begun === 'capped') throw new FixedError('lead_capped');
   if (begun === 'running') {
     log.warn({ event: 'lead_running', track });
     throw new FixedError('lead_running');
@@ -455,7 +362,7 @@ function writeStart(leads: Leads, fires: Fires, id: string, track: string, now: 
   try {
     mkdirSync(leads.run!.out_path, { recursive: true, mode: 0o700 });
     try {
-      const position = proposal === null || cap?.deadline !== undefined ? {} : { run: cap?.runs ?? 1, runs };
+      const position = proposal === null ? {} : { run: cap?.runs ?? 1, runs };
       writeFileSync(start, JSON.stringify({ fire: id, track, ...position }) + '\n', { flag: 'wx', mode: 0o600 });
     } catch (error) {
       // A partly written start file must not reach the host.
@@ -554,20 +461,16 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
     const apiTracks = leads.tracks.filter((track) => track.runner === 'api').map(trackKey);
     if (!settleOutcomes(leads.run.out_path, fires, apiTracks, now)) ok = false;
   }
-  fires.checkSeries(now);
   for (const run of fires.live()) {
     const listed = leads.tracks.find((each) => trackKey(each) === run.track);
-    if (listed?.runner === 'api' && run.run_claimed_at == null) {
-      const expired = run.proposal !== null && fires.seriesEnd(run.proposal) === 'lead_expired';
-      if ((expired || now - run.fired_at > START_WAIT_MS) && fires.abandon(run.fire_id, now, expired)) {
-        rmSync(join(leads.run!.out_path, `start-${run.fire_id}.json`), { force: true });
-        if (!expired) {
-          ok = false;
-          fires.checkSeries(now);
-          log.warn({ event: 'lead_never_started', ...fields(run) });
-        }
-        continue;
-      }
+    // An api start that no run took within the wait (the host dispatches every five minutes): it never began, so it
+    // fails and frees its lease, and its start file goes so a late dispatch finds nothing.
+    if (listed?.runner === 'api' && run.run_claimed_at == null && now - run.fired_at > START_WAIT_MS
+      && fires.abandon(run.fire_id, now)) {
+      ok = false;
+      rmSync(join(leads.run!.out_path, `start-${run.fire_id}.json`), { force: true });
+      log.warn({ event: 'lead_never_started', ...fields(run) });
+      continue;
     }
     // Another check may still be probing or sending an approved routine. A lost answer replaces send_pending.
     if (run.status === 'delivery_unknown' && run.error === 'send_pending'
@@ -639,16 +542,15 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       items = typeof result === 'number' ? { open_items: result, newest_item_at: null, items: [] } : result;
       if (next && target.runner === 'api') {
         if (items.items.filter((item) => item.state === 'open').length !== items.open_items) throw new FixedError('github_unconfirmed');
-        const due = await observe(leads, target, next.last, items, comments, stuck, now);
+        const due = next.retryAt === undefined
+          ? await observe(leads, target, next.last, items, comments, stuck, now)
+          : { reasons: runReasons(next.last), ready: now >= next.retryAt, watch: null };
         reasons = due.reasons;
-        if (fires.recordItems(next.last, items, due.watch)) {
+        if (!due.watch || fires.recordItems(next.last, items, due.watch)) {
           const continued = proceed(leads, fires, target, next, due, now);
           if (continued === 'started') live = true;
-          if (continued === 'ended' || continued === 'failed') {
-            if (continued === 'failed') {
-              ok = false;
-              fires.checkSeries(now);
-            }
+          if (continued === 'failed') {
+            ok = false;
             series = latestSeries(fires, proposals!, track);
             next = standing(leads, fires, track, series);
           }
@@ -731,16 +633,16 @@ function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now:
   return ok;
 }
 
-const approvedDeadline = (action: Action) => action.kind === 'lead_start' && action.until ? leadDeadline(action.until) : undefined;
 const approvedRuns = (action: Action) => action.kind === 'lead_start' ? action.runs ?? 1 : 1;
 
 function latestSeries(fires: Fires, proposals: Proposals, track: string) {
   const grant = proposals.latestStart(track);
   if (!grant) return;
-  const action = parse(grant.content);
-  const deadline = approvedDeadline(action);
-  return { proposal: grant.id, runs: approvedRuns(action), deadline, cause: fires.seriesEnd(grant.id, deadline),
-    done: fires.ofProposal(grant.id) };
+  const attempts = fires.ofProposal(grant.id, true);
+  const done = attempts.filter((run) => run.status !== 'waiting');
+  const previous = attempts.at(-1);
+  return { proposal: grant.id, runs: approvedRuns(parse(grant.content)), done, previous,
+    waits: attempts.length - 1 - attempts.findLastIndex((run) => run.status !== 'waiting') };
 }
 
 type Series = ReturnType<typeof latestSeries>;
@@ -753,30 +655,30 @@ function needs(leads: Leads, track: string, series: Series, open: number) {
   const since = last.ended_at === null ? null : new Date(last.ended_at).toISOString();
   const rows = [];
   if (last.status === 'failed') rows.push({ kind: 'failed', item, what: last.error, since });
-  if (open && (series.deadline !== undefined ? series.cause : series.done.length >= series.runs || !inTime(leads, last))) {
+  if (open && (series.done.length >= series.runs || !inTime(leads, last))) {
     rows.push({ kind: 'ended', item, what: null, since });
   }
   if (last.decision) rows.push({ kind: 'asks', item, what: shortQuestion(last.stopped ?? ''), since });
   return rows;
 }
 
-// A dated start watches from the last failure too, so only a new reason can wake it.
+// A model wait retries the same run. Only a successful run can start watching for new changes.
 function standing(leads: Leads, fires: Fires, track: string, series: Series) {
   if (!series) return;
-  const { proposal, runs, done, deadline } = series;
-  if (deadline !== undefined) {
-    if (series.cause || !done.length || failedTwice(done)) return;
-    const last = fires.lastEnded(track, true);
-    if (!last || last.ended_at === null || (last.status === 'ended' && (!last.outcome || last.outcome === 'planned'))) return;
-    return { proposal, last, number: done.length + 1, runs, deadline };
-  }
-  if (done.length === 0 || done.length >= runs) return;
+  const { proposal, runs, done, previous, waits } = series;
+  if (!previous || done.length >= runs) return;
   const successful = (run: Fire) => run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned'
     && run.silenced_at === null && inTime(leads, run);
   if (!done.every(successful)) return;
+  const position = { proposal, previous: previous.fire_id, number: done.length + 1, runs };
+  if (waits) {
+    if (previous.ended_at === null) throw new FixedError('lead_state_outdated');
+    const delay = 30 * MINUTE * 2 ** Math.min(waits - 1, 3);
+    return { ...position, last: previous, retryAt: previous.ended_at + delay };
+  }
   const last = fires.lastEnded(track);
   if (!last || !successful(last)) return;
-  return { proposal, last, number: done.length + 1, runs, deadline };
+  return { ...position, last, retryAt: undefined };
 }
 
 const Stuck = z.object({ stuck: z.array(z.object({
@@ -839,7 +741,7 @@ async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSum
   const reasons = [...pending];
   const empty = !open.size && !!prior?.empty;
   if (!open.size && !empty) reasons.push({ reason: 'empty', item: null });
-  if (now - since >= DAY) reasons.push({ reason: 'daily', item: null });
+  if (now - since >= 24 * 60 * MINUTE) reasons.push({ reason: 'daily', item: null });
   let ready = reasons.length > 0;
   // An unreadable file cannot prove that a previously delivered pair disappeared.
   const pairs = new Map<string, z.infer<typeof Stuck>['stuck'][number]>();
@@ -857,37 +759,40 @@ async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSum
 }
 
 function proceed(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'api' }>,
-                 next: NonNullable<ReturnType<typeof standing>>, due: Awaited<ReturnType<typeof observe>>, now: number):
-  'started' | 'waiting' | 'none' | 'failed' | 'ended' {
+                 next: NonNullable<ReturnType<typeof standing>>,
+                 due: { ready: boolean; reasons: Reason[]; watch: Watch | null }, now: number):
+  'started' | 'waiting' | 'none' | 'failed' {
   const { proposal, number, runs } = next;
   if (!due.ready) return 'waiting';
   const { reasons, watch } = due;
-  const given = [...watch.given, ...reasons.flatMap((entry) => entry.reason === 'stuck' ? [entry.item!] : [])];
+  // A retry carries the original observations and reasons forward without consuming them a second time.
+  const cap: Cap = { runs: number, previous: next.previous, reasons, within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 };
+  if (watch) {
+    const given = [...watch.given, ...reasons.flatMap((entry) => entry.reason === 'stuck' ? [entry.item!] : [])];
+    cap.last = next.last.fire_id;
+    cap.watch = { ...watch, given, pending: [], empty: watch.empty || reasons.some((r) => r.reason === 'empty') };
+  } else if (next.last.watch) cap.watch = JSON.parse(next.last.watch) as Watch;
   // Cap this check at the very next run in case another check already started and settled it.
   if (fires.live().length >= leads.max_live) return 'none';
   try {
-    const run = queue(leads, fires, target, now, proposal, runs,
-      { runs: number, last: next.last.fire_id, reasons,
-        watch: { ...watch, given, pending: [], empty: watch.empty || reasons.some((r) => r.reason === 'empty') },
-        ...next.deadline === undefined ? { within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 }
-          : { deadline: next.deadline } });
-    log.info({ event: 'lead_continued', proposal, ...fields(run), run: number, ...next.deadline === undefined ? { runs } : {} });
+    const run = queue(leads, fires, target, now, proposal, runs, cap);
+    log.info({ event: 'lead_continued', proposal, ...fields(run), run: number, runs });
     if (run.status !== 'running') log.warn({ event: 'lead_continue_failed', proposal, ...fields(run), error: run.error });
     return run.status === 'running' ? 'started' : 'failed';
   } catch (error) {
     // Another check took the lease or the last run meanwhile: nothing to start, nothing wrong.
-    if (error instanceof FixedError && error.message === 'lead_capped' && fires.seriesEnd(proposal)) return 'ended';
     if (error instanceof FixedError && ['lead_capped', 'lead_running', 'lead_limit'].includes(error.message)) return 'none';
     log.warn({ event: 'lead_continue_failed', proposal, track: trackKey(target), ...failure(error) });
     return 'failed';
   }
 }
 
-// A person can release a held lease or stop a dated series between runs.
+// A person's word on a fire that holds its lease without a "stopped at" line: it ended (archived or seen over),
+// which frees the lease. Nothing else frees it.
 export function settle(fires: Fires, id: string, now = Date.now()): void {
   const run = fires.get(id);
-  if (!run) throw new FixedError('unknown_fire');
-  if (!fires.settleSeries(run, now) && !fires.move(id, ['delivery_unknown', 'silent', 'running'], 'ended',
+  if (!run || !['delivery_unknown', 'silent', 'running'].includes(run.status)) throw new FixedError('unknown_fire');
+  if (!fires.move(id, ['delivery_unknown', 'silent', 'running'], 'ended',
     { ended_at: now, ...run.error ? { error: run.error } : {} })) throw new FixedError('unknown_fire');
   log.info({ event: 'lead_settled', ...fields(run), was: run.status });
 }
@@ -1071,26 +976,19 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
       continue;
     }
     if (row.decided_at === null) throw new FixedError('lead_state_outdated');
-    const deadline = approvedDeadline(action);
-    if (deadline !== undefined && (target.runner !== 'api' || now >= deadline)) {
-      refuse(target.runner !== 'api' ? 'track_not_listed' : 'lead_expired');
-      continue;
-    }
-    const expired = now - row.decided_at >= DAY;
+    const expired = now - row.decided_at >= 24 * 60 * MINUTE;
     if (expired && row.lead_checked_at != null) {
       refuse('lead_limit');
       continue;
     }
     const id = randomBytes(8).toString('hex');
-    const cap = deadline === undefined ? undefined : { runs: 1, deadline };
     const begun = fires.begin(id, track, now, leads.max_live, target.runner === 'api' ? row.id : null,
-      cap, (db) => proposals.claim(row.id, db, now));
+      undefined, (db) => proposals.claim(row.id, db, now));
     if (begun === 'limit') {
       if (expired) refuse('lead_limit');
       else proposals.waitForLead(row.id, now);
       continue;
     }
-    if (begun === 'lead_daily_limit' || begun === 'lead_expired') refuse(begun);
     if (begun === 'running') refuse('lead_running');
     if (begun !== 'ok') continue;
     let run: Fire;
@@ -1107,8 +1005,7 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
       run = fires.get(id)!;
       if (send && run.status === 'delivery_unknown') run = await sendRoutine(fires, send, id, track, now);
     } else {
-      run = writeStart(leads, fires, id, track, now, row.id, approvedRuns(action), cap);
-      if (deadline !== undefined && run.status === 'failed') fires.endSeries(row.id, 'start_unwritten');
+      run = writeStart(leads, fires, id, track, now, row.id, approvedRuns(action));
     }
     const outcome = run.status === 'running' ? 'done' : run.status === 'delivery_unknown' ? 'delivery_unknown' : 'failed';
     const error = outcome === 'done' ? null : run.error ?? run.status;

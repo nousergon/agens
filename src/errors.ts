@@ -171,6 +171,10 @@ export class ModelError extends FixedError {
     if (model) this.attempt = { model, error: code, requests, ...resetsAt === undefined ? {} : { resetsAt } };
   }
 
+  get waiting(): boolean {
+    return this.message === 'model_limit' || this.message === 'model_credit' || this.message === 'model_down';
+  }
+
   // Repeating the turn after a tool call could repeat its effects.
   get retry(): boolean {
     return this.message === 'model_down' && !!this.attempt && this.attempt.requests <= 1;

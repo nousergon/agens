@@ -308,11 +308,9 @@ const LATE_START = 'Approved more than 10 minutes ago, but no lead check has tak
 function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean): string {
   const action = parse(row.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
-  const dated = action.kind === 'lead_start' && action.until !== undefined;
-  const series = fires.ofProposal(row.id);
-  const n = series.findIndex((each) => each.fire_id === run.fire_id) + 1;
+  const n = fires.ofProposal(row.id).findIndex((each) => each.fire_id === run.fire_id) + 1;
   const lead = `The lead of ${run.track}`;
-  const which = `Run ${n}${dated ? '' : ` of ${runs}`} on ${run.track}`;
+  const which = `Run ${n} of ${runs} on ${run.track}`;
   const [kind] = step.split(':', 1);
   switch (kind) {
     case 'started': {
@@ -340,36 +338,26 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
           : 'finished. Its plan was recorded and nothing was written (record mode)';
       // The lead's own words are the message. The count matters only when no further run follows.
       const said = kind !== 'opened' && run.stopped;
-      const next = !dated && n >= runs ? 'That was the last approved run.'
+      const next = n >= runs ? 'That was the last approved run.'
         : kind === 'planned' ? 'No further run starts until a new approval.'
-        : !dated && late ? 'It ran past its deadline, so no further run starts until a new approval.' : '';
+        : late ? 'It ran past its deadline, so no further run starts until a new approval.' : '';
       return [said && (kind === 'applied' || run.action_count === 0) ? said : `${lead} ${result}.${said ? ` ${said}` : ''}`, next]
         .filter(Boolean).join(' ');
     }
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
     case 'failed': {
-      const previous = series[n - 2];
-      let next = 'No further run starts until a new approval.';
-      if (dated && previous?.status === 'failed') {
-        next = `The series ended after two failures in a row (${previous.error ?? 'unknown'}, ${run.error ?? 'unknown'}).`;
-      } else if (dated && n < series.length) {
-        next = 'The approval continued after this failure.';
-      } else if (dated && !fires.seriesEnd(row.id)) {
-        next = 'The lead will wait for the next reason to run.';
-      }
       const attempt = lastAttempt(run.tried);
       if (attempt && attempt.error === run.error) {
         const advice = attempt.leadOverride && action.kind === 'lead_start'
           ? `Tell me which model the lead of #${action.number} should use, or to use mine.`
           : attempt.error === 'model_limit' ? 'Pick another model in my Home tab.' : undefined;
-        return `${which} failed. ${modelNotice(attempt, advice)} ${next}`;
+        return `${which} failed. ${modelNotice(attempt, advice)} No further run starts until a new approval.`;
       }
       const detail = run.error_detail ? `: ${run.error_detail}` : '';
-      return `${which} failed (${run.error ?? 'unknown'}${detail}). ${next}`;
+      return `${which} failed (${run.error ?? 'unknown'}${detail}). No further run starts until a new approval.`;
     }
-    default: return `${which} stopped reporting (deadline passed).`
-      + (dated ? '' : ' No further run starts until a new approval.');
+    default: return `${which} stopped reporting (deadline passed). No further run starts until a new approval.`;
   }
 }
 

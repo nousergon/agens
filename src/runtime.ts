@@ -45,7 +45,6 @@ export type Work = {
   deliver: (reply: string, dated?: boolean) => Promise<void | Post>;
   model?: string;
   // A person is waiting on this reply: send a notice if the model cannot answer.
-  // Scheduled work is retried by its own timer, so it posts nothing on failure.
   notify?: boolean;
   requester?: string;
   // Tells the person at once, before any model call, that the request arrived and is being worked on.
@@ -83,16 +82,19 @@ export function modelNotice(attempt: Attempt, advice?: string): string {
   return attempt.error === 'model_credit' ? notice + ' Top it up, or pick another model in my Home tab.' : notice;
 }
 
-function modelFailure({ model, error, resetsAt }: Attempt): string {
-  const name = escape(model.replace(/\s+/g, ' '));
+function modelFailure({ model, error, resetsAt }: Attempt, scheduled = false): string {
+  const plain = model.replace(/\s+/g, ' ');
+  const name = scheduled ? plain : escape(plain);
   switch (error) {
     case 'model_limit': {
+      const limit = `${name} is at its limit.`;
+      if (scheduled) return limit;
       const when = resetsAt === undefined || resetsAt < Date.now() ? 'The reset time is unknown.'
         : `It works again at the earliest at <!date^${Math.ceil(resetsAt / 1000)}^{date_short} {time_secs}|${new Date(resetsAt).toUTCString()}>.`;
-      return `${name} is at its limit. ${when}`;
+      return `${limit} ${when}`;
     }
     case 'model_credit': return `${name} is out of credit.`;
-    case 'model_down': return `${name} is not reachable. Please try again in a few minutes.`;
+    case 'model_down': return `${name} is not reachable.` + (scheduled ? '' : ' Please try again in a few minutes.');
     case 'model_setup': return `${name} is not set up correctly.`;
     case 'model_requester_refused': return `${name} is not allowed for you.`;
     case 'model_invalid': return `${name} did not accept this request. Please ask in a new thread.`;
@@ -100,6 +102,23 @@ function modelFailure({ model, error, resetsAt }: Attempt): string {
     case 'tool_step_limit': return NOTICES.step_limit;
   }
 }
+
+export async function modelNotices(state: State, post: (text: string) => Promise<unknown>): Promise<void> {
+  for (const event_id of state.pendingNotices()) {
+    const now = Date.now();
+    const notice = state.claimNotice(event_id, now);
+    if (!notice) continue;
+    try {
+      await post(notice);
+    } catch (error) {
+      state.finishNotice(event_id, now, false);
+      log.error({ event: 'model_notice_failed', event_id, ...failure(error) });
+      continue;
+    }
+    state.finishNotice(event_id, now, true);
+  }
+}
+
 export const ACKNOWLEDGED = 'Got it. I am working on it and will reply here.';
 // The abort reason a stopping process gives the requests it is still working on.
 const SHUTDOWN = 'shutdown';
@@ -119,11 +138,12 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   const started = performance.now();
   let headers: Record<string, string> | undefined;
   let cause: ReturnType<typeof failure> | undefined;
+  let wait: { model: string; notice: string } | undefined;
   const finish = (status: Result['status'], error: string | null, post?: Post) => {
     result.status = status;
     result.seconds = Math.round(performance.now() - started) / 1000;
     result.error = error;
-    state.save(result, post);
+    state.save(result, post, wait);
     state.done(result.event_id);
     log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, error,
       cause, router_headers: headers, steps: result.steps ?? undefined });
@@ -166,6 +186,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
       if (!reply.reply?.trim() || !reply.served?.trim()) {
         throw new ModelError('incomplete_router_response', undefined, work.model, reply.steps ?? 1);
       }
+      state.modelAnswered(reply.selected ?? work.model ?? reply.served);
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
@@ -180,6 +201,13 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
           continue;
         }
         if (error.attempt) result.attempt = error.attempt;
+        const [kind, task] = work.site;
+        const model = error.attempt?.model ?? work.model;
+        if (model && error.waiting && (kind === 'job' || kind === 'lead')) {
+          const why = modelFailure({ model, error: error.message, requests: 0 }, true);
+          wait = { model, notice: `${why} The ${kind} ${task} is waiting.` };
+          return finish('waiting', error.message);
+        }
         await tell('model', error.attempt);
         return finish('failed', error.message);
       }
@@ -202,6 +230,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     try {
       const second = await answer([...turns, { role: 'assistant', content: result.reply },
         { role: 'user', content: notes.join('\n') }], signal, work.site, work.record.event_id, work.requester);
+      if (second.reply?.trim() && second.served?.trim()) state.modelAnswered(second.selected ?? work.model ?? second.served);
       const sourced = second.reply !== null && cites(second.reply);
       // A rewrite asked for sources replaces the answer only when it brings them, with or without a shortening: one
       // that gives up, or still cites nothing, would replace facts the model read with less.
