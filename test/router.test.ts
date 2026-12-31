@@ -11,7 +11,7 @@ import { Catalog, catalog } from '../src/catalog.js';
 import { job } from '../src/job.js';
 import { evaluate } from '../src/eval.js';
 import { pickFor, router } from '../src/router.js';
-import { log, NOTICES, Runtime } from '../src/runtime.js';
+import { log, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 
 let dir: string;
@@ -164,9 +164,11 @@ it('router failures log only their diagnosis and retry and notify by error class
     vi.spyOn(log, 'warn').mockImplementation(() => log);
     vi.spyOn(log, 'error').mockImplementation(() => log);
     for (const [index, [status, error, calls, notice, message = 'x']] of ([
-      [500, 'model_down', 2, NOTICES.model], [400, 'model_invalid', 1, NOTICES.refused],
-      [401, 'model_setup', 1, NOTICES.model], [422, 'model_credit', 1, NOTICES.budget],
-      [400, 'model_credit', 1, NOTICES.budget, 'Your CREDIT balance is too low to access the Anthropic API'],
+      [500, 'model_down', 2, 'is not reachable. Please try again in a few minutes.'],
+      [400, 'model_invalid', 1, 'did not accept this request. Please ask in a new thread.'],
+      [401, 'model_setup', 1, 'is not set up correctly.'],
+      [422, 'model_credit', 1, 'is out of credit. Top it up, or pick another model in my Home tab.'],
+      [400, 'model_invalid', 1, 'did not accept this request. Please ask in a new thread.', 'Your CREDIT balance is too low to access the Anthropic API'],
     ] as const).entries()) {
       let requests = 0;
       vi.stubGlobal('fetch', async (url: string) => {
@@ -177,7 +179,7 @@ it('router failures log only their diagnosis and retry and notify by error class
       const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
       await expect(receive(config, state, send, `example-event-${index}`)).resolves.toMatchObject({ status: 'failed', error });
       expect(requests).toBe(calls);
-      expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', notice]);
+      expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', 'example-primary-id ' + notice]);
     }
     // A retry that succeeds is the reply; the person never sees the notice.
     let requests = 0;
@@ -189,6 +191,48 @@ it('router failures log only their diagnosis and retry and notify by error class
     const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
     expect(await receive(config, state, send, 'example-event-retry')).toMatchObject({ status: 'delivered' });
     expect(send.mock.calls.map(([, text]) => text)).toEqual(['Got it. I am working on it and will reply here.', 'Hi']);
+  } finally {
+    state.close();
+  }
+});
+
+it.each([
+  ['retry', '', 'is not reachable. Please try again in a few minutes.'],
+  ['limit', '60', 'is at its limit. It works again at the earliest at <!date^1798761660^'],
+  ['limit', 'Fri, 01 Jan 2027 00:01:00 GMT', 'is at its limit. It works again at the earliest at <!date^1798761660^'],
+  ['limit', 'Thu, 31 Dec 2026 23:59:00 GMT', 'is at its limit. The reset time is unknown.'],
+  ['limit', 'bad date', 'is at its limit. The reset time is unknown.'],
+  ['insufficient_quota', '60', 'is out of credit. Top it up, or pick another model in my Home tab.'],
+  ['empty', '', 'gave an empty or unusable answer.'],
+  ['unattributed', '', 'gave an empty or unusable answer.'],
+])('a picked model is replaced without a word on %s (%s)', async (code, after, reason) => {
+  const config = loadConfig(configFile(['a'], { choosers: ['UREADER'] }));
+  const state = new State(config);
+  const requests: string[] = [];
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-01T00:00:00Z'));
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: 'b', mode: 'chat' }] });
+    requests.push(JSON.parse(String(init.body)).model);
+    if (code === 'retry') return Response.json({ error: { message: 'private' } }, { status: 503 });
+    if (after) return Response.json({ error: { message: 'private', code } }, { status: 429, headers: { 'retry-after': after } });
+    return Response.json({ model: code === 'empty' ? 'b' : undefined,
+      choices: [{ message: { content: code === 'empty' ? '  ' : 'private' } }] });
+  });
+  try {
+    const send = vi.fn();
+    const answer = router(config, 'Role', () => requests.length ? 'a' : 'b', () => ['a', 'b']);
+    await new Runtime(config, state, answer, send, async () => []).receive({
+      event_id: 'picked', team_id: config.workspace, api_app_id: config.app,
+      event: { type: 'message', channel_type: 'im', user: 'UREADER', text: 'Hello', channel: 'DREADER', ts: '1.000' },
+    }, new AbortController().signal);
+    expect(requests).toEqual(code === 'retry' ? ['b', 'b'] : ['b']);
+    expect(send).toHaveBeenCalledTimes(1);
+    const text = send.mock.calls[0]![1];
+    expect(text).not.toMatch(/private|\n/);
+    if (reason.includes('<!date')) {
+      expect(text).toContain('b ' + reason);
+      expect(send.mock.calls[0]![2]).toBe(true);
+    } else expect(text).toBe('b ' + reason);
   } finally {
     state.close();
   }
@@ -254,7 +298,7 @@ it('a pick the router no longer lists falls back to config order', async () => {
   } finally {
     state.close();
   }
-  // With no pick, the fallbacks keep the config's own order, unsorted.
+  // With no pick, use the first configured model.
   const unsorted = loadConfig(configFile(['example-primary-id', 'example-third-id', 'example-second-id']));
   await router(unsorted, 'Example role')(...hello());
   expect(requests.at(-1)).toEqual({
@@ -355,7 +399,7 @@ it('catalog_failure_blocked_scheduled_work: API models still answer, and an uncl
 });
 
 // A broken sign-in was only a log line while the next model answered, so no check turned red (decision 0030: alert).
-it('setup_failure_unseen_while_next_model_answers: the catalog lists the model until one of its calls answers', async () => {
+it('a setup failure stays in the catalog until the model gives a complete answer', async () => {
   const config = loadConfig(configFile(['example-first', 'example-second']));
   const inventory = catalog(config);
   const requests: string[] = [];
@@ -371,26 +415,20 @@ it('setup_failure_unseen_while_next_model_answers: the catalog lists the model u
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const ask = router(config, 'Role', undefined, undefined, undefined, undefined, inventory);
   expect(inventory.setupFailed).toEqual([]);
-  await expect(ask(...hello(), 'example-event')).resolves
-    .toMatchObject({ reply: 'Hi', served: 'example-second', fallback: { from: 'example-first', error: 'model_setup' } });
-  expect(requests).toEqual(['example-first', 'example-second']);
-  expect(error.mock.calls).toEqual([[{ event: 'model_setup_failed', event_id: 'example-event', model: 'example-first', next: true }]]);
+  await expect(ask(...hello(), 'example-event')).rejects.toThrow('model_setup');
+  expect(requests).toEqual(['example-first']);
+  expect(error.mock.calls).toEqual([[{ event: 'model_setup_failed', event_id: 'example-event', model: 'example-first' }]]);
   expect(warn).not.toHaveBeenCalled();
-  // With no model after it, the setup failure is the outcome, and it is still logged for the operator.
-  const alone = loadConfig(configFile(['example-first']));
-  requests.length = 0;
-  await expect(router(alone, 'Example role')(...hello(), 'example-event')).rejects.toThrow('model_setup');
-  expect(error).toHaveBeenLastCalledWith({ event: 'model_setup_failed', event_id: 'example-event', model: 'example-first', next: false });
   expect(inventory.setupFailed).toEqual(['example-first']);
   // Another class of failure neither lists nor clears it.
   first = 503;
-  await ask(...hello());
+  await expect(ask(...hello())).rejects.toThrow('model_down');
   expect(inventory.setupFailed).toEqual(['example-first']);
   // An empty reply from it is no proof that its setup works again.
   first = 200;
   vi.stubGlobal('fetch', async (url: string) => url.endsWith('/models') ? Response.json({ data: [] })
     : Response.json({ model: 'example-first', choices: [{ message: { content: '  ' } }] }));
-  await expect(ask(...hello())).resolves.toMatchObject({ reply: null });
+  await expect(ask(...hello())).rejects.toThrow('incomplete_router_response');
   expect(inventory.setupFailed).toEqual(['example-first']);
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     if (url.endsWith('/models')) return Response.json({ data: [] });
@@ -398,48 +436,18 @@ it('setup_failure_unseen_while_next_model_answers: the catalog lists the model u
     return model === 'example-first' && first !== 200 ? Response.json({ error: { message: 'x' } }, { status: first })
       : Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
   });
-  await expect(ask(...hello())).resolves.toMatchObject({ served: 'example-first', fallback: null });
+  await expect(ask(...hello())).resolves.toMatchObject({ served: 'example-first' });
   expect(inventory.setupFailed).toEqual([]);
   first = 503;
-  await ask(...hello());
+  await expect(ask(...hello())).rejects.toThrow('model_down');
   expect(inventory.setupFailed).toEqual([]);
   // Several are listed in sorted order.
   inventory.setup('example-second', false);
   inventory.setup('example-first', false);
   expect(inventory.setupFailed).toEqual(['example-first', 'example-second']);
-  await checkChainRetry(config);
 });
 
-// A turn whose last model was down was rerun whole, retrying a first model's setup failure and alarming twice.
-async function checkChainRetry(config: ReturnType<typeof loadConfig>) {
-  const state = new State(config);
-  vi.spyOn(log, 'info').mockImplementation(() => log);
-  const error = vi.mocked(log.error);
-  try {
-    for (const [index, [first, unexpected, calls]] of ([[401, false, 2], [503, false, 4], [401, true, 2]] as const).entries()) {
-      error.mockClear();
-      const requests: string[] = [];
-      vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-        if (url.endsWith('/models')) return Response.json({ data: [] });
-        const model = String(JSON.parse(String(init.body)).model);
-        requests.push(model);
-        if (unexpected && model === 'example-second') throw new RangeError('unexpected');
-        return Response.json({ error: { message: 'x' } }, { status: model === 'example-first' ? first : 503 });
-      });
-      const send = vi.fn<(event: unknown, text: string) => Promise<void>>(async () => {});
-      const result = await receive(config, state, send, 'chain-' + index);
-      expect(result).toMatchObject({ status: 'failed', error: 'model_down' });
-      expect(requests).toHaveLength(calls);
-      expect(requests).toEqual(Array(calls / 2).fill(['example-first', 'example-second']).flat());
-      expect(error).toHaveBeenCalledTimes(first === 401 ? 1 : 0);
-      expect(send.mock.calls.at(-1)?.[1]).toBe(NOTICES.model);
-    }
-  } finally {
-    state.close();
-  }
-}
-
-it('HTTP errors select the fallback and alarm by status even with a misleading budget type', async () => {
+it('HTTP errors stop at the selected model even with a misleading budget type', async () => {
   const config = loadConfig(configFile(['example-first', 'example-second']));
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
@@ -458,17 +466,11 @@ it('HTTP errors select the fallback and alarm by status even with a misleading b
         : Response.json({ model: 'example-second', choices: [{ message: { content: 'Hi' } }] });
     });
     const run = router(config, 'Role')(...hello(), 'example-event');
-    const next = code !== 'model_invalid';
-    if (next) {
-      await expect(run).resolves.toMatchObject({ served: 'example-second', fallback: { from: 'example-first', error: code } });
-    } else {
-      await expect(run).rejects.toThrow(code);
-    }
-    const fields = { event_id: 'example-event', model: 'example-first', next };
+    await expect(run).rejects.toThrow(code);
+    const fields = { event_id: 'example-event', model: 'example-first' };
     expect(error.mock.calls).toEqual(code === 'model_setup' ? [[{ event: 'model_setup_failed', ...fields }]] : []);
-    expect(warn.mock.calls).toEqual(next && code !== 'model_setup' ? [[{ event: 'model_failed', ...fields, error: code }]] : []);
-    expect(requests.map(({ model, fallbacks }) => [model, fallbacks])).toEqual(next
-      ? [['example-first', undefined], ['example-second', undefined]] : [['example-first', undefined]]);
+    expect(warn.mock.calls).toEqual(code === 'model_credit' ? [[{ event: 'model_failed', ...fields, error: code }]] : []);
+    expect(requests.map(({ model, fallbacks }) => [model, fallbacks])).toEqual([['example-first', undefined]]);
   }
 });
 
@@ -500,11 +502,10 @@ it('pick_reached_scheduled_work: a job or script never reads the pick or the rou
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   // The router as a job, a lead run or the wiki builds it: its own catalog, with the picker configured.
   await expect(router(config, 'Role')(...hello(), 'example-job', 'UOUTSIDER'))
-    .resolves.toMatchObject({ served: 'example-api', fallback: { from: 'example-plan', error: 'model_requester_refused' } });
+    .rejects.toThrow('model_requester_refused');
   expect(reads).toEqual([false]);
-  expect(requests).toEqual(['example-api']);
-  expect(warn.mock.calls).toEqual([[{ event: 'model_failed', event_id: 'example-job', model: 'example-plan',
-    error: 'model_requester_refused', next: true }]]);
+  expect(requests).toEqual([]);
+  expect(warn).not.toHaveBeenCalled();
   await catalog(config, true).refresh(new AbortController().signal);
   expect(reads).toEqual([false, false, true]);
   const alone = loadConfig(configFile(['example-plan']));
@@ -582,7 +583,7 @@ it('router_restart_failed_lead_run: a lead retries only the failed request after
   vi.useFakeTimers();
   try {
     const run = router(config, 'Role', undefined, undefined, toolbox)(turns, signal, ['lead', 'track'],
-      undefined, undefined, { models, tried: [] });
+      undefined, undefined, models[0]);
     await vi.advanceTimersByTimeAsync(6000);
     await expect(run).resolves.toMatchObject({ reply: 'Hi', steps: 2 });
     expect(ran).toEqual(['x']);
@@ -594,7 +595,7 @@ it('router_restart_failed_lead_run: a lead retries only the failed request after
 
 it.each([
   [503, 'model_down', 8], [429, 'model_limit', 2],
-] as const)('lead_retries_blocked_fallback: retries ending in HTTP %i spend one step', async (status, error, calls) => {
+] as const)('a lead stops on the selected model after retries ending in HTTP %i', async (status, error, calls) => {
   const models = ['example-first', 'example-second'];
   const config = loadConfig(configFile(models));
   const requests: string[] = [];
@@ -608,16 +609,15 @@ it.each([
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const { toolbox } = countingToolbox(2);
   const [turns, signal] = hello();
-  const lead = { models, tried: [] };
+  const lead = models[0];
   vi.useFakeTimers();
   try {
     const run = router(config, 'Role', undefined, undefined, toolbox)(turns, signal, ['lead', 'track'],
       undefined, undefined, lead);
-    const result = expect(run).resolves.toMatchObject({ reply: 'Hi', served: models[1], fallback: { from: models[0], error } });
+    const result = expect(run).rejects.toMatchObject({ attempt: { model: models[0], error, requests: 1 } });
     await vi.advanceTimersByTimeAsync(254_000);
     await result;
-    expect(lead.tried).toEqual([{ model: models[0], error, requests: 1 }]);
-    expect(requests).toEqual([...Array(calls).fill(models[0]), models[1]]);
+    expect(requests).toEqual(Array(calls).fill(models[0]));
   } finally {
     vi.useRealTimers();
   }
@@ -631,26 +631,7 @@ it.each([
     .toBe(code);
 });
 
-// Each fallback model started with the whole step allowance again, so one reply could spend it twice.
-it('fallback_reset_step_budget: the next model gets only the steps the chain has left', async () => {
-  const config = loadConfig(configFile(['example-first', 'example-second']));
-  const requests: string[] = [];
-  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
-    if (url.endsWith('/models')) return Response.json({ data: [] });
-    const model = String(JSON.parse(String(init.body)).model);
-    requests.push(model);
-    return model === 'example-first' ? Response.json({ error: { message: 'x' } }, { status: 503 }) : toolCall(model);
-  });
-  vi.spyOn(log, 'warn').mockImplementation(() => log);
-  const { toolbox, ran } = countingToolbox(3);
-  await expect(router(config, 'Role', undefined, undefined, toolbox)(...hello()))
-    .rejects.toThrow('tool_step_limit');
-  expect(requests).toEqual(['example-first', 'example-second', 'example-second']);
-  expect(ran).toHaveLength(2);
-});
-
-// A model that ran a tool and then failed was followed by another model, or a rerun, that ran its tools again.
-it('fallback_after_tools_repeated_effects: a model that ran a tool ends the chain, and the turn is not retried', async () => {
+it('a failure after tools cannot repeat their effects on a retry', async () => {
   const config = loadConfig(configFile(['example-first', 'example-second']));
   for (const known of [true, false]) {
     const requests: string[] = [];
@@ -669,7 +650,7 @@ it('fallback_after_tools_repeated_effects: a model that ran a tool ends the chai
       .catch((error: unknown) => error);
     expect(failed).toBeInstanceOf(ModelError);
     expect(failed).toMatchObject({ message: 'model_down', retry: false,
-      chain: [{ model: 'example-first', error: 'model_down', requests: 2 }] });
+      attempt: { model: 'example-first', error: 'model_down', requests: 2 } });
     expect(requests).toEqual(['example-first', 'example-first']);
     expect(ran).toEqual(known ? ['x'] : []);
   }

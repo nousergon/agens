@@ -7,6 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { z } from 'zod';
 import { showAll } from '../src/act.js';
+import { lastAttempt } from '../src/errors.js';
 import * as bash from '../src/bash.js';
 import type { Toolbox } from '../src/bash.js';
 import { Catalog } from '../src/catalog.js';
@@ -451,7 +452,7 @@ function conversation(catalog = new Catalog(async () => rows)) {
   return { box, call, tool };
 }
 
-function requests(failure?: 'limit' | 'deadline', beforeAnswer?: () => void) {
+function requests(failure?: 'limit' | 'empty', beforeAnswer?: () => void) {
   config.context_path = config.leads!.run!.brief_path;
   config.context_sha256 = config.leads!.run!.brief_sha256;
   vi.stubEnv('EXAMPLE_KEY', 'invented-key');
@@ -461,12 +462,9 @@ function requests(failure?: 'limit' | 'deadline', beforeAnswer?: () => void) {
     if (url.endsWith('/models')) return Response.json({ data: rows });
     const { model } = JSON.parse(String(init.body));
     asked.push(model);
-    if (failure && model === 'b') return new Response('limited', { status: 429 });
-    if (failure === 'deadline') return new Promise((_resolve, reject) => {
-      init.signal!.addEventListener('abort', () => reject(init.signal!.reason), { once: true });
-    });
+    if (failure === 'limit' && model === 'b') return new Response('limited', { status: 429 });
     beforeAnswer?.();
-    return Response.json({ model, choices: [{ message: { content: plan() } }] });
+    return Response.json({ model, choices: [{ message: { content: failure === 'empty' ? ' ' : plan() } }] });
   });
   return asked;
 }
@@ -536,29 +534,53 @@ it('lead_model_not_from_job', () => {
   expect(box.tools('Ev1', 'UOTHER').lead_model).toBeUndefined();
 });
 
-it.each(['limit', 'deadline'] as const)('lead_run_falls_back (%s)', async (failure) => {
+it.each([
+  ['limit', 'model_limit', 'b is at its limit. The reset time is unknown.'],
+  ['empty', 'incomplete_router_response', 'b gave an empty or unusable answer.'],
+] as const)('a lead losing its selected model on %s names it in the record and thread', async (failure, error, notice) => {
   const asked = requests(failure);
-  if (failure === 'deadline') config.leads!.run!.timeout_s = 1;
   await conversation().call(set);
-  const run = queue(config.leads!, fires, track, 0);
-  expect(await leadRunCommand(config, join(folder, 'config.json'), run.fire_id)).toBe(failure === 'limit');
-  expect(asked).toEqual(['b', 'a']);
-  const saved = fires.get(run.fire_id)!;
-  expect(saved.served).toBe(failure === 'limit' ? 'a' : null);
-  expect(saved.error).toBe(failure === 'limit' ? null : 'deadline');
-  expect(JSON.parse(saved.tried!)).toMatchObject([{ model: 'b', error: 'model_limit' }]);
+  const proposals = new Proposals(config.state_path);
+  try {
+    const row = proposals.add('Ev-failed', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: track.number }),
+      { channel: 'C', thread: '1' }, 0, 60_000)!;
+    proposals.setCard(row.id, '100.000001');
+    proposals.decide(row.id, 'approved', 'UAPPROVER', 0);
+    const run = queue(config.leads!, fires, track, 0, row.id);
+    expect(await leadRunCommand(config, join(folder, 'config.json'), run.fire_id)).toBe(false);
+    expect(asked).toEqual(['b']);
+    const saved = fires.get(run.fire_id)!;
+    expect(saved.served).toBeNull();
+    expect(saved.error).toBe(error);
+    expect(JSON.parse(saved.tried!)).toEqual([{ model: 'b', error, requests: 1 }]);
+    const posted = vi.fn(async () => ({ ts: '2' }));
+    const client = { chat: { postMessage: posted, update: async () => ({ ok: true }) } };
+    expect(await showAll(config, proposals, client, 1, fires)).toBe(true);
+    expect(posted).toHaveBeenCalledWith(expect.objectContaining({ thread_ts: '100.000001',
+      text: `Run 1 of 1 on ${key} failed. ${notice} No further run starts until a new approval.` }));
+  } finally {
+    proposals.close();
+  }
 });
 
-it('a fire settled by a person during a fallback keeps the model audit and gets nothing to apply', async () => {
+it('damaged lead attempts cannot interrupt thread updates or supply a model name', () => {
+  expect(lastAttempt('not JSON')).toBeUndefined();
+  expect(lastAttempt('[{"model":"private","error":"model_limit","requests":1,"resetsAt":null}]')).toBeUndefined();
+  const first = { model: 'a', error: 'model_down', requests: 1 };
+  const last = { model: 'b', error: 'model_limit', requests: 1 };
+  expect(lastAttempt(JSON.stringify([first, last]))).toEqual(last);
+});
+
+it('a fire settled by a person during a model call keeps the model audit and gets nothing to apply', async () => {
   await conversation().call(set);
   const run = queue(config.leads!, fires, track, 0);
   const endedAt = 1;
-  const asked = requests('limit', () => { settle(fires, run.fire_id, endedAt); });
+  const asked = requests(undefined, () => { settle(fires, run.fire_id, endedAt); });
   expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(false);
-  expect(asked).toEqual(['b', 'a']);
+  expect(asked).toEqual(['b']);
   expect(existsSync(join(out(), `${run.fire_id}.json`))).toBe(false);
   expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', ended_at: endedAt, error: null,
-    served: 'a', tried: JSON.stringify([{ model: 'b', error: 'model_limit', requests: 1 }]) });
+    served: 'b', tried: '[]' });
 });
 
 it.each([

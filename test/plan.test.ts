@@ -279,7 +279,7 @@ it('sends session/cancel before the child sees EOF', async () => {
   expect(calls()).toEqual(['initialize', 'session/new', 'session/prompt', 'session/cancel']);
 });
 
-it('advances from an ACP plan limit to the next API model in the same list', async () => {
+it('an ACP limit keeps the reset time and never calls a second model', async () => {
   agent('limit');
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_limit');
   vi.stubEnv('EXAMPLE_KEY', 'invented');
@@ -295,10 +295,8 @@ it('advances from an ACP plan limit to the next API model in the same list', asy
     return Response.json({ model: 'example-api', choices: [{ message: { content: 'API answered.' } }] });
   });
   await expect(router(config, base.system)(base.turns, AbortSignal.timeout(5000), ['reply', '1.000'], 'event', 'UREADER'))
-    .resolves.toMatchObject({ reply: 'API answered.', served: 'example-api' });
-  expect(attempts).toHaveLength(1);
-  expect(attempts[0]).toHaveProperty('model', 'example-api');
-  expect(attempts[0]).not.toHaveProperty('fallbacks');
+    .rejects.toMatchObject({ attempt: { model: base.model, error: 'model_limit', resetsAt: Date.parse('2027-01-04T00:00:00Z') } });
+  expect(attempts).toEqual([]);
 }, 10_000);
 
 // Modes were taken from the named list when every row there had one, so a plan model it left out went to the API.

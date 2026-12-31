@@ -314,8 +314,12 @@ export function slack(config: Config, state: State, catalog: Catalog,
     logLevel: LogLevel.ERROR,
     logger,
   });
-  const send: Send = (event, reply) =>
-    boundary('slack_send_failed', async () => { await app.client.chat.postMessage(slackReply(event, reply)); });
+  const send: Send = (event, reply, dated) =>
+    boundary('slack_send_failed', async () => {
+      await app.client.chat.postMessage(dated
+        ? { channel: event.channel, thread_ts: event.thread, text: reply }
+        : slackReply(event, reply));
+    });
   const react: React = async (method, channel, timestamp) => {
     try {
       const response = await app.client.reactions[method]({ channel, timestamp, name: 'eyes' });
