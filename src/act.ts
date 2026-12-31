@@ -304,6 +304,7 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
   const action = parse(row.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
   const n = fires.ofProposal(row.id).findIndex((each) => each.fire_id === run.fire_id) + 1;
+  const lead = `The lead of ${run.track}`;
   const which = `Run ${n} of ${runs} on ${run.track}`;
   const [kind] = step.split(':', 1);
   switch (kind) {
@@ -319,7 +320,8 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
           case 'answered': return `a person answered on ${item}`;
         }
       });
-      return `${which} started${reasons.length ? ' because ' + reasons.join(', ') : ''}.`;
+      const shown = reasons.slice(0, 2).join(' and ') + (reasons.length > 2 ? `, and ${reasons.length - 2} more changes` : '');
+      return `${lead} is at work${shown ? `: ${shown}` : ''}.`;
     }
     case 'applied':
     case 'planned':
@@ -327,13 +329,15 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
       const result = kind === 'opened'
         ? run.outcome && run.outcome !== 'opened' ? `opened <${run.outcome}>` : 'opened its pull request'
         : run.action_count === 0 ? 'finished and changed nothing'
-        : kind === 'applied' ? 'finished. The host applied its issue plan'
-          : 'finished. The host recorded its issue plan and wrote nothing (record mode)';
-      const next = kind === 'planned' && n < runs ? 'No further run starts until a new approval.'
-        : n >= runs ? 'That was the last approved run.'
-        : !late ? 'The next run waits for a reason or the daily check.'
-          : 'It ran past its deadline, so no further run starts until a new approval.';
-      return `${which} ${result}. ${next}${kind !== 'opened' && run.stopped ? ` ${run.stopped}` : ''}`;
+        : kind === 'applied' ? 'finished and changed its issues'
+          : 'finished. Its plan was recorded and nothing was written (record mode)';
+      // The lead's own words are the message. The count matters only when no further run follows.
+      const said = kind !== 'opened' && run.stopped;
+      const next = n >= runs ? 'That was the last approved run.'
+        : kind === 'planned' ? 'No further run starts until a new approval.'
+        : late ? 'It ran past its deadline, so no further run starts until a new approval.' : '';
+      return [said && (kind === 'applied' || run.action_count === 0) ? said : `${lead} ${result}.${said ? ` ${said}` : ''}`, next]
+        .filter(Boolean).join(' ');
     }
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;

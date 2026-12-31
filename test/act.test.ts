@@ -352,7 +352,7 @@ it.each([
   const fires = new Fires(config.state_path);
   const threadLines = () => (slack.chat.postMessage.mock.calls as unknown as [{ thread_ts?: string; text: string }][])
     .map(([args]) => args)
-    .filter((args) => args.thread_ts === row!.card_ts && args.text.startsWith('Run ')).map((args) => args.text);
+    .filter((args) => args.thread_ts === row!.card_ts && /^(Run |The lead of |Updated )/.test(args.text)).map((args) => args.text);
   const summary = (open_items: number, date: number) => {
     const newest_item_at = `2026-01-0${date}T00:00:00Z`;
     const items = Array.from({ length: Math.max(open_items, 3) }, (_, i) => ({
@@ -400,11 +400,10 @@ it.each([
   expect(await showAll(config, store, slack, later + 6, fires)).toBe(true);
   expect(await showAll(config, store, slack, later + 7, fires)).toBe(true);
   expect(threadLines()).toEqual([
-    'Run 1 of 3 on example/queue#12 started.',
-    'Run 1 of 3 on example/queue#12 finished. The host applied its issue plan. '
-      + 'The next run waits for a reason or the daily check. Updated one issue.',
-    count === 4 ? 'Run 2 of 3 on example/queue#12 started because example/queue#4 was added.'
-      : 'Run 2 of 3 on example/queue#12 started because example/queue#3 closed.',
+    'The lead of example/queue#12 is at work.',
+    'Updated one issue.',
+    count === 4 ? 'The lead of example/queue#12 is at work: example/queue#4 was added.'
+      : 'The lead of example/queue#12 is at work: example/queue#3 closed.',
     'Run 2 of 3 on example/queue#12 failed (plan_apply_failed). No further run starts until a new approval.',
   ]);
   fires.close();
@@ -602,9 +601,9 @@ it('a run that outlived its deadline never continues a standing start, even when
   const posted = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
   expect(await showAll(config, store, { chat: { postMessage: posted, update } }, 59 * 60_000, fires)).toBe(true);
   expect(posted.mock.calls.map(([args]) => args.text)).toEqual([
-    'Run 1 of 2 on example/queue#12 started.',
+    'The lead of example/queue#12 is at work.',
     'Run 1 of 2 on example/queue#12 stopped reporting (deadline passed). No further run starts until a new approval.',
-    'Run 1 of 2 on example/queue#12 opened <https://github.example/pull/42>. It ran past its deadline, so no further run starts until a new approval.',
+    'The lead of example/queue#12 opened <https://github.example/pull/42>. It ran past its deadline, so no further run starts until a new approval.',
   ]);
   // A second run under the same approval past its cap is refused inside the lease's transaction.
   expect(fires.begin('f2', 'example/queue#12', 0, 1, row!.id, { runs: 1, within_ms: 1e9 })).toBe('capped');
