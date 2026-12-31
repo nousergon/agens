@@ -42,7 +42,7 @@ export async function job(config: Config, state: State, answer: Router, slack: J
   const event_id = `job:${spec.name}:${spec.runId}`;
   const result = await run(state, answer, {
     site: ['job', spec.name],
-    model: config.router.models[0],
+    model: config.router.model,
     record: { event_id, kind: 'job' },
     fields: { job: spec.name, run_id: spec.runId },
     started: 'job_started',

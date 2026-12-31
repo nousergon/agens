@@ -31,11 +31,15 @@ function botScopes(config: Config): string[] {
   return scopes.sort();
 }
 
+function homeEnabled(config: Config): boolean {
+  return Boolean(config.model_picker || config.approvals || config.leads?.run);
+}
+
 // The Slack app manifest for this config: only the events, scopes and settings the config uses.
 export function slackManifest(config: Config, name: string): string {
   const events = ['app_mention', 'message.im'];
   if (config.thread_history) events.push('message.channels', 'message.groups');
-  const home = Boolean(config.model_picker || config.approvals || config.leads?.run);
+  const home = homeEnabled(config);
   if (home) events.push('app_home_opened');
   const lines = [
     'display_information:',
@@ -345,7 +349,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
       const deadline = (config.reply_deadline_s ?? REPLY_DEADLINE_S) * 1000;
       app.event('message', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
       app.event('app_mention', async ({ body }) => { await runtime.receive(body, AbortSignal.timeout(deadline)); });
-      if (config.model_picker || config.leads?.run) {
+      if (homeEnabled(config)) {
         app.event('app_home_opened', async ({ body, event, client }) => {
           if (event.tab !== 'home' || !listedSlackUser(config, body.team_id, body.api_app_id, event.user)) return;
           if (config.model_picker) {

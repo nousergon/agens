@@ -77,7 +77,7 @@ function fake(run: (command: string, signal: AbortSignal) => Partial<Run> | Prom
 function config(routerUrl: string, extra: object = {}): Config {
   return { workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: routerUrl, key_env: 'EXAMPLE_KEY', models: ['example-primary-id', 'example-second-id'] },
+    router: { base_url: routerUrl, key_env: 'EXAMPLE_KEY', model: 'example-primary-id' },
     ...extra } as Config;
 }
 

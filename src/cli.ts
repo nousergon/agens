@@ -111,7 +111,7 @@ async function main() {
     // The day's notes from every teammate, read for each request.
     const shared = config.wiki;
     // Only `serve` clears a saved pick the router no longer lists.
-    const { pick, pickable } = pickFor(command === 'serve', (listed) => state.getPick(listed)?.model ?? null, models);
+    const { pick, pickable } = pickFor(command === 'serve' && !!config.model_picker, (listed) => state.getPick(listed)?.model ?? null, models);
     let tools = toolbox;
     if (command === 'serve' && tools) {
       if (config.reminders) tools = withReminders(tools, config.reminders, state);

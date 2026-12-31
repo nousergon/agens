@@ -240,7 +240,7 @@ it('trailing_slash_doubled_path: every router URL has one slash before its path'
   const config: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: 'https://router.example/v1//', key_env: 'EXAMPLE_KEY', models: ['example-api'] },
+    router: { base_url: 'https://router.example/v1//', key_env: 'EXAMPLE_KEY', model: 'example-api' },
   };
   const urls: string[] = [];
   vi.stubGlobal('fetch', async (url: string) => {
@@ -286,7 +286,7 @@ it('an ACP limit keeps the reset time and never calls a second model', async () 
   const config: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', models: [base.model, 'example-api'] },
+    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', model: base.model },
   };
   const attempts: Array<Record<string, unknown>> = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -306,7 +306,7 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
   const config: Config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: [],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', models: [base.model, 'example-api'] },
+    router: { base_url: base.baseUrl, key_env: 'EXAMPLE_KEY', model: base.model },
     model_picker: { choosers: ['UREADER'] },
   };
   const attempts: unknown[] = [];

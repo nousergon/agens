@@ -15,7 +15,7 @@ let path: string;
 const base = () => ({
   workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
   state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-  router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+  router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
 });
 
 const job = () => ({
@@ -58,10 +58,17 @@ it('checks each key separately, names an unknown key by its place and an unsafe 
   expect(JSON.stringify(line)).not.toContain('sk-secret-value');
 });
 
+it('an old settings file is refused with the name router.models', () => {
+  const { model, ...router } = base().router;
+  expect(failed({ ...base(), router: { ...router, models: [model] } })).toMatchObject({
+    error: 'invalid_config', fields: expect.arrayContaining(['router.models']),
+  });
+});
+
 it('names a wrong value and a missing field, and the fields of a rule across fields', () => {
   const wrong = base();
-  wrong.router.models = [];
-  expect(failed(wrong)).toStrictEqual({ error: 'invalid_config', fields: ['router.models'] });
+  wrong.router.model = ' ';
+  expect(failed(wrong)).toStrictEqual({ error: 'invalid_config', fields: ['router.model'] });
 
   const missing: Partial<ReturnType<typeof base>> = base();
   delete missing.context_path;
@@ -75,10 +82,10 @@ it('names a wrong value and a missing field, and the fields of a rule across fie
   const config = { ...base(), jobs: { daily: { ...job(), channel: 'COTHER' } } };
   expect(failed(config)).toStrictEqual({ error: 'invalid_config', fields: ['jobs.daily.channel'] });
 
-  const both = { ...base(), router: { ...base().router, models: [] },
+  const both = { ...base(), router: { ...base().router, model: ' ' },
     jobs: { daily: { ...job(), channel: 'COTHER' } } };
   expect(failed(both)).toStrictEqual({
-    error: 'invalid_config', fields: ['router.models', 'jobs.daily.channel'],
+    error: 'invalid_config', fields: ['router.model', 'jobs.daily.channel'],
   });
 });
 
@@ -220,7 +227,7 @@ it('a unit start would have no host to take it', () => {
     bash: { workdir: '/work', github_app: { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example',
       permissions: { issues: 'read' } } },
     leads: { tracks: [{ runner: 'api', repo: 'example/queue', number: 1 }], authors: ['lead-bot'],
-      run: { brief_path: 'brief', brief_sha256: '0'.repeat(64), out_path: '/out', workdir: '/lead', models: ['model'] } } });
+      run: { brief_path: 'brief', brief_sha256: '0'.repeat(64), out_path: '/out', workdir: '/lead' } } });
   const valid = settings('example.service');
   writeFileSync(path, JSON.stringify(valid));
   expect(loadConfig(path).approvals?.units).toEqual(['example.service']);

@@ -2,7 +2,7 @@ import { renameSync, writeFileSync } from 'node:fs';
 import type { Toolbox } from './bash.js';
 import type { Config } from './config.js';
 import { failure } from './errors.js';
-import { models } from './router.js';
+import { activeModel } from './router.js';
 import type { Catalog } from './catalog.js';
 import { log } from './runtime.js';
 import type { State } from './state.js';
@@ -41,7 +41,7 @@ export class Health {
 
   private model() {
     const listed = this.catalog.pickable;
-    const { chain: [active], source } = models(this.config, this.state.getPick(listed)?.model ?? null, listed);
+    const { active, source } = activeModel(this.config, this.state.getPick(listed)?.model ?? null, listed);
     return { active, source, names: this.catalog.namesPresent };
   }
 

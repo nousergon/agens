@@ -21,7 +21,7 @@ beforeEach(() => {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER', 'UCHOOSER'], channels: [],
     state_path: join(folder, 'state.db'), health_path: join(folder, 'health.json'), context_path: 'role.md', context_sha256: '0'.repeat(64),
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY',
-      models: ['example-primary-id', 'example-second-id', 'example-third-id'] },
+      model: 'example-primary-id' },
     model_picker: { choosers: ['UCHOOSER'] },
   };
   state = new State(config);
@@ -89,7 +89,7 @@ it('a pick persists across a state reopen', () => {
   expect(stored!.picked_at >= before && stored!.picked_at <= new Date().toISOString()).toBe(true);
 });
 
-it('Home shows versions and distinguishes a conversation pick from scheduled work', async () => {
+it('Home shows the agent model once with the chooser and pick time', async () => {
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const rows = [
     { id: 'example-primary-id', display_name: 'Example (API)', description: 'example-5.6' },
@@ -97,24 +97,19 @@ it('Home shows versions and distinguishes a conversation pick from scheduled wor
   ];
   const catalog = new Catalog(async () => rows, async () => rows);
   await catalog.refresh(new AbortController().signal);
-  const first = JSON.stringify(homeView(config, state, catalog));
-  expect(first).toContain('Conversation model: Example (API) (example-5.6) (settings)');
-  expect(first).not.toContain('different model');
-  expect(first).toContain('No pick yet');
+  const first = homeView(config, state, catalog);
+  expect(first.blocks).toHaveLength(1);
+  expect(first.blocks[0]).toMatchObject({ text: { text: 'Agent model: example-primary-id (settings)' } });
   pickModel(config, state, pick('example-second-id'), catalog.pickable);
   const second = homeView(config, state, catalog);
   const options = rows.map(({ id, display_name, description }) => ({
     text: { type: 'plain_text', text: display_name }, value: id, description: { type: 'plain_text', text: description },
   }));
   expect(second.blocks[0]).toMatchObject({
-    text: { type: 'mrkdwn', text: [
-      'Conversation model: Example (subscription) (example-5.7) (pick)',
-      'Scheduled work: Example (API) (example-5.6)',
-      'Scheduled work uses a different model.',
-    ].join('\n') },
+    text: { type: 'mrkdwn', text: `Agent model: example-second-id (<@UCHOOSER> at ${state.getPick()!.picked_at})` },
     accessory: { type: 'static_select', action_id: 'model_pick', options, initial_option: options[1] },
   });
-  expect(JSON.stringify(second)).toContain(`Last pick: <@UCHOOSER> at ${state.getPick()!.picked_at}`);
+  expect(second.blocks).toHaveLength(1);
 });
 
 it('Home follows a new agent pick only for leads without their own model', async () => {
@@ -128,11 +123,17 @@ it('Home follows a new agent pick only for leads without their own model', async
   state.setLeadModel('example/project#7', { model: 'example-primary-id', set_by: 'UREADER', set_at: 'then', reason: '' });
   pickModel(config, state, pick('example-second-id'), catalog.pickable);
   const view = homeView(config, state, catalog);
-  expect(view.blocks.length).toBeLessThanOrEqual(100);
+  expect(view.blocks).toHaveLength(tracks.length + 1);
   const text = JSON.stringify(view);
-  expect(text).toContain('Lead model (default): example-second-id');
-  expect(text).toContain('example/project#7 (set): example-primary-id');
-  expect(text).toContain('example/project#50 (default)');
+  expect(text).toContain('Agent model: example-second-id');
+  expect(text).toContain('example/project#7: example-primary-id (<@UREADER> at then)');
+  const inherited = `example/project#50: example-second-id (agent, <@UCHOOSER> at ${state.getPick()!.picked_at})`;
+  expect(text).toContain(inherited);
+
+  // After a restart the lead still uses the saved pick before the first catalog read.
+  const waiting = JSON.stringify(homeView(config, state, new Catalog(async () => rows, async () => rows)));
+  expect(waiting).toContain('Agent model: example-primary-id (settings)');
+  expect(waiting).toContain(inherited);
 });
 
 it('only the described keyword is selectable and its grey version fits Slack', async () => {
@@ -150,7 +151,7 @@ it('only the described keyword is selectable and its grey version fits Slack', a
   ] } });
   const warn = refusals();
   state.setPick('example-5.6', 'UCHOOSER', 'then');
-  expect(JSON.stringify(homeView(config, state, catalog))).toContain('No pick yet');
+  expect(JSON.stringify(homeView(config, state, catalog))).toContain('Agent model: example-primary-id (settings)');
   expect(state.getPick()).toBeNull();
   expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'model_pick_cleared', model: 'example-5.6' });
 });
