@@ -23,11 +23,10 @@ const schema = z.discriminatedUnion('kind', [
     .refine((edit) => edit.body !== undefined || edit.labels_add?.length || edit.labels_remove?.length
       || edit.milestone !== undefined || edit.parent || edit.state),
   z.strictObject({ kind: z.literal('unit_start'), unit: unitName, why: z.string().max(300).optional() }),
-  // Start one run of a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
-  // `runs`: a standing start. After each successful run, `agens lead check` starts the next while the
-  // track has open items, up to this many runs; a failed or silent run stops it.
+  // Start a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
   z.strictObject({ kind: z.literal('lead_start'), repo: repoName, number: z.int().min(1),
-    runs: z.int().min(1).max(20).optional() }),
+    runs: z.int().min(1).max(20).optional(), until: z.iso.date().optional() })
+    .refine((start) => !start.until || start.runs === undefined),
 ]);
 export type Action = z.infer<typeof schema>;
 export type WriteAction = Exclude<Action, { kind: 'lead_start' }>;
@@ -43,7 +42,7 @@ function canonical(action: Action): string {
   }
   if (action.kind === 'github_issue_edit' || action.kind === 'unit_start') return JSON.stringify(action);
   if (action.kind === 'lead_start') {
-    return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number,
+    return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number, until: action.until,
       ...action.runs && action.runs > 1 ? { runs: action.runs } : {} });
   }
   return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number, body: action.body });
@@ -95,7 +94,7 @@ export const trackKey = (track: { repo: string; number: number }) => `${track.re
 // refused. Only a regular file is read: a link or a device could point the card at text the model
 // was never given.
 // A lead start is admitted only for a track in `tracks`.
-export function readProposals(dir: string, config: Config):
+export function readProposals(dir: string, config: Config, now = Date.now()):
   { path: string; intake: Intake }[] {
   let names: string[];
   try {
@@ -104,10 +103,14 @@ export function readProposals(dir: string, config: Config):
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   }
-  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), config) }));
+  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), config, now) }));
 }
 
-function readOne(path: string, config: Config): Intake {
+const DAY = 24 * 60 * 60_000;
+export const approvedDeadline = (action: Action) =>
+  action.kind === 'lead_start' && action.until ? Date.parse(action.until) + DAY : undefined;
+
+function readOne(path: string, config: Config, now: number): Intake {
   let raw: string;
   let fd: number | undefined;
   try {
@@ -130,9 +133,18 @@ function readOne(path: string, config: Config): Intake {
   if (!writesEnabled(config) && parsed.data.kind !== 'lead_start' && parsed.data.kind !== 'unit_start') {
     return { refused: 'kind_not_enabled' };
   }
-  const refused = permissionRefusal(config, parsed.data);
+  const action = parsed.data;
+  const refused = permissionRefusal(config, action);
   if (refused) return { refused };
-  return { content: canonical(parsed.data), action: parsed.data };
+  // Check the horizon only at intake. Stored proposals must still parse after their last day.
+  if (action.kind === 'lead_start' && action.until) {
+    const days = Date.parse(action.until) / DAY - Math.floor(now / DAY);
+    if (days < 0 || days > 14
+      || !config.leads?.tracks.some((track) => track.runner === 'api' && trackKey(track) === trackKey(action))) {
+      return { refused: 'proposal_invalid' };
+    }
+  }
+  return { content: canonical(action), action };
 }
 
 type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknown' | 'done' | 'failed';
@@ -148,6 +160,10 @@ const IN_FLIGHT_MS = 15 * 60_000;
 const LATE = 'approved:late';
 // How far back an expired card is still updated: cards that expired before `shown` recorded them are shown once.
 const RECENT_MS = 7 * 24 * 60 * 60_000;
+
+export function storedProposal(db: DatabaseSync, id: string): Row | undefined {
+  return db.prepare('SELECT * FROM proposals WHERE id = ?').get(id) as Row | undefined;
+}
 
 // Proposals share the state database. Content is frozen by a trigger once stored, so what a card
 // showed is what an approval binds to and what the executor sends.
@@ -217,7 +233,7 @@ export class Proposals {
   }
 
   get(id: string): Row | undefined {
-    return this.db.prepare('SELECT * FROM proposals WHERE id = ?').get(id) as Row | undefined;
+    return storedProposal(this.db, id);
   }
 
   // Stored proposals whose card was never posted, so a failed post is retried on the next pass.
