@@ -695,6 +695,6 @@ describe('host writes', () => {
     await showAll(config, store, slack.client, late);
     expect(slack.postMessage).toHaveBeenCalledTimes(2);
     expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: row.card_ts,
-      text: expect.stringContaining('No GitHub outcome') }));
+      text: expect.stringContaining('posted on GitHub yet') }));
   });
 });
