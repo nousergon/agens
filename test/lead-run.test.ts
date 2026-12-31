@@ -143,8 +143,8 @@ it.each(['applied', 'planned'] as const)('an empty %s plan says why it changed n
     expect(posted).toHaveBeenCalledTimes(3);
     expect(posted).toHaveBeenLastCalledWith({ channel: 'C', thread_ts: '100.000001', parse: 'none',
       mrkdwn: false, unfurl_links: false, unfurl_media: false,
-      text: 'Run 1 of 1 on example/strategy#7 finished and changed nothing. That was the last approved run. '
-        + 'Waiting for &lt;!channel&gt; &amp; &lt;https://example.test|review&gt; or https://example.test.' });
+      text: 'Waiting for &lt;!channel&gt; &amp; &lt;https://example.test|review&gt; or https://example.test. '
+        + 'That was the last approved run.' });
   } finally {
     proposals.close();
   }
