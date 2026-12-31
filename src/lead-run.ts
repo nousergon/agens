@@ -29,13 +29,11 @@ function actions(key: 'kind' | 'action') {
 // The run's last reply: a plan of issue changes for the track's repositories.
 export const plan = z.strictObject({
   repo: repoName.optional(),
-  more: z.boolean().optional(),
   actions: z.array(z.union([actions('kind'), actions('action')])).max(20),
   stopped: z.string().min(1).max(500),
 });
-type LeadResult = Omit<z.infer<typeof plan>, 'more'> & { fire: string; track: string; served: string | null };
+type LeadResult = z.infer<typeof plan> & { fire: string; track: string; served: string | null };
 const replyFormat = '\n\n## Reply format\nReply with one JSON object matching this schema. Each action is flat and tagged by `kind`.\n'
-  + '`more`: true only if there is work that you could plan now and had no room for.\n'
   + JSON.stringify(z.toJSONSchema(plan));
 
 // The JSON object in a reply, with or without a code fence around it.
@@ -97,7 +95,8 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
       toolbox = await connect(config, configPath);
       if (!toolbox) throw new FixedError('leads_not_configured');
       // The router reads the model list on its first call, inside the run's deadline.
-      return await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId);
+      const written = await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId);
+      return written || fires.get(fireId)?.status === 'waiting';
     } catch (error) {
       const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
       const detail: { error_detail?: SandboxDetail } = error instanceof SandboxUnavailable
@@ -119,7 +118,7 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
 // One api lead run for a fire the host started: the pinned brief and the track, and a plan of issue changes for the
 // host to apply. The run holds no write credential; its sandbox reads with the App's token and writes only its own
 // folder under `leads.run.workdir`, outside the teammate's sandbox folder. Settles the fire: `ended` when the result
-// is written, `failed` otherwise. Returns whether it was written.
+// is written, `waiting` for a temporary model failure, otherwise `failed`. Returns whether it was written.
 export async function leadRun(config: Config, fires: Fires, state: State, answer: Router, toolbox: Toolbox | undefined,
                               fireId: string): Promise<boolean> {
   void toolbox;
@@ -151,16 +150,16 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const tried = outcome.attempt ? [{ ...outcome.attempt, leadOverride: !!saved }] : [];
   fires.recordModels(fireId, outcome.served, tried);
   let error = outcome.status === 'delivered' ? undefined : outcome.error ?? 'lead_run_failed';
-  let details: { item?: number; stopped: string; action_count: number; more: boolean } | undefined;
+  let details: { item?: number; stopped: string; action_count: number } | undefined;
   const written: string[] = [];
   if (!error) {
     try {
       // A retry after a crash finds the reply stored rather than delivered again.
-      const { more = false, ...result } = parseReply(outcome.reply || '', target);
+      const result = parseReply(outcome.reply || '', target);
       const named = Number(/#(\d+)\b/.exec(result.stopped)?.[1]);
       const item = Number.isSafeInteger(named) && named > 0 ? named
         : result.actions.findLast((action) => 'number' in action)?.number;
-      details = { more, stopped: result.stopped, action_count: result.actions.length, ...item ? { item } : {} };
+      details = { stopped: result.stopped, action_count: result.actions.length, ...item ? { item } : {} };
       // A fire a person settled, or one that was called stopped, while the model worked gets nothing to apply.
       if (!['running', 'silent'].includes(fires.get(fireId)?.status ?? '')) throw new FixedError('lead_fire_settled');
       const name = `${fireId}.json`;
@@ -177,7 +176,8 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
       for (const name of written) rmSync(join(settings.out_path, name), { force: true });
     }
   }
-  const moved = fires.move(fireId, ['running', 'silent'], error ? 'failed' : 'ended',
+  const status = outcome.status === 'waiting' ? 'waiting' : error ? 'failed' : 'ended';
+  const moved = fires.move(fireId, ['running', 'silent'], status,
     { ended_at: Date.now(), ...details, ...error ? { error } : {} });
   if (!moved) {
     // Settled elsewhere meanwhile: the host must find nothing to apply for it.
@@ -186,6 +186,6 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     return false;
   }
   log.info({ event: 'lead_run_settled', fire: fireId, track: fire.track, served: outcome.served, tried,
-    outcome: error ? 'failed' : 'ended', error });
+    outcome: status, error });
   return !error;
 }

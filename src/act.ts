@@ -319,8 +319,6 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, late: boolean)
           case 'daily': return '24 hours since the last run';
           case 'empty': return 'no open items left';
           case 'stuck': return `${item} is stuck`;
-          case 'more': return 'there was more to plan';
-          case 'live': return `${item} is live`;
           case 'closed': return `${item} closed`;
           case 'added': return `${item} was added`;
           case 'sent_back': return `${item} was sent back`;

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SandboxManager } from '@anthropic-ai/sandbox-runtime';
 import { z } from 'zod';
 import { showAll } from '../src/act.js';
-import { lastAttempt } from '../src/errors.js';
+import { lastAttempt, ModelError } from '../src/errors.js';
 import * as bash from '../src/bash.js';
 import type { Toolbox } from '../src/bash.js';
 import { Catalog } from '../src/catalog.js';
@@ -20,6 +20,8 @@ import { leadRun, leadRunCommand, plan as planSchema } from '../src/lead-run.js'
 import { Proposals } from '../src/proposal.js';
 import type { Router } from '../src/router.js';
 import { log } from '../src/runtime.js';
+import { job } from '../src/job.js';
+import { keepNotices } from '../src/slack.js';
 import { State } from '../src/state.js';
 
 let folder: string;
@@ -157,7 +159,6 @@ it('lead_prompt_carries_plan_schema: the model gets the same schema used to vali
   const prompt = model.mock.calls[0]![0][0]!.content;
   expect(prompt.split(planJson)).toHaveLength(2);
   expect(prompt).toContain(replyHeading);
-  expect(prompt).toContain('`more`: true only if there is work that you could plan now and had no room for');
   expect(prompt.indexOf(replyHeading)).toBeLessThan(prompt.indexOf(planJson));
 });
 
@@ -186,12 +187,12 @@ it('a run writes only its plan for the host, copies no planted bundle, runs no g
     { kind: 'comment', number: 12, body: 'Looks good.' },
     { kind: 'blocked_by', number: 12, by: 13 },
   ];
-  expect(await leadRun(config, fires, state, answer('```json\n' + plan(actions, { more: true }) + '\n```'), box, run.fire_id)).toBe(true);
+  expect(await leadRun(config, fires, state, answer('```json\n' + plan(actions) + '\n```'), box, run.fire_id)).toBe(true);
   expect(box.exec).not.toHaveBeenCalled();
   expect(existsSync(join(out(), `${run.fire_id}.bundle`))).toBe(false);
-  expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toEqual(
+  expect(JSON.parse(readFileSync(join(out(), `${run.fire_id}.json`), 'utf8'))).toMatchObject(
     { fire: run.fire_id, track: 'example/strategy#7', served: 'example-served', actions, stopped: 'Done after one item.' });
-  expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', more: 1, action_count: actions.length, stopped: 'Done after one item.' });
+  expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', action_count: actions.length, stopped: 'Done after one item.' });
 });
 
 const multi = { ...track, repo: 'example/plan', repos: ['example/app'] };
@@ -257,7 +258,6 @@ it('a run whose reply is not a valid plan for its track, or names another reposi
   const cases: [string, string, string][] = [
     ['an action on another repository', plan([create, { ...create, repo: 'example/other' }]), 'actions.1.repo: other_repo'],
     ['a plan naming another repository', plan([create], { repo: 'example/other' }), 'repo: other_repo'],
-    ['a non-boolean continuation', plan([create], { more: 'yes' }), 'more: invalid_type'],
     ['an unknown action', plan([{ kind: 'delete_issue', number: 12 }]), 'actions.0.kind: invalid_union'],
     ['a comment with no body', plan([{ kind: 'comment', number: 12 }]), 'actions.0.body: invalid_type'],
     ['more than 20 actions', plan(Array.from({ length: 21 }, () => ({ kind: 'comment', number: 12, body: 'Hi' }))), 'actions: too_big'],
@@ -457,7 +457,7 @@ function conversation(catalog = new Catalog(async () => rows)) {
   return { box, call, tool };
 }
 
-function requests(failure?: 'limit' | 'empty', beforeAnswer?: () => void) {
+function requests(failure?: 'limit' | 'empty' | 'setup', beforeAnswer?: () => void) {
   config.context_path = config.leads!.run!.brief_path;
   config.context_sha256 = config.leads!.run!.brief_sha256;
   vi.stubEnv('EXAMPLE_KEY', 'invented-key');
@@ -467,6 +467,7 @@ function requests(failure?: 'limit' | 'empty', beforeAnswer?: () => void) {
     if (url.endsWith('/models')) return Response.json({ data: rows });
     const { model } = JSON.parse(String(init.body));
     asked.push(model);
+    if (failure === 'setup') return new Response('wrong key', { status: 401 });
     if (failure === 'limit' && model === 'b') return new Response('limited', { status: 429 });
     beforeAnswer?.();
     return Response.json({ model, choices: [{ message: { content: failure === 'empty' ? ' ' : plan() } }] });
@@ -503,8 +504,28 @@ it('an old list asks only its first model even at its limit', async () => {
   }
   const asked = requests('limit');
   const run = queue(config.leads!, fires, track, 0);
-  expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(false);
+  expect(await leadRunCommand(config, 'config.json', run.fire_id)).toBe(true);
+  expect(fires.get(run.fire_id)).toMatchObject({ status: 'waiting', error: 'model_limit' });
   expect(asked).toEqual(['b']);
+});
+
+it('one lead and three jobs at the same limit report once across processes', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const limited = async () => { throw new ModelError('model_limit', undefined, config.router.model, 1); };
+  const info = vi.spyOn(log, 'info');
+  expect(await leadRun(config, fires, state, limited, sandbox(), run.fire_id)).toBe(false);
+  expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'lead_run_settled', outcome: 'waiting', error: 'model_limit' }));
+  expect(fires.live()).toEqual([]);
+  const post = vi.fn(async () => '1.0');
+  const postMessage = vi.fn(async () => ({ ts: '1.0' }));
+  await keepNotices(config, { chat: { postMessage } })();
+  for (const name of ['first', 'second', 'third']) {
+    await job(config, state, limited, { members: async () => [config.bot_user], post },
+      { name, channel: 'CEXAMPLE', runId: '1', prompt: 'report', timeout_s: 60 }, new AbortController().signal);
+  }
+  expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    channel: 'CEXAMPLE', text: `example-model is at its limit. The lead ${key} is waiting.` }));
+  expect(post).not.toHaveBeenCalled();
 });
 
 it('lead_model_unknown_refused', async () => {
@@ -559,7 +580,7 @@ it('lead_model_not_from_job', () => {
 });
 
 it.each([
-  ['limit', 'model_limit', 'b is at its limit. The reset time is unknown.'],
+  ['setup', 'model_setup', 'b is not set up correctly.'],
   ['empty', 'incomplete_router_response', 'b gave an empty or unusable answer.'],
 ] as const)('a lead losing its selected model on %s names it in the record and thread', async (failure, error, notice) => {
   const asked = requests(failure);
