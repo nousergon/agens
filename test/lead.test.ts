@@ -574,6 +574,73 @@ async function watch(runs = 10, stopped = 'done') {
   return { pass, end, fetch, info, warn, proposals };
 }
 
+it('a lead stops at night and nobody knows until noon, or the next failure is hidden by the first', async () => {
+  const { proposals, pass, info } = await watch(3);
+  try {
+    await pass(21, []);
+    const first = fires.live()[0]!;
+    fires.move(first.fire_id, ['running'], 'failed', { ended_at: 22 * MIN, error: 'lead_reply_invalid' });
+    const failed = { kind: 'failed', item: `${first.track} ${first.fire_id}`, what: 'lead_reply_invalid', since: time(22) };
+    for (const minute of [23, 10 * 24 * 60]) {
+      await pass(minute, []);
+      expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ needs: [failed] }] });
+    }
+
+    const now = 11 * 24 * 60 * MIN;
+    const row = proposals.add('Ev-again', proposals.latestStart(first.track)!.content,
+      { channel: 'C', thread: '2' }, now, now + MIN)!;
+    proposals.decide(row.id, 'approved', 'UAPPROVER', now + 1);
+    await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), now + 2);
+    const second = fires.live()[0]!;
+    fires.move(second.fire_id, ['running'], 'failed', { error: failed.what });
+    await pass(now / MIN + 2, []);
+    expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ needs: [
+      { ...failed, item: `${second.track} ${second.fire_id}`, since: null }] }] });
+  } finally {
+    proposals.close();
+    vi.restoreAllMocks();
+  }
+});
+
+it.each([[2, 22], [3, 42]])('a host failure hides an ended series and a question (approved %i, ended at minute %i)', async (runs, minute) => {
+  const stopped = 'needs_decision: ' + 'a'.repeat(310);
+  const { proposals, pass, info } = await watch(runs);
+  try {
+    await pass(21, []);
+    const { track, fire_id: fire } = fires.live()[0]!;
+    fires.move(fire, ['running'], 'ended', { ended_at: minute * MIN, stopped });
+    writeFileSync(join(folder, `outcome-${fire}.json`), JSON.stringify({ fire, outcome: 'failed', reason: 'apply_failed' }));
+    await pass(10 * 24 * 60, [sub(1)]);
+    const item = `${track} ${fire}`;
+    const since = time(minute);
+    expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ needs: [
+      { kind: 'failed', item, what: 'apply_failed', since },
+      { kind: 'ended', item, what: null, since },
+      { kind: 'asks', item, what: stopped.slice(0, 300), since },
+    ] }] });
+  } finally {
+    proposals.close();
+    vi.restoreAllMocks();
+  }
+});
+
+it('a track without a start needs help only with open items and an unread track stays unknown', async () => {
+  const { proposals, pass, info } = await watch();
+  try {
+    leads.tracks = [{ runner: 'api', repo: 'example/strategy', number: 8 }];
+    await pass(2, [sub(1)]);
+    expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ needs: [
+      { kind: 'none', item: 'example/strategy#8', what: null, since: null }] }] });
+    await pass(3, []);
+    expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ needs: [] }] });
+    expect(await pass(4, [{}])).toBe(false);
+    expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ needs: null }] });
+  } finally {
+    proposals.close();
+    vi.restoreAllMocks();
+  }
+});
+
 it.each([
   [20, false, 'The lead goes on with the rest by itself.'],
   [20, true, 'The lead goes on with the rest by itself.'],
@@ -631,8 +698,9 @@ it('a partial comments read cannot consume a human edit or reply while the gap b
     const closed = items.map((item) => ({ ...item, state: 'closed', updated_at: time(8), closed_at: time(8) }));
     expect(await pass(20, closed, changes(null), changes(null))).toBe(true);
     expect(fires.live()).toHaveLength(0);
-    expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ waiting: true, reasons: expect.any(Array) }] });
+    expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ waiting: true, needs: [], reasons: expect.any(Array) }] });
     expect(await pass(21, closed)).toBe(true);
+    expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ live: true, needs: [] }] });
     expect(runReasons(fires.live()[0]!).map(({ reason }) => reason)).toEqual(['answered', 'answered', 'closed', 'closed', 'empty']);
     end(22);
     expect(await pass(45, closed)).toBe(true);

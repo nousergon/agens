@@ -28,7 +28,7 @@ type Status = 'delivery_unknown' | 'running' | 'silent' | 'ended' | 'refused' | 
 export type Fire = { fire_id: string; track: string; status: Status; session_url: string | null; fired_at: number;
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
   outcome: string | null; posted: string | null; silenced_at: number | null;
-  stopped: string | null; action_count: number | null; run_claimed_at?: number | null;
+  decision: string | null; stopped: string | null; action_count: number | null; run_claimed_at?: number | null;
   reasons?: string | null; watch?: string | null;
   open_items?: number | null; newest_item_at?: string | null; served?: string | null; tried?: string | null };
 export type Comment = { body: string; author: string; at: number; edit?: boolean; bot?: boolean };
@@ -237,8 +237,8 @@ export class Fires {
     return this.db.prepare(`SELECT fire_id, status, error, item, decision, notice, stopped, proposal, outcome FROM lead_fires
       WHERE track = ? AND rowid > COALESCE((SELECT MAX(rowid) FROM lead_fires WHERE track = ?
         AND status = 'ended' AND decision IS NULL AND error IS NULL AND (proposal IS NULL OR outcome IS NOT NULL)), 0)
-      ORDER BY rowid`).all(track, track) as (Pick<Fire, 'fire_id' | 'status' | 'error' | 'stopped' | 'proposal' | 'outcome'> &
-        { item: number | null; decision: string | null; notice: string | null })[];
+      ORDER BY rowid`).all(track, track) as (Pick<Fire, 'fire_id' | 'status' | 'error' | 'stopped' | 'proposal' | 'outcome' | 'decision'> &
+        { item: number | null; notice: string | null })[];
   }
 
   recordNotice(fire: string, reason: string): void {
@@ -388,19 +388,21 @@ function decisionCode(stopped = ''): string | null {
     || /\boperator decision (?:needed|required)\b/.test(text) ? 'needs_decision' : null;
 }
 
+const shortQuestion = (text: string) => Array.from(text).slice(0, 300).join('');
+
 function questionNotice(leads: Leads, fires: Fires, target: Track, reason: string,
                         run: Pick<Fire, 'stopped' | 'proposal'>, issue: string) {
   const track = trackKey(target);
   const text = run.stopped?.trim() ?? '';
   const prefix = decisionPrefix.exec(text);
   const words = prefix?.[1]?.toLowerCase() === reason ? text.slice(prefix[0].length).trim() : text;
-  const question = Array.from(words).slice(0, 300).join('');
+  const question = shortQuestion(words);
   let continues = false;
   if (target.runner === 'api') {
     const proposals = new Proposals(fires.path);
     try {
       // The check may already have started the next run before the notice goes out.
-      continues = !!standing(leads, fires, proposals, track) || (run.proposal !== null
+      continues = !!standing(leads, fires, track, latestSeries(fires, proposals, track)) || (run.proposal !== null
         && fires.live().some((next) => next.proposal === run.proposal && next.status === 'running'));
     } finally {
       proposals.close();
@@ -529,7 +531,8 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
   for (const target of leads.tracks) {
     const track = trackKey(target);
     let live = held.has(track);
-    const next = proposals && !live && target.runner === 'api' ? standing(leads, fires, proposals, track) : undefined;
+    let series = proposals && !live && target.runner === 'api' ? latestSeries(fires, proposals, track) : undefined;
+    let next = standing(leads, fires, track, series);
     let items: ItemSummary | null = null;
     let reasons: Reason[] = [];
     try {
@@ -542,7 +545,11 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
         if (fires.recordItems(next.last, items, due.watch)) {
           const continued = proceed(leads, fires, target, next, due, now);
           if (continued === 'started') live = true;
-          if (continued === 'failed') ok = false;
+          if (continued === 'failed') {
+            ok = false;
+            series = latestSeries(fires, proposals!, track);
+            next = standing(leads, fires, track, series);
+          }
         }
       }
     } catch (error) {
@@ -550,7 +557,11 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       items = null;
       log.warn({ event: 'lead_items_unread', track, ...failure(error) });
     }
-    tracks.push({ track, live, waiting: !!next && !live, reasons: items ? reasons : null,
+    const waiting = !!next && !live;
+    tracks.push({ track, live, waiting, reasons: items ? reasons : null,
+      ...target.runner === 'api' ? {
+        needs: !items ? null : live || waiting ? [] : needs(leads, track, series, items.open_items),
+      } : {},
       open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
   }
   log.info({ event: 'lead_tracks', tracks, idle: tracks.filter((row) => !row.live && !!row.open_items).length });
@@ -620,19 +631,40 @@ function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now:
 
 const approvedRuns = (action: Action) => action.kind === 'lead_start' ? action.runs ?? 1 : 1;
 
-// Only a successful standing start with runs left can wait for a change.
-function standing(leads: Leads, fires: Fires, proposals: Proposals, track: string) {
+function latestSeries(fires: Fires, proposals: Proposals, track: string) {
   const grant = proposals.latestStart(track);
   if (!grant) return;
-  const runs = approvedRuns(parse(grant.content));
-  const done = fires.ofProposal(grant.id);
+  return { proposal: grant.id, runs: approvedRuns(parse(grant.content)), done: fires.ofProposal(grant.id) };
+}
+
+type Series = ReturnType<typeof latestSeries>;
+
+function needs(leads: Leads, track: string, series: Series, open: number) {
+  if (!series) return open ? [{ kind: 'none', item: track, what: null, since: null }] : [];
+  const last = series.done.at(-1);
+  if (!last) return [];
+  const item = `${track} ${last.fire_id}`;
+  const since = last.ended_at === null ? null : new Date(last.ended_at).toISOString();
+  const rows = [];
+  if (last.status === 'failed') rows.push({ kind: 'failed', item, what: last.error, since });
+  if (open && (series.done.length >= series.runs || !inTime(leads, last))) {
+    rows.push({ kind: 'ended', item, what: null, since });
+  }
+  if (last.decision) rows.push({ kind: 'asks', item, what: shortQuestion(last.stopped ?? ''), since });
+  return rows;
+}
+
+// Only a successful standing start with runs left can wait for a change.
+function standing(leads: Leads, fires: Fires, track: string, series: Series) {
+  if (!series) return;
+  const { proposal, runs, done } = series;
   if (done.length === 0 || done.length >= runs) return;
   const successful = (run: Fire) => run.status === 'ended' && run.outcome !== null && run.outcome !== 'planned'
     && run.silenced_at === null && inTime(leads, run);
   if (!done.every(successful)) return;
   const last = fires.lastEnded(track);
   if (!last || !successful(last)) return;
-  return { proposal: grant.id, last, number: done.length + 1, runs };
+  return { proposal, last, number: done.length + 1, runs };
 }
 
 const Stuck = z.object({ stuck: z.array(z.object({
