@@ -3,10 +3,11 @@ import { cites, uncited } from './cite.js';
 import type { Config } from './config.js';
 import { outside, REPLY_DEADLINE_S } from './config.js';
 import { failure, FixedError, ModelError } from './errors.js';
-import { admit } from './events.js';
+import type { Attempt } from './errors.js';
+import { admit, escape } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
-import type { CallSite, Fallback, MovedOn, Router, Turn } from './router.js';
+import type { CallSite, Router, Turn } from './router.js';
 import type { Post, Result, State } from './state.js';
 
 const stdout = pino.destination(1);
@@ -22,7 +23,7 @@ const destination = {
 export const log = pino({ base: null }, destination);
 export const wordCount = (text: string) => text.split(/\s+/).filter(Boolean).length;
 
-export type Send = (event: Event, reply: string) => Promise<void>;
+export type Send = (event: Event, reply: string, dated?: boolean) => Promise<void>;
 // False is a definite refusal. An unknown result still needs cleanup if Slack received the add.
 export type React = (method: 'add' | 'remove', channel: string, timestamp: string) => Promise<boolean | undefined>;
 // Offers the work's proposal files as Approve cards in its Slack thread.
@@ -41,8 +42,9 @@ export type Work = {
   // Builds the turns. A throw fails the work closed with `refusal` before any model call.
   prepare: (signal: AbortSignal) => Promise<Turn[]>;
   refusal: string;
-  deliver: (reply: string) => Promise<void | Post>;
-  // A person is waiting on this reply: send a fixed notice if the model list cannot answer.
+  deliver: (reply: string, dated?: boolean) => Promise<void | Post>;
+  model?: string;
+  // A person is waiting on this reply: send a notice if the model cannot answer.
   // Scheduled work is retried by its own timer, so it posts nothing on failure.
   notify?: boolean;
   requester?: string;
@@ -66,30 +68,31 @@ function shortenNote(words: number, max: number, reports: boolean): string {
 // What the person sees when no reply can be produced. Fixed text: nothing from the failure reaches it.
 export const NOTICES = {
   step_limit: 'I could not finish that within the steps I am allowed, so I stopped. Could you narrow the question?',
-  budget: 'I cannot answer right now because my model budget for this period is used up.',
-  model: 'I could not get an answer from my model service just now. Please try again in a few minutes.',
+  model: 'I could not get an answer from my model service.',
   deadline: 'I ran out of time on that before I could finish, so I stopped. Could you split it into smaller asks?',
   restart: 'I was restarted while working on that, so I stopped. Please ask me again.',
   // Sent later for a request whose own reply or notice never reached the person.
   unfinished: 'I could not finish that or tell you why at the time. Please ask me again.',
   history: 'I could not read the earlier messages in this thread, so I did not answer. Please try again.',
-  // Every model_invalid failure: the same thread sent again would most likely fail again. The class does not say which
-  // cause it was, so the notice names none and lists what the person can change.
-  refused: 'My model service did not accept this request, and trying again in this thread will probably not help. '
-    + 'Please ask in a new thread, shorter if it was long, and without anything that looks like a password or key.',
 } as const;
-// Why the first model did not answer, in the line that names the model that did. One entry per failure that moves on.
-const FALLBACK_REASONS: Record<MovedOn, string> = {
-  model_limit: 'reached its limit',
-  model_credit: 'is out of credit',
-  model_down: 'is down',
-  model_setup: 'is not set up correctly',
-  model_requester_refused: 'is not available to you',
-};
 
-// The line a delivered reply ends with when a later model in the chain answered it.
-function fallbackLine(served: string, fallback: Fallback | null): string {
-  return fallback ? `\n\n_Answered by ${served} because ${fallback.from} ${FALLBACK_REASONS[fallback.error]}._` : '';
+// Slack renders the date for each reader. Only the program supplies markup, never the model or refusal.
+export function modelNotice({ model, error, resetsAt }: Attempt): string {
+  const name = escape(model.replace(/\s+/g, ' '));
+  switch (error) {
+    case 'model_limit': {
+      const when = resetsAt === undefined || resetsAt < Date.now() ? 'The reset time is unknown.'
+        : `It works again at the earliest at <!date^${Math.ceil(resetsAt / 1000)}^{date_short} {time_secs}|${new Date(resetsAt).toUTCString()}>.`;
+      return `${name} is at its limit. ${when}`;
+    }
+    case 'model_credit': return `${name} is out of credit. Top it up, or pick another model in my Home tab.`;
+    case 'model_down': return `${name} is not reachable. Please try again in a few minutes.`;
+    case 'model_setup': return `${name} is not set up correctly.`;
+    case 'model_requester_refused': return `${name} is not allowed for you.`;
+    case 'model_invalid': return `${name} did not accept this request. Please ask in a new thread.`;
+    case 'incomplete_router_response': return `${name} gave an empty or unusable answer.`;
+    case 'tool_step_limit': return NOTICES.step_limit;
+  }
 }
 export const ACKNOWLEDGED = 'Got it. I am working on it and will reply here.';
 // The abort reason a stopping process gives the requests it is still working on.
@@ -97,7 +100,7 @@ const SHUTDOWN = 'shutdown';
 
 // A finished event's record plus the model steps its reply took (null when no model answered), which a script
 // caller reads to see whether the reply used a tool. Steps are not stored.
-export type Outcome = Result & { steps: number | null };
+export type Outcome = Result & { steps: number | null; attempt?: Attempt };
 
 export async function run(state: State, answer: Router, work: Work, signal: AbortSignal): Promise<Outcome> {
   if (!state.claim(work.record)) {
@@ -109,7 +112,6 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   const result: Outcome = { event_id: work.record.event_id, kind: work.record.kind, status: 'unfinished', reply: null, seconds: null, served: null, error: null, steps: null };
   const started = performance.now();
   let headers: Record<string, string> | undefined;
-  let fallback: Fallback | null = null;
   let cause: ReturnType<typeof failure> | undefined;
   const finish = (status: Result['status'], error: string | null, post?: Post) => {
     result.status = status;
@@ -117,7 +119,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     result.error = error;
     state.save(result, post);
     state.done(result.event_id);
-    log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, fallback, error,
+    log.info({ event: work.finished, ...work.fields, status, seconds: result.seconds, served: result.served, error,
       cause, router_headers: headers, steps: result.steps ?? undefined });
     return result;
   };
@@ -128,10 +130,10 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     log.warn({ event: 'acknowledgement_unsent', ...work.fields, ...failure(error) });
   });
   // A person waiting on this reply hears a plain notice when none can be produced, whatever the cause.
-  const tell = async (notice: keyof typeof NOTICES) => {
+  const tell = async (notice: keyof typeof NOTICES, failed?: Attempt) => {
     if (!work.notify) return;
     try {
-      await work.deliver(NOTICES[notice]);
+      await work.deliver(failed ? modelNotice(failed) : NOTICES[notice], failed?.resetsAt !== undefined);
     } catch (sent) {
       log.warn({ event: 'notice_unsent', ...work.fields, notice, ...failure(sent) });
     }
@@ -150,36 +152,36 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
     return finish('failed', work.refusal);
   }
   if (signal.aborted) return await ended();
-  // A failed model call is tried once more only when every model was down. Otherwise the person is told plainly,
-  // in a fixed notice, rather than hearing nothing.
-  for (let attempt = 1; ; attempt += 1) {
+  // A retry stays on the same model even if the Home pick changes meanwhile.
+  let retry: [] | [string] = [];
+  for (;;) {
     try {
-      const reply = await answer(turns, signal, work.site, work.record.event_id, work.requester);
+      const reply = await answer(turns, signal, work.site, work.record.event_id, work.requester, ...retry);
+      if (!reply.reply?.trim() || !reply.served?.trim()) {
+        throw new ModelError('incomplete_router_response', undefined, work.model, reply.steps ?? 1);
+      }
       result.reply = reply.reply;
       result.served = reply.served;
       headers = reply.headers;
-      fallback = reply.fallback ?? null;
       result.steps = reply.steps ?? null;
       break;
     } catch (error) {
       cause = failure(error);
       if (signal.aborted) return await ended();
-      // The router's ModelError carries each model's class; nothing else about the failure decides the outcome.
-      const code = error instanceof ModelError ? error.message : 'router_request_failed';
-      const notice = code === 'tool_step_limit' ? 'step_limit' : code === 'model_credit' ? 'budget'
-        : code === 'model_invalid' ? 'refused' : 'model';
-      if (!work.notify) return finish('failed', code);
-      // Only a chain whose every model was down is tried once more; any other class would fail, and alarm, again.
-      if (error instanceof ModelError && error.retry && attempt === 1) continue;
-      await tell(notice);
-      return finish('failed', code);
+      if (error instanceof ModelError) {
+        if (work.notify && error.retry && !retry.length) {
+          retry = [error.attempt!.model];
+          continue;
+        }
+        if (error.attempt) result.attempt = error.attempt;
+        await tell('model', error.attempt);
+        return finish('failed', error.message);
+      }
+      await tell('model');
+      return finish('failed', 'router_request_failed');
     }
   }
   if (signal.aborted) return await ended();
-  if (!result.reply || !result.served) {
-    await tell('model');
-    return finish('failed', 'incomplete_router_response');
-  }
   const count = wordCount(result.reply);
   // The router counts one reply step plus any tool-backed steps on both transports.
   const needsCitation = work.repairCitations && uncited(result.reply, (result.steps ?? 0) > 1);
@@ -203,7 +205,6 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
         result.reply = second.reply;
         result.served = second.served;
         headers = second.headers;
-        fallback = second.fallback ?? null;
         result.steps = (result.steps ?? 0) + (second.steps ?? 0) || null;
         if (shorten) log.info({ event: 'reply_shortened', ...work.fields, words: wordCount(second.reply) });
       } else if (shorten) {
@@ -224,7 +225,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
   let post: Post | void;
   try {
-    post = await work.deliver(result.reply + fallbackLine(result.served, fallback));
+    post = await work.deliver(result.reply);
   } catch (error) {
     cause = failure(error);
     return finish('delivery_unknown', 'delivery_unconfirmed');
@@ -354,9 +355,11 @@ export class Runtime {
         return [...turns, proposalTurn(this.config, this.offer, event.event_id, event.text)];
       },
       refusal: 'thread_history_failed',
-      deliver: async (reply) => {
+      model: this.config.router.models[0],
+      deliver: async (reply, dated) => {
         sending = true;
-        await this.send(event, reply);
+        if (dated) await this.send(event, reply, true);
+        else await this.send(event, reply);
         answered = true;
       },
       notify: true,

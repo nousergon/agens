@@ -58,7 +58,8 @@ export function admit(config: Config, input: unknown): Event | undefined {
   }
 }
 
-export function slackReply(event: Event, reply: string) {
+export function slackReply(event: Event, reply: string, dated = false) {
+  if (dated) return { channel: event.channel, thread_ts: event.thread, text: reply };
   return slackPost(event.channel, reply, event.thread);
 }
 
