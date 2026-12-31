@@ -262,8 +262,8 @@ it('a missing routine token is refused before any lease is taken', async () => {
 
 function starts() {
   const proposals = new Proposals(join(folder, 'state.db'));
-  const approve = (number: number, at = 1) => {
-    const row = proposals.add(`Ev-${number}`, JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number }),
+  const approve = (number: number, at = 1, until?: string) => {
+    const row = proposals.add(`Ev-${number}`, JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number, until }),
       { channel: 'C', thread: '1' }, 0, MIN)!;
     proposals.setCard(row.id, `card-${number}`);
     proposals.decide(row.id, 'approved', 'UAPPROVER', at);
@@ -545,15 +545,17 @@ const time = (minute: number) => new Date(minute * MIN).toISOString();
 const sub = (number: number, minute = 0) => ({ number, state: 'open', created_at: time(0), updated_at: time(minute),
   repository_url: 'https://api.github.com/repos/example/strategy', user: { login: 'person' } });
 
-async function watch(runs = 10, stopped = 'done', finishFirst = true) {
+async function watch(runs: number | string = 10, stopped = 'done', finishFirst = typeof runs === 'number') {
   const track = { repo: 'example/strategy', number: 7, runner: 'api' as const };
   leads.tracks = [track];
   leads.builders = ['Builder[bot]'];
   leads.run = { out_path: folder, workdir: join(folder, 'work'), timeout_s: 600, brief_path: 'brief',
     brief_sha256: '0'.repeat(64), max_steps: 50 };
-  const proposals = new Proposals(join(folder, 'state.db'));
-  const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, runs }),
+  const { proposals, show, postMessage } = starts();
+  const duration = typeof runs === 'string' ? { until: runs } : { runs };
+  const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, ...duration }),
     { channel: 'C', thread: '1' }, 0, 60_000)!;
+  proposals.setCard(row.id, 'card');
   proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
   await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), 2);
   const end = (minute: number) => {
@@ -571,7 +573,7 @@ async function watch(runs = 10, stopped = 'done', finishFirst = true) {
     for (const response of changes) fetch.mockResolvedValueOnce(response);
     return check(leads, fires, comments(token), openItems(token), minute * MIN, proposals);
   };
-  return { pass, end, fetch, info, warn, proposals };
+  return { pass, end, fetch, info, warn, proposals, show, postMessage, id: row.id };
 }
 
 it('waiting preserves all ten runs and backs off from settlement to four hours, resetting after success', async () => {
@@ -846,4 +848,142 @@ it('a live limit refusal during overlapping checks cannot consume an approved ru
     expect(fires.ofProposal(grant.id)).toHaveLength(2);
     expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'answered', item: 'example/strategy#1' }]);
   } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a time-out on Monday stops the track for the week', async () => {
+  const { proposals, pass, show, postMessage, end } = await watch('1970-01-07');
+  try {
+    const fail = (minute: number) => fires.move(fires.live()[0]!.fire_id, ['running'], 'failed',
+      { ended_at: minute * MIN, error: 'model_timeout' });
+    fail(1);
+    await show(2 * MIN);
+    expect(postMessage.mock.calls.at(-1)![0].text).toContain('next reason');
+    await pass(21, [sub(1)]);
+    expect(fires.live()).toHaveLength(0);
+    await pass(22, [sub(1), sub(2)]);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'added', item: 'example/strategy#2' }]);
+    end(23);
+    await pass(43, []);
+    fail(44);
+    await pass(64, [sub(3)]);
+    expect(fires.live()).toHaveLength(1);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a broken lead runs for ever', async () => {
+  const { proposals, pass, info, show, postMessage, id } = await watch('1970-01-07');
+  try {
+    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: MIN, error: 'model_timeout' });
+    await pass(21, []);
+    fires.move(fires.live()[0]!.fire_id, ['running'], 'waiting', { ended_at: 22 * MIN, error: 'model_limit' });
+    await pass(51, []);
+    expect(fires.live()).toHaveLength(0);
+    await pass(52, []);
+    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: 53 * MIN, error: 'lead_reply_invalid' });
+    await pass(73, [sub(1)]);
+    await pass(1500, []);
+    expect(fires.live()).toHaveLength(0);
+    expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_series_ended'))
+      .toEqual([[{ event: 'lead_series_ended', proposal: id, cause: 'two_failures' }]]);
+    await show(1500 * MIN);
+    await show(1501 * MIN);
+    expect(postMessage.mock.calls.map(([line]) => line.text).filter((line) => line.includes('two failures')))
+      .toEqual([expect.stringContaining('model_timeout, lead_reply_invalid')]);
+    const post = vi.fn(async () => {});
+    await notices(leads, fires, post);
+    await notices(leads, fires, post);
+    expect(post).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('failed twice'));
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a delayed failure notice promises another run after the approved day', async () => {
+  const { proposals, show, postMessage } = await watch('1970-01-01');
+  try {
+    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: MIN, error: 'model_timeout' });
+    await show(1440 * MIN);
+    expect(postMessage.mock.calls.at(-1)![0].text).toContain('No further run starts until a new approval.');
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('an approval outlives its sprint', async () => {
+  const { proposals, pass, end, id } = await watch('1970-01-01');
+  try {
+    end(1);
+    await pass(1439, []);
+    expect(fires.claimRun(fires.live()[0]!.fire_id, 1440 * MIN)).toBe(false);
+    expect(await pass(1440, [sub(1)])).toBe(true);
+    await pass(3000, []);
+    expect(fires.live()).toHaveLength(0);
+    expect(fires.seriesEnd(id)).toBe('lead_expired');
+    expect(fires.ofProposal(id)).toHaveLength(2);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a missing series record lets a queued run bypass the approved deadline', async () => {
+  const { proposals, id } = await watch('1970-01-07');
+  const db = new DatabaseSync(fires.path);
+  try {
+    db.prepare('DELETE FROM lead_series WHERE proposal = ?').run(id);
+    expect(fires.claimRun(fires.live()[0]!.fire_id, MIN)).toBe(false);
+    expect(fires.live()[0]!.run_claimed_at).toBeNull();
+  } finally { db.close(); proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a loop of wakes spends the plan', async () => {
+  const { proposals, pass, end, id } = await watch('1970-01-07');
+  try {
+    // At the 41st wake the first queue time is outside the window but its host pickup is still inside.
+    expect(fires.claimRun(fires.live()[0]!.fire_id, 10 * MIN)).toBe(true);
+    end(11);
+    for (let i = 1; i <= 40; i++) {
+      await pass(i === 40 ? 1441 : 11 + i * 21, i === 1 ? [] : [sub(i)]);
+      if (i < 40) end(12 + i * 21);
+    }
+    expect(fires.live()).toHaveLength(0);
+    expect(fires.seriesEnd(id)).toBe('lead_daily_limit');
+    await pass(3000, []);
+    expect(fires.ofProposal(id)).toHaveLength(40);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a settled series wakes up again after a quiet day', async () => {
+  const { proposals, pass, end, id } = await watch('1970-01-07');
+  try {
+    end(1);
+    settle(fires, fires.ofProposal(id)[0]!.fire_id, 2 * MIN);
+    await pass(1500, []);
+    expect(fires.seriesEnd(id)).toBe('settled');
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a start waiting for capacity gets its first run after the approved day', async () => {
+  const { proposals, approve, runner } = starts();
+  try {
+    leads.tracks.push({ runner: 'api', repo: 'example/strategy', number: 10 });
+    const busy = await fire(leads, fires, ok, t(7), 0, up);
+    const id = approve(10, 1, '1970-01-01');
+    await start(leads, fires, proposals, runner, 2 * MIN);
+    expect(proposals.get(id)?.status).toBe('approved');
+    settle(fires, busy.fire_id, 1439 * MIN);
+    await start(leads, fires, proposals, runner, 1440 * MIN);
+    expect(proposals.get(id)).toMatchObject({ status: 'failed', error: 'lead_expired' });
+    expect(fires.ofProposal(id)).toEqual([]);
+  } finally { proposals.close(); }
+});
+
+it('a rolled-back settlement announces that the series ended', async () => {
+  const { proposals, id, info } = await watch('1970-01-07');
+  const db = new DatabaseSync(fires.path);
+  try {
+    db.exec(`CREATE TRIGGER fail_settle BEFORE UPDATE OF status ON lead_fires
+      BEGIN SELECT RAISE(ABORT, 'write failed'); END`);
+    const fire = fires.live()[0]!.fire_id;
+    expect(() => settle(fires, fire, MIN)).toThrow('write failed');
+    expect(fires.seriesEnd(id)).toBeNull();
+    expect(info).not.toHaveBeenCalled();
+    db.exec('DROP TRIGGER fail_settle');
+    settle(fires, fire, 2 * MIN);
+    expect(fires.seriesEnd(id)).toBe('settled');
+  } finally { db.close(); proposals.close(); vi.restoreAllMocks(); }
 });

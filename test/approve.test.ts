@@ -698,3 +698,18 @@ describe('host writes', () => {
       text: expect.stringContaining('posted on GitHub yet') }));
   });
 });
+
+it('a card approves an ambiguous, invalid or overlong sprint', async () => {
+  const track = { runner: 'api' as const, repo: 'example/queue', number: 7 };
+  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
+  const start = { kind: 'lead_start', repo: track.repo, number: track.number, until: '2027-01-10' };
+  const slack = await offered({
+    'a.json': start, 'b.json': { ...start, runs: 1 }, 'c.json': { ...start, until: '2027-01-11' },
+    'd.json': { ...start, until: '2026-12-26' }, 'e.json': { ...start, until: '2026-12-32' },
+    'f.json': { ...start, until: '2027-01-01T00:00:00Z' },
+  }, Date.parse('2026-12-27T23:59:59Z'));
+  expect(slack.postMessage.mock.calls.filter(([line]) => line.text === 'Proposal refused: proposal_invalid')).toHaveLength(5);
+  expect(rows()).toHaveLength(1);
+  expect(JSON.parse(pending().content)).toEqual(start);
+  expect(shown(card(pending()).blocks)).toContain('Until Sunday, January 10. It runs only when something in the track needs it.');
+});
