@@ -89,7 +89,11 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   }
   lines.push(...changes);
   // A lead start carries no text: the card names the track, and the run reads its own instructions.
-  if (action.kind === 'lead_start' && (action.runs ?? 1) > 1) {
+  if (action.kind === 'lead_start' && action.until) {
+    const day = new Date(action.until).toLocaleDateString('en-US',
+      { timeZone: 'UTC', weekday: 'long', month: 'long', day: 'numeric' });
+    lines.push(`Until ${day}. It runs only when something in the track needs it.`);
+  } else if (action.kind === 'lead_start' && (action.runs ?? 1) > 1) {
     lines.push(`Runs: up to ${action.runs}. Each run returns a plan of issue changes.`,
       'After the host applies the plan, the next run waits for a reason or the daily check. A failed run stops the sequence.');
   }
@@ -150,7 +154,7 @@ async function intake(config: Config, store: Proposals, client: CardClient,
                       event: Parameters<typeof collect>[3], now: number) {
   const approvals = config.approvals!;
   const expires = now + approvals.expire_minutes * 60_000;
-  for (const { path, intake } of readProposals(proposalDir(config, event.event_id), config)) {
+  for (const { path, intake } of readProposals(proposalDir(config, event.event_id), config, now)) {
     if ('refused' in intake || !fits(card(draft(intake.content, expires)))) {
       const refused = 'refused' in intake ? intake.refused : 'proposal_too_large_for_card';
       log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
