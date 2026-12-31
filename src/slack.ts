@@ -10,11 +10,11 @@ import { failure, FixedError } from './errors.js';
 import type { Code } from './errors.js';
 import { homeView } from './home.js';
 import type { Catalog } from './catalog.js';
-import { ACKNOWLEDGED, log } from './runtime.js';
+import { ACKNOWLEDGED, log, modelNotices } from './runtime.js';
 import type { History, Offer, React, Runtime, Send } from './runtime.js';
 import { Proposals } from './proposal.js';
 import type { JobSlack } from './job.js';
-import type { State } from './state.js';
+import { State } from './state.js';
 import type { Turn } from './router.js';
 
 export { homeView };
@@ -228,19 +228,24 @@ export function jobSlack(client: JobClient): JobSlack {
       }
       throw new FixedError('slack_members_failed');
     },
-    post: (channel, reply) => boundary('slack_send_failed', async () => {
-      const { ts } = await client.chat.postMessage(slackPost(channel, reply));
-      if (typeof ts !== 'string' || instant(ts) === undefined) throw new FixedError('slack_send_failed');
-      return ts;
-    }),
+    post: (channel, reply) => confirmedPost(client, channel, reply),
   };
+}
+
+function confirmedPost(client: Pick<JobClient, 'chat'>, channel: string, reply: string) {
+  return boundary('slack_send_failed', async () => {
+    const { ts } = await client.chat.postMessage(slackPost(channel, reply));
+    if (typeof ts !== 'string' || instant(ts) === undefined) throw new FixedError('slack_send_failed');
+    return ts;
+  });
 }
 
 // Serve posts to the first configured channel. Wait for Slack before scheduling the next pass.
 export function keepNotices(config: Config, client: Pick<JobClient, 'chat'>, every = 60_000): () => Promise<void> {
   const { leads, channels: [channel] } = config;
-  if (!leads || !channel) return async () => {};
-  const fires = new Fires(config.state_path);
+  if ((!leads && !config.jobs) || !channel) return async () => {};
+  const state = new State(config);
+  const fires = leads && new Fires(config.state_path);
   const post = (text: string) => boundary('slack_send_failed', async () => {
     await client.chat.postMessage(slackPost(channel, text));
   });
@@ -248,7 +253,9 @@ export function keepNotices(config: Config, client: Pick<JobClient, 'chat'>, eve
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pass: Promise<void>;
   const tick = () => {
-    pass = notices(leads, fires, post).catch((error: unknown) => {
+    pass = modelNotices(state, (text) => confirmedPost(client, channel, text)).then(async () => {
+      if (leads && fires) await notices(leads, fires, post);
+    }).catch((error: unknown) => {
       log.warn({ event: 'lead_notice_failed', ...failure(error) });
     }).then(() => {
       if (!stopped) timer = setTimeout(tick, every).unref();
@@ -259,7 +266,8 @@ export function keepNotices(config: Config, client: Pick<JobClient, 'chat'>, eve
     stopped = true;
     clearTimeout(timer);
     await pass;
-    fires.close();
+    fires?.close();
+    state.close();
   };
 }
 

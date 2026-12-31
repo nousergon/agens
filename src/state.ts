@@ -7,7 +7,7 @@ import { FixedError } from './errors.js';
 import { log } from './runtime.js';
 import type { Kind } from './events.js';
 
-type Status = 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
+type Status = 'waiting' | 'delivered' | 'failed' | 'cancelled' | 'delivery_unknown' | 'unfinished';
 export type Result = {
   event_id: string;
   kind: Kind | 'job';
@@ -44,6 +44,10 @@ export class State {
         CREATE TABLE IF NOT EXISTS events (
           event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL,
           reply TEXT, seconds REAL, served TEXT, error TEXT
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS model_waits (
+          event_id TEXT PRIMARY KEY, model TEXT NOT NULL, error TEXT NOT NULL, notice TEXT,
+          claimed_at INTEGER, UNIQUE(model, error)
         ) STRICT;
         CREATE TABLE IF NOT EXISTS job_posts (
           event_id TEXT PRIMARY KEY REFERENCES events(event_id), channel TEXT NOT NULL, thread TEXT NOT NULL
@@ -90,23 +94,46 @@ export class State {
     return true;
   }
 
-  // A delivered job and its thread are committed together, before intake can start.
-  save(result: Result, post?: Post): void {
+  // Commit the result together with its delivery thread or the first notice of a model wait.
+  save(result: Result, post?: Post, wait?: { model: string; notice: string }): void {
     const update = this.db.prepare('UPDATE events SET status = ?, reply = ?, seconds = ?, served = ?, error = ? WHERE event_id = ?');
     const save = () => update.run(result.status, result.reply, result.seconds, result.served, result.error, result.event_id);
-    if (!post) {
+    if (!post && !wait) {
       save();
       return;
     }
     this.db.exec('BEGIN IMMEDIATE');
     try {
       save();
-      this.db.prepare('INSERT INTO job_posts VALUES (?, ?, ?)').run(result.event_id, post.channel, post.thread);
+      if (wait) this.db.prepare(`INSERT INTO model_waits(event_id, model, error, notice) VALUES (?, ?, ?, ?)
+        ON CONFLICT(model, error) DO NOTHING`).run(result.event_id, wait.model, result.error, wait.notice);
+      if (post) this.db.prepare('INSERT INTO job_posts VALUES (?, ?, ?)').run(result.event_id, post.channel, post.thread);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  modelAnswered(model: string): void {
+    this.db.prepare('DELETE FROM model_waits WHERE model = ?').run(model);
+  }
+
+  pendingNotices(): string[] {
+    return this.db.prepare('SELECT event_id FROM model_waits WHERE notice IS NOT NULL ORDER BY rowid')
+      .all().map((row) => row.event_id as string);
+  }
+
+  // A job, serve or a good answer may have taken the notice since the list was read.
+  claimNotice(id: string, now: number): string | undefined {
+    const row = this.db.prepare(`UPDATE model_waits SET claimed_at = ? WHERE event_id = ? AND notice IS NOT NULL
+      AND (claimed_at IS NULL OR claimed_at < ?) RETURNING notice`).get(now, id, now - 60_000);
+    return row?.notice as string | undefined;
+  }
+
+  finishNotice(id: string, now: number, sent: boolean): void {
+    this.db.prepare(`UPDATE model_waits SET claimed_at = NULL, notice = CASE WHEN ? THEN NULL ELSE notice END
+      WHERE event_id = ? AND claimed_at = ?`).run(Number(sent), id, now);
   }
 
   jobPost(eventId: string): Post | undefined {

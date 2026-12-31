@@ -120,7 +120,7 @@ async function main() {
     const answer = router(config, role, pick, pickable, tools,
       shared ? () => sharedNotes(shared) : undefined, models);
     if (spec) {
-      // Exit 1 unless the post is delivered, now or by an earlier run, so the timer's OnFailure fires.
+      // Waiting has its own notice. Keep the timer's OnFailure for failures that need attention.
       const client = webClient(config);
       const offer = config.approvals ? async (event: Parameters<typeof collect>[3]) => {
         const proposals = new Proposals(config.state_path);
@@ -131,7 +131,7 @@ async function main() {
         }
       } : undefined;
       const result = await job(config, state, answer, jobSlack(client), spec, AbortSignal.timeout(spec.timeout_s * 1000), offer);
-      if (result.status !== 'delivered') process.exitCode = 1;
+      if (result.status !== 'delivered' && result.status !== 'waiting') process.exitCode = 1;
     } else if (command === 'serve') {
       const checkScopes = slackScopeCheck(config, webClient(config, 10_000));
       const health = config.health_path

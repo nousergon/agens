@@ -545,7 +545,7 @@ const time = (minute: number) => new Date(minute * MIN).toISOString();
 const sub = (number: number, minute = 0) => ({ number, state: 'open', created_at: time(0), updated_at: time(minute),
   repository_url: 'https://api.github.com/repos/example/strategy', user: { login: 'person' } });
 
-async function watch(runs = 10, stopped = 'done') {
+async function watch(runs = 10, stopped = 'done', finishFirst = true) {
   const track = { repo: 'example/strategy', number: 7, runner: 'api' as const };
   leads.tracks = [track];
   leads.builders = ['Builder[bot]'];
@@ -561,7 +561,7 @@ async function watch(runs = 10, stopped = 'done') {
     fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped });
     fires.setOutcome(id, 'applied');
   };
-  end(1);
+  if (finishFirst) end(1);
   const fetch = vi.spyOn(globalThis, 'fetch');
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
@@ -573,6 +573,59 @@ async function watch(runs = 10, stopped = 'done') {
   };
   return { pass, end, fetch, info, warn, proposals };
 }
+
+it('waiting preserves all ten runs and backs off from settlement to four hours, resetting after success', async () => {
+  const { proposals, pass, end, info } = await watch(10, 'done', false);
+  try {
+    const grant = proposals.latestStart('example/strategy#7')!;
+    let minute = 1;
+    for (const delay of [30, 60, 120, 240, 240]) {
+      const run = fires.live()[0]!;
+      fires.move(run.fire_id, ['running'], 'waiting', { ended_at: minute * MIN, error: 'model_limit' });
+      expect(fires.ofProposal(grant.id)).toHaveLength(0);
+      minute += delay;
+      expect(await pass(minute - 1, [])).toBe(true);
+      expect(fires.live()).toEqual([]);
+      expect(info.mock.calls.at(-1)?.[0]).toMatchObject({ tracks: [{ waiting: true, needs: [] }] });
+      expect(await pass(minute, [])).toBe(true);
+      const next = fires.live()[0]!;
+      expect(JSON.parse(readFileSync(join(folder, `start-${next.fire_id}.json`), 'utf8'))).toMatchObject({ run: 1, runs: 10 });
+      minute++;
+    }
+    end(minute);
+    await pass(minute + 20, []);
+    const second = fires.live()[0]!;
+    fires.move(second.fire_id, ['running'], 'waiting', { ended_at: (minute + 21) * MIN, error: 'model_down' });
+    await pass(minute + 51, []);
+    const retry = fires.live()[0]!;
+    expect(runReasons(retry)).toEqual([{ reason: 'empty', item: null }]);
+    expect(fires.ofProposal(grant.id)[1]?.fire_id).toBe(retry.fire_id);
+  } finally {
+    proposals.close();
+    vi.restoreAllMocks();
+  }
+});
+
+it('a slow check cannot bypass the doubled delay after a faster retry also waits', async () => {
+  const { proposals, pass } = await watch(1, 'done', false);
+  try {
+    const wait = (minute: number) => fires.move(fires.live()[0]!.fire_id, ['running'], 'waiting',
+      { ended_at: minute * MIN, error: 'model_limit' });
+    wait(1);
+    const slow = await check(leads, fires, async () => [], async () => {
+      await pass(31, []);
+      wait(32);
+      return 0;
+    }, 31 * MIN, proposals);
+    expect(slow).toBe(true);
+    expect(fires.live()).toEqual([]);
+    await pass(92, []);
+    expect(fires.live()).toHaveLength(1);
+  } finally {
+    proposals.close();
+    vi.restoreAllMocks();
+  }
+});
 
 it('a lead stops at night and nobody knows until noon, or the next failure is hidden by the first', async () => {
   const { proposals, pass, info } = await watch(3);
