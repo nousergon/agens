@@ -249,18 +249,29 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
   for (const row of store.expire(now)) log.info({ event: 'proposal_expired', ...fields(row) });
   // Expired cards, unit refusals before handoff and outcomes written by the lead unit.
   for (const row of store.unshown(now)) {
-    if (await showCard(client, row)) store.setShown(row);
+    if (row.status === 'approved') {
+      // A place may have opened while an earlier card was being updated.
+      if (store.get(row.id)?.status !== 'approved') continue;
+      if (await post(client, row, 'The start waits until another lead has finished its run.', {})) store.markWaiting(row.id, now);
+      else ok = false;
+      continue;
+    }
+    const refused = row.kind === 'lead_start' && row.status === 'failed' && row.error !== 'start_unwritten';
+    const line = row.error === 'lead_limit' ? 'The start failed after waiting 24 hours for a free place (lead_limit).' : outcome(row);
+    if (await showCard(client, row) && (!refused || await post(client, row, line, {}))) store.setShown(row);
     else ok = false;
   }
   for (const listed of store.lateApprovals(now - LATE_MS)) {
     // Read again: a lead check may have taken the start while an earlier line was being posted.
     const row = store.get(listed.id)!;
-    if (row.status !== 'approved' || row.shown !== null) continue;
+    if (row.status !== 'approved' || row.shown !== null || row.lead_checked_at !== listed.lead_checked_at) continue;
     const lead = row.kind === 'lead_start';
     log.warn(lead ? { event: 'lead_start_late', ...fields(row), reason: 'start_not_taken' }
       : { event: 'write_late', ...fields(row) });
     const target = row.kind === 'unit_start' ? 'unit start' : 'GitHub';
-    if (await post(client, row, lead ? LATE_START : `No ${target} outcome after 10 minutes. Check the executor and host.`, {})) store.markLate(row.id);
+    const late = row.lead_checked_at == null ? LATE_START
+      : 'The host has not checked this waiting start for over 10 minutes. Check that lead check is running.';
+    if (await post(client, row, lead ? late : `No ${target} outcome after 10 minutes. Check the executor and host.`, {})) store.markLate(row);
     else ok = false;
   }
   for (const listed of fires?.recentGranted(now) ?? []) {

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { showAll } from '../src/act.js';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
@@ -197,19 +198,183 @@ it('a missing routine token is refused before any lease is taken', async () => {
   expect(fires.live()).toEqual([]);
 });
 
-it('an approved start past the live-lead limit, or for a track since unlisted, starts nothing and says why', async () => {
+function starts() {
   const proposals = new Proposals(join(folder, 'state.db'));
-  const approve = (number: number) => {
+  const approve = (number: number, at = 1) => {
     const row = proposals.add(`Ev-${number}`, JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number }),
-      { channel: 'C', thread: '1' }, 0, Number.MAX_SAFE_INTEGER)!;
-    proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
+      { channel: 'C', thread: '1' }, 0, MIN)!;
+    proposals.setCard(row.id, `card-${number}`);
+    proposals.decide(row.id, 'approved', 'UAPPROVER', at);
     return row.id;
   };
+  const runner = vi.fn(() => ({ routine: ok, reach: up }));
+  const postMessage = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
+  const show = (now: number) => showAll({ leads } as Config, proposals,
+    { chat: { postMessage, update: async () => {} } }, now, fires);
+  return { proposals, approve, runner, postMessage, show };
+}
+
+it('an approved start is lost because two leads are busy', async () => {
+  const { proposals, approve, runner } = starts();
+  leads.max_live = 2;
+  leads.tracks.push(t(10));
+  const busy = await fire(leads, fires, ok, t(7), 0, up);
+  await fire(leads, fires, ok, t(8), 0, up);
+  const later = approve(9, 2);
+  const first = approve(10);
+  expect(await start(leads, fires, proposals, runner, MIN)).toBe(true);
+  expect(runner).not.toHaveBeenCalled();
+  expect(proposals.approved('lead_start').map((row) => row.id)).toEqual([first, later]);
+  settle(fires, busy.fire_id, 2 * MIN);
+  await start(leads, fires, proposals, runner, 6 * MIN);
+  expect(proposals.get(first)).toMatchObject({ status: 'done', error: null });
+  expect(proposals.get(later)?.status).toBe('approved');
+  expect(runner).toHaveBeenCalledExactlyOnceWith(t(10));
+  proposals.close();
+});
+
+it('a busy minute raises an alert while another check probes the last place', async () => {
+  const { proposals, approve, runner } = starts();
+  const first = approve(7);
+  const waiting = approve(8);
+  const reach = async () => {
+    expect(await start(leads, fires, proposals, runner, 3)).toBe(true);
+    expect(await check(leads, fires, async () => [], noItems, 3, proposals)).toBe(true);
+  };
+  expect(await start(leads, fires, proposals, () => ({ routine: ok, reach }), 2)).toBe(true);
+  expect(runner).not.toHaveBeenCalled();
+  expect(proposals.get(first)?.status).toBe('done');
+  expect(proposals.get(waiting)?.status).toBe('approved');
+  proposals.close();
+});
+
+it('an overlapping check with a broken runner cannot refuse a start being probed or raise an alert', async () => {
+  const { proposals, approve } = starts();
+  const id = approve(8);
+  const broken = vi.fn(() => { throw new FixedError('missing_credential'); });
+  const reach = async () => {
+    expect(await start(leads, fires, proposals, broken, 3)).toBe(true);
+  };
+  const routine = vi.fn(ok);
+  expect(await start(leads, fires, proposals, () => ({ routine, reach }), 2)).toBe(true);
+  expect(broken).not.toHaveBeenCalled();
+  expect(routine).toHaveBeenCalledTimes(1);
+  expect(proposals.get(id)?.status).toBe('done');
+  proposals.close();
+});
+
+it('a slower check cannot repeat an approved start after the faster check’s fire has ended', async () => {
+  const { proposals, approve, runner } = starts();
+  approve(8);
+  const stale = proposals.approved('lead_start');
+  await start(leads, fires, proposals, runner, 2);
+  settle(fires, fires.live()[0]!.fire_id, 3);
+  vi.spyOn(proposals, 'approved').mockReturnValueOnce(stale);
+  expect(await start(leads, fires, proposals, runner, 4)).toBe(true);
+  expect(runner).toHaveBeenCalledTimes(1);
+  proposals.close();
+});
+
+it('a stopped check leaves an unfinished routine start that must raise an alert', async () => {
+  const { proposals, approve } = starts();
+  const id = approve(8);
+  expect(fires.begin('pending', 'example/strategy#8', 2, leads.max_live, null, undefined,
+    (db) => proposals.claim(id, db, 2))).toBe('ok');
+  expect(await check(leads, fires, async () => [], noItems, 5 * MIN, proposals)).toBe(false);
+  proposals.close();
+});
+
+it('a lost routine answer raises an alert even during the approved start timeout', async () => {
+  const { proposals, approve } = starts();
+  approve(8);
+  const routine = async () => { throw new FixedError('routine_unconfirmed'); };
+  expect(await start(leads, fires, proposals, () => ({ routine, reach: up }), 2)).toBe(false);
+  expect(await check(leads, fires, async () => [], noItems, 3, proposals)).toBe(false);
+  proposals.close();
+});
+
+it('an unreachable routine host still fails the check of an approved start', async () => {
+  const { proposals, approve } = starts();
+  const id = approve(8);
+  const reach = async () => { throw new TypeError('fetch failed'); };
+  expect(await start(leads, fires, proposals, () => ({ routine: ok, reach }), 2)).toBe(false);
+  expect(proposals.get(id)).toMatchObject({ status: 'failed', error: 'routine_unreachable' });
+  expect(fires.live()).toEqual([]);
+  proposals.close();
+});
+
+it('a waiting start is told every five minutes', async () => {
+  const { proposals, approve, runner, show, postMessage } = starts();
   await fire(leads, fires, ok, t(7), 0, up);
-  const [limited, unlisted] = [approve(8), approve(99)];
-  expect(await start(leads, fires, proposals, () => ({ routine: ok, reach: up }))).toBe(false);
-  expect([proposals.get(limited), proposals.get(unlisted)]).toMatchObject([
-    { status: 'failed', error: 'lead_limit' }, { status: 'failed', error: 'track_not_listed' }]);
+  approve(8);
+  for (const minute of [1, 6, 11]) {
+    expect(await start(leads, fires, proposals, runner, minute * MIN)).toBe(true);
+    expect(await show(minute * MIN)).toBe(true);
+  }
+  expect(postMessage.mock.calls).toEqual([[{ channel: 'C', thread_ts: 'card-8',
+    text: 'The start waits until another lead has finished its run.' }]]);
+  proposals.close();
+});
+
+it('a stopped checker leaves a waiting start silent, and recovery repeats the waiting line', async () => {
+  const { proposals, approve, runner, show, postMessage } = starts();
+  await fire(leads, fires, ok, t(7), 0, up);
+  approve(8);
+  await start(leads, fires, proposals, runner, MIN);
+  await show(MIN);
+  await show(11 * MIN);
+  expect(postMessage).toHaveBeenCalledTimes(1);
+  await show(12 * MIN);
+  expect(postMessage.mock.calls[1]![0].text).toContain('not checked');
+  await show(13 * MIN);
+  await start(leads, fires, proposals, runner, 14 * MIN);
+  await show(14 * MIN);
+  expect(postMessage).toHaveBeenCalledTimes(2);
+  proposals.close();
+});
+
+it('a newly claimed start looks lost after a long wait for capacity', async () => {
+  const { proposals, approve, runner } = starts();
+  const busy = await fire(leads, fires, ok, t(7), 0, up);
+  approve(8);
+  await start(leads, fires, proposals, runner, MIN);
+  settle(fires, busy.fire_id, 19 * MIN);
+  const routine = async () => {
+    expect(proposals.unshown(20 * MIN)).toEqual([]);
+    expect(proposals.unshown(36 * MIN)).toMatchObject([{ error: 'send_pending' }]);
+    return { session_url: 'https://claude.ai/code/session_x' };
+  };
+  expect(await start(leads, fires, proposals, () => ({ routine, reach: up }), 20 * MIN)).toBe(true);
+  proposals.close();
+});
+
+it('a start waits for ever', async () => {
+  const { proposals, approve, runner, show, postMessage } = starts();
+  await fire(leads, fires, ok, t(7), 0, up);
+  const id = approve(8);
+  const day = 24 * 60 * MIN;
+  await start(leads, fires, proposals, runner, day);
+  expect(proposals.get(id)?.status).toBe('approved');
+  await show(day);
+  expect(await start(leads, fires, proposals, runner, day + 1)).toBe(true);
+  expect(proposals.get(id)).toMatchObject({ status: 'failed', error: 'lead_limit' });
+  postMessage.mockRejectedValueOnce(new Error('slack down'));
+  expect(await show(day + 1)).toBe(false);
+  expect(await show(day + 2)).toBe(true);
+  await show(day + 3);
+  expect(postMessage).toHaveBeenCalledTimes(3);
+  expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: 'card-8', text: expect.stringMatching(/24 hours.*lead_limit/) }));
+  proposals.close();
+});
+
+it('a track since unlisted is refused in its thread even when all places are taken', async () => {
+  const { proposals, approve, runner, show, postMessage } = starts();
+  await fire(leads, fires, ok, t(7), 0, up);
+  const id = approve(99);
+  expect(await start(leads, fires, proposals, runner, 2)).toBe(true);
+  expect(proposals.get(id)).toMatchObject({ status: 'failed', error: 'track_not_listed' });
+  await show(2);
+  expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ text: expect.stringContaining('track_not_listed') }));
   proposals.close();
 });
 
