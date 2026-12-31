@@ -199,8 +199,10 @@ const schema = z.object({
     max_words: z.int().min(100).max(5000).default(900), publish_wait_s: z.int().min(0).max(120).default(0) }).optional(),
 }).superRefine((config, ctx) => {
   if (!config.todo) return;
-  if (!config.channels.includes(config.todo.channel)) fail(ctx, [['todo', 'channel']]);
-  if (!config.todo.tell.users.every((user) => config.users.includes(user))) fail(ctx, [['todo', 'tell', 'users']]);
+  if (!config.channels.includes(config.todo.channel)) fail(ctx, [['todo', 'channel'], ['channels']]);
+  if (!config.todo.tell.users.every((user) => config.users.includes(user))) {
+    fail(ctx, [['todo', 'tell', 'users'], ['users']]);
+  }
 }).superRefine((config, ctx) => {
   if (!isRecord(config)) return;
   const path = config.policy_context_path;

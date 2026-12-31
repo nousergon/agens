@@ -35,7 +35,7 @@ export const canvasId = z.string().regex(/^[A-Z0-9]+$/);
 const todoState = z.strictObject({
   canvas: canvasId, generated: z.int(), last: z.int().optional(),
   items: z.record(todoItem, z.strictObject({
-    told: z.boolean(), tick: z.int().optional(),
+    told: z.boolean(), tick: z.int().optional(), askTick: z.uuidv4().nullable(),
     moving: z.strictObject({ id: z.string().min(1), fromDone: z.boolean() }).optional(),
   })),
 });

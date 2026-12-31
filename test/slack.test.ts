@@ -230,6 +230,46 @@ it('slack failures at start or after connecting never log a credential', async (
   }
 }, 60_000);
 
+it('serve retries a failed canvas read five minutes from startup even after a slow response', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agens-canvas-'));
+  const items_path = join(dir, 'items.json');
+  const settings: Config = { ...config(dir, 0), channels: ['CEXAMPLE'], todo: { channel: 'CEXAMPLE', items_path,
+    tell: { users: ['UREADER'], timezone: 'UTC', from_hour: 8, to_hour: 18, every_minutes: 60 } } };
+  const state = new State(settings);
+  vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
+  vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
+  vi.spyOn(SocketModeReceiver.prototype, 'start').mockResolvedValue({ ok: true });
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
+  vi.spyOn(log, 'info').mockImplementation(() => {});
+  let reads = 0;
+  vi.spyOn(WebClient.prototype, 'apiCall').mockImplementation(async (method) => {
+    if (method === 'auth.test') return { ok: true, user_id: settings.bot_user, bot_id: 'BBOT' };
+    if (method === 'conversations.info') return { ok: true, channel: { properties: { canvas: { file_id: 'FCANVAS' } } } };
+    if (method !== 'canvases.getContent') throw new Error('unexpected Slack method');
+    if (++reads === 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      throw Object.assign(new Error('private'), { data: { error: 'canvas_not_found' } });
+    }
+    return { ok: true, document_content: { markdown: '## To do\n## Done this week' } };
+  });
+  vi.useFakeTimers();
+  try {
+    writeFileSync(items_path, JSON.stringify({ generated_utc: new Date().toISOString(), rows: [] }));
+    const transport = slack(settings, state, new Catalog(async () => []));
+    await transport.start(new Runtime(settings, state, vi.fn(), transport.send, transport.history));
+    await vi.advanceTimersByTimeAsync(299_999);
+    expect(reads).toBe(1);
+    expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ error: 'todo_pass_failed', platform: 'canvas_not_found' }));
+    await vi.advanceTimersByTimeAsync(1);
+    expect(reads).toBe(2);
+    expect(warn).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+    state.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it.each(['approvals', 'leads'])('Home publishes the model with %s only for a listed user in the configured workspace and app', async (feature) => {
   const dir = mkdtempSync(join(tmpdir(), 'agens-home-'));
   const settings: Config = config(dir, 0);

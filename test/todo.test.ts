@@ -25,9 +25,9 @@ class Canvas {
   parse(markdown: string) {
     return (markdown.match(/```[^]*?```|[^\n]+/g) ?? []).map((text) => ({ id: String(++this.next), text }));
   }
-  tick(item: string) {
+  tick(item: string, checked = true) {
     const part = this.parts.find((p) => p.text.endsWith(`(${item})`))!;
-    part.text = part.text.replace('[ ]', '[x]');
+    part.text = part.text.replace(/^- \[[ x]\]/, checked ? '- [x]' : '- [ ]');
   }
 
   async apiCall(method: string, args: Record<string, unknown> = {}) {
@@ -175,6 +175,66 @@ it('a ticked ask needs both permissions and stores one completed close across pa
   expect(JSON.parse(rows[0]!.content)).toEqual({ kind: 'github_issue_edit', repo: 'example/widgets',
     number: 13, state: 'closed', reason: 'completed' });
   expect(slack.markdown).toContain('- [x]');
+});
+
+it('a rejected ask can be ticked again without repeating a continuous tick after restart', async () => {
+  config.approvals!.unattended!.max_per_hour = 1;
+  write([ask, { ...ask, item: 'widgets#14', url: 'https://github.com/example/widgets/issues/14' }]);
+  await pass();
+  slack.tick('widgets#14');
+  await pass();
+  slack.tick(ask.item);
+  await pass(5);
+  const pending = proposals.uncarded(start).find((row) => row.status === 'pending')!;
+  expect(proposals.decide(pending.id, 'rejected', 'UREADER', start + 6 * minute)).toBe(true);
+  state.close();
+  state = new State(config);
+  await pass(10);
+  expect(proposals.uncarded(start)).toHaveLength(1);
+  slack.tick(ask.item, false);
+  await pass(15);
+  slack.tick(ask.item);
+  write([ask], 65);
+  await pass(65);
+  await pass(70);
+  const retry = proposals.uncarded(start + 70 * minute);
+  expect(retry).toHaveLength(2);
+  expect(retry[1]).toMatchObject({ content: pending.content, status: 'approved', decided_by: 'unattended' });
+});
+
+it('remembers an untick even when resuming another item’s move fails', async () => {
+  write([merge, ask]);
+  await pass();
+  slack.tick(ask.item);
+  await pass();
+  write([ask]);
+  slack.locked = 'delete';
+  await pass();
+  expect(slack.markdown.match(/widgets#12/g)).toHaveLength(2);
+  slack.tick(ask.item, false);
+  await pass();
+  expect(passStatus()).toBe('failed');
+  slack.locked = '';
+  slack.tick(ask.item);
+  await pass();
+  await pass();
+  expect(proposals.uncarded(start)).toHaveLength(2);
+});
+
+it('a returned ask gets one new proposal when checked again', async () => {
+  write([ask]);
+  await pass();
+  slack.tick(ask.item);
+  await pass();
+  write([]);
+  await pass();
+  write([ask]);
+  await pass();
+  expect(proposals.uncarded(start)).toHaveLength(1);
+  slack.tick(ask.item);
+  await pass();
+  await pass();
+  expect(proposals.uncarded(start)).toHaveLength(2);
 });
 
 it('missing, broken, partial and stale snapshots never reach Slack', async () => {
@@ -332,6 +392,27 @@ it('a stalled Slack call invalidates the previous result and raises an overdue a
     expect(passStatus()).toBe('failed');
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it('refuses a missing stored ask tick instead of proposing the same close again', async () => {
+  write([ask]);
+  await pass();
+  slack.tick(ask.item);
+  await pass();
+  const db = new DatabaseSync(config.state_path);
+  try {
+    db.prepare("UPDATE todo SET value = json_remove(value, ?)").run(`$.items."${ask.item}".askTick`);
+    const stored = () => db.prepare('SELECT value FROM todo').get();
+    const damaged = stored();
+    slack.calls.length = 0;
+    await pass();
+    expect(passStatus()).toBe('failed');
+    expect(slack.calls).toEqual([]);
+    expect(stored()).toEqual(damaged);
+    expect(proposals.uncarded(start)).toHaveLength(1);
+  } finally {
+    db.close();
   }
 });
 

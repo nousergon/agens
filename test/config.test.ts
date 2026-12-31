@@ -244,8 +244,10 @@ it('limits todo to listed channels, recipients and a valid local time window', (
   const todo = { channel: 'CEXAMPLE', items_path: 'items.json', tell };
   writeFileSync(path, JSON.stringify({ ...base(), todo }));
   expect(loadConfig(path).todo).toEqual(todo);
-  expect(failed({ ...base(), todo: { ...todo, channel: 'COTHER' } }).fields).toContain('todo.channel');
-  for (const change of [{ users: ['UOTHER'] }, { users: [] }, { timezone: 'Bad/Zone' },
+  expect(failed({ ...base(), todo: { ...todo, channel: 'COTHER' } }).fields).toEqual(['todo.channel', 'channels']);
+  const mixed = { ...tell, users: ['UREADER', 'UOTHER'] };
+  expect(failed({ ...base(), todo: { ...todo, tell: mixed } }).fields).toEqual(['todo.tell.users', 'users']);
+  for (const change of [{ users: [] }, { timezone: 'Bad/Zone' },
     { from_hour: 24 }, { to_hour: 8 }, { every_minutes: 0 }]) {
     expect(failed({ ...base(), todo: { ...todo, tell: { ...tell, ...change } } }).error).toBe('invalid_config');
   }

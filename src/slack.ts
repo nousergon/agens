@@ -392,11 +392,10 @@ export function slack(config: Config, state: State, catalog: Catalog,
       if (proposals) keepCards(proposals, app.client);
       keepNotices(config, app.client);
       if (config.todo) {
-        const tick = async () => {
-          await todoPass(config, state, app.client, proposals);
-          setTimeout(() => void tick(), todoInterval).unref();
-        };
-        void tick();
+        // todoPass skips the tick if the previous pass is still running.
+        const tick = () => void todoPass(config, state, app.client, proposals);
+        tick();
+        setInterval(tick, todoInterval).unref();
       }
     },
   };

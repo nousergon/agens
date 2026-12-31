@@ -105,7 +105,7 @@ Set `todo.tell.users` to a nonempty list of listed users, `timezone` to a time z
 and `every_minutes` to the minimum interval between mentions. Reinstall the app with
 `canvases:read`, `canvases:write`, `channels:read` and `groups:read` for canvas access and channel lookup.
 
-`serve` reads the file at start and every five minutes after a pass finishes. Supply a fresh
+`serve` reads the file at start and every five minutes, skipping a start if the previous pass is still running. Supply a fresh
 `generated_utc` timestamp and one row per item. For example,
 
 ```json
@@ -127,7 +127,9 @@ if a file generated at least ten minutes after the tick was seen still lists it.
 Anyone who can tick an `ask` can request its closure. Restrict canvas editing accordingly.
 The displayed issue URL must match the file, GitHub host, item and a repository in `approvals.repos`. Enable
 `approvals.unattended` with `github_issue_edit` in `kinds` and run the usual approved-actions executor.
-The hourly approval limit still applies. The box stays checked until the row goes away.
+Agens submits one proposal per observed tick. The hourly approval limit still applies.
+To retry a failed or rejected close, uncheck the box, let a pass see it unchecked, then check it again.
+If the row disappears and returns, its new checkbox also starts unchecked.
 Only the new-item notice mentions the configured users. Agens records the batch before sending,
 so a failed send can lose a notice.
 

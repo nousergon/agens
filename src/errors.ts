@@ -35,7 +35,8 @@ const sdkCodes = new Set<unknown>([
 ]);
 // Error strings that Slack's Web API documents.
 const platformErrors = new Set<unknown>([
-  'canvas_editing_locked', 'invalid_auth', 'not_authed', 'account_inactive', 'token_revoked', 'token_expired', 'ratelimited',
+  'canvas_editing_locked', 'canvas_not_found',
+  'invalid_auth', 'not_authed', 'account_inactive', 'token_revoked', 'token_expired', 'ratelimited',
   'missing_scope', 'not_allowed_token_type', 'channel_not_found', 'not_in_channel', 'is_archived',
   'msg_too_long', 'no_text', 'invalid_arguments', 'request_timeout', 'service_unavailable', 'internal_error',
   'fatal_error', 'already_reacted', 'no_reaction', 'invalid_name', 'message_not_found', 'too_many_reactions',

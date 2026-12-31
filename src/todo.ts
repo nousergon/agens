@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { WebClient } from '@slack/web-api';
 import { z } from 'zod';
@@ -47,7 +48,7 @@ function line(row: Row) {
   return `- [ ] [${title}](${row.url}) ${marker(row.item)}`;
 }
 
-function closeAsk(config: Config, store: Proposals | undefined, row: Row, task: string, now: number) {
+function closeAsk(config: Config, store: Proposals | undefined, row: Row, task: string, tick: string, now: number) {
   const url = new URL(row.url);
   const [, owner, name, number] = /^\/([^/]+)\/([^/]+)\/issues\/(\d+)\/?$/.exec(url.pathname) ?? [];
   const action: Action = { kind: 'github_issue_edit', repo: `${owner}/${name}`, number: Number(number),
@@ -60,7 +61,7 @@ function closeAsk(config: Config, store: Proposals | undefined, row: Row, task: 
     || permissionRefusal(config, action) || !allowedUnattended(config, action)) {
     return false;
   }
-  const added = store.add(`todo:${row.item}`, JSON.stringify(action), { channel: config.todo!.channel, thread: '' },
+  const added = store.add(`todo:${row.item}:${tick}`, JSON.stringify(action), { channel: config.todo!.channel, thread: '' },
     now, now + rules.expire_minutes * minute, rules.unattended!.max_per_hour);
   if (added?.status === 'pending') log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour' });
   return true;
@@ -158,31 +159,38 @@ async function sync(config: Config, state: State, client: Client, proposals: Pro
     if (id) await edit('insert_after', id, text);
     return !!id;
   };
-  // Complete either direction of an interrupted move before acting on a newer snapshot.
+  // Persist every observed tick and untick before a Slack error can interrupt another item's move.
   for (const [item, task] of tasks) {
     if (!rows.has(item) && !saved.items[item]) continue;
-    const entry = saved.items[item] ??= { told: true };
-    if (dates.has(item) && !duplicates.has(item) && entry.moving) {
-      const id = await lookup(marker(item), false, entry.moving.id);
-      if (id) {
-        await edit('delete', id);
-        if (entry.moving.fromDone) dates.delete(item);
-        else tasks.delete(item);
-        delete entry.moving;
-      } else {
-        duplicates.add(item);
-        continue;
-      }
-    }
-    if (duplicates.has(item) || (dates.has(item) && tasks.has(item))) {
+    const entry = saved.items[item] ??= { told: true, askTick: null };
+    if (duplicates.has(item) || (dates.has(item) && !entry.moving)) {
       duplicates.add(item);
       warn('todo_section_unresolved');
       continue;
     }
-    if (rows.get(item)?.kind === 'merge' && task.startsWith('- [x]')) entry.tick ??= now;
+    const checked = task.startsWith('- [x]') && rows.get(item)?.kind;
+    if (checked === 'ask') entry.askTick ??= randomUUID();
+    else entry.askTick = null;
+    if (checked === 'merge') entry.tick ??= now;
     else delete entry.tick;
   }
   save();
+
+  // Complete either direction of an interrupted move before acting on a newer snapshot.
+  for (const item of tasks.keys()) {
+    const entry = saved.items[item];
+    if (!entry?.moving || !dates.has(item) || duplicates.has(item)) continue;
+    const id = await lookup(marker(item), false, entry.moving.id);
+    if (!id) {
+      duplicates.add(item);
+      continue;
+    }
+    await edit('delete', id);
+    if (entry.moving.fromDone) dates.delete(item);
+    else tasks.delete(item);
+    delete entry.moving;
+    save();
+  }
 
   const move = async (item: string, destination: typeof open | typeof done, text: string) => {
     const id = await lookup(marker(item));
@@ -234,8 +242,8 @@ async function sync(config: Config, state: State, client: Client, proposals: Pro
     if (!row) {
       const ticked = task.replace('- [ ]', '- [x]').replace(/, still open$/, '');
       await move(item, done, `${ticked} ${date}`);
-    } else if (row.kind === 'ask' && task.startsWith('- [x]')) {
-      if (await lookup(marker(item)) && !closeAsk(config, proposals, row, task, now)) warn('todo_close_refused');
+    } else if (entry.askTick) {
+      if (await lookup(marker(item)) && !closeAsk(config, proposals, row, task, entry.askTick, now)) warn('todo_close_refused');
     } else if (entry.tick !== undefined && generated >= entry.tick + 10 * minute) {
       const id = await lookup(marker(item));
       if (id) {
@@ -262,8 +270,9 @@ async function sync(config: Config, state: State, client: Client, proposals: Pro
       warn('todo_section_unresolved');
       continue;
     }
-    const entry = saved.items[row.item] ??= { told: false };
+    const entry = saved.items[row.item] ??= { told: false, askTick: null };
     delete entry.tick;
+    entry.askTick = null;
     save();
     const text = line(row);
     const added = dates.has(row.item) ? await move(row.item, open, text) : await insert(open, text);
