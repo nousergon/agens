@@ -995,8 +995,13 @@ export async function lead(args: string[]): Promise<boolean> {
     const proposals = new Proposals(config.state_path);
     try {
       const started = await start(leads, fires, proposals, perTrack);
+      let written = true;
+      if (!leads.tracks.length && leads.run && config.approvals && !config.approvals.github_token_file) {
+        const { act } = await import('./act.js');
+        written = await act(config, proposals, undefined, undefined);
+      }
       const token = installationToken(config.bash!.github_app!);
-      return await check(leads, fires, comments(token), openItems(token), Date.now(), proposals) && started;
+      return await check(leads, fires, comments(token), openItems(token), Date.now(), proposals) && started && written;
     } finally {
       proposals.close();
     }
