@@ -139,7 +139,7 @@ type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknow
 export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
-  unit_state: string | null; url: string | null; error: string | null; shown: string | null;
+  lead_checked_at?: number | null; unit_state: string | null; url: string | null; error: string | null; shown: string | null;
 };
 export const UNATTENDED = 'unattended';
 // Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
@@ -173,7 +173,8 @@ export class Proposals {
     `);
     // The last shown lead outcome, and the lease shared by serving and one-shot card posters.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
-    for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT']]) {
+    for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT'],
+      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
@@ -263,7 +264,8 @@ export class Proposals {
   unshown(now: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NOT NULL
       AND ((kind = 'lead_start' AND (status IN ('done', 'failed')
-          OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?))))
+          OR (status = 'approved' AND lead_checked_at IS NOT NULL AND wait_posted_at IS NULL)
+          OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR COALESCE(lead_checked_at, decided_at) < ?))))
         OR (kind = 'unit_start' AND status = 'failed' AND id NOT IN (SELECT id FROM host_writes))
         OR (status = 'expired' AND expires_at > ?))
       AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS, now - RECENT_MS) as Row[];
@@ -281,12 +283,13 @@ export class Proposals {
   // Approvals still waiting since before `cutoff`, whose thread has not been told yet.
   lateApprovals(cutoff: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE status = 'approved'
-      AND card_ts IS NOT NULL AND decided_at < ? AND shown IS NULL ORDER BY rowid`).all(cutoff) as Row[];
+      AND card_ts IS NOT NULL AND COALESCE(lead_checked_at, decided_at) < ? AND shown IS NULL ORDER BY rowid`).all(cutoff) as Row[];
   }
 
   // A later outcome still reaches the card because its status differs from the late notice.
-  markLate(id: string): void {
-    this.db.prepare(`UPDATE proposals SET shown = ? WHERE id = ? AND shown IS NULL`).run(LATE, id);
+  markLate(row: Row): void {
+    this.db.prepare(`UPDATE proposals SET shown = ? WHERE id = ? AND status = 'approved'
+      AND shown IS NULL AND lead_checked_at IS ?`).run(LATE, row.id, row.lead_checked_at ?? null);
   }
 
   setShown(row: Row): void {
@@ -353,11 +356,23 @@ export class Proposals {
     this.db.prepare('UPDATE host_writes SET posting_at = NULL WHERE id = ?').run(id);
   }
 
+  // A fresh check clears a late warning without repeating the waiting line or changing approval order.
+  waitForLead(id: string, now: number): void {
+    this.db.prepare(`UPDATE proposals SET lead_checked_at = ?, shown = NULL
+      WHERE id = ? AND kind = 'lead_start' AND status = 'approved'
+      AND (lead_checked_at IS NULL OR lead_checked_at < ?)`).run(now, id, now);
+  }
+
+  markWaiting(id: string, now: number): void {
+    this.db.prepare('UPDATE proposals SET wait_posted_at = ? WHERE id = ?').run(now, id);
+  }
+
   // Claim before send: the row says delivery_unknown until the outcome is written, so a crash
   // mid-send is never retried, by this process or another.
-  claim(id: string): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = 'delivery_unknown', error = 'send_pending'
-      WHERE id = ? AND status = 'approved' AND id NOT IN (SELECT id FROM host_writes)`).run(id).changes === 1;
+  claim(id: string, db = this.db, now = Date.now()): boolean {
+    return db.prepare(`UPDATE proposals SET status = 'delivery_unknown', error = 'send_pending',
+      lead_checked_at = CASE WHEN kind = 'lead_start' THEN ? END
+      WHERE id = ? AND status = 'approved' AND id NOT IN (SELECT id FROM host_writes)`).run(now, id).changes === 1;
   }
 
   // Refused before any claim, so nothing was sent.
