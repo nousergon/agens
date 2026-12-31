@@ -16,6 +16,7 @@ import { z } from 'zod';
 import { codexFolder, kept, routerBase, secret } from './config.js';
 import { classify, FixedError, ModelError } from './errors.js';
 import type { Turn } from './router.js';
+import type { Trace } from './trace.js';
 
 // Exported for its test only.
 export async function serveTools(tools: ToolSet, signal: AbortSignal, called: () => void) {
@@ -86,8 +87,9 @@ export async function planReply(options: {
   callSite: string; statePath?: string; state_path?: string; tools?: ToolSet; maxSteps?: number;
   // Called once for each model request: the prompt, and the request after each run of tool calls.
   requested?: () => void;
+  trace?: Trace;
 }) {
-  const { model, baseUrl, key, system, turns, signal } = options;
+  const { model, baseUrl, key, system, turns, signal, trace } = options;
   const statePath = options.statePath ?? options.state_path;
   signal.throwIfAborted();
   // The reply is the last message after the last tool call. A run of tool calls with no text between them
@@ -116,6 +118,7 @@ export async function planReply(options: {
     if (/[\r\n]/.test(key)) throw new FixedError('model_setup');
     // The connector knows which sign-in a model needs, and answers with a setup error when it is missing.
     signin = process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE || process.env.CLAUDE_CODE_OAUTH_TOKEN ? secret('CLAUDE_CODE_OAUTH_TOKEN') : '';
+    trace?.hide(signin);
     if (/[\r\n]/.test(signin)) throw new FixedError('model_setup');
     // Codex renews its own sign-in here. The bash sandbox denies this folder, even under a read path.
     if (kept(statePath)) {
@@ -149,7 +152,9 @@ export async function planReply(options: {
     throw new ModelError('model_setup', error);
   }
   settings.on('error', () => settings.destroy());
-  settings.end(routerBase(baseUrl).replace(/\/v1$/, '') + '\n' + key.replace(/^sk-/, '') + '\n' + signin + '\n');
+  const connectorKey = key.replace(/^sk-/, '');
+  trace?.hide(connectorKey);
+  settings.end(routerBase(baseUrl).replace(/\/v1$/, '') + '\n' + connectorKey + '\n' + signin + '\n');
   child.stdin.on('error', () => child.stdin!.destroy());
   const closed = once(child, 'close').then(() => undefined, () => undefined);
   let sessionId: string | undefined;
@@ -192,12 +197,15 @@ export async function planReply(options: {
         ...(options.maxSteps === undefined ? {} : { maxTurns: options.maxSteps }) } },
     }));
     options.requested?.();
-    const result = await agent.request<PromptResponse>('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt(turns) }] });
+    const text = prompt(turns);
+    const started = Date.now();
+    const result = await agent.request<PromptResponse>('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+    const reply = chunks.join('').trim();
+    trace?.chat(started, [{ role: 'system', content: system }, { role: 'user', content: text }], reply);
     signal.throwIfAborted();
     if (result.stopReason === 'max_turn_requests') throw new FixedError('tool_step_limit');
     if (result.stopReason !== 'end_turn') throw new ModelError('model_invalid');
     const authors = z.array(z.object({ model: z.string(), family: z.string() })).safeParse(result._meta?.workedBy);
-    const reply = chunks.join('').trim();
     if (!reply || !authors.success || authors.data.length !== 1 || !authors.data[0]?.model) {
       throw new ModelError('incomplete_router_response');
     }
