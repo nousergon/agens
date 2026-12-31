@@ -29,12 +29,12 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-function configFile(models: string[], picker?: { choosers: string[] }) {
+function configFile(model: string, picker?: { choosers: string[] }) {
   const path = join(dir, 'config.json');
   writeFileSync(path, JSON.stringify({
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
     state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models }, model_picker: picker,
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model }, model_picker: picker,
     ...(picker ? { health_path: join(dir, 'health.json') } : {}),
   }));
   return path;
@@ -58,7 +58,7 @@ function mockRouter(extra: Record<string, unknown> = {}, headers: Record<string,
 it('chat replies and scheduled jobs send distinct call sites to the router', async () => {
   mockRouter();
   const requests = vi.spyOn(globalThis, 'fetch');
-  const config = loadConfig(configFile(['example-primary-id']));
+  const config = loadConfig(configFile('example-primary-id'));
   const state = new State(config);
   try {
     await receive(config, state, vi.fn(), 'example-event');
@@ -76,7 +76,7 @@ it('model_list_comes_from_config_not_a_frozen_release', async () => {
   const requests = mockRouter();
   for (const id of ['example-first-id', 'example-updated-id']) {
     // A model change in the config takes effect even with surrounding whitespace.
-    const config = loadConfig(configFile([` ${id} `]));
+    const config = loadConfig(configFile(` ${id} `));
     await router(config, 'Example role')(...hello());
   }
   expect(requests.map(({ model }) => model)).toEqual(['example-first-id', 'example-updated-id']);
@@ -85,11 +85,11 @@ it('model_list_comes_from_config_not_a_frozen_release', async () => {
 it('bad_config_refuses_once_with_reason', async () => {
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
   const { argv, exitCode } = process;
-  process.argv = ['node', 'cli.js', 'serve', '--config', configFile([])];
+  process.argv = ['node', 'cli.js', 'serve', '--config', configFile('')];
   try {
     await import('../src/cli.js');
     expect(process.exitCode).toBe(1);
-    expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'command_failed', error: 'invalid_config', fields: ['router.models'] });
+    expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'command_failed', error: 'invalid_config', fields: ['router.model'] });
   } finally {
     process.argv = argv;
     process.exitCode = exitCode;
@@ -102,7 +102,7 @@ it('a router URL over plain http is accepted only on this machine, and credentia
     writeFileSync(path, JSON.stringify({
       workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
       state_path: ':memory:', context_path: 'role.md', context_sha256: '0'.repeat(64),
-      router: { base_url, key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+      router: { base_url, key_env: 'EXAMPLE_KEY', model: 'example-model' },
     }));
     return path;
   };
@@ -123,7 +123,7 @@ it('a router URL over plain http is accepted only on this machine, and credentia
 it('unknown_router_fields_do_not_fail_a_reply', async () => {
   const headers = { 'x-litellm-attempted-fallbacks': '1', 'x-litellm-model-id': 'Example-ID' };
   mockRouter({ future_field: { metadata: ['new'] } }, headers);
-  const config = loadConfig(configFile(['example-primary-id']));
+  const config = loadConfig(configFile('example-primary-id'));
   const state = new State(config);
   const send = vi.fn();
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
@@ -147,7 +147,7 @@ it('router failures log only their diagnosis and retry and notify by error class
     : Response.json({ error: { message: 'Echo: test-key Hello' } }, { status: 500 }));
   const output = (['debug', 'info', 'warn', 'error', 'log'] as const)
     .map((level) => vi.spyOn(console, level).mockImplementation(() => {}));
-  const config = loadConfig(configFile(['example-primary-id']));
+  const config = loadConfig(configFile('example-primary-id'));
   const state = new State(config);
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
   try {
@@ -206,7 +206,7 @@ it.each([
   ['empty', '', 'gave an empty or unusable answer.'],
   ['unattributed', '', 'gave an empty or unusable answer.'],
 ])('a picked model is replaced without a word on %s (%s)', async (code, after, reason) => {
-  const config = loadConfig(configFile(['a'], { choosers: ['UREADER'] }));
+  const config = loadConfig(configFile('a', { choosers: ['UREADER'] }));
   const state = new State(config);
   const requests: string[] = [];
   vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-01T00:00:00Z'));
@@ -240,7 +240,7 @@ it.each([
 
 it('credential_read_from_a_named_file_never_needs_the_environment', async () => {
   vi.stubEnv('EXAMPLE_KEY', undefined);
-  const config = loadConfig(configFile(['example-model']));
+  const config = loadConfig(configFile('example-model'));
   expect(() => router(config, 'Example role')).toThrow('missing_credential');
   vi.stubEnv('EXAMPLE_KEY_FILE', join(dir, 'absent'));
   expect(() => router(config, 'Example role')).toThrow('missing_credential');
@@ -256,11 +256,9 @@ it('credential_read_from_a_named_file_never_needs_the_environment', async () => 
   expect(auth).toBe('Bearer file-key');
 });
 
-const pickable = ['example-primary-id', 'example-second-id', 'example-third-id'];
-
 it('the shared notes go as their own system message after the role, read again for each request', async () => {
   const requests = mockRouter();
-  const config = loadConfig(configFile(['example-primary-id']));
+  const config = loadConfig(configFile('example-primary-id'));
   let notes = '';
   const answer = router(config, 'Example role', undefined, undefined, undefined, () => notes);
   await answer(...hello());
@@ -272,10 +270,10 @@ it('the shared notes go as their own system message after the role, read again f
   ]);
 });
 
-it('a pick the router no longer lists falls back to config order', async () => {
+it('a pick the router no longer lists restores the configured model', async () => {
   const requests = mockRouter();
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
+  const config = loadConfig(configFile('example-primary-id', { choosers: ['UREADER'] }));
   const state = new State(config);
   state.setPick('example-third-id', 'UREADER', 'then');
   let listed: string[] | null = null;
@@ -298,17 +296,22 @@ it('a pick the router no longer lists falls back to config order', async () => {
   } finally {
     state.close();
   }
-  // With no pick, use the first configured model.
-  const unsorted = loadConfig(configFile(['example-primary-id', 'example-third-id', 'example-second-id']));
-  await router(unsorted, 'Example role')(...hello());
-  expect(requests.at(-1)).toEqual({
-    model: 'example-primary-id',
-    messages: [{ role: 'system', content: 'Example role' }, { role: 'user', content: 'Hello' }],
-  });
+});
+
+it('before the first pick the router asks the configured model', async () => {
+  const requests = mockRouter();
+  const config = loadConfig(configFile('example-primary-id', { choosers: ['UREADER'] }));
+  const state = new State(config);
+  try {
+    await router(config, 'Example role', (ids) => state.getPick(ids)?.model ?? null, () => ['example-second-id'])(...hello());
+    expect(requests.map(({ model }) => model)).toEqual([config.router.model]);
+  } finally {
+    state.close();
+  }
 });
 
 it('the picker requests names for this key and keeps the last good list', async () => {
-  const config = loadConfig(configFile(pickable, { choosers: ['UREADER'] }));
+  const config = loadConfig(configFile('example-primary-id', { choosers: ['UREADER'] }));
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const headers: Headers[] = [];
   const legacy = [{ id: 'example-b' }, { id: 'example-a' }, { id: 'example-a' }];
@@ -366,14 +369,14 @@ it('the picker requests names for this key and keeps the last good list', async 
 // Only claude-plan counted as a plan, so a ChatGPT plan model went to the API path, which the router refuses.
 it.each(['claude-plan', 'chatgpt-plan'])('plan_mode_sent_as_api: mode %s starts the plan connector', async (mode) => {
   vi.stubGlobal('fetch', async () => Response.json({ data: [{ id: 'example-plan', mode }, { id: 'example-api', mode: 'chat' }] }));
-  const models = catalog(loadConfig(configFile(pickable, { choosers: ['UREADER'] })), true);
+  const models = catalog(loadConfig(configFile('example-primary-id', { choosers: ['UREADER'] })), true);
   await models.refresh(new AbortController().signal);
   expect([models.kind('example-plan'), models.kind('example-api')]).toEqual(['plan', 'api']);
 });
 
 // A failed model list once ended every job and script turn, although their configured models need no list.
 it('catalog_failure_blocked_scheduled_work: API models still answer, and an unclassified model is refused to outsiders', async () => {
-  const config = loadConfig(configFile(['example-first']));
+  const config = loadConfig(configFile('example-first'));
   const requests: string[] = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     if (url.endsWith('/models')) return Response.json({ error: { message: 'down' } }, { status: 503 });
@@ -416,7 +419,7 @@ it('eval keeps only final replies, leaves unchecked questions unjudged and check
     if (content === null) return Response.json({ error: { message: 'down' } }, { status: 503 });
     return Response.json({ model: 'example-first', choices: [{ message: { reasoning_content: 'working', content } }] });
   });
-  await evaluate(loadConfig(configFile(['example-first'])), 'Role', undefined, questions, results, ['example-first'], true);
+  await evaluate(loadConfig(configFile('example-first')), 'Role', undefined, questions, results, ['example-first'], true);
   const table = JSON.parse(readFileSync(results, 'utf8'));
   expect(table.results).toMatchObject([
     { id: 'read', pass: null, reply: source, error: null },
@@ -429,7 +432,7 @@ it('eval keeps only final replies, leaves unchecked questions unjudged and check
 
 // A broken sign-in was only a log line while the next model answered, so no check turned red (decision 0030: alert).
 it('a setup failure stays in the catalog until the model gives a complete answer', async () => {
-  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const config = loadConfig(configFile('example-first'));
   const inventory = catalog(config);
   const requests: string[] = [];
   let first = 401;
@@ -477,7 +480,7 @@ it('a setup failure stays in the catalog until the model gives a complete answer
 });
 
 it('HTTP errors stop at the selected model even with a misleading budget type', async () => {
-  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const config = loadConfig(configFile('example-first'));
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
   for (const [status, code, type] of [
@@ -517,7 +520,7 @@ it('pick_reached_scheduled_work: a job or script never reads the pick or the rou
   expect(conversation.pick(conversation.pickable())).toBe('example-second-id');
   expect(stored).toHaveBeenCalledExactlyOnceWith(['example-second-id']);
 
-  const config = loadConfig(configFile(['example-plan', 'example-api'], { choosers: ['UREADER'] }));
+  const config = loadConfig(configFile('example-plan', { choosers: ['UREADER'] }));
   const reads: boolean[] = [];
   const requests: string[] = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -537,7 +540,7 @@ it('pick_reached_scheduled_work: a job or script never reads the pick or the rou
   expect(warn).not.toHaveBeenCalled();
   await catalog(config, true).refresh(new AbortController().signal);
   expect(reads).toEqual([false, false, true]);
-  const alone = loadConfig(configFile(['example-plan']));
+  const alone = loadConfig(configFile('example-plan'));
   await expect(router(alone, 'Role')(...hello(), 'example-event', 'UOUTSIDER')).rejects.toThrow('model_requester_refused');
 });
 
@@ -559,7 +562,7 @@ it('catalog_burst_spent_request_limit: calls that start together share one list 
 
 // The first catalog read waited only on the caller's deadline, so a stalled /models spent the whole run.
 it('catalog_stall_consumed_deadline: a stalled list read gives up at its own bound and the API model answers', async () => {
-  const config = loadConfig(configFile(['example-first']));
+  const config = loadConfig(configFile('example-first'));
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => url.endsWith('/models')
     ? await new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)))
     : Response.json({ model: 'example-first', choices: [{ message: { content: 'Hi' } }] }));
@@ -596,8 +599,8 @@ const toolCall = (model: string) => Response.json({ model, choices: [{ finish_re
   content: null, tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'bash', arguments: '{"command":"x"}' } }] } }] });
 
 it('router_restart_failed_lead_run: a lead retries only the failed request after a tool call', async () => {
-  const models = ['example-first', 'example-second'];
-  const config = loadConfig(configFile(models));
+  const lead = 'example-first';
+  const config = loadConfig(configFile('example-second'));
   const requests: string[] = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     if (url.endsWith('/models')) return Response.json({ data: [] });
@@ -612,11 +615,11 @@ it('router_restart_failed_lead_run: a lead retries only the failed request after
   vi.useFakeTimers();
   try {
     const run = router(config, 'Role', undefined, undefined, toolbox)(turns, signal, ['lead', 'track'],
-      undefined, undefined, models[0]);
+      undefined, undefined, lead);
     await vi.advanceTimersByTimeAsync(6000);
     await expect(run).resolves.toMatchObject({ reply: 'Hi', steps: 2 });
     expect(ran).toEqual(['x']);
-    expect(requests).toEqual(Array(4).fill(models[0]));
+    expect(requests).toEqual(Array(4).fill(lead));
   } finally {
     vi.useRealTimers();
   }
@@ -625,28 +628,27 @@ it('router_restart_failed_lead_run: a lead retries only the failed request after
 it.each([
   [503, 'model_down', 8], [429, 'model_limit', 2],
 ] as const)('a lead stops on the selected model after retries ending in HTTP %i', async (status, error, calls) => {
-  const models = ['example-first', 'example-second'];
-  const config = loadConfig(configFile(models));
+  const lead = 'example-first';
+  const config = loadConfig(configFile('example-second'));
   const requests: string[] = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     if (url.endsWith('/models')) return Response.json({ data: [] });
     const model = String(JSON.parse(String(init.body)).model);
     requests.push(model);
-    if (model === models[0]) return Response.json({ error: { message: 'failed' } }, { status: requests.length === 1 ? 503 : status });
+    if (model === lead) return Response.json({ error: { message: 'failed' } }, { status: requests.length === 1 ? 503 : status });
     return Response.json({ model, choices: [{ message: { content: 'Hi' } }] });
   });
   vi.spyOn(log, 'warn').mockImplementation(() => log);
   const { toolbox } = countingToolbox(2);
   const [turns, signal] = hello();
-  const lead = models[0];
   vi.useFakeTimers();
   try {
     const run = router(config, 'Role', undefined, undefined, toolbox)(turns, signal, ['lead', 'track'],
       undefined, undefined, lead);
-    const result = expect(run).rejects.toMatchObject({ attempt: { model: models[0], error, requests: 1 } });
+    const result = expect(run).rejects.toMatchObject({ attempt: { model: lead, error, requests: 1 } });
     await vi.advanceTimersByTimeAsync(254_000);
     await result;
-    expect(requests).toEqual(Array(calls).fill(models[0]));
+    expect(requests).toEqual(Array(calls).fill(lead));
   } finally {
     vi.useRealTimers();
   }
@@ -661,7 +663,7 @@ it.each([
 });
 
 it('a failure after tools cannot repeat their effects on a retry', async () => {
-  const config = loadConfig(configFile(['example-first', 'example-second']));
+  const config = loadConfig(configFile('example-first'));
   for (const known of [true, false]) {
     const requests: string[] = [];
     vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
@@ -687,7 +689,7 @@ it('a failure after tools cannot repeat their effects on a retry', async () => {
 
 // OpenAI refuses tools with reasoning on chat completions; the router lists such a model with mode `responses`.
 it('responses_model_sent_to_chat_completions: a responses-mode model runs its tool steps over /responses with store off', async () => {
-  const config = loadConfig(configFile(['example-responses']));
+  const config = loadConfig(configFile('example-responses'));
   const bodies: Array<{ store: boolean; include: string[]; input: Array<Record<string, unknown>> }> = [];
   const response = (output: unknown) => Response.json({ id: 'resp_1', created_at: 0, model: 'example-responses',
     status: 'completed', output, usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } });

@@ -130,8 +130,8 @@ export class State {
   }
 
   // Only serve checks the pick against the live Slack options. Lead runs read its last saved choice.
-  agentModel(config: Config): string {
-    return (config.model_picker && this.getPick()?.model) ?? config.router.models[0];
+  agentModel(config: Config, pick = config.model_picker ? this.getPick() : null): string {
+    return pick?.model ?? config.router.model;
   }
 
   leadModel(track: string): LeadModel | null {

@@ -24,8 +24,7 @@ export class Catalog {
   // Each listed model's mode, null for a listed model without one. A model missing here is unclassified.
   private modeOf = new Map<string, string | null>();
   private retryAt = 0;
-  // Models whose last call failed for a sign-in or setup reason, until one of their calls answers (decision 0030:
-  // a broken setup alerts, even while the next model answers). The health file lists them.
+  // The health file lists models whose last call failed for a sign-in or setup reason.
   private broken = new Set<string>();
   private loading: Promise<void> | undefined;
 

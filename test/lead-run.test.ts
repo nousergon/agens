@@ -48,11 +48,11 @@ beforeEach(() => {
   config = {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
-    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] },
+    router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
     bash: { workdir: join(folder, 'work') } as Config['bash'],
     leads: { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
       run: { brief_path: join(folder, 'brief.md'), brief_sha256: createHash('sha256').update(brief).digest('hex'),
-        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), models: ['example-flash'], max_steps: 50 } },
+        timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), max_steps: 50 } },
   };
   state = new State(config);
   fires = new Fires(config.state_path);
@@ -418,15 +418,14 @@ it('extra track repositories must be distinct, bounded and covered by approvals 
   }
 });
 
-it('lead settings require separate folders and accept an optional legacy models list', () => {
+it('lead settings require separate folders and refuse a legacy models list', () => {
   const path = join(folder, 'config.json');
   const base = leadConfig();
   for (const run of [{ workdir: join(folder, 'work', 'leads') }, { out_path: join(folder, 'work', 'out') },
-    { models: [] }, { model: 'example-flash' }]) {
+    { models: ['example-flash'] }, { model: 'example-flash' }]) {
     writeFileSync(path, JSON.stringify({ ...base, leads: { ...config.leads, run: { ...config.leads!.run, ...run } } }));
     expect(() => loadConfig(path)).toThrow();
   }
-  delete config.leads!.run!.models;
   writeFileSync(path, JSON.stringify({ ...base, leads: config.leads }));
   expect(loadConfig(path).leads!.run!.workdir).toBe(join(folder, 'leads'));
 });

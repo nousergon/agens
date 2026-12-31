@@ -182,7 +182,7 @@ it('a process that calls the model refuses to start while it can read a lead tok
   const write = (issues: string) => writeFileSync(file, JSON.stringify({ workspace: 'TEXAMPLE', app: 'AEXAMPLE',
     bot_user: 'UBOT', users: ['UREADER'], channels: [], state_path: join(folder, 'state.db'),
     context_path: join(folder, 'role.md'), context_sha256: 'a'.repeat(64), router: { base_url:
-      'https://router.example/v1', key_env: 'EXAMPLE_KEY', models: ['example-model'] }, leads,
+      'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' }, leads,
     bash: { workdir: join(folder, 'work'), github_app: { app_id_env: 'APP_ID', private_key_env: 'APP_KEY',
       owner: 'example', permissions: { [issues]: 'read' } } } }));
   // The lead reads track comments with the App's token, so an App without issues read is refused at load.
@@ -488,7 +488,7 @@ async function watch(runs = 10, stopped = 'done') {
   leads.tracks = [track];
   leads.builders = ['Builder[bot]'];
   leads.run = { out_path: folder, workdir: join(folder, 'work'), timeout_s: 600, brief_path: 'brief',
-    brief_sha256: '0'.repeat(64), models: ['example-model'], max_steps: 50 };
+    brief_sha256: '0'.repeat(64), max_steps: 50 };
   const proposals = new Proposals(join(folder, 'state.db'));
   const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, runs }),
     { channel: 'C', thread: '1' }, 0, 60_000)!;

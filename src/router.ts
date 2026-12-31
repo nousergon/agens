@@ -39,7 +39,7 @@ function routerHeaders(headers: Record<string, string> | undefined): RouterHeade
 }
 
 // Conversations check the pick against the live options. Lead runs pass their selection directly.
-// A job or a script runs on `router.models` and never reads or clears a stored pick.
+// A job or a script runs on `router.model` and never reads or clears a stored pick.
 export function pickFor(conversation: boolean, pick: (listed: readonly string[] | null) => string | null,
                         inventory: Pick<Catalog, 'pickable'>) {
   return conversation
@@ -48,11 +48,11 @@ export function pickFor(conversation: boolean, pick: (listed: readonly string[] 
 }
 
 // Home and health read the same selection as the router.
-export function models(config: Config, pick: string | null, pickable: readonly string[] | null) {
+export function activeModel(config: Config, pick: string | null, pickable: readonly string[] | null) {
   if (pick === null || !config.model_picker || !pickable?.includes(pick)) {
-    return { chain: [config.router.models[0]] as const, source: 'config' as const };
+    return { active: config.router.model, source: 'config' as const };
   }
-  return { chain: [pick] as const, source: 'pick' as const };
+  return { active: pick, source: 'pick' as const };
 }
 
 // Check attribution before generateText substitutes the requested model for a missing one.
@@ -87,7 +87,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
     await inventory.load(signal, event_id);
     const listed = selected ? null : pickable();
-    const model = selected ?? models(config, pick(listed), listed).chain[0];
+    const model = selected ?? activeModel(config, pick(listed), listed).active;
     const shared = context();
     const tools = toolbox?.tools(event_id, requester);
     let requests = 0;

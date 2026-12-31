@@ -17,7 +17,7 @@ afterEach(() => vi.unstubAllEnvs());
 const config: Config = {
   workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
   state_path: ':memory:', context_path: 'role.md', context_sha256: 'unused',
-  router: { base_url: 'https://router.example/v1', models: ['example-model'], key_env: 'EXAMPLE_KEY' },
+  router: { base_url: 'https://router.example/v1', model: 'example-model', key_env: 'EXAMPLE_KEY' },
   slack: { bot_token_env: 'MISSING_BOT_TOKEN', app_token_env: 'MISSING_APP_TOKEN' },
 };
 
@@ -95,7 +95,7 @@ function scriptFixture(count: number, send: Send = async () => {}) {
   });
   const eventIds = Array.from({ length: count }, (_, index) => `event-${index + 1}`);
   writeFileSync(events, JSON.stringify(eventIds.map((event_id) => ({ event_id, kind: 'dm', text: 'Hello' }))));
-  const answer = async () => ({ reply: 'Hello', served: config.router.models[0]! });
+  const answer = async () => ({ reply: 'Hello', served: config.router.model });
   const runtime = new Runtime(config, state, answer, send, async () => []);
   const receive = vi.spyOn(runtime, 'receive');
   return { eventIds, state, receive, run: () => script(runtime, config, events, results, 1),

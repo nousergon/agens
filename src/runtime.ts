@@ -361,7 +361,7 @@ export class Runtime {
         return [...turns, proposalTurn(this.config, this.offer, event.event_id, event.text)];
       },
       refusal: 'thread_history_failed',
-      model: this.config.router.models[0],
+      model: this.config.router.model,
       deliver: async (reply, dated) => {
         sending = true;
         if (dated) await this.send(event, reply, true);

@@ -1,56 +1,52 @@
 import type { types } from '@slack/bolt';
 import type { Catalog } from './catalog.js';
 import type { Config } from './config.js';
+import { escape } from './events.js';
 import { trackKey } from './proposal.js';
-import { models } from './router.js';
+import { activeModel } from './router.js';
 import type { State } from './state.js';
 
-function pickerView(config: Config, state: State, catalog: Catalog): types.HomeView {
-  const listed = catalog.pickable;
-  const pick = state.getPick(listed);
-  const { chain: [active], source } = models(config, pick?.model ?? null, listed);
-  const scheduled = config.router.models[0];
-  const describe = (id: string) => {
-    const version = catalog.version(id);
-    return version ? `${catalog.name(id)} (${version})` : `\`${id}\``;
-  };
-  const lines = [`Conversation model: ${describe(active)} (${source === 'pick' ? 'pick' : 'settings'})`,
-    `Scheduled work: ${describe(scheduled)}`];
-  if (active !== scheduled) lines.push('Scheduled work uses a different model.');
+// Show IDs even when two models share a name and version.
+function section(label: string, model: string, source: string) {
+  const line = `${label}: ${escape(model.replace(/\s+/g, ' '))} (${source})`;
+  const text = line.length <= 3000 ? line : line.slice(0, 2999) + '…';
+  return { type: 'section' as const, text: { type: 'mrkdwn' as const, text } };
+}
+
+export function homeView(config: Config, state: State, catalog: Catalog): types.HomeView {
+  const listed = config.model_picker ? catalog.pickable : null;
+  const pick = config.model_picker ? state.getPick(listed) : null;
+  const { active, source } = activeModel(config, pick?.model ?? null, listed);
+  const setter = pick ? `<@${pick.picked_by}> at ${pick.picked_at}` : 'settings';
+  const agent = section('Agent model', active, source === 'pick' ? setter : 'settings');
   const options = (listed ?? []).map((value) => {
     const version = catalog.version(value);
     return { text: { type: 'plain_text' as const, text: catalog.name(value) }, value,
       ...(version && { description: { type: 'plain_text' as const, text: [...version].slice(0, 75).join('') } }) };
   });
   const initial = options.find(({ value }) => value === active);
-  const notes = [pick ? `Last pick: <@${pick.picked_by}> at ${pick.picked_at}` : 'No pick yet'];
-  if (listed === null) notes.push('The router model list is unavailable');
-  if (catalog.size > options.length) notes.push(`${catalog.size - options.length} more models not shown`);
-  const section = { type: 'section' as const, text: { type: 'mrkdwn' as const, text: lines.join('\n') } };
-  return { type: 'home', blocks: [
-    options.length ? { ...section, accessory: { type: 'static_select', action_id: 'model_pick', options,
+  const view: types.HomeView = { type: 'home', blocks: [
+    options.length ? { ...agent, accessory: { type: 'static_select', action_id: 'model_pick', options,
       placeholder: { type: 'plain_text', text: 'Pick a model' },
-      ...(initial ? { initial_option: initial } : {}) } } : section,
-    { type: 'context', elements: [{ type: 'mrkdwn', text: notes.join(' · ') }] },
+      ...(initial ? { initial_option: initial } : {}) } } : agent,
   ] };
-}
+  if (config.model_picker) {
+    const notes = [];
+    if (listed === null) notes.push('The router model list is unavailable');
+    if (catalog.size > options.length) notes.push(`${catalog.size - options.length} more models not shown`);
+    if (notes.length) view.blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: notes.join(' · ') }] });
+  }
 
-export function homeView(config: Config, state: State, catalog: Catalog): types.HomeView {
-  const view: types.HomeView = config.model_picker ? pickerView(config, state, catalog) : { type: 'home', blocks: [] };
   const leads = config.leads;
   if (!leads?.run) return view;
-
-  // Use IDs even when two models share a name and version.
-  const section = (line: string) => {
-    const text = line.length <= 3000 ? line : line.slice(0, 2999) + '…';
-    view.blocks.push({ type: 'section', text: { type: 'plain_text', text } });
-  };
-  section(`Lead model (default): ${state.agentModel(config)}`);
+  // Leads inherit the saved pick even while conversations wait for the list.
+  const inherited = state.agentModel(config, pick);
   for (const track of leads.tracks) {
     if (track.runner !== 'api') continue;
     const key = trackKey(track);
     const saved = state.leadModel(key);
-    section(saved ? `${key} (set): ${saved.model}` : `${key} (default)`);
+    view.blocks.push(saved ? section(key, saved.model, `<@${saved.set_by}> at ${saved.set_at}`)
+      : section(key, inherited, `agent, ${setter}`));
   }
   return view;
 }

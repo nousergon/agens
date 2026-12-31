@@ -66,7 +66,7 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
       let passed = 0;
       let errors = 0;
       let totalSeconds = 0;
-      const answer = router({ ...config, router: { ...config.router, models: [model] } }, role,
+      const answer = router({ ...config, router: { ...config.router, model } }, role,
         undefined, undefined, toolbox, undefined, inventory);
       for (const { id, question, check: expected } of parsed.data) {
         const started = performance.now();
