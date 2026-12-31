@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -71,6 +71,46 @@ function approve(row: Row, now?: number): Row {
     channel: { id: 'CWORK' }, message: { ts: row.card_ts },
     actions: [{ type: 'button', action_id: 'proposal_approve', value: row.id }] } as never, now)!;
 }
+
+it.each(['finished', 'running'])('one tap starts a job twice (%s)', async (state) => {
+  const unit = 'example.service';
+  config.approvals!.units = [unit];
+  config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 12 }], authors: ['lead-bot'],
+    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: folder, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+  const dir = proposalDir(config, 'Ev-1');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'unit_start', unit, why: 'Stopped' }));
+  await collect(config, store, slack, { event_id: 'Ev-1', channel: 'CWORK', thread: '100.000001' });
+  const row = pendingRows()[0]!;
+  const request = join(folder, `unit-${row.id}.json`);
+  const result = join(folder, `outcome-${row.id}.json`);
+  const github = { target: vi.fn(), post: vi.fn() };
+  await act(config, store, github, slack);
+  expect(existsSync(request)).toBe(false);
+  approve(row);
+  expect(approve(row)).toBeUndefined();
+  // Serve must hand off unit starts even where act holds a GitHub token.
+  await keepShowing(config, slack)();
+  expect(JSON.parse(readFileSync(request, 'utf8'))).toEqual({ proposal: row.id, unit });
+  rmSync(request);
+  store.close();
+  store = new Proposals(config.state_path);
+  await act(config, store, github, slack);
+  expect(existsSync(request)).toBe(false);
+  for (const invalid of [{ state: 'unknown' }, { url: 'https://github.example/issue' }, { proposal: 'other', state },
+    { outcome: 'failed', reason: 'github_refused' }]) {
+    writeFileSync(result, JSON.stringify({ proposal: row.id, outcome: 'done', ...invalid }));
+    expect(await act(config, store, github, slack)).toBe(false);
+    expect(store.get(row.id)?.status).toBe('approved');
+  }
+  writeFileSync(result, JSON.stringify({ proposal: row.id, outcome: 'done', state }));
+  expect(await act(config, store, github, slack)).toBe(true);
+  expect(store.get(row.id)?.status).toBe('done');
+  expect(JSON.stringify(update.mock.calls)).toContain(state);
+  expect(github.post).not.toHaveBeenCalled();
+  expect(github.target).not.toHaveBeenCalled();
+});
 
 // Stores one proposal per body and approves it, as a tap on its card would.
 async function approved(...bodies: string[]): Promise<Row[]> {

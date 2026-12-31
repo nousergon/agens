@@ -118,7 +118,7 @@ it('a malformed, unlisted-repo, oversized or linked proposal file is refused wit
     .toEqual(['proposal_invalid', 'proposal_invalid', 'repo_not_allowed', 'proposal_invalid', 'proposal_unreadable']);
   expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ channel: 'CWORK', thread_ts: '100.000001',
     text: 'Proposal refused: proposal_unreadable' }));
-  expect(store.approved('github')).toEqual([]);
+  expect(store.approved('act')).toEqual([]);
   expect(store.expire(Number.MAX_SAFE_INTEGER)).toEqual([]);
   expect(['a', 'b', 'c', 'd', 'f'].some((name) => existsSync(join(dir, `${name}.json`)))).toBe(false);
   expect(existsSync(join(dir, 'e.txt'))).toBe(true);
@@ -411,7 +411,7 @@ it('a token cannot silently drop host fields or send a partial edit', async () =
   expect(github.post).not.toHaveBeenCalled();
 });
 
-describe('host GitHub writes', () => {
+describe('host writes', () => {
   const edit = { ...comment, kind: 'github_issue_edit', labels_add: ['ready'], labels_remove: ['old'] };
   const request = (row: Row) => join(folder, `write-${row.id}.json`);
   const result = (row: Row, fields: object) =>
@@ -424,6 +424,74 @@ describe('host GitHub writes', () => {
     config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 12 }], authors: ['lead-bot'],
       silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
         out_path: folder, workdir: join(folder, 'work'), models: ['example-model'], max_steps: 50 } };
+  });
+
+  const start = { kind: 'unit_start', unit: 'example.service' };
+
+  it('a unit that nobody allowed gets a card', async () => {
+    config.approvals!.units = ['other.service'];
+    const slack = await offered({ 'a.json': start });
+    expect(rows()).toEqual([]);
+    expect(slack.postMessage.mock.calls.map(([args]) => [args.text, args.blocks]))
+      .toEqual([['Proposal refused: unit_not_allowed', undefined]]);
+  });
+
+  it('only listed units are advertised and the card binds the tap to the unit and its bounded explanation', async () => {
+    config.bash = { workdir: folder, max_steps: 1 } as Config['bash'];
+    expect(proposalNote(config, event.event_id)).not.toContain('unit_start');
+    config.approvals!.units = [start.unit, 'other.service'];
+    const note = proposalNote(config, event.event_id);
+    expect(note).toContain('unit_start {unit, why?}');
+    expect(note).toContain('example.service, other.service');
+    const why = '<@UBOSS>'.padEnd(300, 'x');
+    await offered({ 'a.json': { ...start, why }, 'b.json': { ...start, why: why + 'x' }, 'c.json': { ...start, repo: comment.repo } });
+    expect(rows()).toHaveLength(1);
+    const row = pending();
+    expect(row.status).toBe('pending');
+    expect(card(row).text).toBe('Start example.service on the server');
+    expect(shown(card(row).blocks)).toContain('Why: &lt;@UBOSS&gt;');
+  });
+
+  it('a unit removed after approval cannot start and a failed card update is retried', async () => {
+    config.approvals!.units = [start.unit];
+    const slack = await offered({ 'a.json': start });
+    const row = pending();
+    decide(config, store, click(row));
+    config.approvals!.units = [];
+    slack.update.mockRejectedValueOnce(new Error('down'));
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)).toMatchObject({ status: 'failed', error: 'unit_not_allowed' });
+    expect(existsSync(join(folder, `unit-${row.id}.json`))).toBe(false);
+    await showAll(config, store, slack.client);
+    await showAll(config, store, slack.client);
+    expect(slack.update).toHaveBeenCalledTimes(2);
+    expect(shown(slack.update.mock.calls[1]![0].blocks)).toContain('Failed: unit_not_allowed');
+  });
+
+  it('removing the host configuration cannot strand a unit outcome already queued', async () => {
+    config.approvals!.units = [start.unit];
+    const slack = await offered({ 'a.json': start });
+    const row = pending();
+    decide(config, store, click(row));
+    await act(config, store, undefined, slack.client);
+    delete config.leads;
+    delete config.approvals!.units;
+    result(row, { outcome: 'done', state: 'finished' });
+    await keepShowing(config, slack.client)();
+    expect(store.get(row.id)).toMatchObject({ status: 'done', unit_state: 'finished' });
+    expect(shown(slack.update.mock.calls[0]![0].blocks)).toContain('finished');
+  });
+
+  it.each(['unit_failed', 'unit_unread', 'unit_not_allowed'])('the card says done while the job failed (%s)', async (reason) => {
+    config.approvals!.units = [start.unit];
+    const slack = await offered({ 'a.json': start });
+    const row = pending();
+    decide(config, store, click(row));
+    await act(config, store, undefined, slack.client);
+    result(row, { outcome: 'failed', reason });
+    expect(await act(config, store, undefined, slack.client)).toBe(false);
+    expect(store.get(row.id)).toMatchObject({ status: 'failed', error: reason });
+    expect(shown(slack.update.mock.calls[0]![0].blocks)).toContain(`Failed: ${reason}`);
   });
 
   it('close_is_dropped_on_the_way', async () => {

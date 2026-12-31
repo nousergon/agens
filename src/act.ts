@@ -4,7 +4,7 @@ import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { plainPost } from './events.js';
-import { parse, Proposals, reposAllowed, UNATTENDED } from './proposal.js';
+import { parse, permissionRefusal, Proposals, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
 import { Fires, inTime, runReasons, START_WAIT_MS, steps } from './lead.js';
@@ -99,14 +99,14 @@ const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo
 // A queued write belongs to the host even if the token or permissions have since changed.
 function settleWrite(store: Proposals, row: Row, directory: string): boolean {
   try {
-    const result = writeOutcome(directory, row.id);
+    const result = writeOutcome(directory, row.id, row.kind);
     if (!result) {
       if (Date.now() - row.decided_at! <= LATE_MS) return true;
       log.warn({ event: 'write_outcome_missing', ...fields(row) });
       return false;
     }
     const error = result.outcome === 'failed' ? result.reason : null;
-    if (store.settleWrite(row.id, result.outcome === 'done' ? result.url : null, error)) {
+    if (store.settleWrite(row.id, 'url' in result ? result.url : null, error, 'state' in result ? result.state : null)) {
       log.info({ event: 'action_finished', ...fields(row), outcome: result.outcome, error });
     }
     return !error;
@@ -116,11 +116,16 @@ function settleWrite(store: Proposals, row: Row, directory: string): boolean {
   }
 }
 
-// Perform each approved GitHub write once, directly with a token or through the lead host.
-export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient): Promise<boolean> {
+// Only GitHub writes can go directly with a token. Unit starts always go through the host.
+export async function act(config: Config, store: Proposals, gh: GitHub | undefined, client: CardClient,
+                          unitsOnly = false): Promise<boolean> {
   let ok = true;
-  const show = async (row: Row) => { if (!await showCard(client, row)) ok = false; };
-  for (const row of store.approved('github')) {
+  const show = async (row: Row) => {
+    if (!await showCard(client, row)) ok = false;
+    else if (row.kind === 'unit_start') store.setShown(row);
+  };
+  for (const row of store.approved('act')) {
+    if (unitsOnly && row.kind !== 'unit_start') continue;
     let directory: string | undefined;
     try {
       directory = store.hostDirectory(row.id);
@@ -136,9 +141,11 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
     const action = parse(row.content);
     if (action.kind === 'lead_start') continue;
     const dir = config.leads?.run?.out_path;
-    let refusal = !gh && !dir ? 'github_token_missing' : !reposAllowed(action, config.approvals!.repos) ? 'repo_not_allowed'
-      : row.decided_by === UNATTENDED && !allowedUnattended(config, action) ? 'unattended_not_allowed' : undefined;
-    if (!refusal && !gh && dir) {
+    const host = action.kind === 'unit_start' || !gh;
+    let refusal: string | undefined = permissionRefusal(config, action);
+    if (!refusal && row.decided_by === UNATTENDED && !allowedUnattended(config, action)) refusal = 'unattended_not_allowed';
+    if (!refusal && host && !dir) refusal = action.kind === 'unit_start' ? 'host_required' : 'github_token_missing';
+    if (!refusal && host && dir) {
       try {
         publishWrite(store, dir, row.id, action, row.decided_by === UNATTENDED ? header(config, row) : undefined);
       } catch (error) {
@@ -148,7 +155,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
       continue;
     }
     try {
-      refusal ??= await targetRefusal(gh!, action);
+      if (action.kind !== 'unit_start') refusal ??= await targetRefusal(gh!, action);
     } catch (error) {
       ok = false;
       log.warn({ event: 'target_check_failed', ...fields(row), ...failure(error) });
@@ -162,7 +169,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
       }
       continue;
     }
-    if (!store.claim(row.id)) continue;
+    if (action.kind === 'unit_start' || !store.claim(row.id)) continue;
     if (row.decided_by === UNATTENDED && action.body !== undefined) {
       action.body = `${header(config, row)}\n\n${action.body}`;
     }
@@ -240,7 +247,7 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
                               fires?: Fires): Promise<boolean> {
   let ok = await showWrites(store, client);
   for (const row of store.expire(now)) log.info({ event: 'proposal_expired', ...fields(row) });
-  // Expired cards, and lead starts whose outcome the lead unit wrote without a Slack token.
+  // Expired cards, unit refusals before handoff and outcomes written by the lead unit.
   for (const row of store.unshown(now)) {
     if (await showCard(client, row)) store.setShown(row);
     else ok = false;
@@ -252,7 +259,8 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     const lead = row.kind === 'lead_start';
     log.warn(lead ? { event: 'lead_start_late', ...fields(row), reason: 'start_not_taken' }
       : { event: 'write_late', ...fields(row) });
-    if (await post(client, row, lead ? LATE_START : 'No GitHub outcome after 10 minutes. Check the executor and host.', {})) store.markLate(row.id);
+    const target = row.kind === 'unit_start' ? 'unit start' : 'GitHub';
+    if (await post(client, row, lead ? LATE_START : `No ${target} outcome after 10 minutes. Check the executor and host.`, {})) store.markLate(row.id);
     else ok = false;
   }
   for (const listed of fires?.recentGranted(now) ?? []) {
@@ -338,18 +346,19 @@ function token(path: string): string {
 }
 
 // `serve` shows cards and threads on its own, every `every` ms after the last pass ended, so passes never overlap and
-// retries do not depend on conversation traffic. Where the lead host performs approved writes (`leads.run`, no write
-// token), each pass first hands them over and reads their outcomes, so such a deployment needs no schedule for `act`.
+// retries do not depend on conversation traffic. Each pass hands unit starts to the host and reads their outcomes.
+// Without a write token it also hands over GitHub writes, so such a deployment needs no schedule for `act`.
 // Returns a function that stops the loop.
 export function keepShowing(config: Config, client: CardClient, every = 60_000): () => Promise<void> {
   const store = new Proposals(config.state_path);
   const fires = config.leads ? new Fires(config.state_path) : undefined;
-  const host = !!config.leads?.run && !!config.approvals && !config.approvals.github_token_file;
+  // A queued unit start still has an outcome directory even after leads.run is removed.
+  const unitsOnly = !config.leads?.run || !!config.approvals?.github_token_file;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pass: Promise<void> = Promise.resolve();
   const once = async () => {
-    if (host) await act(config, store, undefined, client);
+    if (config.approvals) await act(config, store, undefined, client, unitsOnly);
     await showAll(config, store, client, Date.now(), fires);
   };
   const tick = () => {

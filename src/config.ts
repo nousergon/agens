@@ -45,6 +45,7 @@ const jobName = z.string().regex(namePattern);
 // owner/name, never '.' or '..' as the name, so a repo can never step outside its API path.
 const login = z.string().regex(/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?$/);
 export const repoName = z.string().regex(/^[A-Za-z0-9-]+\/(?!\.\.?$)[A-Za-z0-9_.-]+$/);
+export const unitName = z.string().max(255).regex(/^[A-Za-z0-9_.:-]+(?:@[A-Za-z0-9_.:@-]+)?\.service$/);
 function fail(ctx: z.RefinementCtx, paths: readonly (readonly PropertyKey[])[]): void {
   for (const path of paths) ctx.addIssue({ code: 'custom', path: [...path], message: 'invalid_config' });
 }
@@ -117,6 +118,7 @@ const schema = z.object({
   approvals: z.strictObject({
     approvers: z.tuple([id], id),
     repos: z.tuple([repoName], repoName),
+    units: z.array(unitName).default([]).optional(),
     outbox_path: nonempty,
     expire_minutes: z.int().min(1).max(10_080),
     // Without it, GitHub writes need the host folder in leads.run.
@@ -213,6 +215,9 @@ const schema = z.object({
   if (!isRecord(config)) return;
   const leads = isRecord(config.leads) ? config.leads : undefined;
   const approvals = isRecord(config.approvals) ? config.approvals : undefined;
+  if (Array.isArray(approvals?.units) && approvals.units.length && !leads?.run) {
+    fail(ctx, [['approvals', 'units'], ['leads', 'run']]);
+  }
   if (!leads || !Array.isArray(leads.tracks) || !approvals || !Array.isArray(approvals.repos)) return;
   const repos = approvals.repos;
   const repoNames: string[] = [];

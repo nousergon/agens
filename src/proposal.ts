@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { comment, createIssue, editIssue, milestone } from './lead-files.js';
-import { repoName } from './config.js';
+import { repoName, unitName } from './config.js';
 import type { Config } from './config.js';
 
 const parentParts = z.tuple([repoName, z.string().regex(/^[1-9]\d*$/).refine((n) => Number.isSafeInteger(Number(n)))]);
@@ -22,6 +22,7 @@ const schema = z.discriminatedUnion('kind', [
     .refine((edit) => edit.reason === undefined || edit.state === 'closed')
     .refine((edit) => edit.body !== undefined || edit.labels_add?.length || edit.labels_remove?.length
       || edit.milestone !== undefined || edit.parent || edit.state),
+  z.strictObject({ kind: z.literal('unit_start'), unit: unitName, why: z.string().max(300).optional() }),
   // Start one run of a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
   // `runs`: a standing start. After each successful run, `agens lead check` starts the next while the
   // track has open items, up to this many runs; a failed or silent run stops it.
@@ -29,7 +30,8 @@ const schema = z.discriminatedUnion('kind', [
     runs: z.int().min(1).max(20).optional() }),
 ]);
 export type Action = z.infer<typeof schema>;
-export type GitHubAction = Exclude<Action, { kind: 'lead_start' }>;
+export type WriteAction = Exclude<Action, { kind: 'lead_start' }>;
+export type GitHubAction = Exclude<WriteAction, { kind: 'unit_start' }>;
 
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 
@@ -39,7 +41,7 @@ function canonical(action: Action): string {
     return JSON.stringify({ kind: action.kind, repo: action.repo, title: action.title, body: action.body,
       labels: action.labels ?? [], milestone: action.milestone, parent: action.parent });
   }
-  if (action.kind === 'github_issue_edit') return JSON.stringify(action);
+  if (action.kind === 'github_issue_edit' || action.kind === 'unit_start') return JSON.stringify(action);
   if (action.kind === 'lead_start') {
     return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number,
       ...action.runs && action.runs > 1 ? { runs: action.runs } : {} });
@@ -49,23 +51,32 @@ function canonical(action: Action): string {
 
 export const parse = (content: string): Action => schema.parse(JSON.parse(content));
 
-export function reposAllowed(action: Action, repos: readonly string[]): boolean {
-  if (!repos.includes(action.repo)) return false;
-  return !('parent' in action && action.parent) || repos.includes(action.parent.split('#')[0]!);
+// Recheck the same permissions at execution, before handing anything to the host.
+export function permissionRefusal(config: Config, action: Action) {
+  const { repos, units } = config.approvals!;
+  if (action.kind === 'unit_start') return units?.includes(action.unit) ? undefined : 'unit_not_allowed';
+  if (!repos.includes(action.repo) || ('parent' in action && action.parent && !repos.includes(action.parent.split('#')[0]!))) {
+    return 'repo_not_allowed';
+  }
+  if (action.kind === 'lead_start' && !config.leads?.tracks.some((track) => trackKey(track) === trackKey(action))) {
+    return 'track_not_listed';
+  }
 }
 
 // Whether GitHub writes may be proposed: either act has a token or the host takes files.
-export const writesEnabled = (config: Config): boolean => !!config.approvals?.github_token_file || !!config.leads?.run;
+const writesEnabled = (config: Config): boolean => !!config.approvals?.github_token_file || !!config.leads?.run;
 
 // The kinds intake admits under this config, each with its fields as the schema states them (`?` when optional).
 export function proposable(config: Config): string[] {
+  const units = config.approvals?.units ?? [];
   const tracks = (config.leads?.tracks.length ?? 0) > 0;
   return schema.options.flatMap((option) => {
     const kind = option.shape.kind.value;
-    if (kind === 'lead_start' ? !tracks : !writesEnabled(config)) return [];
+    if (kind === 'unit_start' ? !units.length : kind === 'lead_start' ? !tracks : !writesEnabled(config)) return [];
     const fields = Object.entries(option.shape).filter(([name]) => name !== 'kind')
       .map(([name, field]) => field.safeParse(undefined).success ? `${name}?` : name);
-    return [`${kind} {${fields.join(', ')}}`];
+    const detail = kind === 'unit_start' ? ` (tap required, units: ${units.join(', ')})` : '';
+    return [`${kind} {${fields.join(', ')}}${detail}`];
   });
 }
 
@@ -75,7 +86,7 @@ export function proposalDir(config: Config, eventId: string): string {
 }
 
 export type Intake = { content: string; action: Action }
-  | { refused: 'proposal_unreadable' | 'proposal_invalid' | 'repo_not_allowed' | 'track_not_listed' | 'kind_not_enabled' };
+  | { refused: 'proposal_unreadable' | 'proposal_invalid' | NonNullable<ReturnType<typeof permissionRefusal>> | 'kind_not_enabled' };
 
 // A track's key, as `leads.tracks` lists it and the lead table records it.
 export const trackKey = (track: { repo: string; number: number }) => `${track.repo}#${track.number}`;
@@ -84,7 +95,7 @@ export const trackKey = (track: { repo: string; number: number }) => `${track.re
 // refused. Only a regular file is read: a link or a device could point the card at text the model
 // was never given.
 // A lead start is admitted only for a track in `tracks`.
-export function readProposals(dir: string, repos: readonly string[], tracks: readonly string[] = [], writes = true):
+export function readProposals(dir: string, config: Config):
   { path: string; intake: Intake }[] {
   let names: string[];
   try {
@@ -93,10 +104,10 @@ export function readProposals(dir: string, repos: readonly string[], tracks: rea
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
     throw error;
   }
-  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), repos, tracks, writes) }));
+  return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), config) }));
 }
 
-function readOne(path: string, repos: readonly string[], tracks: readonly string[], writes: boolean): Intake {
+function readOne(path: string, config: Config): Intake {
   let raw: string;
   let fd: number | undefined;
   try {
@@ -116,9 +127,11 @@ function readOne(path: string, repos: readonly string[], tracks: readonly string
     return { refused: 'proposal_invalid' };
   }
   if (!parsed.success) return { refused: 'proposal_invalid' };
-  if (!writes && parsed.data.kind !== 'lead_start') return { refused: 'kind_not_enabled' };
-  if (!reposAllowed(parsed.data, repos)) return { refused: 'repo_not_allowed' };
-  if (parsed.data.kind === 'lead_start' && !tracks.includes(trackKey(parsed.data))) return { refused: 'track_not_listed' };
+  if (!writesEnabled(config) && parsed.data.kind !== 'lead_start' && parsed.data.kind !== 'unit_start') {
+    return { refused: 'kind_not_enabled' };
+  }
+  const refused = permissionRefusal(config, parsed.data);
+  if (refused) return { refused };
   return { content: canonical(parsed.data), action: parsed.data };
 }
 
@@ -126,7 +139,7 @@ type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknow
 export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
-  url: string | null; error: string | null; shown: string | null;
+  unit_state: string | null; url: string | null; error: string | null; shown: string | null;
 };
 export const UNATTENDED = 'unattended';
 // Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
@@ -160,7 +173,7 @@ export class Proposals {
     `);
     // The last shown lead outcome, and the lease shared by serving and one-shot card posters.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
-    for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER']]) {
+    for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
@@ -197,7 +210,7 @@ export class Proposals {
       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
         CASE WHEN unattended THEN ? END, CASE WHEN unattended THEN ? END
       FROM (SELECT COUNT(*) < ? AND ? > ? AS unattended FROM proposals WHERE decided_by = ? AND decided_at > ?)`)
-      .run(id, action.kind, action.repo, content, hash, where.channel, where.thread, now, expiresAt, UNATTENDED, now,
+      .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, now, expiresAt, UNATTENDED, now,
         unattendedLimit ?? 0, expiresAt, now, UNATTENDED, now - 3_600_000);
     return inserted.changes === 1 ? this.get(id) : undefined;
   }
@@ -237,19 +250,21 @@ export class Proposals {
       RETURNING *`).all(now) as Row[];
   }
 
-  // Approved proposals of one performer: `agens act` performs the GitHub writes, the lead unit the lead starts.
-  approved(kind: 'github' | 'lead_start'): Row[] {
+  // Approved proposals of one performer: `agens act` performs GitHub writes and unit starts, the lead unit the lead starts.
+  approved(kind: 'act' | 'lead_start'): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE status = 'approved' AND (kind = 'lead_start') = ?
       ORDER BY decided_at, rowid`).all(kind === 'lead_start' ? 1 : 0) as Row[];
   }
 
-  // Expired cards from the last week, and lead starts, whose card does not show their outcome yet. A start claimed and still in flight (`send_pending`) is
+  // Expired cards from the last week, unit starts refused before handoff and lead starts awaiting a card update.
+  // A lead start claimed and still in flight (`send_pending`) is
   // left alone until the lead unit's run could no longer be going, then shown as unknown. `shown` records the status
   // and error a card showed, so a later outcome still reaches it.
   unshown(now: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NOT NULL
       AND ((kind = 'lead_start' AND (status IN ('done', 'failed')
           OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR decided_at < ?))))
+        OR (kind = 'unit_start' AND status = 'failed' AND id NOT IN (SELECT id FROM host_writes))
         OR (status = 'expired' AND expires_at > ?))
       AND shown IS NOT (status || ':' || COALESCE(error, '')) ORDER BY rowid`).all(now - IN_FLIGHT_MS, now - RECENT_MS) as Row[];
   }
@@ -315,10 +330,10 @@ export class Proposals {
     rmSync(unsent, { force: true });
   }
 
-  settleWrite(id: string, url: string | null, error: string | null): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ?
+  settleWrite(id: string, url: string | null, error: string | null, state: string | null): boolean {
+    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ?, unit_state = ?
       WHERE id = ? AND status = 'approved' AND id IN (SELECT id FROM host_writes)`)
-      .run(error ? 'failed' : 'done', url, error, id).changes === 1;
+      .run(error ? 'failed' : 'done', url, error, state, id).changes === 1;
   }
 
   // Only host writes have thread outcomes. A crashed Slack sender's lease expires.
