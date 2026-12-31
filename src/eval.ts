@@ -27,7 +27,7 @@ const check = z.union([
   z.strictObject({ json_path: z.string().regex(/^\$(\.[A-Za-z0-9_]+|\[\d+\])*$/), equals: z.json() }),
 ]);
 const questions = z.array(z.strictObject({
-  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/), question: z.string().trim().min(1), check,
+  id: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/), question: z.string().trim().min(1), check: check.optional(),
 })).min(1).refine((list) => new Set(list.map(({ id }) => id)).size === list.length);
 
 export function passes(expected: z.infer<typeof check>, reply: string): boolean {
@@ -48,9 +48,10 @@ export function passes(expected: z.infer<typeof check>, reply: string): boolean 
 // Each question goes through the same router and bash loop as a Slack reply, one model at a time with no
 // fallbacks, so a row shows what that model did. Nothing is sent to Slack and no state is written.
 export async function evaluate(config: Config, role: string, toolbox: Toolbox | undefined, questionsPath: string,
-                               resultsPath: string, only?: readonly string[]) {
+                               resultsPath: string, only?: readonly string[], replies = false) {
   const parsed = questions.safeParse(readJson(questionsPath));
   if (!parsed.success) throw new FixedError('invalid_questions');
+  const judged = parsed.data.filter(({ check }) => check !== undefined).length;
   const toStdout = resultsPath === '/dev/stdout';
   if (toStdout) setLogToStderr(true);
   try {
@@ -69,12 +70,17 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
         undefined, undefined, toolbox, undefined, inventory);
       for (const { id, question, check: expected } of parsed.data) {
         const started = performance.now();
-        const row = { model, id, pass: false, steps: null as number | null, seconds: 0, error: null as string | null };
+        const row = { model, id, pass: expected ? false : null, steps: null as number | null,
+          seconds: 0, error: null as string | null, ...(replies ? { reply: null as string | null } : {}) };
         try {
-          const { reply, steps } = await answer([{ role: 'user', content: question }],
+          const { reply, served, steps } = await answer([{ role: 'user', content: question }],
             AbortSignal.timeout(QUESTION_SECONDS * 1000), ['eval', id], `eval:${id}`);
-          row.pass = reply !== null && passes(expected, reply);
           row.steps = steps ?? null;
+          if (!reply || !served) row.error = 'incomplete_router_response';
+          else {
+            if (expected) row.pass = passes(expected, reply);
+            if (replies) row.reply = reply.slice(0, 20_000);
+          }
         } catch (error) {
           row.error = failure(error).error;
         }
@@ -85,7 +91,7 @@ export async function evaluate(config: Config, role: string, toolbox: Toolbox | 
         if (row.error !== null) errors += 1;
         totalSeconds += row.seconds;
       }
-      summary.push({ model, asked, passed, errors, seconds: Math.round(totalSeconds * 1000) / 1000 });
+      summary.push({ model, asked, judged, passed, errors, seconds: Math.round(totalSeconds * 1000) / 1000 });
     }
     const table = JSON.stringify({ models, questions: parsed.data.map(({ id }) => id), results, summary }) + '\n';
     // A child process's stdout may be a socket that cannot be reopened by path.

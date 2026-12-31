@@ -394,8 +394,37 @@ it('catalog_failure_blocked_scheduled_work: API models still answer, and an uncl
   const results = join(dir, 'results.json');
   writeFileSync(questions, JSON.stringify([{ id: 'q1', question: 'Ready?', check: { exact: 'Hi' } }]));
   await evaluate(config, 'Role', undefined, questions, results, ['example-first']);
-  expect(JSON.parse(readFileSync(results, 'utf8')).summary).toEqual([
-    { model: 'example-first', asked: 1, passed: 1, errors: 0, seconds: expect.any(Number) }]);
+  const table = JSON.parse(readFileSync(results, 'utf8'));
+  expect(table.results[0]).not.toHaveProperty('reply');
+  expect(table.summary).toEqual([
+    { model: 'example-first', asked: 1, judged: 1, passed: 1, errors: 0, seconds: expect.any(Number) }]);
+});
+
+it('eval keeps only final replies, leaves unchecked questions unjudged and checks before truncating', async () => {
+  const questions = join(dir, 'questions.json');
+  const results = join(dir, 'results.json');
+  const source = '[source](https://example.com/report)';
+  const long = 'x'.repeat(20_000);
+  writeFileSync(questions, JSON.stringify([{ id: 'read', question: 'Explain' },
+    { id: 'long', question: 'Detail', check: { regex: 'end$' } },
+    { id: 'down', question: 'Ready?', check: { exact: 'yes' } },
+    { id: 'empty', question: 'Anything?' }]));
+  const answers = [source, long + 'end', null, ' '];
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/models')) return Response.json({ data: [{ id: 'example-first' }] });
+    const content = answers.shift();
+    if (content === null) return Response.json({ error: { message: 'down' } }, { status: 503 });
+    return Response.json({ model: 'example-first', choices: [{ message: { reasoning_content: 'working', content } }] });
+  });
+  await evaluate(loadConfig(configFile(['example-first'])), 'Role', undefined, questions, results, ['example-first'], true);
+  const table = JSON.parse(readFileSync(results, 'utf8'));
+  expect(table.results).toMatchObject([
+    { id: 'read', pass: null, reply: source, error: null },
+    { id: 'long', pass: true, reply: long, error: null },
+    { id: 'down', pass: false, reply: null, error: 'model_down' },
+    { id: 'empty', pass: null, reply: null, error: 'incomplete_router_response' },
+  ]);
+  expect(table.summary).toMatchObject([{ asked: 4, judged: 2, passed: 1, errors: 2 }]);
 });
 
 // A broken sign-in was only a log line while the next model answered, so no check turned red (decision 0030: alert).

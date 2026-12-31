@@ -273,8 +273,8 @@ it('eval runs each router model through the bash loop without fallbacks, never s
     ['example-b', 'count', false, 2, null], ['example-b', 'word', true, 2, null]]);
   const seconds = (start: number) => Math.round((table.results[start].seconds + table.results[start + 1].seconds) * 1000) / 1000;
   expect(table.summary).toEqual([
-    { model: 'example-a', asked: 2, passed: 1, errors: 0, seconds: seconds(0) },
-    { model: 'example-b', asked: 2, passed: 1, errors: 0, seconds: seconds(2) }]);
+    { model: 'example-a', asked: 2, judged: 2, passed: 1, errors: 0, seconds: seconds(0) },
+    { model: 'example-b', asked: 2, judged: 2, passed: 1, errors: 0, seconds: seconds(2) }]);
   expect(info.mock.calls.map(([line]) => line as Record<string, unknown>).filter(({ event }) => event === 'eval_model_finished'))
     .toEqual(table.summary.map((entry: Record<string, unknown>) => ({ event: 'eval_model_finished', ...entry })));
   expect(fakeRouterServer.bodies.every((body) => !Object.hasOwn(body, 'fallbacks'))).toBe(true);
@@ -296,7 +296,7 @@ it('an eval question whose model call fails records the fixed code and goes on',
   const table = JSON.parse(readFileSync(results, 'utf8'));
   expect(table.results).toEqual([{ model: 'example-z', id: 'q', pass: false,
     steps: null, seconds: expect.any(Number), error: 'tool_step_limit' }]);
-  expect(table.summary).toEqual([{ model: 'example-z', asked: 1, passed: 0, errors: 1, seconds: table.results[0].seconds }]);
+  expect(table.summary).toEqual([{ model: 'example-z', asked: 1, judged: 1, passed: 0, errors: 1, seconds: table.results[0].seconds }]);
 });
 
 it('eval with --results /dev/stdout writes one JSON document to stdout and its model log lines to stderr', async () => {
@@ -309,13 +309,14 @@ it('eval with --results /dev/stdout writes one JSON document to stdout and its m
   const questions = join(dir, 'questions.json');
   writeFileSync(questions, JSON.stringify([{ id: 'count', question: 'How many?', check: { exact: '3' } }]));
   const run = await cli(dir, Number(new URL(fakeRouterServer.url).port), ['eval', '--config', configPath,
-    '--questions', questions, '--results', '/dev/stdout'], { EXAMPLE_KEY: 'router-key' });
+    '--questions', questions, '--results', '/dev/stdout', '--replies'], { EXAMPLE_KEY: 'router-key' });
   expect(run.code, run.output).toBe(0);
   const table = JSON.parse(run.stdout);
+  expect(table.results).toMatchObject([{ reply: '3' }, { reply: 'three' }]);
   expect(table).toMatchObject({ models: ['example-a', 'example-b'], questions: ['count'] });
   expect(table.summary).toEqual([
-    { model: 'example-a', asked: 1, passed: 1, errors: 0, seconds: expect.any(Number) },
-    { model: 'example-b', asked: 1, passed: 0, errors: 0, seconds: expect.any(Number) }]);
+    { model: 'example-a', asked: 1, judged: 1, passed: 1, errors: 0, seconds: expect.any(Number) },
+    { model: 'example-b', asked: 1, judged: 1, passed: 0, errors: 0, seconds: expect.any(Number) }]);
   expect(run.stderr.trimEnd().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>))
     .toEqual(table.summary.map((entry: Record<string, unknown>) => ({ level: 30, time: expect.any(Number),
       event: 'eval_model_finished', ...entry })));
