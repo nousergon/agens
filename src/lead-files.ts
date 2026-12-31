@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { FixedError } from './errors.js';
-import type { GitHubAction, Proposals } from './proposal.js';
+import type { GitHubAction, Proposals, WriteAction } from './proposal.js';
 
 // The same fields and limits apply to a lead plan and to a single approved write.
 const text = (max: number) => z.string().max(max).regex(/\S/);
@@ -21,17 +21,22 @@ export function targetType(action: GitHubAction) {
 
 // Publish a complete file without replacing an existing request. Only the host has the credential
 // to check the target type. Attribution travels separately from the approved plan's bounded body.
-export function publishWrite(store: Proposals, dir: string, proposal: string, action: GitHubAction, attribution?: string) {
+function githubWrite(proposal: string, action: GitHubAction, attribution?: string) {
   const { kind, repo, ...fields } = action;
   const item = kind === 'github_issue_create' ? { kind: 'create_issue', labels: [], ...fields }
     : { kind: kind === 'github_issue_edit' ? 'edit_issue' : 'comment', ...fields };
-  const file = { proposal, repo, target: targetType(action), action: item, attribution };
+  return { proposal, repo, target: targetType(action), action: item, attribution };
+}
+
+export function publishWrite(store: Proposals, dir: string, proposal: string, action: WriteAction, attribution?: string) {
+  const unit = action.kind === 'unit_start';
+  const file = unit ? { proposal, unit: action.unit } : githubWrite(proposal, action, attribution);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const temp = join(dir, '.' + randomUUID());
   try {
     writeFileSync(temp, JSON.stringify(file) + '\n', { flag: 'wx', mode: 0o600, flush: true });
     store.handoff(proposal, dir, temp, () => {
-      const path = join(dir, `write-${proposal}.json`);
+      const path = join(dir, `${unit ? 'unit' : 'write'}-${proposal}.json`);
       if (lstatSync(path, { throwIfNoEntry: false })) throw new FixedError('write_conflict');
       renameSync(temp, path);
     });
@@ -47,10 +52,16 @@ const WriteOutcome = z.discriminatedUnion('outcome', [
     reason: z.enum(['target_not_found', 'target_type_mismatch', 'github_refused', 'write_refused']) }),
 ]);
 
-export function writeOutcome(dir: string, proposal: string) {
+const UnitOutcome = z.discriminatedUnion('outcome', [
+  z.strictObject({ proposal: z.string(), outcome: z.literal('done'), state: z.enum(['finished', 'running']) }),
+  z.strictObject({ proposal: z.string(), outcome: z.literal('failed'),
+    reason: z.enum(['unit_not_allowed', 'unit_failed', 'unit_unread']) }),
+]);
+
+export function writeOutcome(dir: string, proposal: string, kind: string) {
   const raw = readOutcome(dir, proposal);
   if (raw === undefined) return;
-  const parsed = WriteOutcome.parse(JSON.parse(raw));
+  const parsed = (kind === 'unit_start' ? UnitOutcome : WriteOutcome).parse(JSON.parse(raw));
   if (parsed.proposal !== proposal) throw new FixedError('lead_outcome_refused');
   return parsed;
 }

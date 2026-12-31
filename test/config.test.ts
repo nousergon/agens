@@ -188,3 +188,29 @@ it('unattended issue kinds need no inbox and cannot authorize a lead start or ar
   expect(loadConfig(path).approvals?.unattended).toMatchObject({ inboxes: [], kinds: ['github_issue_edit'] });
   for (const kind of ['lead_start', 'github_pr_comment']) expect(failed(settings(kind)).error).toBe('invalid_config');
 });
+
+it('a restart runs without a tap', () => {
+  const approvals = { approvers: ['UREADER'], repos: ['example/queue'], outbox_path: folder, expire_minutes: 60 };
+  writeFileSync(path, JSON.stringify({ ...base(), approvals }));
+  expect(loadConfig(path).approvals?.units).toEqual([]);
+  expect(failed({ ...base(), approvals: { ...approvals, unattended: { enabled: true, kinds: ['unit_start'] } } })
+    .error).toBe('invalid_config');
+});
+
+it('a unit start would have no host to take it', () => {
+  const approvals = { approvers: ['UREADER'], repos: ['example/queue'], outbox_path: folder, expire_minutes: 60 };
+  const settings = (unit: string) => ({ ...base(), approvals: { ...approvals, units: [unit] },
+    bash: { workdir: '/work', github_app: { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example',
+      permissions: { issues: 'read' } } },
+    leads: { tracks: [{ runner: 'api', repo: 'example/queue', number: 1 }], authors: ['lead-bot'],
+      run: { brief_path: 'brief', brief_sha256: '0'.repeat(64), out_path: '/out', workdir: '/lead', models: ['model'] } } });
+  const valid = settings('example.service');
+  writeFileSync(path, JSON.stringify(valid));
+  expect(loadConfig(path).approvals?.units).toEqual(['example.service']);
+  expect(failed({ ...base(), approvals: valid.approvals })).toStrictEqual({
+    error: 'invalid_config', fields: ['approvals.units', 'leads.run'],
+  });
+  for (const unit of ['example.timer', '../example.service', '*.service', 'two names.service']) {
+    expect(failed(settings(unit))).toStrictEqual({ error: 'invalid_config', fields: ['approvals.units'] });
+  }
+});

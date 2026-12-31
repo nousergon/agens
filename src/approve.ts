@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { escape, slackPost } from './events.js';
-import { parse, proposalDir, readProposals, trackKey, UNATTENDED, writesEnabled } from './proposal.js';
+import { parse, proposalDir, readProposals, UNATTENDED } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -54,8 +54,10 @@ export function outcome(row: Row): string {
     case 'approved': return `Approved by ${by}. Waiting for the ${row.kind === 'lead_start' ? 'lead unit' : 'executor'}.`;
     case 'rejected': return `Rejected by ${by}.`;
     case 'expired': return 'Expired without a decision.';
-    case 'done': return row.url ? `Done (approved by ${by}): <${row.url}>` : `Done (approved by ${by}).`;
-    case 'failed': return `Failed: ${row.error}. Nothing was written.`;
+    case 'done':
+      if (row.unit_state) return `Done (approved by ${by}): ${row.unit_state}.`;
+      return row.url ? `Done (approved by ${by}): <${row.url}>` : `Done (approved by ${by}).`;
+    case 'failed': return row.kind === 'unit_start' ? `Failed: ${row.error}.` : `Failed: ${row.error}. Nothing was written.`;
     default: return `Outcome unknown: ${row.error}. Not retried; check the target before proposing again.`;
   }
 }
@@ -63,12 +65,18 @@ export function outcome(row: Row): string {
 // The card is rendered only from the stored row, so every version of it shows the stored content.
 export function card(row: Row): { text: string; blocks: unknown[] } {
   const action = parse(row.content);
-  const lines = [titles[action.kind], `Repository: ${action.repo}`];
+  const title = action.kind === 'unit_start' ? `Start ${action.unit} on the server` : titles[action.kind];
+  const lines = [title];
+  if (action.kind === 'unit_start') {
+    if (action.why) lines.push(`Why: ${action.why}`);
+  } else {
+    lines.push(`Repository: ${action.repo}`);
+  }
   if (action.kind === 'github_issue_create') {
     // One label per line, so a comma inside a label cannot pass for two labels.
     const labels = action.labels ?? [];
     lines.push(`Title: ${action.title}`, ...labels.length ? labels.map((label) => `Label: ${label}`) : ['Labels: none']);
-  } else {
+  } else if ('number' in action) {
     lines.push(`Number: ${action.number}`);
   }
   const changes: string[] = [];
@@ -85,7 +93,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
     lines.push(`Runs: up to ${action.runs}. Each run returns a plan of issue changes.`,
       'After the host applies the plan, the next run waits for a reason or the daily check. A failed run stops the sequence.');
   }
-  const content = action.kind === 'lead_start' ? undefined : action.body;
+  const content = 'body' in action ? action.body : undefined;
   const body = pieces(content ?? '');
   if (content !== undefined) lines.push(body.length ? 'Body:' : 'Body: (empty)');
   const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain),
@@ -101,7 +109,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   } else {
     blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: outcome(row) }] });
   }
-  return { text: [`${titles[action.kind]} in ${action.repo}`, ...changes.map(escape)].join('\n'), blocks };
+  return { text: [action.kind === 'unit_start' ? title : `${title} in ${action.repo}`, ...changes.map(escape)].join('\n'), blocks };
 }
 
 // Whether Slack accepts the card as rendered. Sections are split to fit; a body too long to fit in
@@ -115,7 +123,7 @@ const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo
 // Intake and the executor apply the same unattended permissions.
 export function allowedUnattended(config: Config, action: Action): boolean {
   const rules = config.approvals!.unattended;
-  if (!rules?.enabled || action.kind === 'lead_start') return false;
+  if (!rules?.enabled || action.kind === 'lead_start' || action.kind === 'unit_start') return false;
   return action.kind === 'github_pr_comment'
     ? rules.inboxes.some((listed) => listed.repo === action.repo && listed.number === action.number)
     : !!rules.kinds?.includes(action.kind);
@@ -142,8 +150,7 @@ async function intake(config: Config, store: Proposals, client: CardClient,
                       event: Parameters<typeof collect>[3], now: number) {
   const approvals = config.approvals!;
   const expires = now + approvals.expire_minutes * 60_000;
-  for (const { path, intake } of readProposals(proposalDir(config, event.event_id), approvals.repos,
-    (config.leads?.tracks ?? []).map(trackKey), writesEnabled(config))) {
+  for (const { path, intake } of readProposals(proposalDir(config, event.event_id), config)) {
     if ('refused' in intake || !fits(card(draft(intake.content, expires)))) {
       const refused = 'refused' in intake ? intake.refused : 'proposal_too_large_for_card';
       log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
@@ -213,7 +220,7 @@ export function keepCards(store: Proposals, client: CardClient, every = 60_000, 
 // A stand-in row, to check that a proposal's card fits before the proposal is stored.
 const draft = (content: string, expires: number): Row => ({ id: '0'.repeat(32), kind: parse(content).kind, repo: '',
   content, sha256: '0'.repeat(64), channel: '', thread: '', card_ts: null, created_at: 0, expires_at: expires, status: 'pending',
-  decided_by: null, decided_at: null, url: null, error: null, shown: null });
+  decided_by: null, decided_at: null, unit_state: null, url: null, error: null, shown: null });
 
 // One click on a card. Only an approver in this workspace and app, on the card the runtime posted,
 // can decide a pending proposal, once, before it expires. Returns the row when the card must change.
