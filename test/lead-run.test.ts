@@ -197,6 +197,13 @@ it('a run writes its plan for the host, copies no planted bundle, runs no git co
   expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', more: 1, action_count: actions.length, stopped: 'Done after one item.' });
 });
 
+it('a row that a later run can plan starts that run, whatever the lead says about more', async () => {
+  const run = queue(config.leads!, fires, track, 0);
+  const rows = [{ item: '#4', state: 'waits', on: '#3' }, { item: '#5', state: 'next' }];
+  expect(await leadRun(config, fires, state, answer(plan([create], { more: false, rows })), sandbox(), run.fire_id)).toBe(true);
+  expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', more: 1 });
+});
+
 const multi = { ...track, repo: 'example/plan', repos: ['example/app'] };
 const blocked = { kind: 'blocked_by', number: 12, by: 13 };
 

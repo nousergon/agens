@@ -31,11 +31,16 @@ function actions(key: 'kind' | 'action') {
 export const plan = z.strictObject({
   repo: repoName.optional(),
   more: z.boolean().optional(),
+  // The track, one row for each piece of work. A row left as `next` starts the next run, whatever `more` says.
+  rows: z.array(z.strictObject({ item: z.string().min(1).max(200),
+    state: z.enum(['ready', 'written', 'waits', 'person', 'next']), on: z.string().max(200).optional() })).max(100).optional(),
   actions: z.array(z.union([actions('kind'), actions('action')])).max(20),
   stopped: z.string().min(1).max(500),
 });
-type LeadResult = Omit<z.infer<typeof plan>, 'more'> & { fire: string; track: string; served: string | null };
+type LeadResult = Omit<z.infer<typeof plan>, 'more' | 'rows'> & { fire: string; track: string; served: string | null };
 const replyFormat = '\n\n## Reply format\nReply with one JSON object matching this schema. Each action is flat and tagged by `kind`.\n'
+  + '`rows`: every open piece of work on the track. `ready`: an open issue or change covers it. `written`: this reply does. '
+  + '`waits` and `person`: `on` names the change or the person. `next`: you could plan it now, and a later run will.\n'
   + '`more`: true only if there is work that you could plan now and had no room for.\n'
   + JSON.stringify(z.toJSONSchema(plan));
 
@@ -170,11 +175,12 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   if (!error) {
     try {
       // A retry after a crash finds the reply stored rather than delivered again.
-      const { more = false, ...result } = parseReply(outcome.reply || '', target);
+      const { rows = [], more = false, ...result } = parseReply(outcome.reply || '', target);
       const named = Number(/#(\d+)\b/.exec(result.stopped)?.[1]);
       const item = Number.isSafeInteger(named) && named > 0 ? named
         : result.actions.findLast((action) => 'number' in action)?.number;
-      details = { more, stopped: result.stopped, action_count: result.actions.length, ...item ? { item } : {} };
+      log.info({ event: 'lead_rows', fire: fireId, track: fire.track, rows });
+      details = { more: more || rows.some(({ state }) => state === 'next'), stopped: result.stopped, action_count: result.actions.length, ...item ? { item } : {} };
       // A fire a person settled, or one that was called stopped, while the model worked gets nothing to apply.
       if (!['running', 'silent'].includes(fires.get(fireId)?.status ?? '')) throw new FixedError('lead_fire_settled');
       const name = `${fireId}.json`;

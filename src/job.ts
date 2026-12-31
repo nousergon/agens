@@ -12,7 +12,7 @@ export type JobSlack = {
   post: (channel: string, reply: string) => Promise<string>;
 };
 export type JobSpec = { name: string; runId: string; channel: string; teammates?: readonly string[]; prompt: string;
-  timeout_s: number };
+  timeout_s: number; quiet?: boolean };
 
 export const runId = /^[A-Za-z0-9:._-]{1,128}$/;
 
@@ -23,6 +23,7 @@ export function loadJob(config: Config, name: string, id: string): JobSpec {
   if (!job) throw new FixedError('unknown_job');
   if (!runId.test(id)) throw new FixedError('invalid_run_id');
   return { name, runId: id, channel: job.channel, ...(job.teammates ? { teammates: job.teammates } : {}), timeout_s: job.timeout_s,
+    ...(job.quiet ? { quiet: true } : {}),
     prompt: pinnedFile(job.prompt_path, job.prompt_sha256, 'prompt_pin_mismatch') };
 }
 
@@ -52,7 +53,9 @@ export async function job(config: Config, state: State, answer: Router, slack: J
       return [proposalTurn(config, offer, event_id, spec.prompt)];
     },
     refusal: 'job_channel_not_private',
-    deliver: async (reply) => ({ channel: spec.channel, thread: await slack.post(spec.channel, reply) }),
+    // Without a post there is no thread: a card that waits for a tap then stands in the channel itself.
+    deliver: async (reply) => ({ channel: spec.channel,
+      thread: spec.quiet && reply.trim() === 'NOTHING' ? '' : await slack.post(spec.channel, reply) }),
   }, signal);
   const channel = config.channels[0];
   if (result.status === 'waiting' && channel) await modelNotices(state, (text) => slack.post(channel, text));

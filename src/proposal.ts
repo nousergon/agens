@@ -154,6 +154,8 @@ export type Row = {
   lead_checked_at?: number | null; unit_state: string | null; url: string | null; error: string | null; shown: string | null;
 };
 export const UNATTENDED = 'unattended';
+// The card_ts of a write that no post in Slack shows. Its outcome is in the log.
+export const NO_CARD = '';
 // Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
 const IN_FLIGHT_MS = 15 * 60_000;
 // What `shown` holds after a late notice.
@@ -280,7 +282,7 @@ export class Proposals {
   // left alone until the lead unit's run could no longer be going, then shown as unknown. `shown` records the status
   // and error a card showed, so a later outcome still reaches it.
   unshown(now: number): Row[] {
-    return this.db.prepare(`SELECT * FROM proposals WHERE card_ts IS NOT NULL
+    return this.db.prepare(`SELECT * FROM proposals WHERE card_ts != ''
       AND ((kind = 'lead_start' AND (status IN ('done', 'failed')
           OR (status = 'approved' AND lead_checked_at IS NOT NULL AND wait_posted_at IS NULL)
           OR (status = 'delivery_unknown' AND (error IS NOT 'send_pending' OR COALESCE(lead_checked_at, decided_at) < ?))))
@@ -301,7 +303,7 @@ export class Proposals {
   // Approvals still waiting since before `cutoff`, whose thread has not been told yet.
   lateApprovals(cutoff: number): Row[] {
     return this.db.prepare(`SELECT * FROM proposals WHERE status = 'approved'
-      AND card_ts IS NOT NULL AND COALESCE(lead_checked_at, decided_at) < ? AND shown IS NULL ORDER BY rowid`).all(cutoff) as Row[];
+      AND card_ts != '' AND COALESCE(lead_checked_at, decided_at) < ? AND shown IS NULL ORDER BY rowid`).all(cutoff) as Row[];
   }
 
   // A later outcome still reaches the card because its status differs from the late notice.
@@ -359,7 +361,7 @@ export class Proposals {
 
   // Only host writes have thread outcomes. A crashed Slack sender's lease expires.
   unpostedWrites(): Row[] {
-    return this.db.prepare(`SELECT * FROM proposals WHERE status IN ('done','failed')
+    return this.db.prepare(`SELECT * FROM proposals WHERE status IN ('done','failed') AND card_ts IS NOT ''
       AND id IN (SELECT id FROM host_writes) AND shown IS NOT (status || ':' || COALESCE(error, ''))`).all() as Row[];
   }
 
