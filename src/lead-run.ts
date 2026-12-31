@@ -129,7 +129,8 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   if (!fire || fire.status !== 'running' || target?.runner !== 'api') throw new FixedError('unknown_fire');
   const signal = AbortSignal.timeout(settings.timeout_s * 1000);
   // The reply is kept, not sent: the host applies the plan only after the checks below pass.
-  const model = state.leadModels(fire.track)?.models[0] ?? settings.models[0] ?? config.router.models[0];
+  const saved = state.leadModel(fire.track);
+  const model = saved?.model ?? state.agentModel(config);
   const lead: Router = (turns, signal, site, id) => answer(turns, signal, site, id, undefined, model);
   const outcome = await run(state, lead, {
     model,
@@ -145,7 +146,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     refusal: 'lead_brief_unreadable',
     deliver: async () => {},
   }, signal);
-  const tried = outcome.attempt ? [outcome.attempt] : [];
+  const tried = outcome.attempt ? [{ ...outcome.attempt, leadOverride: !!saved }] : [];
   fires.recordModels(fireId, outcome.served, tried);
   let error = outcome.status === 'delivered' ? undefined : outcome.error ?? 'lead_run_failed';
   let details: { item?: number; stopped: string; action_count: number } | undefined;
