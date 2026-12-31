@@ -2,7 +2,7 @@ import { pinnedFile } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import type { Router } from './router.js';
-import { offerProposals, proposalTurn, run } from './runtime.js';
+import { modelNotices, offerProposals, proposalTurn, run } from './runtime.js';
 import type { Offer } from './runtime.js';
 import type { Result, State } from './state.js';
 
@@ -54,6 +54,8 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     refusal: 'job_channel_not_private',
     deliver: async (reply) => ({ channel: spec.channel, thread: await slack.post(spec.channel, reply) }),
   }, signal);
+  const channel = config.channels[0];
+  if (result.status === 'waiting' && channel) await modelNotices(state, (text) => slack.post(channel, text));
   if (offer && result.status === 'delivered') {
     await offerProposals(event_id, async () => {
       const post = state.jobPost(event_id);

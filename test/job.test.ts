@@ -9,12 +9,13 @@ import { collect } from '../src/approve.js';
 import type { CardClient } from '../src/approve.js';
 import { forJob, loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
+import { ModelError } from '../src/errors.js';
 import { job, loadJob } from '../src/job.js';
 import type { JobSpec } from '../src/job.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Router } from '../src/router.js';
 import { log } from '../src/runtime.js';
-import { jobSlack } from '../src/slack.js';
+import { jobSlack, keepNotices } from '../src/slack.js';
 import type { JobClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -231,6 +232,58 @@ it('does not tell a job to propose when no kind is admitted or no collector is s
   expect(answer.mock.calls.map((args) => args[0])).toEqual(Array.from({ length: 2 }, () => [{ role: 'user', content: prompt }]));
 });
 
+it('overlapping jobs share one notice until the selected model answers, even under a different serving ID', async () => {
+  const { slack, postMessage } = client();
+  const limited = vi.fn<Router>(async () => { throw new ModelError('model_limit', new Error(prompt), config.router.model); });
+  const other = new State(config);
+  try {
+    const results = await Promise.all([state, other, state].map((db, i) => job(config, db, limited, slack, spec(String(i)), signal)));
+    for (const result of results) expect(other.result(result.event_id)).toMatchObject({ status: 'waiting', error: 'model_limit' });
+    await job(config, state, limited, slack, spec('0'), signal);
+    expect(limited).toHaveBeenCalledTimes(3);
+    expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      channel: 'CREPORT', text: 'example-model is at its limit. The job weekly is waiting.' }));
+    await job(config, other, model(), slack, spec('good'), signal);
+    await job(config, state, limited, slack, spec('again'), signal);
+    expect(postMessage).toHaveBeenCalledTimes(3);
+    expect(postMessage.mock.calls[2]).toEqual(postMessage.mock.calls[0]);
+  } finally {
+    other.close();
+  }
+});
+
+it('a rejected wait notice survives for serve and a different reason gets its own notice', async () => {
+  const { slack, postMessage, web } = client();
+  postMessage.mockRejectedValueOnce(platformError('ratelimited'));
+  for (const reason of ['model_credit', 'model_down'] as const) {
+    const answer = async () => { throw new ModelError(reason, undefined, config.router.model); };
+    expect(await job(config, state, answer, slack, spec(reason), signal)).toMatchObject({ status: 'waiting', error: reason });
+    await keepNotices(config, web)();
+  }
+  expect(postMessage.mock.calls.map(([args]) => args.text)).toEqual([
+    'example-model is out of credit. The job weekly is waiting.',
+    'example-model is out of credit. The job weekly is waiting.',
+    'example-model is not reachable. The job weekly is waiting.',
+  ]);
+});
+
+it('an unconfirmed notice cannot hide another wait or announce a recovered model', async () => {
+  const { slack, postMessage, web } = client();
+  postMessage.mockRejectedValueOnce(platformError('ratelimited')).mockResolvedValueOnce({});
+  for (const reason of ['model_limit', 'model_credit'] as const) {
+    const answer = async () => { throw new ModelError(reason, undefined, config.router.model); };
+    await job(config, state, answer, slack, spec(reason), signal);
+  }
+  expect(postMessage.mock.calls.at(-1)?.[0].text).toContain('out of credit');
+  postMessage.mockResolvedValueOnce({ ts: 'bad' });
+  await keepNotices(config, web)();
+  expect(state.pendingNotices()).toEqual(['job:weekly:model_limit']);
+  await job(config, state, model(), slack, spec('recovered'), signal);
+  await keepNotices(config, web)();
+  expect(postMessage).toHaveBeenCalledTimes(5);
+  expect(state.pendingNotices()).toEqual([]);
+});
+
 it('a timer rerun with the same run id posts once, and the job command exits 1 without posting or leaking the prompt or credentials until a same-id retry posts once', async () => {
   const { slack, postMessage } = client();
   const answer = model();
@@ -272,7 +325,7 @@ it('a timer rerun with the same run id posts once, and the job command exits 1 w
         propose(proposalDir(config, 'job:weekly:first'));
         return json(200, { model: 'example-served', choices: [{ message: { role: 'assistant', content: reply } }] });
       }
-      return json(500, { error: 'down' });
+      return json(401, { error: { message: 'wrong key' } });
     });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -288,6 +341,7 @@ it('a timer rerun with the same run id posts once, and the job command exits 1 w
       '--run-id', id], { EXAMPLE_KEY: 'synthetic-router-key', EXAMPLE_BOT_TOKEN: 'synthetic-bot-token' });
     const failed = await run('first');
     expect(failed.code).toBe(1);
+    expect(failed.output).toContain('"error":"model_setup"');
     expect(posts).toEqual([]);
     routerUp = true;
     // A retry with the same run id after a failure before any send still posts, once.

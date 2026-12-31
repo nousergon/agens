@@ -95,7 +95,8 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
       toolbox = await connect(config, configPath);
       if (!toolbox) throw new FixedError('leads_not_configured');
       // The router reads the model list on its first call, inside the run's deadline.
-      return await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId);
+      const written = await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId);
+      return written || fires.get(fireId)?.status === 'waiting';
     } catch (error) {
       const code = error instanceof FixedError ? error.message : 'lead_run_unstarted';
       const detail: { error_detail?: SandboxDetail } = error instanceof SandboxUnavailable
@@ -117,7 +118,7 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
 // One api lead run for a fire the host started: the pinned brief and the track, and a plan of issue changes for the
 // host to apply. The run holds no write credential; its sandbox reads with the App's token and writes only its own
 // folder under `leads.run.workdir`, outside the teammate's sandbox folder. Settles the fire: `ended` when the result
-// is written, `failed` otherwise. Returns whether it was written.
+// is written, `waiting` for a temporary model failure, otherwise `failed`. Returns whether it was written.
 export async function leadRun(config: Config, fires: Fires, state: State, answer: Router, toolbox: Toolbox | undefined,
                               fireId: string): Promise<boolean> {
   void toolbox;
@@ -175,7 +176,8 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
       for (const name of written) rmSync(join(settings.out_path, name), { force: true });
     }
   }
-  const moved = fires.move(fireId, ['running', 'silent'], error ? 'failed' : 'ended',
+  const status = outcome.status === 'waiting' ? 'waiting' : error ? 'failed' : 'ended';
+  const moved = fires.move(fireId, ['running', 'silent'], status,
     { ended_at: Date.now(), ...details, ...error ? { error } : {} });
   if (!moved) {
     // Settled elsewhere meanwhile: the host must find nothing to apply for it.
@@ -184,6 +186,6 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
     return false;
   }
   log.info({ event: 'lead_run_settled', fire: fireId, track: fire.track, served: outcome.served, tried,
-    outcome: error ? 'failed' : 'ended', error });
+    outcome: status, error });
   return !error;
 }
