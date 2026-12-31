@@ -367,7 +367,8 @@ export class Proposals {
     this.db.prepare('UPDATE proposals SET wait_posted_at = ? WHERE id = ?').run(now, id);
   }
 
-  // Claim before send: the row says delivery_unknown until the outcome is written, so a crash
+  // Lead starts claim on the lease transaction’s connection before probing the routine.
+  // The row says delivery_unknown until the outcome is written, so a crash
   // mid-send is never retried, by this process or another.
   claim(id: string, db = this.db, now = Date.now()): boolean {
     return db.prepare(`UPDATE proposals SET status = 'delivery_unknown', error = 'send_pending',

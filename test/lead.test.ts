@@ -233,26 +233,63 @@ it('an approved start is lost because two leads are busy', async () => {
   proposals.close();
 });
 
-it('a busy minute raises an alert when another check takes the last place during the reachability probe', async () => {
+it('a busy minute raises an alert while another check probes the last place', async () => {
+  const { proposals, approve, runner } = starts();
+  const first = approve(7);
+  const waiting = approve(8);
+  const reach = async () => {
+    expect(await start(leads, fires, proposals, runner, 3)).toBe(true);
+    expect(await check(leads, fires, async () => [], noItems, 3, proposals)).toBe(true);
+  };
+  expect(await start(leads, fires, proposals, () => ({ routine: ok, reach }), 2)).toBe(true);
+  expect(runner).not.toHaveBeenCalled();
+  expect(proposals.get(first)?.status).toBe('done');
+  expect(proposals.get(waiting)?.status).toBe('approved');
+  proposals.close();
+});
+
+it('an overlapping check with a broken runner cannot refuse a start being probed or raise an alert', async () => {
   const { proposals, approve } = starts();
   const id = approve(8);
-  const reach = async () => { await fire(leads, fires, ok, t(7), 2, up); };
-  expect(await start(leads, fires, proposals, () => ({ routine: ok, reach }), 2)).toBe(true);
-  expect(proposals.get(id)?.status).toBe('approved');
+  const broken = vi.fn(() => { throw new FixedError('missing_credential'); });
+  const reach = async () => {
+    expect(await start(leads, fires, proposals, broken, 3)).toBe(true);
+  };
+  const routine = vi.fn(ok);
+  expect(await start(leads, fires, proposals, () => ({ routine, reach }), 2)).toBe(true);
+  expect(broken).not.toHaveBeenCalled();
+  expect(routine).toHaveBeenCalledTimes(1);
+  expect(proposals.get(id)?.status).toBe('done');
   proposals.close();
 });
 
 it('a slower check cannot repeat an approved start after the faster check’s fire has ended', async () => {
   const { proposals, approve, runner } = starts();
+  approve(8);
+  const stale = proposals.approved('lead_start');
+  await start(leads, fires, proposals, runner, 2);
+  settle(fires, fires.live()[0]!.fire_id, 3);
+  vi.spyOn(proposals, 'approved').mockReturnValueOnce(stale);
+  expect(await start(leads, fires, proposals, runner, 4)).toBe(true);
+  expect(runner).toHaveBeenCalledTimes(1);
+  proposals.close();
+});
+
+it('a stopped check leaves an unfinished routine start that must raise an alert', async () => {
+  const { proposals, approve } = starts();
   const id = approve(8);
-  const reach = async () => {
-    await start(leads, fires, proposals, runner, 3);
-    settle(fires, fires.live()[0]!.fire_id, 4);
-  };
-  const routine = vi.fn(ok);
-  expect(await start(leads, fires, proposals, () => ({ routine, reach }), 2)).toBe(true);
-  expect(routine).not.toHaveBeenCalled();
-  expect(proposals.get(id)?.status).toBe('done');
+  expect(fires.begin('pending', 'example/strategy#8', 2, leads.max_live, null, undefined,
+    (db) => proposals.claim(id, db, 2))).toBe('ok');
+  expect(await check(leads, fires, async () => [], noItems, 5 * MIN, proposals)).toBe(false);
+  proposals.close();
+});
+
+it('a lost routine answer raises an alert even during the approved start timeout', async () => {
+  const { proposals, approve } = starts();
+  approve(8);
+  const routine = async () => { throw new FixedError('routine_unconfirmed'); };
+  expect(await start(leads, fires, proposals, () => ({ routine, reach: up }), 2)).toBe(false);
+  expect(await check(leads, fires, async () => [], noItems, 3, proposals)).toBe(false);
   proposals.close();
 });
 
@@ -262,6 +299,7 @@ it('an unreachable routine host still fails the check of an approved start', asy
   const reach = async () => { throw new TypeError('fetch failed'); };
   expect(await start(leads, fires, proposals, () => ({ routine: ok, reach }), 2)).toBe(false);
   expect(proposals.get(id)).toMatchObject({ status: 'failed', error: 'routine_unreachable' });
+  expect(fires.live()).toEqual([]);
   proposals.close();
 });
 

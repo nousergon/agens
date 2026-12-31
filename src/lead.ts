@@ -48,6 +48,8 @@ export type Reach = (signal: AbortSignal) => Promise<void>;
 
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
 const MINUTE = 60_000;
+const PROBE_MS = 15_000;
+const SEND_MS = MINUTE;
 // How long past its deadline an api run may still be settling before the check calls it stopped.
 const RUN_MARGIN_S = 600;
 // How long an api start may wait for its run to take it: six host dispatches, each five minutes apart.
@@ -138,8 +140,9 @@ export class Fires {
         // A manual run or a new grant resets the clock too. Keep one-shot deliveries across grants.
         const previous = cap ? null : this.lastEnded(track)?.watch;
         const watch = cap?.watch ?? (previous ? { ...JSON.parse(previous) as Watch, pending: [] } : null);
-        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, proposal, reasons, watch)
-          VALUES (?, ?, 'delivery_unknown', ?, ?, ?, ?)`).run(fire, track, now, proposal,
+        const pending = claim && proposal === null ? 'send_pending' : null;
+        this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, error, proposal, reasons, watch)
+          VALUES (?, ?, 'delivery_unknown', ?, ?, ?, ?, ?)`).run(fire, track, now, pending, proposal,
           JSON.stringify(cap?.reasons ?? []), watch ? JSON.stringify(watch) : null);
       }
       this.db.exec('COMMIT');
@@ -314,7 +317,7 @@ export async function fire(leads: Leads, fires: Fires, routine: Routine, target:
 
 async function reachable(track: string, reach: Reach): Promise<void> {
   try {
-    await reach(AbortSignal.timeout(15_000));
+    await reach(AbortSignal.timeout(PROBE_MS));
   } catch (error) {
     log.warn({ event: 'lead_unreachable', track, ...failure(error) });
     throw new FixedError('routine_unreachable');
@@ -324,7 +327,7 @@ async function reachable(track: string, reach: Reach): Promise<void> {
 async function sendRoutine(fires: Fires, routine: Routine, id: string, track: string, now: number): Promise<Fire> {
   try {
     const { session_url } = await routine(JSON.stringify({ track, fire: id }),
-      AbortSignal.timeout(60_000));
+      AbortSignal.timeout(SEND_MS));
     // A settle that landed during the request wins; the log says only what was stored.
     if (fires.move(id, ['delivery_unknown'], 'running', { session_url })) log.info({ event: 'lead_fired', fire: id, track });
   } catch (error) {
@@ -465,6 +468,9 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
       log.warn({ event: 'lead_never_started', ...fields(run) });
       continue;
     }
+    // Another check may still be probing or sending an approved routine. A lost answer replaces send_pending.
+    if (run.status === 'delivery_unknown' && run.error === 'send_pending'
+      && now - run.fired_at < PROBE_MS + SEND_MS) continue;
     if (run.status !== 'running') {
       ok = false;
       log.warn({ event: run.status === 'silent' ? 'lead_silent' : 'lead_fire_unsettled', ...fields(run) });
@@ -900,7 +906,7 @@ export function openItems(token: () => Promise<string>): OpenItems {
   };
 }
 
-// Check capacity before probing a routine, then claim inside the lease transaction in case another check won.
+// Only the check that claims the start and takes the lease may probe or send.
 export async function start(leads: Leads, fires: Fires, proposals: Proposals,
                             runner: (track: RoutineTrack) => { routine: Routine; reach: Reach }, now = Date.now()):
   Promise<boolean> {
@@ -926,26 +932,8 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
       continue;
     }
     const id = randomBytes(8).toString('hex');
-    let send: Routine | undefined;
-    const live = fires.live();
-    if (live.some((run) => run.track === track)) {
-      refuse('lead_running');
-      continue;
-    }
-    const full = live.length >= leads.max_live;
-    if (!full && target.runner === 'routine') {
-      try {
-        const route = runner(target);
-        await reachable(track, route.reach);
-        send = route.routine;
-      } catch (cause) {
-        refuse(failure(cause).error);
-        ok = false;
-        continue;
-      }
-    }
-    const begun = full ? 'limit' : fires.begin(id, track, now, leads.max_live,
-      send ? null : row.id, undefined, (db) => proposals.claim(row.id, db, now));
+    const begun = fires.begin(id, track, now, leads.max_live, target.runner === 'api' ? row.id : null,
+      undefined, (db) => proposals.claim(row.id, db, now));
     if (begun === 'limit') {
       if (expired) refuse('lead_limit');
       else proposals.waitForLead(row.id, now);
@@ -953,8 +941,22 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
     }
     if (begun === 'running') refuse('lead_running');
     if (begun !== 'ok') continue;
-    const run = send ? await sendRoutine(fires, send, id, track, now)
-      : writeStart(leads, fires, id, track, now, row.id, approvedRuns(action));
+    let run: Fire;
+    if (target.runner === 'routine') {
+      let send: Routine | undefined;
+      try {
+        const route = runner(target);
+        await reachable(track, route.reach);
+        send = route.routine;
+      } catch (cause) {
+        // Nothing was sent, so the next approved start can use this place.
+        fires.move(id, ['delivery_unknown'], 'failed', { ended_at: now, error: failure(cause).error });
+      }
+      run = fires.get(id)!;
+      if (send && run.status === 'delivery_unknown') run = await sendRoutine(fires, send, id, track, now);
+    } else {
+      run = writeStart(leads, fires, id, track, now, row.id, approvedRuns(action));
+    }
     const outcome = run.status === 'running' ? 'done' : run.status === 'delivery_unknown' ? 'delivery_unknown' : 'failed';
     const error = outcome === 'done' ? null : run.error ?? run.status;
     proposals.finish(row.id, outcome, run.session_url, error);
