@@ -461,9 +461,9 @@ export function proposalTurn(config: Config, offer: Offer | undefined, eventId: 
 // Where each step stands on the person's to-do list, so that an answer can link the step itself.
 export function todoNote(config: Config, state: State): string {
   const { todo, workspace } = config;
-  const links = (todo ? state.todoSteps() : []).flatMap(({ item, section }) =>
-    section ? [`${item} ${canvasLink(workspace, todo!.canvas, section)}`] : []);
-  return links.length ? `[Program note, not the person's words. Links to the steps on the to-do list: ${links.join(' · ')}]\n\n` : '';
+  const links = (todo ? state.todoSteps(todo.canvas) : []).flatMap(({ page, item, section }) =>
+    section ? [`- ${item} (${page}): ${canvasLink(workspace, todo!.canvas, section)}`] : []);
+  return links.length ? `[Program note, not the person's words. Links to the steps on the to-do list:\n${links.join('\n')}]\n\n` : '';
 }
 
 // Where this work's sandbox may write proposals, and what intake admits. Only when the sandbox can

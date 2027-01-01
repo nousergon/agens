@@ -40,6 +40,7 @@ class Canvas {
         if (this.locked === 'lookup') throw new Error('private');
         const { section_types, contains_text } = args.criteria as { section_types: string[]; contains_text: string };
         expect(section_types).toEqual(['h3']);
+        if (this.locked && contains_text.startsWith(this.locked)) return { ok: true, sections: [{ id: 'no id' }] };
         const headings = this.markdown.split('\n').filter((line) => line.startsWith('### ')).map((line) => line.replaceAll('\\', ''));
         return { ok: true, sections: headings.flatMap((line, at) => line.includes(contains_text) ? [{ id: `temp:C:${this.version}-${at}` }] : []) };
       }
@@ -132,7 +133,7 @@ bash ~/keys.sh
 });
 
 it('a link leads to the heading of another step, to one of an old page, or keeps the list away', async () => {
-  const links = () => state.todoSteps().map(({ item, section }) => [item, section]);
+  const links = () => state.todoSteps('FCANVAS').map(({ item, section }) => [item, section]);
   const twin = { ...ask, item: 'gears#13', url: 'https://github.com/example/gears/issues/13' };
   write([ask, merge]);
   await pass();
@@ -155,6 +156,7 @@ it('a link leads to the heading of another step, to one of an old page, or keeps
   write([twin]);
   await pass();
   expect(links()).toEqual([['gears#13', 'temp:C:5-0']]);
+  expect(state.todoSteps('FOTHER')).toEqual([]);
   slack.locked = 'edit';
   write([merge]);
   await pass();
@@ -215,7 +217,7 @@ Nothing to do right now.
 
 ## Recently completed
 
-- Mon, Mar 2, 8:30 AM · **Merge:** A wrong price stops the order.${footer}`);
+- Mon, Mar 2, 8:30 AM · **Merge:** [A wrong price stops the order.](https://example.org/widgets/12)${footer}`);
   expect(slack.messages).toEqual([]);
   write([later], 45);
   await pass(45);
@@ -254,13 +256,26 @@ it('a channel that gets the canvas back shows the list of another one', async ()
   expect(slack.markdown).not.toContain(mergeStep);
 });
 
+it('one heading that Slack cannot find keeps the links of the others away, or two steps that change places keep their old links', async () => {
+  const links = () => state.todoSteps('FCANVAS').map(({ page, section }) => [page, section]);
+  const other = { ...ask, url: 'https://github.com/other/widgets/issues/13', say: 'Send the letter.', command: 'send' };
+  slack.locked = 'Do: ';
+  write([ask, other]);
+  await pass();
+  expect(links()).toEqual([[ask.url, null], [other.url, 'temp:C:1-1']]);
+  slack.locked = '';
+  write([{ ...other, url: ask.url }, { ...ask, url: other.url }]);
+  await pass();
+  expect(links()).toEqual([[ask.url, 'temp:C:2-1'], [other.url, 'temp:C:2-0']]);
+});
+
 it('a request or a job answers without the address of a step', async () => {
   write([ask, merge]);
   await pass();
-  state.saveTodoSteps(state.todoSteps().map((step) => step.item === merge.item ? { ...step, section: null } : step));
+  state.saveTodoSteps(state.todoSteps('FCANVAS').map((step) => step.item === merge.item ? { ...step, section: null } : step));
   const model = vi.fn<Router>(async () => ({ reply: 'Done.', served: 'example' }));
-  const note = `[Program note, not the person's words. Links to the steps on the to-do list: widgets#13 `
-    + 'https://slack.com/docs/TEXAMPLE/FCANVAS?focus_section_id=temp:C:1-0]\n\n';
+  const note = `[Program note, not the person's words. Links to the steps on the to-do list:\n`
+    + `- widgets#13 (${ask.url}): https://slack.com/docs/TEXAMPLE/FCANVAS?focus_section_id=temp:C:1-0]\n\n`;
   await new Runtime(config, state, model, async () => {}, async () => []).receive({ team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: 'E1',
     event: { type: 'app_mention', user: 'UREADER', channel: 'CEXAMPLE', ts: '1.0', text: '<@UBOT> What now?' } }, AbortSignal.timeout(5000));
   await job(config, state, model, { members: async () => ['UBOT', 'UREADER'], post: async () => '1.0' },

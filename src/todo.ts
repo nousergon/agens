@@ -79,7 +79,7 @@ function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Ro
     return day.format(Date.parse(at)) + (time === '12:00 AM' ? '' : `, ${time}`);
   };
   const line = (row: Row, at?: string | null) => {
-    return `- ${at ? `${date(at)} · ` : ''}**${group(row)}:** ${escape(row.say)}`;
+    return `- ${at ? `${date(at)} · ` : ''}**${group(row)}:** ${row.kind === 'merge' ? `[${escape(row.say)}](${row.url})` : escape(row.say)}`;
   };
   const inSection = (name: ReturnType<typeof section>) => [...rows.values()].filter((row) => section(row, now) === name);
   const open = inSection('now');
@@ -123,8 +123,9 @@ async function call(client: Client, method: string, args: Record<string, unknown
   return z.looseObject({}).parse(result);
 }
 
-/** Finds each heading's ID, for links to the step. Without one the link opens the page at its top, so a refusal stops nothing. */
+/** Finds each heading's ID, for links to the step. A step without one has no link, and the next pass looks again. */
 async function locate(client: Client, canvas: string, steps: TodoStep[]) {
+  let failed: unknown;
   for (const step of steps.filter((one) => one.section === null)) {
     try {
       const { sections } = await call(client, 'canvases.sections.lookup', { canvas_id: canvas,
@@ -132,10 +133,10 @@ async function locate(client: Client, canvas: string, steps: TodoStep[]) {
       const [found, ...others] = z.array(z.object({ id: z.string().regex(/^[\w:.-]+$/) })).parse(sections);
       if (found && !others.length) step.section = found.id;
     } catch (error) {
-      log.warn({ event: 'todo_link_failed', ...failure(new FixedError('todo_pass_failed', error)) });
-      return;
+      failed = error;
     }
   }
+  if (failed) log.warn({ event: 'todo_link_failed', ...failure(new FixedError('todo_pass_failed', failed)) });
 }
 
 type Saved = NonNullable<ReturnType<State['todo']>>;
@@ -149,9 +150,9 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   const now = clock();
   const open = new Map([...rows].filter(([, row]) => section(row, now) === 'now'));
   const body = list(config.todo!, rows, now);
-  // The title is part of what is remembered, so that a new one reaches the canvas. So is each step, as two can read alike.
-  const text = [title, ...open.keys(), body].join('\n');
-  let steps = state.todoSteps();
+  let steps: TodoStep[] = [...open].map(([page, row]) => ({ page, item: row.item, heading: parts(row).heading, section: null }));
+  // The title is part of what is remembered, so that a new one reaches the canvas. So is which step is whose, as two can read alike.
+  const text = [title, JSON.stringify(steps), body].join('\n');
   if (text !== saved.text) {
     saved.text = '';
     save();
@@ -161,14 +162,13 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     const edit = (change: Record<string, unknown>) => call(client, 'canvases.edit', { canvas_id: canvas, changes: [change] });
     await edit({ operation: 'replace', document_content: document(body) });
     saved.text = text;
-    steps = [...open.values()].map((row) => ({ item: row.item, heading: parts(row).heading, section: null }));
     // Slack keeps the title apart from the content and takes one change per call. A list without it is still right.
     try {
       await edit({ operation: 'rename', title_content: document(title) });
     } catch (error) {
       log.warn({ event: 'todo_title_failed', ...failure(new FixedError('todo_pass_failed', error)) });
     }
-  }
+  } else steps = state.todoSteps(canvas);
   await locate(client, canvas, steps);
   state.saveTodoSteps(steps);
   // What can't be begun yet is announced when its time comes, and what is done isn't.

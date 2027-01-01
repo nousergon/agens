@@ -40,7 +40,7 @@ const todoState = z.strictObject({
 });
 type TodoState = z.infer<typeof todoState>;
 // One step under Now with its heading's ID in Slack, which ends when the page is rewritten.
-export type TodoStep = { item: string; heading: string; section: string | null };
+export type TodoStep = { page: string; item: string; heading: string; section: string | null };
 
 export class State {
   private readonly db: DatabaseSync;
@@ -87,7 +87,7 @@ export class State {
       if (config.todo) this.db.exec(`
         CREATE TABLE IF NOT EXISTS todo_list (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_pass (channel TEXT PRIMARY KEY, at INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
-        CREATE TABLE IF NOT EXISTS todo_steps (item TEXT NOT NULL, heading TEXT NOT NULL, section TEXT) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_steps (page TEXT NOT NULL, item TEXT NOT NULL, heading TEXT NOT NULL, section TEXT) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
       this.db.prepare('INSERT OR IGNORE INTO identity VALUES (1, ?)').run(identity);
@@ -125,16 +125,18 @@ export class State {
     this.db.prepare('INSERT OR REPLACE INTO todo_list VALUES (1, ?)').run(JSON.stringify(value));
   }
 
-  todoSteps(): TodoStep[] {
-    return this.db.prepare('SELECT * FROM todo_steps ORDER BY rowid').all() as TodoStep[];
+  /** None while the page isn't confirmed, or when another canvas is named now. */
+  todoSteps(canvas: string): TodoStep[] {
+    return this.db.prepare(`SELECT todo_steps.* FROM todo_steps, todo_list WHERE value ->> 'canvas' = ? AND value ->> 'text' <> ''
+      ORDER BY todo_steps.rowid`).all(canvas) as TodoStep[];
   }
 
   saveTodoSteps(steps: readonly TodoStep[]): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
       this.db.exec('DELETE FROM todo_steps');
-      const insert = this.db.prepare('INSERT INTO todo_steps VALUES (?, ?, ?)');
-      for (const { item, heading, section } of steps) insert.run(item, heading, section);
+      const insert = this.db.prepare('INSERT INTO todo_steps VALUES (?, ?, ?, ?)');
+      for (const { page, item, heading, section } of steps) insert.run(page, item, heading, section);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');

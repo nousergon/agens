@@ -146,7 +146,7 @@ The canvas is for its reader only. It has up to three sections:
 An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
 
 Every request and job gets a link to each step's heading in a program note. Slack gives a heading a new ID when the page is
-rewritten, so an older link opens the page at its top.
+rewritten, so an older link opens the page at its top. A step whose heading isn't found, or a page that Slack hasn't confirmed, has no links.
 
 Agens reads only the IDs of its headings from the canvas. It rewrites the whole page when the list changes and leaves it alone otherwise.
 Notes that somebody writes there go with the next change, as its last line says; Slack's version history keeps them.
