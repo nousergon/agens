@@ -114,7 +114,7 @@ it('Home shows the agent model once with the chooser and pick time', async () =>
 
 it('Home follows a new agent pick only for leads without their own model', async () => {
   const tracks = Array.from({ length: 50 }, (_, i) => ({ runner: 'api' as const, repo: 'example/project', number: i + 1 }));
-  config.leads = { tracks, authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+  config.leads = { tracks, authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
     run: { brief_path: 'brief', brief_sha256: '0'.repeat(64), timeout_s: 600,
       out_path: join(folder, 'out'), workdir: join(folder, 'work'), max_steps: 50 } };
   const rows = listed.map((id) => ({ id, display_name: 'Same', description: 'Same' }));
