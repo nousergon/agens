@@ -28,7 +28,7 @@ function scalar(value: string): string {
 function botScopes(config: Config): string[] {
   const scopes = ['app_mentions:read', 'chat:write', 'im:read', 'im:history', 'reactions:write'];
   if (config.thread_history) scopes.push('channels:history', 'groups:history');
-  if (config.todo) scopes.push('canvases:write');
+  if (config.todo) scopes.push('canvases:read', 'canvases:write');
   if (config.jobs) scopes.push('channels:read', 'groups:read');
   return scopes.sort();
 }

@@ -4,7 +4,9 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
-import { log } from '../src/runtime.js';
+import { job } from '../src/job.js';
+import type { Router } from '../src/router.js';
+import { log, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 import { todoPass } from '../src/todo.js';
 
@@ -15,6 +17,7 @@ class Canvas {
   messages: string[] = [];
   locked = '';
   calls: string[] = [];
+  version = 0;
 
   async apiCall(method: string, args: Record<string, unknown> = {}) {
     this.calls.push(method);
@@ -30,11 +33,19 @@ class Canvas {
         }
         expect(change).toEqual({ operation: 'replace', document_content: { type: 'markdown', markdown: expect.any(String) } });
         this.markdown = change.document_content.markdown;
+        this.version += 1;
         return { ok: this.locked !== 'reply' };
+      }
+      case 'canvases.sections.lookup': {
+        if (this.locked === 'lookup') throw new Error('private');
+        const { section_types, contains_text } = args.criteria as { section_types: string[]; contains_text: string };
+        expect(section_types).toEqual(['h3']);
+        const headings = this.markdown.split('\n').filter((line) => line.startsWith('### ')).map((line) => line.replaceAll('\\', ''));
+        return { ok: true, sections: headings.flatMap((line, at) => line.includes(contains_text) ? [{ id: `temp:C:${this.version}-${at}` }] : []) };
       }
       case 'chat.postMessage':
         this.messages.push(String(args.text));
-        return { ok: this.locked !== 'post' };
+        return { ok: this.locked !== 'post', ts: `${this.messages.length}.5` };
       default: throw new Error('unexpected method');
     }
   }
@@ -46,8 +57,10 @@ const merge = { kind: 'merge', item: 'widgets#12', say: 'A wrong price stops the
   url: 'https://example.org/widgets/12', command: null, link: null };
 const ask = { kind: 'ask', item: 'widgets#13', say: 'Answer which price counts.',
   url: 'https://github.com/example/widgets/issues/13', command: null, link: null };
-const mergeLine = '**Merge:** [A wrong price stops the order.](https://example.org/widgets/12)';
-const askLine = '**Do:** [Answer which price counts.](https://github.com/example/widgets/issues/13)';
+const mergeStep = `### Merge: A wrong price stops the order.
+
+Press Merge on [the page of the change](https://example.org/widgets/12).`;
+const askStep = '### Do: Answer which price counts.';
 const footer = '\n\nThis page is rewritten by a program. Keep notes elsewhere.';
 let dir: string;
 let config: Config;
@@ -79,27 +92,31 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-it('the reader gets an untitled page, an item that does not say what to do with it, a torn list or a command without its file', async () => {
-  const run = { ...ask, item: 'widgets#14', say: 'Run the key file, so that the old key stops.',
+it('the reader gets an untitled page, a step that does not say what to do, or a link to an issue that does not say it either', async () => {
+  const run = { ...ask, item: 'widgets#14', say: 'The old key stops. Takes 2 minutes, e.g. [now].',
     url: 'https://github.com/example/widgets/issues/14', command: 'bash ~/keys.sh', link: 'https://example.org/keys.sh' };
-  write([run, { ...merge, command: 'merge 12' },
-    { ...merge, item: 'widgets#15', say: 'Merge [this]* too.', url: 'https://example.org/widgets/15', command: 'merge 15' },
+  write([run, { ...merge, command: 'merge 12' }, { ...ask, link: 'https://example.org/prices' },
     { ...merge, item: 'widgets#16', say: null, url: 'https://example.org/widgets/16', command: 'merge 16' }]);
   await pass();
-  const merges = `## Now
+  expect(slack.markdown).toBe(`## Now
 
-- ${mergeLine}
-- **Merge:** [Merge \\[this\\]\\* too.](https://example.org/widgets/15)
+${askStep}
 
-Paste this to merge all of them:
+[Open the page for it](https://example.org/prices).
+
+${mergeStep.replace(/Press.*/, 'The command below merges [this change](https://example.org/widgets/12).')}
+
+Paste this into Terminal to merge all of them:
 
 \`\`\`
 merge 12
-merge 15
-\`\`\``;
-  expect(slack.markdown).toBe(`${merges}
+\`\`\`
 
-- **Run:** [Run the key file, so that the old key stops.](https://github.com/example/widgets/issues/14) ([open it](https://example.org/keys.sh))
+### Run: The old key stops.
+
+Takes 2 minutes, e.g. \\[now\\].
+
+[Get the file](https://example.org/keys.sh) first, unless you have it. Paste this into Terminal:
 
 \`\`\`
 bash ~/keys.sh
@@ -107,11 +124,41 @@ bash ~/keys.sh
   expect(slack.messages).toEqual([expect.stringContaining(' 3 new ')]);
   write([ask]);
   await pass();
-  expect(slack.markdown).toBe(`## Now\n\n- ${askLine}${footer}`);
+  expect(slack.markdown).toBe(`## Now\n\n${askStep}${footer}`);
   write([]);
   await pass();
   expect(slack.markdown).toBe(`## Now\n\nNothing to do right now.${footer}`);
   expect(slack.title).toBe("Reader's list");
+});
+
+it('a link leads to the heading of another step, to one of an old page, or keeps the list away', async () => {
+  const links = () => state.todoSteps().map(({ item, section }) => [item, section]);
+  const twin = { ...ask, item: 'gears#13', url: 'https://github.com/example/gears/issues/13' };
+  write([ask, merge]);
+  await pass();
+  expect(links()).toEqual([['widgets#13', 'temp:C:1-0'], ['widgets#12', 'temp:C:1-1']]);
+  slack.locked = 'lookup';
+  write([merge]);
+  await pass();
+  expect(slack.markdown).not.toContain(askStep);
+  expect(links()).toEqual([['widgets#12', null]]);
+  expect(log.warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ event: 'todo_link_failed' }));
+  slack.locked = '';
+  await pass();
+  expect(links()).toEqual([['widgets#12', 'temp:C:2-0']]);
+  write([ask, twin]);
+  await pass();
+  expect(links()).toEqual([['widgets#13', null], ['gears#13', null]]);
+  // One that reads the same takes the place of another, and a page that Slack doesn't confirm has no links.
+  write([ask]);
+  await pass();
+  write([twin]);
+  await pass();
+  expect(links()).toEqual([['gears#13', 'temp:C:5-0']]);
+  slack.locked = 'edit';
+  write([merge]);
+  await pass();
+  expect(links()).toEqual([]);
 });
 
 it('the reader pastes a command per merge, or thinks that a block merges all of them', async () => {
@@ -122,21 +169,19 @@ it('the reader pastes a command per merge, or thinks that a block merges all of 
   await pass();
   expect(slack.markdown).toContain(
     "```\nbash yes.sh widgets/12 gears/5\n```\n\nType all. The site's own button doesn't count.");
+  expect(slack.markdown).not.toContain('Press Merge');
   // The shared command can't say whose widgets/12 it means.
   write([pull('example', 12), pull('other', 12)]);
   await pass();
-  expect(slack.markdown).toContain('Paste this to merge all of them:\n\n```\nbash yes.sh widgets/12\nmerge other 12\n```\n\nType all.');
+  expect(slack.markdown).toContain('Paste this into Terminal to merge all of them:\n\n```\nbash yes.sh widgets/12\nmerge other 12\n```\n\nType all.');
   write([pull('example', 12), { ...pull('other', 12), command: null }]);
   await pass();
-  expect(slack.markdown).toContain('Paste this to merge those that have a command:\n\n```\nbash yes.sh widgets/12\n```');
+  expect(slack.markdown).toContain('Paste this into Terminal to merge those that have a command:\n\n```\nbash yes.sh widgets/12\n```');
   delete config.todo!.merge;
   write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
   await pass();
-  expect(slack.markdown).toContain('Paste this to merge those that have a command:\n\n```\nmerge 5\n```');
+  expect(slack.markdown).toContain('Paste this into Terminal to merge those that have a command:\n\n```\nmerge 5\n```');
   write([merge]);
-  await pass();
-  expect(slack.markdown).toContain(`- ${mergeLine}\n\nThese have no command to paste. Merge each on its page.`);
-  write([ask]);
   await pass();
   expect(slack.markdown).not.toContain('paste');
 });
@@ -144,7 +189,7 @@ it('the reader pastes a command per merge, or thinks that a block merges all of 
 it('a pass without news writes, or a command that changes by one sign stays old', async () => {
   write([{ ...ask, command: 'deploy --dry-run' }]);
   await Promise.all([pass(), pass()]);
-  expect(slack.calls).toEqual(['canvases.edit', 'canvases.edit', 'chat.postMessage']);
+  expect(slack.calls).toEqual(['canvases.edit', 'canvases.edit', 'canvases.sections.lookup', 'chat.postMessage']);
   slack.calls.length = 0;
   await pass();
   expect(slack.calls).toEqual([]);
@@ -165,16 +210,16 @@ Nothing to do right now.
 
 ## Scheduled
 
-- Mon, Mar 2, 9:45 AM · **Run:** [Answer which price counts.](${ask.url})
-- Tue, Mar 3 · ${askLine.replace('/13', '/15')}
+- Mon, Mar 2, 9:45 AM · **Run:** Answer which price counts.
+- Tue, Mar 3 · **Do:** Answer which price counts.
 
 ## Recently completed
 
-- Mon, Mar 2, 8:30 AM · ${mergeLine}${footer}`);
+- Mon, Mar 2, 8:30 AM · **Merge:** A wrong price stops the order.${footer}`);
   expect(slack.messages).toEqual([]);
   write([later], 45);
   await pass(45);
-  expect(slack.markdown).toContain('## Now\n\n- **Run:** [Answer which price counts.]');
+  expect(slack.markdown).toContain('## Now\n\n### Run: Answer which price counts.');
   expect(slack.markdown).toContain('bash ~/keys.sh');
   expect(slack.messages).toHaveLength(1);
 });
@@ -183,7 +228,7 @@ it('a title that Slack refuses keeps the list or its notice away', async () => {
   slack.locked = 'title';
   write([ask]);
   await pass();
-  expect(slack.markdown).toContain(askLine);
+  expect(slack.markdown).toContain(askStep);
   expect(slack.messages).toHaveLength(1);
   expect(passStatus()).toBe('finished');
   expect(log.warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ event: 'todo_title_failed' }));
@@ -195,7 +240,7 @@ it('a canvas that the operator names instead of the old one stays empty', async 
   config.todo!.canvas = 'FOTHER';
   slack.markdown = '';
   await pass();
-  expect(slack.markdown).toContain(askLine);
+  expect(slack.markdown).toContain(askStep);
   expect(slack.messages).toHaveLength(1);
 });
 
@@ -205,15 +250,29 @@ it('a channel that gets the canvas back shows the list of another one', async ()
     write([...rows]);
     await pass();
   }
-  expect(slack.markdown).toContain(askLine);
-  expect(slack.markdown).not.toContain(mergeLine);
+  expect(slack.markdown).toContain(askStep);
+  expect(slack.markdown).not.toContain(mergeStep);
+});
+
+it('a request or a job answers without the address of a step', async () => {
+  write([ask, merge]);
+  await pass();
+  state.saveTodoSteps(state.todoSteps().map((step) => step.item === merge.item ? { ...step, section: null } : step));
+  const model = vi.fn<Router>(async () => ({ reply: 'Done.', served: 'example' }));
+  const note = `[Program note, not the person's words. Links to the steps on the to-do list: widgets#13 `
+    + 'https://slack.com/docs/TEXAMPLE/FCANVAS?focus_section_id=temp:C:1-0]\n\n';
+  await new Runtime(config, state, model, async () => {}, async () => []).receive({ team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: 'E1',
+    event: { type: 'app_mention', user: 'UREADER', channel: 'CEXAMPLE', ts: '1.0', text: '<@UBOT> What now?' } }, AbortSignal.timeout(5000));
+  await job(config, state, model, { members: async () => ['UBOT', 'UREADER'], post: async () => '1.0' },
+    { name: 'look', runId: '1', channel: 'CEXAMPLE', prompt: 'Look.', timeout_s: 5 }, AbortSignal.timeout(5000));
+  expect(model.mock.calls.map(([turns]) => turns.at(-1)!.content)).toEqual([`${note}What now?`, `${note}Look.`]);
 });
 
 it('two owners with the same repository name and number lose the page or the second notice', async () => {
   const other = { ...ask, url: 'https://github.com/other/widgets/issues/13' };
   write([ask, other]);
   await pass();
-  expect(slack.markdown).toContain(`- ${askLine}\n- **Do:** [${other.say}](${other.url})`);
+  expect(slack.markdown).toBe(`## Now\n\n${askStep}\n\n${askStep}${footer}`);
   write([ask], 30);
   await pass(30);
   write([ask, { ...other, url: 'https://github.com/third/widgets/issues/13' }], 60);
@@ -234,11 +293,11 @@ it('a write that fails leaves a finished item on the page or announces one that 
   // This write arrives, but its answer doesn't. Then the list goes back to what was confirmed last.
   slack.locked = 'reply';
   await pass(45);
-  expect(slack.markdown).toContain(mergeLine);
+  expect(slack.markdown).toContain(mergeStep);
   slack.locked = '';
   write([ask], 50);
   await pass(50);
-  expect(slack.markdown).not.toContain(mergeLine);
+  expect(slack.markdown).not.toContain(mergeStep);
   expect(slack.messages).toHaveLength(1);
 });
 
@@ -338,7 +397,7 @@ it('after an upgrade, or a rollback and an upgrade, an older file empties the pa
     expect(passStatus()).toBe('skipped');
     write([ask], at + 5);
     await pass(at + 5);
-    expect(slack.markdown).toContain(askLine);
+    expect(slack.markdown).toContain(askStep);
   }
 });
 

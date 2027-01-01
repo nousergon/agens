@@ -392,7 +392,7 @@ describe('slack app manifest', () => {
     const settings: Config = { ...base, channels: ['CEXAMPLE'], todo: { canvas: 'FCANVAS', channel: 'CEXAMPLE', items_path: 'items.json', title: 'To-do list',
       tell: { users: ['UREADER'], timezone: 'UTC', from_hour: 8, to_hour: 18, every_minutes: 60 } } };
     const granted = scopes(slackManifest(base, 'Example'));
-    const extra = ['canvases:write'];
+    const extra = ['canvases:read', 'canvases:write'];
     expect(scopes(slackManifest(settings, 'Example'))).toEqual([...granted, ...extra].sort());
     vi.spyOn(log, 'error').mockImplementation(() => {});
     const client = new WebClient(token);
