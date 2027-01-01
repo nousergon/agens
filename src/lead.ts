@@ -42,7 +42,7 @@ type Watch = { known: Record<string, string>; held?: Record<string, number>;
   closures?: Record<string, string>; pending: Reason[]; given: string[]; empty: boolean };
 type Begun = 'ok' | 'running' | 'limit' | 'capped' | 'taken' | 'lead_daily_limit' | 'lead_expired';
 type Cap = { runs: number; previous?: string; last?: string; reasons?: Reason[]; watch?: Watch }
-  & ({ deadline: number } | { deadline?: never; within_ms: number });
+  & ({ deadline: number; daily: number } | { deadline?: never; within_ms: number });
 
 export const runReasons = (run: Fire): Reason[] => JSON.parse(run.reasons ?? '[]') as Reason[];
 export type OpenItems = (track: Track, signal: AbortSignal) => Promise<number | ItemSummary>;
@@ -53,7 +53,6 @@ const failedTwice = (done: Fire[]) => done.at(-1)?.status === 'failed' && done.a
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
 const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
-const DAILY_LIMIT = 40;
 const PROBE_MS = 15_000;
 const SEND_MS = MINUTE;
 // How long past its deadline an api run may still be settling before the check calls it stopped.
@@ -208,12 +207,12 @@ export class Fires {
         return seen.n >= cap.runs || seen.bad > 0;
       };
       let until: number | undefined;
-      const paused = () => {
+      const paused = (daily: number) => {
         const row = this.db.prepare(`SELECT MIN(COALESCE(run_claimed_at, fired_at)) AS oldest FROM lead_fires
           WHERE track = ? AND status != 'refused' AND COALESCE(run_claimed_at, fired_at) > ?
             AND (run_claimed_at IS NOT NULL OR COALESCE(error, '') NOT IN
               ('start_unwritten', 'run_never_started', 'lead_expired', 'lead_settled', 'routine_refused'))
-          HAVING COUNT(*) >= ?`).get(track, now - DAY, DAILY_LIMIT) as
+          HAVING COUNT(*) >= ?`).get(track, now - DAY, daily) as
           { oldest: number | null } | undefined;
         if (!row) return false;
         if (typeof row.oldest === 'number' && Number.isFinite(row.oldest)) until = row.oldest + DAY;
@@ -222,7 +221,7 @@ export class Fires {
       if (live.some((row) => row.track === track)) result = 'running';
       else if (capped()) result = 'capped';
       else if (cap?.deadline !== undefined && now >= cap.deadline) result = 'lead_expired';
-      else if (cap?.deadline !== undefined && paused()) result = 'lead_daily_limit';
+      else if (cap?.deadline !== undefined && paused(cap.daily)) result = 'lead_daily_limit';
       else if (live.length >= max) {
         result = 'limit';
         if (!claim) this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error, proposal)
@@ -967,7 +966,8 @@ function proceed(leads: Leads, fires: Fires, target: Extract<Track, { runner: 'a
   const { reasons, watch } = due;
   // A retry carries the original observations and reasons forward without consuming them a second time.
   const cap: Cap = { runs: number, previous: next.previous, reasons,
-    ...next.deadline === undefined ? { within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 } : { deadline: next.deadline } };
+    ...next.deadline === undefined ? { within_ms: (leads.run!.timeout_s + RUN_MARGIN_S) * 1000 } :
+      { deadline: next.deadline, daily: leads.max_runs_per_day } };
   if (watch) {
     const given = [...watch.given, ...reasons.flatMap((entry) => entry.reason === 'stuck' ? [entry.item!] : [])];
     cap.last = next.last.fire_id;
@@ -1187,7 +1187,7 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
       continue;
     }
     const id = randomBytes(8).toString('hex');
-    const cap = deadline === undefined ? undefined : { runs: 1, deadline };
+    const cap = deadline === undefined ? undefined : { runs: 1, deadline, daily: leads.max_runs_per_day };
     const begun = fires.begin(id, track, now, leads.max_live, target.runner === 'api' ? row.id : null,
       cap, (db) => proposals.claim(row.id, db, now));
     if (begun === 'limit' || begun === 'lead_daily_limit') {

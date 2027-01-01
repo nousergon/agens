@@ -29,7 +29,7 @@ beforeEach(() => {
   fires = new Fires(join(folder, 'state.db'));
   t = (n) => ({ runner: 'routine', repo: 'example/strategy', number: n, fire_url: 'https://api.example/fire',
     token_file: join(folder, 'routine') });
-  leads = { tracks: [t(7), t(8), t(9)], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
+  leads = { tracks: [t(7), t(8), t(9)], authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40 };
 });
 
 afterEach(() => {
@@ -53,9 +53,9 @@ it('a fire past the live-lead limit is refused and counted; a track holding a le
   settle(fires, first.fire_id, 2);
   expect((await fire(leads, fires, ok, t(8), 3, up)).status).toBe('running');
   const other = new Fires(join(folder, 'state.db'));
-  await expect(fire({ ...leads, max_live: 2 }, other, ok, t(8), 4, up)).rejects.toThrow('lead_running');
+  await expect(fire({ ...leads, max_live: 2, max_runs_per_day: 40 }, other, ok, t(8), 4, up)).rejects.toThrow('lead_running');
   other.close();
-  expect((await fire({ ...leads, max_live: 2 }, fires, ok, t(9), 5, up)).status).toBe('running');
+  expect((await fire({ ...leads, max_live: 2, max_runs_per_day: 40 }, fires, ok, t(9), 5, up)).status).toBe('running');
 });
 
 it('a fire whose answer is lost holds the lease and is never repeated; only a person frees it', async () => {
@@ -1158,6 +1158,21 @@ it('a new dated start waits once at the daily limit and starts when the oldest f
     expect(proposals.get(next)?.status).toBe('done');
     expect(fires.live()[0]?.proposal).toBe(next);
     expect(fires.seriesEnd(id)).toBe('superseded');
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a raised daily limit that one of the two start paths ignores still pauses the track', async () => {
+  priorRuns();
+  leads.max_runs_per_day = 42;
+  const { proposals, approve, runner, end, pass, id } = await watch('1970-01-07');
+  try {
+    end(1, { more: true, action_count: 1 });
+    await pass(30, [sub(1)]);
+    expect(fires.ofProposal(id)).toHaveLength(2);
+    end(31);
+    const next = approve(7, 3, '1970-01-07');
+    await start(leads, fires, proposals, runner, 32 * MIN);
+    expect(proposals.get(next)?.status).toBe('done');
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 

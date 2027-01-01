@@ -53,7 +53,7 @@ beforeEach(() => {
     state_path: join(folder, 'state.db'), context_path: join(folder, 'role.md'), context_sha256: '',
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example-model' },
     bash: { workdir: join(folder, 'work') } as Config['bash'],
-    leads: { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+    leads: { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
       run: { brief_path: join(folder, 'brief.md'), brief_sha256: createHash('sha256').update(brief).digest('hex'),
         timeout_s: 600, out_path: join(folder, 'out'), workdir: join(folder, 'leads'), max_steps: 50 } },
   };

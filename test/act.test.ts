@@ -77,7 +77,7 @@ it.each(['finished', 'running'])('one tap starts a job twice (%s)', async (state
   const unit = 'example.service';
   config.approvals!.units = [unit];
   config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 12 }], authors: ['lead-bot'],
-    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+    silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
       out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
   const dir = proposalDir(config, 'Ev-1');
   mkdirSync(dir, { recursive: true });
@@ -308,7 +308,7 @@ it('act refuses a comment whose number is the other type or missing, unsent, and
 
 it('a lead start for a listed track is tapped, started by the lead unit alone, and its card shows the outcome once', async () => {
   const track = { runner: 'routine' as const, repo: 'example/queue', number: 12, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
-  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1 };
+  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1, max_runs_per_day: 40 };
   config.leads = leads;
   const dir = proposalDir(config, 'Ev-2');
   mkdirSync(dir, { recursive: true });
@@ -357,7 +357,7 @@ it.each([
 ])('a standing start ignores its own edits and unchanged checks, continues once on $change and stops on failure', async ({ count, day }) => {
   const track = { runner: 'api' as const, repo: 'example/queue', number: 12 };
   const runs = join(folder, 'runs');
-  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1,
+  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
     run: { brief_path: join(folder, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: runs,
       workdir: join(folder, 'work'), max_steps: 50 } };
   config.leads = leads;
@@ -431,7 +431,7 @@ it.each([
 
 it('the start line explains a deployment and unfinished planning together', async () => {
   const track = { runner: 'api' as const, repo: 'example/queue', number: 12 };
-  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
     run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 600,
       out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
   const row = await proposeLead('Ev-live', track, 2);
@@ -453,7 +453,7 @@ it('approved runs still settle or time out after their track is removed', async 
   const runs = join(folder, 'runs');
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
-    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+    silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
       out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
@@ -479,7 +479,7 @@ function handFiredRun(runner: 'api' | 'routine' = 'api') {
   const api = { ...track, runner: 'api' as const };
   const routine = { ...track, runner: 'routine' as const, fire_url: 'https://api.example/fire', token_file: join(folder, 'r') };
   const leads = { tracks: runner === 'api' ? [api] : [routine, { ...api, number: 13 }], authors: ['lead-bot'] as [string],
-    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+    silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
       out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
   const fires = new Fires(config.state_path);
   const info = vi.spyOn(log, 'info').mockImplementation(() => log);
@@ -537,7 +537,7 @@ it('a recorded plan settles its run as planned and ends its start, and a bad out
   const runs = join(folder, 'runs');
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
-    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+    silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
       out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
@@ -569,7 +569,7 @@ it('a host outcome that carries its whole plan settles its run, and its one URL 
   const runs = join(folder, 'runs');
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
-    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+    silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
       out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
   const fires = new Fires(config.state_path);
   vi.spyOn(log, 'info').mockImplementation(() => log);
@@ -595,7 +595,7 @@ it.each([
   [true, 'model_credit', 'Tell me which model the lead of #12 should use, or to use mine.'],
 ] as const)('failure advice changes the wrong model (override %s, %s)', async (leadOverride, error, advice) => {
   const track = { runner: 'api' as const, repo: comment.repo, number: 12 };
-  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
     run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 600,
       out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
   const row = await proposeLead('Ev-failed', track);
@@ -619,7 +619,7 @@ it('a run that outlived its deadline never continues a standing start, even when
   const runs = join(folder, 'runs');
   mkdirSync(runs);
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
-    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+    silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
       out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
@@ -655,7 +655,7 @@ it('a run that outlived its deadline never continues a standing start, even when
 it('a continuation whose start file cannot be written fails the check and says why in the thread', async () => {
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
-    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+    silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
       out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
@@ -682,7 +682,7 @@ it('a continuation whose start file cannot be written fails the check and says w
 it('an api start that no run takes within the wait fails, frees its lease and its start file, and says so in the thread', async () => {
   const runs = join(folder, 'runs');
   const leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
-    silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+    silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
       out_path: runs, workdir: join(folder, 'work'), max_steps: 50 } };
   config.leads = leads;
   vi.spyOn(log, 'info').mockImplementation(() => log);
@@ -723,7 +723,7 @@ it('an api start that no run takes within the wait fails, frees its lease and it
 
 it('an approved start that no lead check takes is told in its thread after ten minutes, once, and only serve shows it', async () => {
   config.leads = { tracks: [{ runner: 'api' as const, repo: 'example/queue', number: 12 }], authors: ['lead-bot'] as [string],
-    silent_minutes: 60, max_live: 1 };
+    silent_minutes: 60, max_live: 1, max_runs_per_day: 40 };
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   const row = await proposeLead('Ev-7', { repo: 'example/queue', number: 12 });
@@ -796,7 +796,7 @@ it('the GitHub client refuses a 500 answer that carries a link and treats a 410 
 
 it('an approved start a lead check takes while an earlier late notice is posted gets no late notice', async () => {
   config.leads = { tracks: [12, 13].map((number) => ({ runner: 'api' as const, repo: 'example/queue', number })),
-    authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 2 };
+    authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 2, max_runs_per_day: 40 };
   const dir = proposalDir(config, 'Ev-8');
   mkdirSync(dir, { recursive: true });
   for (const number of [12, 13]) {

@@ -82,7 +82,7 @@ it('serve posts a decision once across restarts, skips a repeat, then posts agai
   const dir = mkdtempSync(join(tmpdir(), 'agens-notices-'));
   const track = { runner: 'routine' as const, repo: 'example/strategy', number: 7,
     fire_url: 'https://api.example/fire', token_file: join(dir, 'routine') };
-  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1 };
+  const leads = { tracks: [track], authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 1, max_runs_per_day: 40 };
   const settings = { ...config(dir, 0), leads, channels: ['CEXAMPLE'], state_path: join(dir, 'state.db') };
   const fires = new Fires(settings.state_path);
   const postMessage = vi.fn(async () => ({}));
@@ -282,7 +282,7 @@ it.each(['approvals', 'leads'])('Home publishes the model with %s only for a lis
       github_api_url: 'https://api.github.example' };
   } else {
     settings.leads = { tracks: [{ runner: 'api', repo: 'example/project', number: 7 }],
-      authors: ['lead-bot'], silent_minutes: 60, max_live: 1,
+      authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
       run: { brief_path: join(dir, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 600,
         out_path: join(dir, 'out'), workdir: join(dir, 'work'), max_steps: 50 } };
   }

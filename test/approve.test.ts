@@ -331,7 +331,7 @@ it('a GitHub write proposed without a write token is refused at intake, so no ta
   void _file;
   config.approvals = rest;
   config.leads = { tracks: [{ runner: 'routine', repo: 'example/queue', number: 3, fire_url: 'https://fire.example/x',
-    token_file: join(folder, 'routine') }], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
+    token_file: join(folder, 'routine') }], authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40 };
   const slack = await offered({ 'a.json': comment, 'b.json': { kind: 'lead_start', repo: 'example/queue', number: 3 } });
   expect(slack.postMessage.mock.calls.map(([args]) => args.text)).toContain('Proposal refused: kind_not_enabled');
   expect(store.expire(Number.MAX_SAFE_INTEGER).map((row) => row.kind)).toEqual(['lead_start']);
@@ -422,7 +422,7 @@ describe('host writes', () => {
     config.approvals!.unattended = { enabled: true, inboxes: [], kinds: ['github_issue_create', 'github_issue_comment'],
       max_per_hour: 1, tag: 'agent', attribution: 'agent text' };
     config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 12 }], authors: ['lead-bot'],
-      silent_minutes: 60, max_live: 1, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
         out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
   });
 
@@ -701,7 +701,7 @@ describe('host writes', () => {
 
 it('a card approves an ambiguous, invalid or overlong sprint', async () => {
   const track = { runner: 'api' as const, repo: 'example/queue', number: 7 };
-  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1 };
+  config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40 };
   const start = { kind: 'lead_start', repo: track.repo, number: track.number, until: '2027-01-10' };
   const slack = await offered({
     'a.json': start, 'b.json': { ...start, runs: 1 }, 'c.json': { ...start, until: '2027-01-11' },

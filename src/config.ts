@@ -191,6 +191,8 @@ const configSchema = <T extends z.ZodString | z.ZodOptional<z.ZodString>>(
     notices: z.enum(['channel', 'agent']).optional(),
     // Live runs across all tracks: a backstop against runaway spend, raised once measured runs show headroom.
     max_live: z.int().min(1).max(10).default(1),
+    // Runs of one track within 24 hours under a dated start: the same kind of backstop.
+    max_runs_per_day: z.int().min(1).max(288).default(40),
   }).superRefine(({ tracks }, ctx) => {
     if (new Set(tracks.map(({ repo, number }) => `${repo}#${number}`)).size !== tracks.length) {
       fail(ctx, [['tracks']]);
