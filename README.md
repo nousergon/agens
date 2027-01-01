@@ -128,8 +128,9 @@ checkbox with its linked sentence. An `ask` shows its command and its `link`. Al
 in one block. With `todo.merge` that block is its `command` followed by each item as `repository/number`, and its `note` below it. An item that leaves the file leaves the canvas.
 The canvas belongs to Agens. It rewrites the whole page when the list changes or a box differs from what it knows, keeps ticks, and
 leaves the page alone otherwise. Notes that somebody writes there go with the next rewrite, as its last line says; Slack's version history keeps them.
-Agens takes over no canvas that somebody else filled: it logs `todo_canvas_in_use` until that canvas is empty.
-A box is known by the exact link of its sentence. While copies of a box disagree, nothing follows from them.
+Agens takes over no canvas that it didn't make: it logs `todo_canvas_in_use` until the channel's canvas is empty or deleted. That
+holds once for the list of a release before 2027 too.
+A box is known by the exact link of its sentence. While copies of a box disagree, the pass fails with `todo_copies_disagree` and changes nothing.
 A checked `merge` reopens if a file generated at least ten minutes after the tick was seen still lists it.
 
 Anyone who can tick an `ask` can request its closure. Restrict canvas editing accordingly.

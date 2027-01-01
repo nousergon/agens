@@ -12,6 +12,7 @@ import { todoPass } from '../src/todo.js';
 // Like Slack: the whole canvas is replaced in one step, and read back as markdown.
 class Canvas {
   markdown = '';
+  exists = false;
   messages: string[] = [];
   locked = '';
   calls: string[] = [];
@@ -27,10 +28,11 @@ class Canvas {
     this.calls.push(method);
     switch (method) {
       case 'conversations.info':
-        return { ok: true, channel: this.markdown ? { properties: { canvas: { file_id: 'FCANVAS' } } } : {} };
+        return { ok: true, channel: this.exists ? { properties: { canvas: { file_id: 'FCANVAS' } } } : {} };
       case 'conversations.canvases.create':
-        this.markdown = (args.document_content as { markdown: string }).markdown;
-        return { ok: true, canvas_id: 'FCANVAS' };
+        expect(args).toEqual({ channel_id: 'CEXAMPLE' });
+        this.exists = true;
+        return { ok: this.locked !== 'create', canvas_id: 'FCANVAS' };
       case 'canvases.getContent':
         return { ok: true, content: this.markdown };
       case 'canvases.edit': {
@@ -132,44 +134,40 @@ bash ~/keys.sh
   expect(slack.markdown).toBe(`# Reader's list\n\n## Nothing to do right now${footer}`);
 });
 
-it('the list of an older release stays, its boxes close an ask, or its items are announced again', async () => {
-  const db = new DatabaseSync(config.state_path);
-  db.prepare('INSERT INTO todo VALUES (?, ?)').run('CEXAMPLE', JSON.stringify({ canvas: 'FCANVAS', generated: start - minute,
-    items: { 'widgets#13': { told: true, askTick: null, moving: { id: 'old', fromDone: true } } } }));
-  db.close();
-  slack.markdown = `## To do\n- [ ] [Review](${merge.url}) (widgets#12)\n## Done this week\n- [x] [Old](${ask.url}) (widgets#13) 2026-03-01`;
-  write([ask]);
-  slack.locked = 'edit';
-  await pass();
-  slack.locked = '';
-  await pass();
-  await pass();
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}${footer}`);
-  expect(proposals.uncarded(start)).toEqual([]);
-  expect(slack.messages).toEqual([]);
-});
-
-it('a canvas that somebody else filled is overwritten', async () => {
+it('a canvas that somebody else filled is overwritten, or the own one is never found again', async () => {
+  slack.exists = true;
   slack.markdown = 'The plan of the whole team';
   write([ask]);
   await pass();
   expect(slack.markdown).toBe('The plan of the whole team');
-  expect(passStatus()).toBe('failed');
   expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_canvas_in_use' }));
+  slack.markdown = '';
+  slack.exists = false;
+  slack.locked = 'create';
+  await pass();
+  expect(passStatus()).toBe('failed');
+  slack.locked = '';
+  await pass();
+  expect(slack.markdown).toContain(askLine);
 });
 
-it('a copied box closes an ask against its twin, or a repeated tick closes it twice', async () => {
+it('a box in pasted code, a second link or one of two copies closes an ask', async () => {
   write([ask]);
   await pass();
-  slack.markdown += `\n- [x] ${askLine}\n- [ ] ${askLine}`;
+  const page = slack.markdown;
+  slack.markdown += `\n\`\`\`\n- [x] ${askLine}\n\`\`\`\n- [x] see ${askLine}\n\`\`\`\n- [x] ${askLine}`;
   await pass();
+  expect(passStatus()).toBe('finished');
+  slack.markdown = `${page}\n- [x] ${askLine}`;
+  await pass();
+  expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_copies_disagree' }));
   expect(proposals.uncarded(start)).toEqual([]);
   slack.tick(ask.url);
   await pass();
   slack.markdown += `\n- [ ] ${askLine}`;
   await pass();
+  slack.markdown = page.replace('- [ ]', '- [x]');
   await pass();
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [x] ${askLine}${footer}`);
   expect(proposals.uncarded(start)).toHaveLength(1);
 });
 
@@ -198,7 +196,7 @@ it('a write that fails leaves an old line, closes an ask twice or never reopens 
   slack.locked = 'reply';
   await pass(11);
   expect(slack.markdown).toContain('- [ ] [Another sentence.]');
-  // The second failure doesn't reach the canvas.
+  // The list goes back to what it was. The second failure doesn't reach the canvas.
   write([merge, ask], 12);
   slack.locked = 'edit';
   slack.tick(merge.url);
@@ -467,8 +465,8 @@ it('refuses a missing stored ask tick instead of proposing the same close again'
   await pass();
   const db = new DatabaseSync(config.state_path);
   try {
-    db.prepare("UPDATE todo SET value = json_remove(value, ?)").run(`$.items."${ask.url}".askTick`);
-    const stored = () => db.prepare('SELECT value FROM todo').get();
+    db.prepare("UPDATE todo_list SET value = json_remove(value, ?)").run(`$.items."${ask.url}".askTick`);
+    const stored = () => db.prepare('SELECT value FROM todo_list').get();
     const damaged = stored();
     slack.calls.length = 0;
     await pass();
@@ -485,7 +483,7 @@ it('refuses partial stored notification state instead of sending a second mentio
   write([merge]);
   await pass();
   const db = new DatabaseSync(config.state_path);
-  db.exec("UPDATE todo SET value = json_remove(value, '$.items')");
+  db.exec("UPDATE todo_list SET value = json_remove(value, '$.items')");
   db.close();
   slack.calls.length = 0;
   await pass();

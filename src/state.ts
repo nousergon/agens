@@ -34,11 +34,10 @@ export const todoItem = z.string().regex(/^[\w.-]+#[1-9]\d*$/);
 export const canvasId = z.string().regex(/^[A-Z0-9]+$/);
 const todoState = z.strictObject({
   canvas: canvasId, generated: z.int(), last: z.int().optional(),
-  // The list as it was last written, with every box open. Without it the canvas still holds the list of a release before 2027.
-  text: z.string().optional(),
-  // By link. Entries of a release before 2027 are by item and leave with the first pass.
-  items: z.record(z.string(), z.object({
-    told: z.boolean(), seen: z.int().default(0), tick: z.int().optional(), open: z.boolean().optional(), askTick: z.uuidv4().nullable(),
+  // The list as it was last written, with every box open. Empty while a write isn't confirmed.
+  text: z.string(),
+  items: z.record(z.url(), z.strictObject({
+    told: z.boolean(), seen: z.int(), tick: z.int().optional(), open: z.boolean().optional(), askTick: z.uuidv4().nullable(),
   })),
 });
 type TodoState = z.infer<typeof todoState>;
@@ -86,7 +85,8 @@ export class State {
         ) STRICT;
       `);
       if (config.todo) this.db.exec(`
-        CREATE TABLE IF NOT EXISTS todo (channel TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        DROP TABLE IF EXISTS todo;
+        CREATE TABLE IF NOT EXISTS todo_list (channel TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_pass (channel TEXT PRIMARY KEY, at INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
@@ -101,7 +101,7 @@ export class State {
   }
 
   todo(channel: string): TodoState | undefined {
-    const row = this.db.prepare('SELECT value FROM todo WHERE channel = ?').get(channel);
+    const row = this.db.prepare('SELECT value FROM todo_list WHERE channel = ?').get(channel);
     return row && todoState.parse(JSON.parse(String(row.value)));
   }
 
@@ -110,7 +110,7 @@ export class State {
   }
 
   saveTodo(channel: string, value: TodoState): void {
-    this.db.prepare('INSERT OR REPLACE INTO todo VALUES (?, ?)').run(channel, JSON.stringify(value));
+    this.db.prepare('INSERT OR REPLACE INTO todo_list VALUES (?, ?)').run(channel, JSON.stringify(value));
   }
 
   // A job run that failed before any send is claimed again, so a retry with the same run id can
