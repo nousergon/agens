@@ -34,8 +34,8 @@ export const todoItem = z.string().regex(/^[\w.-]+#[1-9]\d*$/);
 export const canvasId = z.string().regex(/^[A-Z0-9]+$/);
 const todoState = z.strictObject({
   canvas: canvasId, generated: z.int(), last: z.int().optional(),
-  // The list as it was last written, with every box open. Empty while a write isn't confirmed.
-  text: z.string(),
+  // The list as it was last written, with every box open. Empty while a write isn't confirmed, absent before the first.
+  text: z.string().optional(),
   items: z.record(z.url(), z.strictObject({
     told: z.boolean(), seen: z.int(), tick: z.int().optional(), open: z.boolean().optional(), askTick: z.uuidv4().nullable(),
   })),
@@ -85,7 +85,6 @@ export class State {
         ) STRICT;
       `);
       if (config.todo) this.db.exec(`
-        DROP TABLE IF EXISTS todo;
         CREATE TABLE IF NOT EXISTS todo_list (channel TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_pass (channel TEXT PRIMARY KEY, at INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
       `);
@@ -94,6 +93,8 @@ export class State {
       if (this.db.prepare('SELECT value FROM identity WHERE singleton = 1').get()?.value !== identity) {
         throw new FixedError('state_identity_mismatch');
       }
+      // The list of a release before 2027.
+      if (config.todo) this.db.exec('DROP TABLE IF EXISTS todo');
     } catch (error) {
       this.db.close();
       throw error;

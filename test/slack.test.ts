@@ -256,7 +256,7 @@ it('serve retries a failed canvas read five minutes from startup even after a sl
       await new Promise((resolve) => setTimeout(resolve, 1000));
       throw Object.assign(new Error('private'), { data: { error: 'canvas_not_found' } });
     }
-    return { ok: true, content: '# To-do list\n\n## Nothing to do right now' };
+    return { ok: true, content: '' };
   });
   vi.useFakeTimers();
   try {

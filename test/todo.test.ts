@@ -143,11 +143,14 @@ it('a canvas that somebody else filled is overwritten, or the own one is never f
   expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_canvas_in_use' }));
   slack.markdown = '';
   slack.exists = false;
-  slack.locked = 'create';
-  await pass();
-  expect(passStatus()).toBe('failed');
+  for (const lost of ['create', 'reply']) {
+    slack.locked = lost;
+    await pass();
+    expect(passStatus()).toBe('failed');
+  }
   slack.locked = '';
   await pass();
+  expect(passStatus()).toBe('finished');
   expect(slack.markdown).toContain(askLine);
 });
 
@@ -155,7 +158,7 @@ it('a box in pasted code, a second link or one of two copies closes an ask', asy
   write([ask]);
   await pass();
   const page = slack.markdown;
-  slack.markdown += `\n\`\`\`\n- [x] ${askLine}\n\`\`\`\n- [x] see ${askLine}\n\`\`\`\n- [x] ${askLine}`;
+  slack.markdown += `\n\`\`\`\n- [x] ${askLine}\n\`\`\`\n- [x] see ${askLine}\n    - [x] ${askLine}\n~~~~\n~~~ md\n- [x] ${askLine}\n~~~~\n\`\`\`\n- [x] ${askLine}`;
   await pass();
   expect(passStatus()).toBe('finished');
   slack.markdown = `${page}\n- [x] ${askLine}`;

@@ -107,12 +107,7 @@ async function canvas(client: Client, channel: string) {
   const info = await call(client, 'conversations.info', { channel });
   const existing = z.object({ properties: z.object({ canvas: z.object({ file_id: canvasId }).optional() })
     .optional() }).parse(info.channel);
-  if (existing.properties?.canvas) {
-    const canvas_id = existing.properties.canvas.file_id;
-    const { content } = await call(client, 'canvases.getContent', { canvas_id });
-    if (z.string().parse(content).trim()) throw new FixedError('todo_canvas_in_use');
-    return canvas_id;
-  }
+  if (existing.properties?.canvas) return existing.properties.canvas.file_id;
   // Empty, so that the next pass can take it when this answer is lost.
   const created = await call(client, 'conversations.canvases.create', { channel_id: channel });
   return canvasId.parse(created.canvas_id);
@@ -123,9 +118,17 @@ type Saved = NonNullable<ReturnType<State['todo']>>;
 /** Each item's box, known by the exact link of its sentence. Copies of a box that disagree are for the reader to settle. */
 function parse(markdown: string) {
   const boxes = new Map<string, boolean>();
-  const text = markdown.replaceAll('\r\n', '\n').replace(/^ *```[^]*?(?:^ *```|(?![^]))/gm, '');
-  for (const [, box, link] of text.matchAll(/^ *[-*] \[([ xX])\] \[(?:\\.|[^\\\]\n])*\]\((https:[^\s()]+)\)/gm)) {
-    const url = secure(link!);
+  let fence = '';
+  for (const line of markdown.split(/\r?\n/)) {
+    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) {
+      if (mark?.startsWith(fence) && line.trim() === mark) fence = '';
+      continue;
+    }
+    if (mark) fence = mark;
+    const [, box, link] = /^[-*] \[([ xX])\] \[(?:\\.|[^\\\]])*\]\((https:[^\s()]+)\)/.exec(line) ?? [];
+    if (!link) continue;
+    const url = secure(link);
     if (!url) continue;
     const ticked = box !== ' ';
     if ((boxes.get(url) ?? ticked) !== ticked) throw new FixedError('todo_copies_disagree');
@@ -138,12 +141,14 @@ async function sync(config: Config, state: State, client: Client, proposals: Pro
                     input: ReturnType<typeof read>, previous: Saved | undefined, clock: () => number, refused: () => void) {
   const { channel, tell, title } = config.todo!;
   const { generated, rows } = input;
-  const saved: Saved = previous ?? { canvas: await canvas(client, channel), generated, text: '', items: {} };
+  // Looked up again until a write is confirmed, because a canvas that is in use may be deleted to make room.
+  const canvas_id = previous?.text === undefined ? await canvas(client, channel) : previous.canvas;
+  const saved: Saved = { items: {}, ...previous, canvas: canvas_id, generated };
   const save = () => state.saveTodo(channel, saved);
-  saved.generated = generated;
   save();
-  const canvas_id = saved.canvas;
   const { content } = z.object({ content: z.string() }).parse(await call(client, 'canvases.getContent', { canvas_id }));
+  // Until a write is confirmed the canvas is ours only when it is empty, or holds a page whose confirmation got lost.
+  if (saved.text === undefined && content.trim() && !content.includes(footer)) throw new FixedError('todo_canvas_in_use');
   const boxes = parse(content);
   const now = clock();
 
@@ -176,7 +181,7 @@ async function sync(config: Config, state: State, client: Client, proposals: Pro
     [ticks && box(url) ? 'x' : ' ', saved.items[url]!.open ? ', still open' : '']);
   const text = page(false);
   if (text !== saved.text || [...rows.keys()].some((url) => boxes.get(url) !== box(url))) {
-    saved.text = '';
+    if (saved.text) saved.text = '';
     save();
     // Without a section ID Slack replaces the whole canvas, in one step.
     await call(client, 'canvases.edit', { canvas_id, changes: [{ operation: 'replace', document_content: document(page(true)) }] });
