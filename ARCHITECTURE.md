@@ -18,8 +18,8 @@ Both entrypoints pass Slack Events API envelopes through the same admission, eve
 | `remind.ts` | The `remind` tool of the serving agent: store a promised follow-up for the conversation's thread. `Runtime.followUp` answers those that are due. |
 | `eval.ts` | Validate a question file, ask each question through the router and bash loop once per model with no fallbacks, check each reply, and write the result table. Never touches Slack or state. |
 | `job.ts` | Resolve a configured job and its pinned prompt, refuse a channel whose members are not all this bot and allowed users, and run at most one top-level post per job name and run ID. After confirmed delivery, offer proposals in that post's thread, including on a rerun. |
-| `github.ts` | Exchange the GitHub App's key for a short-lived token with read permissions only, for the sandbox. |
-| `health.ts` | Publish the instance's liveness, Slack connection and scope check, router reachability, job counts and active model on a schedule. |
+| `github.ts` | Exchange the GitHub App's key for a short-lived token with read permissions only, for the sandbox, and read how much of the App's hourly request limit is left. |
+| `health.ts` | Publish the instance's liveness, Slack connection and scope check, router reachability, job counts, active model and remaining GitHub request limit on a schedule. |
 | `home.ts` | Render the agent and API lead models, their sources and the optional picker on App Home. |
 | `todo.ts` | Read a fresh task file, rewrite the Slack canvas that the config names when the list changes, find the address of each step there, ask the agent to check new ticks, and mention listed recipients for new items. |
 | `ticks.ts` | Read the checkboxes of the to-do canvas by step number and draw each step's checkbox, and word the question about new ticks. |

@@ -1,4 +1,5 @@
 import githubAppJwt from 'universal-github-app-jwt';
+import { z } from 'zod';
 import { secret } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
@@ -11,11 +12,15 @@ export const API = 'https://api.github.com';
 const MARGIN_S = 10 * 60;
 const headers = (token: string) => ({ Accept: 'application/vnd.github+json', Authorization: `Bearer ${token}`,
   'X-GitHub-Api-Version': '2022-11-28' });
+// The part of `GET /rate_limit` that covers the REST API; `reset` is in epoch seconds.
+const rateLimit = z.object({ resources: z.object({ core: z.object({
+  limit: z.int().nonnegative(), remaining: z.int().nonnegative(), reset: z.int().nonnegative() }) }) });
 
 // A short-lived installation token for the sandbox (GitHub's documented App flow): this process signs a 10-minute
 // JWT with the App's private key, finds the App's installation on the owner, and exchanges the JWT for a token
 // limited to the configured read permissions and repositories. The key and the JWT never enter the sandbox. A token
-// that GitHub grants with any permission other than read is refused and never cached.
+// that GitHub grants with any permission other than read is refused and never cached. `limit` reads how much is left of
+// the installation's hourly request limit, which all its tokens share; GitHub doesn't count that read against it.
 export function installationToken(app: GithubApp, request: Fetch = fetch, now = () => Date.now()) {
   let cached: { token: string; expires: number } | undefined;
   const call = async (path: string, token: string, body?: object) => {
@@ -29,7 +34,7 @@ export function installationToken(app: GithubApp, request: Fetch = fetch, now = 
       throw error instanceof FixedError ? error : new FixedError('github_token_failed', error);
     }
   };
-  return async (): Promise<string> => {
+  const token = async (): Promise<string> => {
     if (cached && cached.expires - now() > MARGIN_S * 1000) return cached.token;
     const { token: jwt } = await githubAppJwt({ id: secret(app.app_id_env), privateKey: secret(app.private_key_env),
       now: Math.floor(now() / 1000) });
@@ -43,4 +48,12 @@ export function installationToken(app: GithubApp, request: Fetch = fetch, now = 
     cached = { token: granted.token, expires };
     return granted.token;
   };
+  const limit = async () => {
+    const answer = rateLimit.safeParse(await call('/rate_limit', await token()));
+    if (!answer.success) throw new FixedError('github_token_failed');
+    const { core } = answer.data.resources;
+    return { limit: core.limit, remaining: core.remaining, resets: new Date(core.reset * 1000).toISOString(),
+      read_at: new Date(now()).toISOString() };
+  };
+  return Object.assign(token, { limit });
 }
