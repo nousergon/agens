@@ -551,7 +551,7 @@ async function watch(runs: number | string = 10, stopped = 'done', finishFirst =
   leads.builders = ['Builder[bot]'];
   leads.run = { out_path: folder, workdir: join(folder, 'work'), timeout_s: 600, brief_path: 'brief',
     brief_sha256: '0'.repeat(64), max_steps: 50 };
-  const { proposals, show, postMessage } = starts();
+  const { proposals, show, postMessage, approve, runner } = starts();
   const duration = typeof runs === 'string' ? { until: runs } : { runs };
   const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, ...duration }),
     { channel: 'C', thread: '1' }, 0, 60_000)!;
@@ -573,7 +573,7 @@ async function watch(runs: number | string = 10, stopped = 'done', finishFirst =
     for (const response of changes) fetch.mockResolvedValueOnce(response);
     return check(leads, fires, comments(token), openItems(token), minute * MIN, proposals);
   };
-  return { pass, end, fetch, info, warn, proposals, show, postMessage, id: row.id, track };
+  return { pass, end, fetch, info, warn, proposals, show, postMessage, approve, runner, id: row.id, track };
 }
 
 it('waiting preserves all ten runs and backs off from settlement to four hours, resetting after success', async () => {
@@ -1104,22 +1104,76 @@ it('a missing series record lets a queued run bypass the approved deadline', asy
 });
 
 it('a loop of wakes spends the plan', async () => {
-  const { proposals, pass, end, id, track } = await watch('1970-01-07');
+  const { proposals, pass, end, id, track, info } = await watch('1970-01-07');
   try {
     // At the 41st wake the first queue time is outside the window but its host pickup is still inside.
     expect(fires.claimRun(fires.live()[0]!.fire_id, 10 * MIN)).toBe(true);
-    for (let i = 1; i <= 40; i++) {
-      end(i === 1 ? 11 : 11 + i * 21, { more: true, action_count: 1 });
+    const more = { more: true, action_count: 1 };
+    for (let i = 1; i < 40; i++) {
+      end(i === 1 ? 11 : 11 + i * 21, more);
       if (i === 1) {
         const missed = queue(leads, fires, track, 12 * MIN);
         expect(fires.abandon(missed.fire_id, 32 * MIN)).toBe(true);
       }
-      expect(await pass(i === 40 ? 1441 : 31 + i * 21, i === 1 ? [] : [sub(1)])).toBe(true);
+      expect(await pass(31 + i * 21, i === 1 ? [] : [sub(1)])).toBe(true);
     }
+    end(11 + 40 * 21, more);
+    expect(await pass(1441, [sub(1), sub(2)])).toBe(true);
     expect(fires.live()).toHaveLength(0);
-    expect(fires.seriesEnd(id)).toBe('lead_daily_limit');
-    await pass(3000, []);
+    expect(fires.seriesEnd(id)).toBeNull();
     expect(fires.ofProposal(id)).toHaveLength(40);
+    expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_paused'))
+      .toEqual([[{ event: 'lead_paused', track: 'example/strategy#7', until: 1450 * MIN }]]);
+    await pass(1450, [sub(1), sub(2)]);
+    expect(fires.ofProposal(id)).toHaveLength(41);
+    expect(runReasons(fires.live()[0]!)).toContainEqual({ reason: 'added', item: 'example/strategy#2' });
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+// The first approved run fills the window until minute 60.
+function priorRuns() {
+  for (let i = 0; i < 39; i++) {
+    const at = (i - 1380) * MIN;
+    const fire = String(i);
+    fires.begin(fire, 'example/strategy#7', at, 1);
+    fires.move(fire, ['delivery_unknown'], 'ended', { ended_at: at + 1 });
+  }
+}
+
+it('a new dated start waits once at the daily limit and starts when the oldest fire leaves', async () => {
+  priorRuns();
+  const { proposals, approve, runner, end, show, postMessage, id } = await watch('1970-01-07');
+  try {
+    end(1);
+    const next = approve(7, 3, '1970-01-07');
+    for (const minute of [5, 10]) {
+      await start(leads, fires, proposals, runner, minute * MIN);
+      expect(proposals.get(next)?.status).toBe('approved');
+      expect(fires.live()).toHaveLength(0);
+      await show(minute * MIN);
+    }
+    expect(postMessage.mock.calls.filter(([line]) => line.thread_ts === 'card-7'))
+      .toEqual([[expect.objectContaining({ text: 'The start waits until another lead has finished its run.' })]]);
+    await start(leads, fires, proposals, runner, 60 * MIN);
+    expect(proposals.get(next)?.status).toBe('done');
+    expect(fires.live()[0]?.proposal).toBe(next);
+    expect(fires.seriesEnd(id)).toBe('superseded');
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it('a daily pause between two failures does not reset the failure count', async () => {
+  priorRuns();
+  const { proposals, pass, id } = await watch('1970-01-07');
+  try {
+    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: MIN, error: 'model_timeout' });
+    await pass(21, []);
+    expect(fires.live()).toHaveLength(0);
+    expect(fires.seriesEnd(id)).toBeNull();
+    await pass(60, []);
+    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: 61 * MIN, error: 'model_timeout' });
+    await pass(81, [sub(1)]);
+    expect(fires.seriesEnd(id)).toBe('two_failures');
+    expect(fires.live()).toHaveLength(0);
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 

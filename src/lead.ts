@@ -207,17 +207,23 @@ export class Fires {
           WHERE proposal = ? AND status NOT IN ('refused', 'waiting')`).get(cap.within_ms, proposal) as { n: number; bad: number };
         return seen.n >= cap.runs || seen.bad > 0;
       };
+      let until: number | undefined;
+      const paused = () => {
+        const row = this.db.prepare(`SELECT MIN(COALESCE(run_claimed_at, fired_at)) AS oldest FROM lead_fires
+          WHERE track = ? AND status != 'refused' AND COALESCE(run_claimed_at, fired_at) > ?
+            AND (run_claimed_at IS NOT NULL OR COALESCE(error, '') NOT IN
+              ('start_unwritten', 'run_never_started', 'lead_expired', 'lead_settled', 'routine_refused'))
+          HAVING COUNT(*) >= ?`).get(track, now - DAY, DAILY_LIMIT) as
+          { oldest: number | null } | undefined;
+        if (!row) return false;
+        if (typeof row.oldest === 'number' && Number.isFinite(row.oldest)) until = row.oldest + DAY;
+        return true;
+      };
       if (live.some((row) => row.track === track)) result = 'running';
       else if (capped()) result = 'capped';
       else if (cap?.deadline !== undefined && now >= cap.deadline) result = 'lead_expired';
-      else if (cap?.deadline !== undefined && this.db.prepare(`SELECT COUNT(*) FROM lead_fires
-        WHERE track = ? AND status != 'refused' AND COALESCE(run_claimed_at, fired_at) > ?
-          AND (run_claimed_at IS NOT NULL OR COALESCE(error, '') NOT IN
-            ('start_unwritten', 'run_never_started', 'lead_expired', 'lead_settled', 'routine_refused'))
-        HAVING COUNT(*) >= ?`).get(track, now - DAY, DAILY_LIMIT)) {
-        result = 'lead_daily_limit';
-        if (cap.previous) ended = this.recordEnd(proposal!, result);
-      } else if (live.length >= max) {
+      else if (cap?.deadline !== undefined && paused()) result = 'lead_daily_limit';
+      else if (live.length >= max) {
         result = 'limit';
         if (!claim) this.db.prepare(`INSERT INTO lead_fires (fire_id, track, status, fired_at, ended_at, error, proposal)
           VALUES (?, ?, 'refused', ?, ?, 'lead_limit', ?)`).run(fire, track, now, now, proposal);
@@ -243,6 +249,7 @@ export class Fires {
       }
       this.db.exec('COMMIT');
       if (ended) log.info(ended);
+      if (result === 'lead_daily_limit') log.info({ event: 'lead_paused', track, ...until === undefined ? {} : { until } });
       return result;
     } catch (error) {
       if (this.db.isTransaction) this.db.exec('ROLLBACK');
@@ -394,7 +401,8 @@ export const inTime = (leads: Leads, run: Fire) =>
 function lease(leads: Leads, fires: Fires, id: string, track: string, now: number,
                proposal: string | null = null, cap?: Cap): void {
   const begun = fires.begin(id, track, now, leads.max_live, proposal, cap);
-  if (begun === 'capped' || begun === 'lead_daily_limit' || begun === 'lead_expired') throw new FixedError('lead_capped');
+  if (begun === 'capped' || begun === 'lead_expired') throw new FixedError('lead_capped');
+  if (begun === 'lead_daily_limit') throw new FixedError('lead_limit');
   if (begun === 'running') {
     log.warn({ event: 'lead_running', track });
     throw new FixedError('lead_running');
@@ -1182,12 +1190,12 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
     const cap = deadline === undefined ? undefined : { runs: 1, deadline };
     const begun = fires.begin(id, track, now, leads.max_live, target.runner === 'api' ? row.id : null,
       cap, (db) => proposals.claim(row.id, db, now));
-    if (begun === 'limit') {
+    if (begun === 'limit' || begun === 'lead_daily_limit') {
       if (expired) refuse('lead_limit');
       else proposals.waitForLead(row.id, now);
       continue;
     }
-    if (begun === 'lead_daily_limit' || begun === 'lead_expired') refuse(begun);
+    if (begun === 'lead_expired') refuse(begun);
     if (begun === 'running') refuse('lead_running');
     if (begun !== 'ok') continue;
     let run: Fire;
