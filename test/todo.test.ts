@@ -19,6 +19,12 @@ class Canvas {
   calls: string[] = [];
   version = 0;
 
+  tick(heading: string, on = true) {
+    const [from, to] = on ? ['- [ ]', '- [x]'] as const : ['- [x]', '- [ ]'] as const;
+    const at = this.markdown.indexOf(from, this.markdown.indexOf(`### ${heading}`));
+    this.markdown = this.markdown.slice(0, at) + to + this.markdown.slice(at + 5);
+  }
+
   async apiCall(method: string, args: Record<string, unknown> = {}) {
     this.calls.push(method);
     switch (method) {
@@ -36,6 +42,8 @@ class Canvas {
         this.version += 1;
         return { ok: this.locked !== 'reply' };
       }
+      case 'canvases.getContent':
+        return { ok: true, content: this.markdown };
       case 'canvases.sections.lookup': {
         if (this.locked === 'lookup') throw new Error('private');
         const { section_types, contains_text } = args.criteria as { section_types: string[]; contains_text: string };
@@ -103,9 +111,11 @@ it('the reader gets an untitled page, a step that does not say what to do, or a 
 
 ${askStep}
 
+- [ ] Done (step 1)
+
 [Open the page for it](https://example.org/prices).
 
-${mergeStep.replace(/Press.*/, 'The command below merges [this change](https://example.org/widgets/12).')}
+${mergeStep.replace(/Press.*/, '- [ ] Done (step 2)\n\nThe command below merges [this change](https://example.org/widgets/12).')}
 
 Paste this into Terminal to merge all of them:
 
@@ -114,6 +124,8 @@ merge 12
 \`\`\`
 
 ### Run: The old key stops.
+
+- [ ] Done (step 3)
 
 Takes 2 minutes, e.g. \\[now\\].
 
@@ -125,11 +137,105 @@ bash ~/keys.sh
   expect(slack.messages).toEqual([expect.stringContaining(' 3 new ')]);
   write([ask]);
   await pass();
-  expect(slack.markdown).toBe(`## Now\n\n${askStep}${footer}`);
+  expect(slack.markdown).toBe(`## Now\n\n${askStep}\n\n- [ ] Done (step 4)${footer}`);
   write([]);
   await pass();
   expect(slack.markdown).toBe(`## Now\n\nNothing to do right now.${footer}`);
   expect(slack.title).toBe("Reader's list");
+});
+
+const asked = (at: number) => state.dueReminders(start + at * minute).map(({ note }) => note);
+
+it('a tick is lost when the page is rewritten, asked about twice, or stays although the step is not done', async () => {
+  write([ask, merge]);
+  await pass();
+  slack.tick('Merge: ');
+  slack.calls.length = 0;
+  await pass(5);
+  // The page is right already, so no open editor is disturbed.
+  expect(slack.calls).toEqual(['canvases.getContent', 'chat.postMessage']);
+  expect(slack.messages.at(-1)).toBe("I check what you tick on <https://slack.com/docs/TEXAMPLE/FCANVAS|Reader's list> in this thread.");
+  const [{ note, ...follow }, ...others] = state.dueReminders(start + 5 * minute) as [{ note: string }, ...unknown[]];
+  expect(others).toEqual([]);
+  expect(follow).toMatchObject({ channel: 'CEXAMPLE', thread: '2.5', user: 'UREADER' });
+  expect(note).toContain(`- step 2, Merge: A wrong price stops the order. (widgets#12, ${merge.url})`);
+  expect(note).not.toContain(ask.url);
+  expect(note).toContain('leave its issue open unless your standing instructions say otherwise');
+
+  write([merge], 34);
+  await pass(34);
+  expect(slack.markdown).toContain('- [x] Done (step 2)');
+  expect(asked(34)).toEqual([]);
+  // Slack refuses the page without the tick: nobody is asked again.
+  slack.locked = 'edit';
+  write([merge], 35);
+  await pass(35);
+  slack.locked = '';
+  write([merge], 40);
+  await pass(40);
+  expect(slack.markdown).toContain('- [ ] Done (step 3)');
+  expect(asked(40)).toEqual([]);
+
+  // A new tick is a new question in the same thread, and a tick taken back is none.
+  slack.tick('Merge: ');
+  await pass(45);
+  expect(asked(45)).toHaveLength(1);
+  slack.tick('Merge: ', false);
+  await pass(50);
+  slack.tick('Merge: ');
+  await pass(55);
+  expect(asked(55)).toHaveLength(1);
+  expect(slack.messages).toHaveLength(2);
+});
+
+it('a tick counts for another step, as the page is not the one that was confirmed last, or a note counts as one', async () => {
+  const twin = { ...ask, item: 'gears#13', url: 'https://github.com/example/gears/issues/13' };
+  write([ask]);
+  await pass();
+  slack.markdown = slack.markdown.replace('- [ ] Done', '- [x] Done with the bank\n- [ ] Done');
+  await pass(5);
+  expect(asked(5)).toEqual([]);
+  // The new page arrives without its confirmation, or it never arrives.
+  for (const [at, locked, rows, expected] of [[10, 'reply', [twin], twin], [20, 'edit', [ask], twin]] as const) {
+    slack.markdown = slack.markdown.replace('- [x] Done (', '- [ ] Done (');
+    slack.locked = locked;
+    write([...rows], at);
+    await pass(at);
+    slack.locked = '';
+    slack.tick('Do: ');
+    await pass(at + 5);
+    expect(asked(at + 5)).toEqual([expect.stringContaining(expected.url)]);
+  }
+});
+
+it('a tick for one command stands at another one that took its place', async () => {
+  write([{ ...ask, command: 'first' }]);
+  await pass();
+  slack.tick('Run: ');
+  write([{ ...ask, command: 'second' }], 5);
+  await pass(5);
+  expect(slack.markdown).toContain('- [ ] Done (step 2)');
+  expect(asked(5)).toEqual([expect.stringContaining('step 1')]);
+});
+
+it('a tick is forgotten, as its step leaves the list, the page comes back empty or the thread cannot be opened', async () => {
+  write([ask, merge]);
+  await pass();
+  slack.tick('Merge: ');
+  slack.locked = 'post';
+  write([ask], 5);
+  await pass(5);
+  expect(passStatus()).toBe('failed');
+  expect(slack.markdown).not.toContain('Press Merge');
+  slack.markdown = '';
+  // However long it takes.
+  write([ask], 50);
+  await pass(50);
+  expect(asked(50)).toEqual([]);
+  slack.locked = '';
+  await pass(55);
+  expect(passStatus()).toBe('finished');
+  expect(asked(55)).toEqual([expect.stringContaining(merge.url)]);
 });
 
 it('a link leads to the heading of another step, to one of an old page, or keeps the list away', async () => {
@@ -201,7 +307,7 @@ it('a pass without news writes, or a command that changes by one sign stays old'
   expect(slack.calls).toEqual(['canvases.edit', 'canvases.edit', 'canvases.sections.lookup', 'chat.postMessage']);
   slack.calls.length = 0;
   await pass();
-  expect(slack.calls).toEqual([]);
+  expect(slack.calls).toEqual(['canvases.getContent']);
   write([{ ...ask, command: 'deploy dry-run' }]);
   await pass();
   expect(slack.markdown).toContain('\ndeploy dry-run\n');
@@ -260,7 +366,7 @@ it('a channel that gets the canvas back shows the list of another one', async ()
     await pass();
   }
   expect(slack.markdown).toContain(askStep);
-  expect(slack.markdown).not.toContain(mergeStep);
+  expect(slack.markdown).not.toContain('Press Merge');
 });
 
 it('one heading that Slack cannot find keeps the links of the others away, or two steps that change places keep their old links', async () => {
@@ -294,7 +400,7 @@ it('two owners with the same repository name and number lose the page or the sec
   const other = { ...ask, url: 'https://github.com/other/widgets/issues/13' };
   write([ask, other]);
   await pass();
-  expect(slack.markdown).toBe(`## Now\n\n${askStep}\n\n${askStep}${footer}`);
+  expect(slack.markdown).toBe(`## Now\n\n${askStep}\n\n- [ ] Done (step 1)\n\n${askStep}\n\n- [ ] Done (step 2)${footer}`);
   write([ask], 30);
   await pass(30);
   write([ask, { ...other, url: 'https://github.com/third/widgets/issues/13' }], 60);
@@ -315,11 +421,11 @@ it('a write that fails leaves a finished item on the page or announces one that 
   // This write arrives, but its answer doesn't. Then the list goes back to what was confirmed last.
   slack.locked = 'reply';
   await pass(45);
-  expect(slack.markdown).toContain(mergeStep);
+  expect(slack.markdown).toContain('Press Merge on [the page of the change]');
   slack.locked = '';
   write([ask], 50);
   await pass(50);
-  expect(slack.markdown).not.toContain(mergeStep);
+  expect(slack.markdown).not.toContain('Press Merge');
   expect(slack.messages).toHaveLength(1);
 });
 

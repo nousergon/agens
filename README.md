@@ -135,7 +135,7 @@ can't be used, makes the file malformed.
 The canvas is for its reader only. It has up to three sections:
 
 - **Now:** each item is a step with a heading, which is **Merge:**, **Run:** (an `ask` with a command) or **Do:** (any other `ask`) and the first
-  sentence of `say`. Below stand the other sentences and how to do it: the link to the pull request, the command, or `link`. The page
+  sentence of `say`. Below stand a checkbox, the other sentences and how to do it: the link to the pull request, the command, or `link`. The page
   of an `ask` isn't linked, since nobody can see there what to do. All commands of the merges stand in one block, and the line above it says so when a
   merge has none. With `todo.merge` the pull requests of its `owner` share its `command`, which each follows as
   `repository/number`, and its `note` stands below.
@@ -145,10 +145,17 @@ The canvas is for its reader only. It has up to three sections:
 
 An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
 
+**A tick** says "I did this" and is never an approval. Anyone who can edit the canvas can set one. Each step has a number, which stands at its
+checkbox and is never used again; other words or another command make it a new step. Each pass reads these checkboxes, and a tick stays when the page is rewritten. Agens asks the model once to
+check a new tick, in a thread that it opens in the channel at most once a day: it closes the issue of a step that a record shows as done, or says
+what is missing. What to do when no record can show it is up to the agent's instructions. To close one, `approvals.unattended` needs
+`github_issue_edit`. A step that is still in a file written 30 minutes after the question gets a new
+number and an empty checkbox. A tick that is set in the second in which the page is rewritten can be lost; its checkbox is empty then.
+
 Every request and job gets a link to each step's heading in a program note. Slack gives a heading a new ID when the page is
 rewritten, so an older link opens the page at its top. A step whose heading isn't found, or a page that Slack hasn't confirmed, has no links.
 
-Agens reads only the IDs of its headings from the canvas. It rewrites the whole page when the list changes and leaves it alone otherwise.
+Agens reads only its own checkboxes and the IDs of its headings from the canvas. It rewrites the whole page when the list changes and leaves it alone otherwise.
 Notes that somebody writes there go with the next change, as its last line says; Slack's version history keeps them.
 Agens makes no canvas and looks for none, so it changes only the one that is named here. A release before 2027 found its
 own: name that one to keep it.

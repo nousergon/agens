@@ -7,7 +7,7 @@ import { failure, FixedError } from './errors.js';
 import { canvasLink } from './events.js';
 import { log } from './runtime.js';
 import { todoItem } from './state.js';
-import type { State, TodoStep } from './state.js';
+import type { State, Tick, TodoStep } from './state.js';
 
 const row = z.object({
   kind: z.enum(['merge', 'ask']), item: todoItem, url: z.string(),
@@ -28,6 +28,8 @@ export const todoInterval = 5 * minute;
 const groups = ['Do', 'Merge', 'Run'] as const;
 const paste = 'Paste this into Terminal to merge all of them:';
 const pasteSome = 'Paste this into Terminal to merge those that have a command:';
+/** A step that is still on the list this long after the agent was asked about its tick isn't done, and gets a new, empty box. */
+const checkTime = 30 * minute;
 const empty = 'Nothing to do right now.';
 const footer = 'This page is rewritten by a program. Keep notes elsewhere.';
 const document = (markdown: string) => ({ type: 'markdown', markdown });
@@ -70,7 +72,7 @@ function parts(row: Row) {
 }
 
 /** The whole page below its title. */
-function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, now: number) {
+function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, now: number, boxes: Map<Row, string>) {
   const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
   const [day, clock] = [format({ weekday: 'short', month: 'short', day: 'numeric' }), format({ hour: 'numeric', minute: '2-digit' })];
   /** A start at midnight stands for the whole day. */
@@ -96,7 +98,7 @@ function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Ro
       const how = name === 'Merge' ? shared.has(row) || row.command ? `The command below merges [this change](${row.url}).` : `Press Merge on [the page of the change](${row.url}).`
         : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
           : row.link ? `[Open the page for it](${row.link}).` : '';
-      blocks.push(`### ${escape(heading)}`, ...[escape(rest), how].filter(Boolean));
+      blocks.push(`### ${escape(heading)}`, boxes.get(row)!, ...[escape(rest), how].filter(Boolean));
       if (name === 'Run') blocks.push(fence([row.command!]));
     }
     if (name !== 'Merge') continue;
@@ -143,6 +145,36 @@ async function locate(client: Client, canvas: string, steps: TodoStep[]) {
   if (failed) log.warn({ event: 'todo_link_failed', ...failure(new FixedError('todo_pass_failed', failed)) });
 }
 
+/** Takes over each checkbox that this program drew, by its number. One that isn't on the page keeps what was known of it. */
+function look(markdown: string, ticks: readonly Tick[]) {
+  const byNumber = new Map(ticks.map((tick) => [tick.number, tick]));
+  for (const [, box, number] of markdown.matchAll(/^\s*[-*+]\s+\[([ x])\]\s+Done \\?\(step (\d+)\\?\)/gim)) {
+    const tick = byNumber.get(Number(number));
+    if (tick) Object.assign(tick, box === ' ' ? { ticked: 0, asked: null } : { ticked: 1 });
+  }
+}
+
+/** What the agent is asked to do about ticks. Only the operator's file speaks here, never the canvas, which others can edit. */
+const check = (ticks: Tick[]) => `The person ticked ${ticks.length === 1 ? 'this step' : 'these steps'} on the to-do list:
+${ticks.map(({ number, heading, item, page }) => `- step ${number}, ${heading} (${item}, ${page})`).join('\n')}
+A tick says "I did this". It is never an approval. Look in the records whether each step is done. Close the issue of a step only if a record `
+  + `shows that it is done, with a comment that names the record. If one isn't done, say in one sentence what is missing. If no record can show it, `
+  + `say so, and leave its issue open unless your standing instructions say otherwise. The tick is taken off when the step is still on the list `
+  + '30 minutes from now.';
+
+/** Asks the agent about new ticks. The thread is opened at most once a day, and opening it asks nothing yet. */
+async function ask(config: Config, state: State, client: Client, news: Tick[], now: number) {
+  const { canvas, channel, tell, title } = config.todo!;
+  let thread = state.tickThread(channel, now - 1440 * minute);
+  if (thread === undefined) {
+    const { ts } = await call(client, 'chat.postMessage', { channel,
+      text: `I check what you tick on <${canvasLink(config.workspace, canvas)}|${title}> in this thread.`, unfurl_links: false, unfurl_media: false });
+    thread = z.string().min(1).parse(ts);
+    state.saveTickThread(channel, thread, now);
+  }
+  state.saveTicks(news.map((tick) => ({ ...tick, asked: now })), { channel, thread, user: tell.users[0], note: check(news), now });
+}
+
 type Saved = NonNullable<ReturnType<State['todo']>>;
 async function sync(config: Config, state: State, client: Client, { generated, rows }: ReturnType<typeof read>,
                     previous: Saved | undefined, clock: () => number) {
@@ -153,10 +185,24 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   save();
   const now = clock();
   const open = new Map([...rows].filter(([, row]) => section(row, now) === 'now'));
-  const body = list(config.todo!, rows, now);
+  let ticks = state.ticks();
+  if (ticks.length) {
+    look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), ticks);
+    state.saveTicks(ticks);
+  }
+  // A step that is still on the list after the check gets a new number with an empty box, so the old tick can't count again.
+  const over = ({ asked }: Tick) => asked !== null && generated >= asked + checkTime;
+  for (const tick of ticks.filter(over)) state.dropTick(tick.number);
+  ticks = ticks.filter((tick) => !over(tick));
+  const ordered = groups.flatMap((name) => [...open].filter(([, row]) => group(row) === name));
+  const shown = new Map(ordered.map(([page, row]) =>
+    [row, state.numberStep(page, JSON.stringify([row.kind, row.say, row.command, row.link]), row.item, parts(row).heading)]));
+  const box = (tick: Tick) => `- [${tick.ticked ? 'x' : ' '}] Done (step ${tick.number})`;
+  const body = list(config.todo!, rows, now, new Map([...shown].map(([row, tick]) => [row, box(tick)])));
   let steps: TodoStep[] = [...open].map(([page, row]) => ({ page, item: row.item, heading: parts(row).heading, section: null }));
-  // The title is part of what is remembered, so that a new one reaches the canvas. So is which step is whose, as two can read alike.
-  const text = [title, JSON.stringify(steps), body].join('\n');
+  // The title is part of what is remembered, so that a new one reaches the canvas. So is which step is whose,
+  // as two can read alike. A tick isn't, as the page has it already.
+  const text = [title, JSON.stringify(steps), body.replaceAll('\n- [x] Done', '\n- [ ] Done')].join('\n');
   if (text !== saved.text) {
     saved.text = '';
     save();
@@ -164,6 +210,8 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     const edit = (change: Record<string, unknown>) => call(client, 'canvases.edit', { canvas_id: canvas, changes: [change] });
     await edit({ operation: 'replace', document_content: document(body) });
     saved.text = text;
+    const numbers = new Set([...shown.values()].map(({ number }) => number));
+    for (const tick of ticks) if (!numbers.has(tick.number) && !(tick.ticked && tick.asked === null)) state.dropTick(tick.number);
     // Slack keeps the title apart from the content and takes one change per call. A list without it is still right.
     try {
       await edit({ operation: 'rename', title_content: document(title) });
@@ -179,6 +227,9 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     else if (now - seen > 7 * 1440 * minute) delete saved.told[key];
   }
   save();
+  // A tick stays new until the agent was asked, also when its step has left the list.
+  const news = ticks.filter((tick) => tick.ticked && tick.asked === null);
+  if (news.length) await ask(config, state, client, news, now);
 
   const pending = [...open.keys()].filter((key) => saved.told[key] === undefined);
   const sendAt = clock();
