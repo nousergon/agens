@@ -7,7 +7,7 @@ import type { Attempt } from './errors.js';
 import { admit, canvasLink, escape } from './events.js';
 import type { Event } from './events.js';
 import { parse, proposable, proposalDir, Proposals, trackKey } from './proposal.js';
-import type { Row } from './proposal.js';
+import type { Action, Row } from './proposal.js';
 import type { CallSite, Router, Turn } from './router.js';
 import type { Post, Result, State } from './state.js';
 
@@ -53,8 +53,6 @@ export type Work = {
   // Combine citation and length requests in one rewrite. Keep the first reply if it fails.
   repairCitations?: boolean;
   shorten?: { max_words: number; reports: boolean };
-  // The refused write in this work's note counts as told once the answer is stored.
-  refused?: RefusedWrite;
 };
 
 // Asks for the sources of what was read, not for a new answer: a rewrite that drops the facts is worse than none.
@@ -272,7 +270,6 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // A crash after this write leaves delivery unknown; a repeat cannot send again, even across
   // processes or restarts. After a restart the row counts as failed.
   state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
-  work.refused?.stored();
   let post: Post | void;
   try {
     post = await work.deliver(result.reply);
@@ -392,7 +389,7 @@ export class Runtime {
     let answered = false;
     let sending = false;
     let reaction: ReturnType<React> | undefined;
-    const refused = new RefusedWrite(this.config);
+    const refused = new RefusedWrite(this.config, event.channel);
     const result = await run(this.state, this.answer, {
       site,
       record: { event_id: event.event_id, kind: event.kind },
@@ -406,7 +403,6 @@ export class Runtime {
         return [...turns, proposalTurn(this.config, this.offer, event.event_id,
           todoNote(this.config, this.state) + event.text, refused)];
       },
-      refused,
       refusal: 'thread_history_failed',
       model: this.config.router.model,
       deliver: async (reply, dated) => {
@@ -447,6 +443,7 @@ export class Runtime {
     if (this.stopping.signal.aborted) return result;
     const offer = this.offer;
     if (offer) await offerProposals(event.event_id, () => offer(event));
+    if (result.status === 'delivered') refused.told();
     return result;
   }
 }
@@ -468,15 +465,17 @@ export function proposalTurn(config: Config, offer: Offer | undefined, eventId: 
 const REFUSED_TEXT_MAX = 20_000;
 
 // The one refused GitHub write that a work's note tells of. A failed read or update never costs a person the
-// answer: the write stays untold, so a later work gets it.
+// answer: the write stays untold, so a later work gets it. Only work in the channel of the proposal is told, since a
+// repair's card shows the whole text there, and only of an action that this work `mayPropose`.
 export class RefusedWrite {
   private row: Row | undefined;
 
-  constructor(private readonly config: Config) {}
+  constructor(private readonly config: Config, private readonly channel: string,
+              private readonly mayPropose?: (action: Action) => boolean) {}
 
   note(): string {
     return this.withStore((store) => {
-      const row = store.untold(Date.now());
+      const row = store.untold(Date.now(), this.channel, this.mayPropose);
       if (!row) return '';
       const text = refusedNote(row);
       this.row = row;
@@ -484,7 +483,8 @@ export class RefusedWrite {
     }) ?? '';
   }
 
-  stored(): void {
+  // Called once the work's answer is stored as delivered and its proposals are collected.
+  told(): void {
     const row = this.row;
     if (row && this.withStore((store) => store.markTold(row.id, Date.now()))) {
       log.info({ event: 'proposal_refusal_told', proposal: row.id, reason: row.error });

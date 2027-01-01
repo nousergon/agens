@@ -411,10 +411,12 @@ export class Proposals {
       .run(status, url, error, status === 'failed' ? Date.now() : null, id);
   }
 
-  // The oldest GitHub write that failed in the last day and that no answered work was told of.
-  untold(now: number): Row | undefined {
-    return this.db.prepare(`SELECT * FROM proposals WHERE status = 'failed' AND kind NOT IN ('unit_start', 'lead_start')
-      AND failed_at > ? AND told_at IS NULL ORDER BY failed_at, rowid LIMIT 1`).get(now - DAY) as Row | undefined;
+  // The channel's oldest GitHub write that failed in the last day, that no answered work was told of and that the
+  // asking work may propose again.
+  untold(now: number, channel: string, mayPropose: (action: Action) => boolean = () => true): Row | undefined {
+    return (this.db.prepare(`SELECT * FROM proposals WHERE status = 'failed' AND kind NOT IN ('unit_start', 'lead_start')
+      AND channel = ? AND failed_at > ? AND told_at IS NULL ORDER BY failed_at, rowid`).all(channel, now - DAY) as Row[])
+      .find((row) => mayPropose(parse(row.content)));
   }
 
   markTold(id: string, now: number): boolean {

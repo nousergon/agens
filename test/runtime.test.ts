@@ -730,9 +730,9 @@ describe('a refused write', () => {
   });
 
   // The host refuses the write with the outcome file it returns.
-  async function refuse(action: object, outcome: object = { reason: 'write_refused' }) {
+  async function refuse(action: object, outcome: object = { reason: 'write_refused' }, channel = 'DREADER') {
     const now = Date.now();
-    const row = store.add('Ev-1', JSON.stringify(action), { channel: 'CEXAMPLE', thread: '1.0' }, now, now + 60_000)!;
+    const row = store.add('Ev-1', JSON.stringify(action), { channel, thread: '1.0' }, now, now + 60_000)!;
     store.setCard(row.id, '');
     store.decide(row.id, 'approved', 'UREADER', now);
     await act(config, store, undefined, undefined);
@@ -742,12 +742,12 @@ describe('a refused write', () => {
   }
 
   // One event through the runtime; returns what the model was asked.
-  async function work(id: string, fails = false) {
+  async function work(id: string, fails = false, send = async () => {}) {
     await new Runtime(config, state, async (turns) => {
       asked.push(turns.at(-1)!.content);
       if (fails) throw new Error('model');
       return { reply: 'Hello back.', served: 'example-served' };
-    }, async () => {}, none, async () => {}).receive({ ...envelope, event_id: id }, signal);
+    }, send, none, async () => {}).receive({ ...envelope, event_id: id }, signal);
     return asked.at(-1)!;
   }
 
@@ -766,6 +766,20 @@ describe('a refused write', () => {
     const after = await work('later');
     expect(after).toContain('To propose one');
     expect(after).not.toMatch(/files_not_paths|Finding of A/);
+  });
+
+  it('is told again after an answer whose post is unconfirmed', async () => {
+    const id = await refuse(issue('A'));
+    await work('unconfirmed', false, async () => { throw new Error('slack'); });
+    expect(state.result('unconfirmed')?.status).toBe('delivery_unknown');
+    expect(store.get(id)?.told_at).toBeNull();
+    expect(await work('next')).toContain('Finding of A');
+  });
+
+  it('is not told in another channel, where a repair would show its text to others', async () => {
+    const id = await refuse(issue('A'), undefined, 'CEXAMPLE');
+    expect(await work('elsewhere')).not.toContain('Finding of A');
+    expect(store.get(id)?.told_at).toBeNull();
   });
 
   it('is told one at a time, the oldest failure first, without a detail from a host of today', async () => {

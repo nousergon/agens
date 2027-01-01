@@ -1,3 +1,4 @@
+import { allowedUnattended } from './approve.js';
 import { pinnedFile } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
@@ -41,7 +42,8 @@ async function privateChannel(config: Config, slack: JobSlack, spec: JobSpec, si
 export async function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
                           signal: AbortSignal, offer?: Offer): Promise<Result> {
   const event_id = `job:${spec.name}:${spec.runId}`;
-  const refused = new RefusedWrite(config);
+  // Intake refuses what a quiet job proposes if it would need a tap, so leave such a write to other work.
+  const refused = new RefusedWrite(config, spec.channel, (action) => !spec.quiet || allowedUnattended(config, action));
   const result = await run(state, answer, {
     site: ['job', spec.name],
     model: config.router.model,
@@ -53,7 +55,6 @@ export async function job(config: Config, state: State, answer: Router, slack: J
       await privateChannel(config, slack, spec, signal);
       return [proposalTurn(config, offer, event_id, todoNote(config, state) + spec.prompt, refused)];
     },
-    refused,
     refusal: 'job_channel_not_private',
     // Without a post there is no thread: a card that waits for a tap then stands in the channel itself.
     deliver: async (reply) => ({ channel: spec.channel,
@@ -67,6 +68,7 @@ export async function job(config: Config, state: State, answer: Router, slack: J
       // Older delivered jobs did not record a thread or have a collector.
       if (post) await offer({ event_id, ...post });
     });
+    refused.told();
   }
   return result;
 }

@@ -150,6 +150,43 @@ it('a quiet job with nothing to say stays out of the channel and still hands on 
   }
 });
 
+it('a refused write reaches only a job that can repair it, and counts as told only once the job is delivered', async () => {
+  const { run, store, postMessage, answer } = proposingJob();
+  config.jobs!.weekly!.quiet = true;
+  config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], max_per_hour: 9, tag: 'agent', attribution: 'agent text' };
+  const asked: string[] = [];
+  answer.mockImplementation(async (turns) => {
+    asked.push(turns[0]!.content);
+    return { reply, served: 'example-served' };
+  });
+  const refuse = (action: object) => {
+    const now = Date.now();
+    const row = store.add('Ev', JSON.stringify(action), { channel: 'CREPORT', thread }, now, now + 60_000, 9)!;
+    store.setCard(row.id, '');
+    store.refuse(row.id, 'target_not_found');
+    return row.id;
+  };
+  const again = (id: string) => job(config, state, answer, client().slack, spec(id), signal, async () => {});
+  try {
+    const pull = refuse({ ...comment, kind: 'github_pr_comment', body: 'Needs a tap.' });
+    const issue = refuse(comment);
+    postMessage.mockRejectedValueOnce(platformError('missing_scope'));
+    expect(await run()).toMatchObject({ status: 'delivery_unknown' });
+    expect(store.get(issue)?.told_at).toBeNull();
+    await again('quiet');
+    expect(store.get(issue)?.told_at).toEqual(expect.any(Number));
+    await again('quiet-later');
+    expect(store.get(pull)?.told_at).toBeNull();
+    config.jobs!.weekly!.quiet = false;
+    await again('loud');
+    expect(store.get(pull)?.told_at).toEqual(expect.any(Number));
+    expect(asked.map((text) => [text.includes(comment.body), text.includes('Needs a tap.')]))
+      .toEqual([[true, false], [true, false], [false, false], [false, true]]);
+  } finally {
+    store.close();
+  }
+});
+
 it.each(['rejected', 'missing timestamp', 'malformed timestamp'])('collects nothing when the job post is %s', async (failure) => {
   const { dir, run, store, postMessage, offer } = proposingJob();
   if (failure === 'rejected') postMessage.mockRejectedValueOnce(platformError('missing_scope'));
