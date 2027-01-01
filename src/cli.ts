@@ -9,6 +9,7 @@ import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
 import { publishCommand } from './expert.js';
+import { installationToken } from './github.js';
 import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
 import { job, loadJob } from './job.js';
@@ -141,8 +142,10 @@ async function main() {
       if (result.status !== 'delivered' && result.status !== 'waiting') process.exitCode = 1;
     } else if (command === 'serve') {
       const checkScopes = slackScopeCheck(config, webClient(config, 10_000));
+      const app = config.bash?.github_app;
       const health = config.health_path
-        ? new Health(config.health_path, config, state, models, checkScopes, toolbox) : undefined;
+        ? new Health(config.health_path, config, state, models, checkScopes, toolbox,
+          app && installationToken(app).limit) : undefined;
       const transport = slack(config, state, models, (connected) => { if (health) health.connected = connected; });
       const runtime = new Runtime(config, state, answer, transport.send, transport.history, transport.offer, true, transport.react);
       // End each running request with a plain notice, stop the sandbox's proxy, then exit 0. Re-raising the signal

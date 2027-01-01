@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadRole } from '../src/config.js';
 import { admit } from '../src/events.js';
 import type { Config } from '../src/config.js';
+import { installationToken } from '../src/github.js';
 import { Health } from '../src/health.js';
 import { FixedError } from '../src/errors.js';
 import { Catalog } from '../src/catalog.js';
@@ -333,6 +334,72 @@ it('health counts refused, undelivered and timed-out replies so a supervisor can
     exec: () => Promise.reject(new Error('unused')) };
   await new Health(path, config, state, new Catalog(vi.fn().mockResolvedValue([])), async () => [], tools).beat();
   expect(JSON.parse(readFileSync(path, 'utf8')).tools).toEqual(failures);
+});
+
+it('the health file shows GitHub\'s remaining limit, asked once in five minutes, and null when the read fails or hangs', async () => {
+  vi.stubEnv('EXAMPLE_APP_ID', '123');
+  vi.stubEnv('EXAMPLE_APP_KEY', generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey
+    .export({ type: 'pkcs1', format: 'pem' }).toString());
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now: Date.UTC(2026, 0, 1) });
+  try {
+    const core = { limit: 5000, remaining: 4321, reset: Date.UTC(2026, 0, 1, 0, 30) / 1000, used: 679 };
+    const good = async () => Response.json({ resources: { core } });
+    const read = vi.fn<() => Promise<Response>>(good);
+    const request = vi.fn(async (url: string, init: RequestInit) => {
+      if (url.endsWith('/installation')) return Response.json({ id: 42 });
+      if (url.endsWith('/access_tokens')) {
+        return Response.json({ token: 'ghs_example', expires_at: '2026-01-01T01:00:00Z', permissions: { issues: 'read' } });
+      }
+      expect([url, init.method, new Headers(init.headers).get('authorization')])
+        .toEqual(['https://api.github.com/rate_limit', 'GET', 'Bearer ghs_example']);
+      return read();
+    });
+    const { limit } = installationToken({ app_id_env: 'EXAMPLE_APP_ID', private_key_env: 'EXAMPLE_APP_KEY',
+      owner: 'example-org', permissions: { issues: 'read' }, target: 'GH_TOKEN' }, request as unknown as typeof fetch);
+    const path = join(folder, 'health.json');
+    const create = (ask?: typeof limit) =>
+      new Health(path, config, state, new Catalog(async () => []), async () => [], undefined, ask);
+    const row = () => JSON.parse(readFileSync(path, 'utf8'));
+    await create().beat();
+    const others = row();
+    expect(others).not.toHaveProperty('github_limit');
+
+    const health = create(limit);
+    const first = { limit: 5000, remaining: 4321, resets: '2026-01-01T00:30:00.000Z', read_at: '2026-01-01T00:00:00.000Z' };
+    await health.beat();
+    expect(row().github_limit).toEqual(first);
+    vi.setSystemTime(Date.now() + 299_999);
+    await health.beat();
+    expect(row().github_limit).toEqual(first);
+    expect(read).toHaveBeenCalledTimes(1);
+
+    for (const bad of [async () => Response.json({ message: 'private' }, { status: 403 }), async () => Response.json(null),
+      async () => Response.json({ resources: { core: { ...core, remaining: undefined } } }),
+      async () => Response.json({ resources: { core: { ...core, reset: Number.MAX_SAFE_INTEGER } } }),
+      async () => new Response('private'), async () => { throw new TypeError('private'); }]) {
+      read.mockImplementation(bad);
+      vi.setSystemTime(Date.now() + 300_000);
+      await health.beat();
+      expect(row()).toEqual({ ...others, updated: Date.now() / 1000, github_limit: null });
+    }
+    // A failed read also waits its five minutes.
+    await health.beat();
+    expect(read).toHaveBeenCalledTimes(7);
+
+    read.mockImplementation(() => new Promise(() => {}));
+    vi.setSystemTime(Date.now() + 300_000);
+    const hung = health.beat();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await hung;
+    expect(row()).toEqual({ ...others, updated: Date.now() / 1000, github_limit: null });
+
+    // A restarted process reads at once.
+    read.mockImplementation(good);
+    await create(limit).beat();
+    expect(row().github_limit).toEqual({ ...first, read_at: new Date().toISOString() });
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('a failing health beat logs once until a beat works again, and the beat keeps running', async () => {
