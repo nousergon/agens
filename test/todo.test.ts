@@ -526,6 +526,9 @@ it('two owners with the same repository name and number lose the page or the sec
   write([ask, { ...other, url: 'https://github.com/third/widgets/issues/13' }], 60);
   await pass(60);
   expect(named()).toEqual([2, 1]);
+  // Both headings read alike, so Slack can't tell them apart.
+  expect(slack.messages[0]).toContain(`<${ask.url}|`);
+  expect(slack.messages[0]).toContain(`<${other.url}|`);
 });
 
 it('a write that fails leaves a finished item on the page or announces one that is not there', async () => {
@@ -601,6 +604,18 @@ it('the reader is called for a step that can wait, outside his hours, twice, or 
   write([{ ...waits, holds: 'The night run waits for it.' }], 480);
   await pass(480);
   expect(slack.messages).toHaveLength(3);
+});
+
+it('a step is never called for, because a message with all of them is too long for Slack', async () => {
+  const many = Array.from({ length: 80 }, (_, n) => ({ ...merge, item: `widgets#${n + 1}`, url: `https://example.org/widgets/${n + 1}`,
+    say: `${n + 1} ${'&'.repeat(200)}`, holds: 'x'.repeat(300) }));
+  write(many);
+  await pass();
+  await pass(30);
+  write(many, 60);
+  await pass(60);
+  expect(Math.max(...slack.messages.map((text) => text.length))).toBeLessThan(40_000);
+  expect(named().reduce((sum, n) => sum + n)).toBe(80);
 });
 
 it('creates no todo table without the setting', () => {

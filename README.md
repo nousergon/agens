@@ -164,7 +164,7 @@ Notes that somebody writes there go with the next change, as its last line says;
 Agens makes no canvas and looks for none, so it changes only the one that is named here. A release before 2027 found its
 own: name that one to keep it.
 
-Only the notice of steps that hold up work mentions the configured users. It links each step and adds its `holds`. Every other new step just
+Only the notice of steps that hold up work mentions the configured users. It links each step, or its `url` while the step has no address on the canvas, and adds its `holds`. Steps that no longer fit into one message come with the next. Every other new step just
 appears on the canvas. Agens records a notice after Slack confirmed it and tries again in the next pass until then, so one whose
 answer got lost comes twice. A step that returns within a week isn't announced again.
 
