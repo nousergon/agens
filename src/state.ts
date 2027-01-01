@@ -42,8 +42,8 @@ type TodoState = z.infer<typeof todoState>;
 // One step under Now with its heading's ID in Slack, which ends when the page is rewritten.
 const todoStep = z.strictObject({ page: z.string(), item: z.string(), heading: z.string(), section: z.string().nullable() });
 export type TodoStep = z.infer<typeof todoStep>;
-// The checkbox of a step on one list. Its number stands there for exactly these words and is never used again.
-export type Tick = { number: number; list: string; words: string; ticked: number };
+// The checkbox of a step on one list. Its number stands there for exactly these words and is never used again. `asked` is when the agent was asked to check the tick.
+export type Tick = { number: number; list: string; words: string; ticked: number; asked: number | null };
 
 export class State {
   private readonly db: DatabaseSync;
@@ -93,6 +93,8 @@ export class State {
         CREATE TABLE IF NOT EXISTS todo_steps (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), text TEXT NOT NULL, value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_ticks (number INTEGER PRIMARY KEY AUTOINCREMENT, list TEXT NOT NULL, words TEXT NOT NULL,
           ticked INTEGER NOT NULL DEFAULT 0, UNIQUE (list, words)) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_asked (number INTEGER PRIMARY KEY, asked INTEGER NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_thread (channel TEXT PRIMARY KEY, ts TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
       this.db.prepare('INSERT OR IGNORE INTO identity VALUES (1, ?)').run(identity);
@@ -142,22 +144,48 @@ export class State {
   }
 
   ticks(): Tick[] {
-    return this.db.prepare('SELECT * FROM todo_ticks ORDER BY number').all() as Tick[];
+    return this.db.prepare('SELECT * FROM todo_ticks LEFT JOIN todo_asked USING (number) ORDER BY number').all() as Tick[];
   }
 
   /** Gives a step its number. A tick says that these words were followed, so other words are another step. */
-  numberStep(list: string, words: string): Tick {
+  numberStep(list: string, words: string): Omit<Tick, 'asked'> {
     // An insert that meets the step itself would use up a number each time.
     return (this.db.prepare('SELECT * FROM todo_ticks WHERE list = ? AND words = ?').get(list, words)
-      ?? this.db.prepare('INSERT INTO todo_ticks (list, words) VALUES (?, ?) RETURNING *').get(list, words)) as Tick;
+      ?? this.db.prepare('INSERT INTO todo_ticks (list, words) VALUES (?, ?) RETURNING *').get(list, words)) as Omit<Tick, 'asked'>;
   }
 
+  /** A tick that is taken back is a new one when it is set again. */
   saveTick({ number, ticked }: Tick): void {
     this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(ticked, number);
+    if (!ticked) this.db.prepare('DELETE FROM todo_asked WHERE number = ?').run(number);
   }
 
   dropTick(number: number): void {
     this.db.prepare('DELETE FROM todo_ticks WHERE number = ?').run(number);
+    this.db.prepare('DELETE FROM todo_asked WHERE number = ?').run(number);
+  }
+
+  /** Stores the follow-up that asks about these ticks, and that it asks: both together or neither. */
+  askTicks(ticks: readonly Tick[], ask: { channel: string; thread: string; user: string; note: string; now: number }): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const { number } of ticks) this.db.prepare('INSERT INTO todo_asked VALUES (?, ?)').run(number, ask.now);
+      this.db.prepare('INSERT INTO reminders (channel, thread, user, note, set_at, due_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(ask.channel, ask.thread, ask.user, ask.note, ask.now, ask.now);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  /** The channel's thread in which ticks are checked, unless it began before `since`. */
+  tickThread(channel: string, since: number): string | undefined {
+    return (this.db.prepare('SELECT ts FROM todo_thread WHERE channel = ? AND at >= ?').get(channel, since) as { ts: string } | undefined)?.ts;
+  }
+
+  saveTickThread(channel: string, ts: string, at: number): void {
+    this.db.prepare('INSERT OR REPLACE INTO todo_thread VALUES (?, ?, ?)').run(channel, ts, at);
   }
 
   // A job run that failed before any send is claimed again, so a retry with the same run id can

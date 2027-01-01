@@ -151,6 +151,11 @@ checkboxes before it writes, so a tick stays when the page is rewritten, as long
 `todo.canvas` or `todo.channel` starts all checkboxes anew. A tick that is set in the second in
 which the page is rewritten can be lost; its checkbox is empty then.
 
+Agens asks the model once to check a new tick, in a thread that it opens in the channel at most once a day: it closes the issue of a step that a
+record shows as done, or says what is missing. To close one, `approvals.unattended` needs `github_issue_edit`. What to do when no record can show
+it is up to the agent's instructions. Anyone who can edit the canvas can set a tick. A step that is still in a file written 30 minutes after the
+question gets a new number and an empty checkbox. The question quotes each step whole, so a step of more than about 16,000 bytes has no checkbox.
+
 Every request and job gets a link to each step's heading in a program note. Slack gives a heading a new ID when the page is
 rewritten, so an older link opens the page at its top. A step whose heading isn't found, or a page that Slack hasn't confirmed, has no links.
 

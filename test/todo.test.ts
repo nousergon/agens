@@ -150,7 +150,7 @@ it('a tick is lost when the page is rewritten, or wakes an open editor', async (
   slack.tick('Merge: ');
   slack.calls.length = 0;
   await pass(5);
-  expect(slack.calls).toEqual(['canvases.getContent']);
+  expect(slack.calls).not.toContain('canvases.edit');
   write([merge], 10);
   await pass(10);
   expect(slack.markdown).toContain('- [x] Done (step 2)');
@@ -207,6 +207,94 @@ it('a tick for one command stands at another one that took its place', async () 
   config.todo!.merge.command = 'bash no.sh';
   await pass();
   expect(slack.markdown).toContain('- [ ] Done (step 4)');
+});
+
+const asked = (at: number) => state.dueReminders(start + at * minute).map(({ note }) => note);
+
+it('a tick is asked about twice, or stays although the step is not done', async () => {
+  write([ask, merge]);
+  await pass();
+  slack.tick('Merge: ');
+  slack.calls.length = 0;
+  await pass(5);
+  // The page is right already, so no open editor is disturbed.
+  expect(slack.calls).toEqual(['canvases.getContent', 'chat.postMessage']);
+  expect(slack.messages.at(-1)).toBe("I check what you tick on <https://slack.com/docs/TEXAMPLE/FCANVAS|Reader's list> in this thread.");
+  const [{ note, ...follow }, ...others] = state.dueReminders(start + 5 * minute) as [{ note: string }, ...unknown[]];
+  expect(others).toEqual([]);
+  expect(follow).toMatchObject({ channel: 'CEXAMPLE', thread: '2.5', user: 'UREADER' });
+  expect(note).toContain(`Step 2: widgets#12, ${merge.url}\nMerge: A wrong price stops the order.\nPress Merge on [`);
+  expect(note).not.toContain(ask.url);
+  expect(note).toContain('leave its issue open unless your standing instructions say otherwise');
+
+  write([merge], 34);
+  await pass(34);
+  expect(slack.markdown).toContain('- [x] Done (step 2)');
+  expect(asked(34)).toEqual([]);
+  // Slack refuses the page without the tick: nobody is asked again.
+  slack.locked = 'edit';
+  write([merge], 35);
+  await pass(35);
+  slack.locked = '';
+  write([merge], 40);
+  await pass(40);
+  expect(slack.markdown).toContain('- [ ] Done (step 3)');
+  expect(asked(40)).toEqual([]);
+
+  // A new tick is a new question in the same thread, and a tick taken back is none.
+  slack.tick('Merge: ');
+  await pass(45);
+  expect(asked(45)).toHaveLength(1);
+  slack.tick('Merge: ', false);
+  await pass(50);
+  slack.tick('Merge: ');
+  await pass(55);
+  expect(asked(55)).toHaveLength(1);
+  expect(slack.messages).toHaveLength(2);
+});
+
+it('ticks are marked as asked although their question is too long to arrive, or are asked about in another channel', async () => {
+  const many = Array.from({ length: 6 }, (_, at) => ({ ...ask, item: `widgets#${at + 20}`, say: 'ä'.repeat(300), command: '€'.repeat(2_000),
+    url: `https://github.com/example/widgets/issues/${at + 20}` }));
+  write([...many, { ...merge, say: 'This one is longer than any message.', command: '€'.repeat(6_000) }]);
+  await pass();
+  expect(slack.markdown).toContain('### Merge: This one is longer than any message.\n\nThe command below');
+  const tickAll = () => { slack.markdown = slack.markdown.replaceAll('- [ ] Done (', '- [x] Done ('); };
+  tickAll();
+  slack.locked = 'post';
+  await pass(5);
+  slack.locked = '';
+  config.todo!.channel = 'COTHER';
+  await pass(5);
+  expect(asked(5)).toEqual([]);
+  config.todo!.channel = 'CEXAMPLE';
+  await pass(5);
+  tickAll();
+  for (const at of [10, 15, 20]) await pass(at);
+  const notes = asked(20);
+  // What a message may hold, less the words around a follow-up.
+  for (const note of notes) expect(Buffer.byteLength(note)).toBeLessThan(18_000);
+  for (const { url } of many) expect(notes.filter((note) => note.includes(`${url}\nRun: `) && note.includes('€'.repeat(2_000)))).toHaveLength(1);
+});
+
+it('a tick is forgotten, as its step leaves the list, the page comes back empty or the thread cannot be opened', async () => {
+  write([ask, merge]);
+  await pass();
+  slack.tick('Merge: ');
+  slack.locked = 'post';
+  write([ask], 5);
+  await pass(5);
+  expect(passStatus()).toBe('failed');
+  expect(slack.markdown).not.toContain('Press Merge');
+  slack.markdown = '';
+  // However long it takes.
+  write([ask], 50);
+  await pass(50);
+  expect(asked(50)).toEqual([]);
+  slack.locked = '';
+  await pass(55);
+  expect(passStatus()).toBe('finished');
+  expect(asked(55)).toEqual([expect.stringContaining(merge.url)]);
 });
 
 it('a link leads to the heading of another step, to one of an old page, or keeps the list away', async () => {
