@@ -4,7 +4,7 @@ import { z } from 'zod';
 import { readJson } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
-import { canvasLink } from './events.js';
+import { canvasLink, escape as plain } from './events.js';
 import { log } from './runtime.js';
 import { todoItem } from './state.js';
 import type { Question, State, Tick, TodoStep } from './state.js';
@@ -15,6 +15,8 @@ const row = z.object({
   // The one sentence that the reader gets. Without it the item isn't shown.
   say: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullable(),
   command: z.string().min(1).refine((s) => !/[\r\n]/.test(s) && !s.includes('```')).nullable(),
+  // What stands still until its reader did it. Without it the item can wait, and nobody is called for it.
+  holds: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullish(),
   // Where its reader goes for it: a file to download, or the page with the answer.
   link: z.string().nullable(),
   // When the reader can begin with it. Until then it waits under Scheduled, without its command.
@@ -210,27 +212,32 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   } else steps = state.todoSteps(canvas);
   await locate(client, canvas, steps);
   state.saveTodoSteps(text, steps);
-  // What can't be begun yet is announced when its time comes, and what is done isn't.
+  // A step that can't be begun yet holds up nothing until its time comes, and one that is done never does.
+  const holding = new Map([...open].flatMap(([page, row]) => row.holds ? [[`${page}#holds`, { page, row, holds: row.holds }]] : []));
   for (const [key, seen] of Object.entries(saved.told)) {
-    if (open.has(key)) saved.told[key] = now;
+    if (holding.has(key)) saved.told[key] = now;
     else if (now - seen > 7 * 1440 * minute) delete saved.told[key];
   }
   save();
   const questions = fitting(state.questions());
   if (questions.length) await ask(config, state, client, questions, clock);
 
-  const pending = [...open.keys()].filter((key) => saved.told[key] === undefined);
+  const pending = [...holding].filter(([key]) => saved.told[key] === undefined);
   const sendAt = clock();
   const hour = Number(new Intl.DateTimeFormat('en', { timeZone: tell.timezone, hour: 'numeric', hourCycle: 'h23' }).format(sendAt));
   if (!pending.length || hour < tell.from_hour || hour >= tell.to_hour ||
     (saved.last !== undefined && sendAt - saved.last < tell.every_minutes * minute)) return;
-  for (const key of pending) saved.told[key] = sendAt;
+  const mentions = [...new Set(tell.users)].map((user) => `<@${user}>`).join(' ');
+  const lines = pending.map(([, { page, row, holds }]) => {
+    const spot = steps.find((step) => step.page === page)?.section ?? undefined;
+    return `• <${canvasLink(config.workspace, canvas, spot)}|${plain(parts(row).heading)}> ${plain(holds)}`;
+  });
+  await call(client, 'chat.postMessage', { channel, text: [`${mentions} Work waits for you:`, ...lines].join('\n'),
+    unfurl_links: false, unfurl_media: false });
+  // Remembered only now: a call that comes twice is better than work that waits because one got lost.
+  for (const [key] of pending) saved.told[key] = sendAt;
   saved.last = sendAt;
   save();
-  const mentions = [...new Set(tell.users)].map((user) => `<@${user}>`).join(' ');
-  const link = `<${canvasLink(config.workspace, canvas)}|${title}>`;
-  await call(client, 'chat.postMessage', { channel, text: `${mentions} ${pending.length} new · ${link}`,
-    unfurl_links: false, unfurl_media: false });
 }
 
 const running = new WeakSet<State>();
