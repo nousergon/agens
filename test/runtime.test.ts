@@ -2,7 +2,9 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act } from '../src/act.js';
 import { loadRole } from '../src/config.js';
 import { admit } from '../src/events.js';
 import type { Config } from '../src/config.js';
@@ -10,6 +12,7 @@ import { installationToken } from '../src/github.js';
 import { Health } from '../src/health.js';
 import { FixedError } from '../src/errors.js';
 import { Catalog } from '../src/catalog.js';
+import { Proposals } from '../src/proposal.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { threadHistory } from '../src/slack.js';
 import { State } from '../src/state.js';
@@ -701,5 +704,112 @@ describe('channel thread replies', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('a refused write', () => {
+  const DAY = 86_400_000;
+  let store: Proposals;
+  let asked: string[];
+  const issue = (title: string, body = `Finding of ${title}\nsecond line`) =>
+    ({ kind: 'github_issue_create', repo: 'example/queue', title, body, labels: ['bug'] });
+
+  beforeEach(() => {
+    config.bash = { workdir: folder, max_steps: 1 } as Config['bash'];
+    config.approvals = { approvers: ['UREADER'], repos: ['example/queue'], outbox_path: join(folder, 'outbox'),
+      expire_minutes: 60, github_api_url: 'https://api.github.example' };
+    config.leads = { tracks: [], authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
+      run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
+    store = new Proposals(config.state_path);
+    asked = [];
+  });
+
+  afterEach(() => {
+    store.close();
+    vi.restoreAllMocks();
+  });
+
+  // The host refuses the write with the outcome file it returns.
+  async function refuse(action: object, outcome: object = { reason: 'write_refused' }) {
+    const now = Date.now();
+    const row = store.add('Ev-1', JSON.stringify(action), { channel: 'CEXAMPLE', thread: '1.0' }, now, now + 60_000)!;
+    store.setCard(row.id, '');
+    store.decide(row.id, 'approved', 'UREADER', now);
+    await act(config, store, undefined, undefined);
+    writeFileSync(join(folder, `outcome-${row.id}.json`), JSON.stringify({ proposal: row.id, outcome: 'failed', ...outcome }));
+    await act(config, store, undefined, undefined);
+    return row.id;
+  }
+
+  // One event through the runtime; returns what the model was asked.
+  async function work(id: string, fails = false) {
+    await new Runtime(config, state, async (turns) => {
+      asked.push(turns.at(-1)!.content);
+      if (fails) throw new Error('model');
+      return { reply: 'Hello back.', served: 'example-served' };
+    }, async () => {}, none, async () => {}).receive({ ...envelope, event_id: id }, signal);
+    return asked.at(-1)!;
+  }
+
+  it('is told with its code and text until an answer is stored, also after a model error', async () => {
+    const info = vi.spyOn(log, 'info').mockImplementation(() => log);
+    const id = await refuse(issue('A'), { reason: 'write_refused', detail: 'files_not_paths' });
+    const told = () => info.mock.calls.map(([line]) => line as unknown as { event: string })
+      .filter((line) => line.event === 'proposal_refusal_told');
+    const first = await work('fails', true);
+    expect(first).toContain('github_issue_create in example/queue, {"title":"A","labels":["bug"]}. Reason: write_refused, detail: files_not_paths.');
+    expect(first).toContain(`\n--- refused text ${id} ---\nFinding of A\nsecond line\n--- end of refused text ${id} ---\n`);
+    expect(first).toMatch(/Repair it and propose it again, or leave it if it is no longer needed\.\]\n\nHello$/);
+    expect(told()).toEqual([]);
+    expect(await work('answers')).toContain('files_not_paths');
+    expect(told()).toEqual([{ event: 'proposal_refusal_told', proposal: id, reason: 'write_refused' }]);
+    const after = await work('later');
+    expect(after).toContain('To propose one');
+    expect(after).not.toMatch(/files_not_paths|Finding of A/);
+  });
+
+  it('is told one at a time, the oldest failure first, without a detail from a host of today', async () => {
+    await refuse(issue('A'));
+    await refuse(issue('B'));
+    const first = await work('one');
+    expect(first).toContain('Reason: write_refused. ');
+    expect(first).toContain('Finding of A');
+    expect(first).not.toContain('Finding of B');
+    const second = await work('two');
+    expect(second).toContain('Finding of B');
+    expect(second).not.toContain('Finding of A');
+  });
+
+  it('leaves a text of more than 20,000 characters out of the note', async () => {
+    await refuse(issue('A', 'x'.repeat(20_001)));
+    const note = await work('one');
+    expect(note).toContain('has to be written again');
+    expect(note).not.toContain('xxx');
+  });
+
+  it('is not told a day later, nor for a failure that the release before recorded, whose database still opens', async () => {
+    const ids = [await refuse(issue('A')), await refuse(issue('B'))];
+    store.close();
+    const db = new DatabaseSync(config.state_path);
+    for (const column of ['detail', 'failed_at', 'told_at']) db.exec(`ALTER TABLE proposals DROP COLUMN ${column}`);
+    store = new Proposals(config.state_path);
+    expect(store.get(ids[0]!)).toMatchObject({ status: 'failed', error: 'write_refused', failed_at: null });
+    expect(await work('old release')).not.toContain('refused');
+    const set = db.prepare('UPDATE proposals SET failed_at = ? WHERE id = ?');
+    set.run(Date.now() - DAY - 1000, ids[0]!);
+    expect(await work('a day later')).not.toContain('refused');
+    set.run(Date.now() - DAY + 60_000, ids[1]!);
+    expect(await work('within the day')).toContain('Finding of B');
+    db.close();
+  });
+
+  it('that cannot be read costs the person no answer', async () => {
+    const id = await refuse(issue('A'));
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+    vi.spyOn(Proposals.prototype, 'untold').mockImplementationOnce(() => { throw new Error('locked'); });
+    await work('locked');
+    expect(state.result('locked')?.status).toBe('delivered');
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'proposal_refusal_untold' }));
+    expect(store.get(id)?.told_at).toBeNull();
   });
 });

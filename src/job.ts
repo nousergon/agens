@@ -2,7 +2,7 @@ import { pinnedFile } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import type { Router } from './router.js';
-import { modelNotices, offerProposals, proposalTurn, run, todoNote } from './runtime.js';
+import { modelNotices, offerProposals, proposalTurn, RefusedWrite, run, todoNote } from './runtime.js';
 import type { Offer } from './runtime.js';
 import type { Result, State } from './state.js';
 
@@ -41,6 +41,7 @@ async function privateChannel(config: Config, slack: JobSlack, spec: JobSpec, si
 export async function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
                           signal: AbortSignal, offer?: Offer): Promise<Result> {
   const event_id = `job:${spec.name}:${spec.runId}`;
+  const refused = new RefusedWrite(config);
   const result = await run(state, answer, {
     site: ['job', spec.name],
     model: config.router.model,
@@ -50,8 +51,9 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     finished: 'job_finished',
     prepare: async (signal) => {
       await privateChannel(config, slack, spec, signal);
-      return [proposalTurn(config, offer, event_id, todoNote(config, state) + spec.prompt)];
+      return [proposalTurn(config, offer, event_id, todoNote(config, state) + spec.prompt, refused)];
     },
+    refused,
     refusal: 'job_channel_not_private',
     // Without a post there is no thread: a card that waits for a tap then stands in the channel itself.
     deliver: async (reply) => ({ channel: spec.channel,

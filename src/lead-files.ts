@@ -49,7 +49,8 @@ const writeUrl = z.string().max(1800).regex(/^https:\/\/[^\s<>|@?#\\]+(?:#issuec
 const WriteOutcome = z.discriminatedUnion('outcome', [
   z.strictObject({ proposal: z.string(), outcome: z.literal('done'), url: writeUrl }),
   z.strictObject({ proposal: z.string(), outcome: z.literal('failed'),
-    reason: z.enum(['target_not_found', 'target_type_mismatch', 'github_refused', 'write_refused']) }),
+    reason: z.enum(['target_not_found', 'target_type_mismatch', 'github_refused', 'write_refused']),
+    detail: z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/).optional() }),
 ]);
 
 const UnitOutcome = z.discriminatedUnion('outcome', [

@@ -152,6 +152,7 @@ export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
   lead_checked_at?: number | null; unit_state: string | null; url: string | null; error: string | null; shown: string | null;
+  detail?: string | null; failed_at?: number | null; told_at?: number | null;
 };
 export const UNATTENDED = 'unattended';
 // The card_ts of a write that no post in Slack shows. Its outcome is in the log.
@@ -190,9 +191,11 @@ export class Proposals {
       ) STRICT;
     `);
     // The last shown lead outcome, and the lease shared by serving and one-shot card posters.
+    // A write that failed before `failed_at` was recorded has none, so no work is told of it.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
     for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT'],
-      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER']]) {
+      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER'],
+      ['detail', 'TEXT'], ['failed_at', 'INTEGER'], ['told_at', 'INTEGER']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
@@ -353,10 +356,10 @@ export class Proposals {
     rmSync(unsent, { force: true });
   }
 
-  settleWrite(id: string, url: string | null, error: string | null, state: string | null): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ?, unit_state = ?
+  settleWrite(id: string, url: string | null, error: string | null, state: string | null, detail?: string): boolean {
+    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ?, unit_state = ?, detail = ?, failed_at = ?
       WHERE id = ? AND status = 'approved' AND id IN (SELECT id FROM host_writes)`)
-      .run(error ? 'failed' : 'done', url, error, state, id).changes === 1;
+      .run(error ? 'failed' : 'done', url, error, state, detail ?? null, error ? Date.now() : null, id).changes === 1;
   }
 
   // Only host writes have thread outcomes. A crashed Slack sender's lease expires.
@@ -398,13 +401,24 @@ export class Proposals {
 
   // Refused before any claim, so nothing was sent.
   refuse(id: string, error: string, checkedAt?: number): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?, lead_checked_at = COALESCE(?, lead_checked_at)
+    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?, lead_checked_at = COALESCE(?, lead_checked_at), failed_at = ?
       WHERE id = ? AND status = 'approved' AND id NOT IN (SELECT id FROM host_writes)`)
-      .run(error, checkedAt ?? null, id).changes === 1;
+      .run(error, checkedAt ?? null, Date.now(), id).changes === 1;
   }
 
   finish(id: string, status: 'done' | 'failed' | 'delivery_unknown', url: string | null, error: string | null): void {
-    this.db.prepare('UPDATE proposals SET status = ?, url = ?, error = ? WHERE id = ?').run(status, url, error, id);
+    this.db.prepare('UPDATE proposals SET status = ?, url = ?, error = ?, failed_at = ? WHERE id = ?')
+      .run(status, url, error, status === 'failed' ? Date.now() : null, id);
+  }
+
+  // The oldest GitHub write that failed in the last day and that no answered work was told of.
+  untold(now: number): Row | undefined {
+    return this.db.prepare(`SELECT * FROM proposals WHERE status = 'failed' AND kind NOT IN ('unit_start', 'lead_start')
+      AND failed_at > ? AND told_at IS NULL ORDER BY failed_at, rowid LIMIT 1`).get(now - DAY) as Row | undefined;
+  }
+
+  markTold(id: string, now: number): boolean {
+    return this.db.prepare('UPDATE proposals SET told_at = ? WHERE id = ? AND told_at IS NULL').run(now, id).changes === 1;
   }
 
   close(): void {
