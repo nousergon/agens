@@ -84,17 +84,28 @@ export function modelNotice(attempt: Attempt, advice?: string): string {
 
 function modelFailure({ model, error, resetsAt }: Attempt, scheduled = false): string {
   const plain = model.replace(/\s+/g, ' ');
-  const name = scheduled ? plain : escape(plain);
+  const label = scheduled && plain.endsWith('-plan') ? `the subscription behind ${plain}` : plain;
+  const name = escape(label);
+  if (scheduled) {
+    switch (error) {
+      case 'model_limit': {
+        const until = resetsAt === undefined || !Number.isFinite(resetsAt) || resetsAt <= Date.now() ? 'for now'
+          : `until <!date^${Math.ceil(resetsAt / 1000)}^{date_short} {time}|${new Date(resetsAt).toUTCString()}>`;
+        return `${name} is used up ${until}. It goes on by itself, you don't need to do anything.`;
+      }
+      case 'model_credit': return `${name} is out of credit. Top it up, or pick another model in my Home tab.`;
+      case 'model_down': return `${name} is not reachable. It tries again by itself.`;
+    }
+  }
   switch (error) {
     case 'model_limit': {
       const limit = `${name} is at its limit.`;
-      if (scheduled) return limit;
-      const when = resetsAt === undefined || resetsAt < Date.now() ? 'The reset time is unknown.'
+      const when = resetsAt === undefined || !Number.isFinite(resetsAt) || resetsAt < Date.now() ? 'The reset time is unknown.'
         : `It works again at the earliest at <!date^${Math.ceil(resetsAt / 1000)}^{date_short} {time_secs}|${new Date(resetsAt).toUTCString()}>.`;
       return `${limit} ${when}`;
     }
     case 'model_credit': return `${name} is out of credit.`;
-    case 'model_down': return `${name} is not reachable.` + (scheduled ? '' : ' Please try again in a few minutes.');
+    case 'model_down': return `${name} is not reachable. Please try again in a few minutes.`;
     case 'model_setup': return `${name} is not set up correctly.`;
     case 'model_requester_refused': return `${name} is not allowed for you.`;
     case 'model_invalid': return `${name} did not accept this request. Please ask in a new thread.`;
@@ -204,8 +215,8 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
         const [kind, task] = work.site;
         const model = error.attempt?.model ?? work.model;
         if (model && error.waiting && (kind === 'job' || kind === 'lead')) {
-          const why = modelFailure({ model, error: error.message, requests: 0 }, true);
-          wait = { model, notice: `${why} The ${kind} ${task} is waiting.` };
+          const why = modelFailure({ model, error: error.message, requests: 0, resetsAt: error.resetsAt }, true);
+          wait = { model, notice: `The ${kind} ${task} waits: ${why}` };
           return finish('waiting', error.message);
         }
         await tell('model', error.attempt);

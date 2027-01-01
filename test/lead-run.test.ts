@@ -592,7 +592,7 @@ it('one lead and three jobs at the same limit report once across processes', asy
       { name, channel: 'CEXAMPLE', runId: '1', prompt: 'report', timeout_s: 60 }, new AbortController().signal);
   }
   expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    channel: 'CEXAMPLE', text: `example-model is at its limit. The lead ${key} is waiting.` }));
+    channel: 'CEXAMPLE', text: `The lead ${key} waits: example-model is used up for now. It goes on by itself, you don't need to do anything.` }));
   expect(post).not.toHaveBeenCalled();
 });
 

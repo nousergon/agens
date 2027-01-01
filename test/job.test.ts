@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { RequestError } from '@agentclientprotocol/sdk';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -268,7 +269,7 @@ it('overlapping jobs share one notice until the selected model answers, even und
     await job(config, state, limited, slack, spec('0'), signal);
     expect(limited).toHaveBeenCalledTimes(3);
     expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      channel: 'CREPORT', text: 'example-model is at its limit. The job weekly is waiting.' }));
+      channel: 'CREPORT', text: 'The job weekly waits: example-model is used up for now. It goes on by itself, you don\'t need to do anything.' }));
     await job(config, other, model(), slack, spec('good'), signal);
     await job(config, state, limited, slack, spec('again'), signal);
     expect(postMessage).toHaveBeenCalledTimes(3);
@@ -287,10 +288,34 @@ it('a rejected wait notice survives for serve and a different reason gets its ow
     await keepNotices(config, web)();
   }
   expect(postMessage.mock.calls.map(([args]) => args.text)).toEqual([
-    'example-model is out of credit. The job weekly is waiting.',
-    'example-model is out of credit. The job weekly is waiting.',
-    'example-model is not reachable. The job weekly is waiting.',
+    'The job weekly waits: example-model is out of credit. Top it up, or pick another model in my Home tab.',
+    'The job weekly waits: example-model is out of credit. Top it up, or pick another model in my Home tab.',
+    'The job weekly waits: example-model is not reachable. It tries again by itself.',
   ]);
+});
+
+it('a wait notice gives a known reset time and names the subscription behind a plan model', async () => {
+  const { slack, postMessage } = client();
+  vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-01-01T00:00:00Z'));
+  const limited = async () => { throw new ModelError('model_limit',
+    new RequestError(-32003, 'private', { resetsAt: '2027-01-01T00:01:00Z' }), 'example-plan'); };
+  await job(config, state, limited, slack, spec('reset'), signal);
+  expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+    text: 'The job weekly waits: the subscription behind example-plan is used up until '
+      + '<!date^1798761660^{date_short} {time}|Fri, 01 Jan 2027 00:01:00 GMT>. '
+      + 'It goes on by itself, you don\'t need to do anything.' }));
+  const past = async () => { throw new ModelError('model_limit',
+    new RequestError(-32003, 'private', { resetsAt: '2026-12-31T23:59:00Z' }), 'example-model'); };
+  await job(config, state, past, slack, spec('past'), signal);
+  expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+    text: 'The job weekly waits: example-model is used up for now. '
+      + 'It goes on by itself, you don\'t need to do anything.' }));
+  const unreadable = new ModelError('model_limit', undefined, 'example-unreadable');
+  Object.defineProperty(unreadable, 'resetsAt', { value: Number.NaN });
+  await job(config, state, async () => { throw unreadable; }, slack, spec('bad'), signal);
+  expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+    text: 'The job weekly waits: example-unreadable is used up for now. '
+      + 'It goes on by itself, you don\'t need to do anything.' }));
 });
 
 it('an unconfirmed notice cannot hide another wait or announce a recovered model', async () => {
