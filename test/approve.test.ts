@@ -691,3 +691,85 @@ it('a card approves an ambiguous, invalid or overlong sprint', async () => {
   expect(JSON.parse(pending().content)).toEqual(start);
   expect(shown(card(pending()).blocks)).toContain('Until Sunday, January 10. It runs only when something in the track needs it.');
 });
+
+describe('one card for the leads of several tracks', () => {
+  const now = Date.parse('2027-01-01T12:00:00Z');
+  const tracks = [{ repo: 'example/queue', number: 7, name: 'Alert <sorter>', goal: 'Sort every alert' },
+    { repo: 'example/queue', number: 8 }, { repo: 'example/queue', number: 9, name: 'Reports' }];
+  const starts = { kind: 'lead_starts', until: '2027-01-10', tracks };
+  beforeEach(() => {
+    config.leads = { tracks: [7, 8, 9].map((number) => ({ runner: 'api' as const, repo: 'example/queue', number })),
+      authors: ['lead-bot'], silent_minutes: 60, max_live: 3, max_runs_per_day: 40 };
+    vi.spyOn(log, 'warn').mockImplementation(() => log);
+  });
+
+  it('one bad track among good ones is refused whole, before anything is stored', async () => {
+    // The config may list one issue under two spellings.
+    config.approvals!.repos.push('Example/queue');
+    config.leads!.tracks.push({ runner: 'api', repo: 'Example/queue', number: 7 });
+    config.leads!.tracks.push({ runner: 'routine', repo: 'example/queue', number: 10, fire_url: 'https://routine.example', token_file: 't' });
+    const first = tracks[0]!;
+    const bad = (track: object) => ({ ...starts, tracks: [first, track] });
+    const slack = await offered({ 'a.json': bad({ repo: 'example/queue', number: 99 }), 'b.json': bad({ ...first, repo: 'Example/queue' }),
+      'c.json': bad({ repo: 'example/queue', number: 10 }), 'd.json': bad({ repo: 'example/other', number: 7 }),
+      'e.json': bad({ repo: 'example/queue', number: 8, name: 'Two\nlines' }), 'f.json': { ...starts, tracks: [first] },
+      'g.json': { ...starts, until: '2027-01-16' } }, now);
+    expect(slack.postMessage.mock.calls.map(([args]) => args.text.replace('Proposal refused: ', ''))).toEqual(['track_not_listed',
+      'proposal_invalid', 'proposal_invalid', 'repo_not_allowed', 'proposal_invalid', 'proposal_invalid', 'proposal_invalid']);
+    expect(rows()).toEqual([]);
+  });
+
+  it('a tap by a stranger, a rejection, a second tap or a failed insert makes no start', async () => {
+    await offered({ 'a.json': starts, 'b.json': { ...starts, until: '2027-01-09' } }, now);
+    const [one, two] = rows() as [Row, Row];
+    expect(decide(config, store, click(one, { user: 'UREADER' }), now)).toBeUndefined();
+    expect(decide(config, store, click(two, { action: 'proposal_reject' }), now)).toMatchObject({ status: 'rejected' });
+    expect(rows()).toHaveLength(2);
+    // The third start cannot be stored, so neither the first two nor the decision remain.
+    const db = new DatabaseSync(config.state_path);
+    db.exec(`CREATE TRIGGER broken BEFORE INSERT ON proposals WHEN json_extract(NEW.content, '$.number') = 9
+      BEGIN SELECT RAISE(ABORT, 'broken'); END`);
+    expect(() => decide(config, store, click(one), now)).toThrow('broken');
+    expect(rows().map((row) => row.status).sort()).toEqual(['pending', 'rejected']);
+    db.exec('DROP TRIGGER broken');
+    db.close();
+    expect(decide(config, store, click(one), now)).toMatchObject({ status: 'done', decided_by: 'UAPPROVER' });
+    expect(decide(config, store, click(one), now)).toBeUndefined();
+    expect(rows()).toHaveLength(5);
+    expect(store.approved('act')).toEqual([]);
+  });
+
+  it('the cards hide a track, its goal or the day', async () => {
+    const slack = await offered({ 'a.json': starts }, now);
+    const sections = (row: Row) => (card(row).blocks as { type: string; text: { text: string } }[])
+      .filter((block) => block.type === 'section').map((block) => block.text.text).join('\n').split('\n');
+    expect(slack.postMessage).toHaveBeenCalledTimes(1);
+    expect(sections(pending())).toEqual(['Start 3 leads, until Sunday, January 10',
+      'example/queue#7 · Alert &lt;sorter&gt; · Goal: Sort every alert', 'example/queue#8', 'example/queue#9 · Reports',
+      'Each runs only when something in its track needs it.']);
+    decide(config, store, click(pending()), now);
+    const [named, unnamed] = store.approved('lead_start') as [Row, Row];
+    expect(sections(named).slice(0, 2)).toEqual(['Lead of Alert &lt;sorter&gt;, until Sunday, January 10', 'Goal: Sort every alert']);
+    expect(card(named).text).toBe('Lead of Alert &lt;sorter&gt;, until Sunday, January 10 in example/queue');
+    expect(sections(unnamed)[0]).toBe('Start a run of a track lead');
+  });
+
+  it('a long card cuts a track line between two sections', async () => {
+    const many = Array.from({ length: 10 }, (_, i) => ({ repo: 'example/queue', number: 12340 + i, name: '&'.repeat(60), goal: 'g'.repeat(195) }));
+    config.leads!.tracks = many.map(({ repo, number }) => ({ runner: 'api', repo, number }));
+    await offered({ 'a.json': { ...starts, tracks: many } }, now);
+    const sections = (card(pending()).blocks as { type: string; text: { text: string } }[])
+      .filter((block) => block.type === 'section').map((block) => block.text.text);
+    expect(sections.length).toBeGreaterThan(1);
+    expect(sections.every((text) => text.length <= 3000)).toBe(true);
+    expect(sections.flatMap((text) => text.split('\n')).slice(1, -1)).toEqual(many.map(({ number }) =>
+      `example/queue#${number} · ${'&amp;'.repeat(60)} · Goal: ${'g'.repeat(195)}`));
+  });
+
+  it('the program note names the kind with its track fields only when two tracks can use it', () => {
+    config.bash = { workdir: folder, max_steps: 1 } as Config['bash'];
+    expect(proposalNote(config, 'Ev-1')).toContain('lead_starts {until, tracks} (one card for 2 to 10 tracks, each {repo, number, name?, goal?})');
+    config.leads!.tracks.length = 1;
+    expect(proposalNote(config, 'Ev-1')).not.toContain('lead_starts');
+  });
+});

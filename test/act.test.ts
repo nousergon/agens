@@ -854,3 +854,58 @@ it('an incomplete issue read cannot authorize an issue edit', async () => {
     await expect(client.target(comment.repo, 7, AbortSignal.timeout(1000))).rejects.toThrow('github_unconfirmed');
   }
 });
+
+it('one tap starts three leads, each followed below its own card, and a track already running fails alone', async () => {
+  const numbers = [12, 13, 14];
+  const leads = { tracks: numbers.map((number) => ({ runner: 'api' as const, repo: 'example/queue', number })),
+    authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 3, max_runs_per_day: 40,
+    run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+      out_path: join(folder, 'runs'), workdir: join(folder, 'work'), max_steps: 50 } };
+  config.leads = leads;
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  let ts = 0;
+  const posts = vi.fn(async (args: { channel: string; thread_ts?: string; text: string }) => ({ ts: `${args.channel}.${++ts}` }));
+  const client = { chat: { postMessage: posts, update } };
+  const dir = proposalDir(config, 'Ev-many');
+  mkdirSync(dir, { recursive: true });
+  const now = Date.now();
+  writeFileSync(join(dir, 'a.json'), JSON.stringify({ kind: 'lead_starts',
+    until: new Date(now + 3 * 86_400_000).toISOString().slice(0, 10), tracks: numbers.map((number) => ({ repo: 'example/queue', number })) }));
+  const event = { event_id: 'Ev-many', channel: 'CWORK', thread: '100.000001' };
+  await collect(config, store, client, event);
+  expect(posts.mock.calls.map(([args]) => args.thread_ts)).toEqual(['100.000001']);
+  const proposal = approve(pendingRows()[0]!);
+  const starts = store.approved('lead_start');
+  expect(starts).toHaveLength(3);
+  posts.mockClear();
+
+  // The host's check can settle every start before serve has posted a card for it.
+  const fires = new Fires(config.state_path);
+  expect(fires.begin('manual', 'example/queue#13', now, 3)).toBe('ok');
+  expect(await start(leads, fires, store, () => { throw new Error('api runs need no routine'); }, now)).toBe(true);
+  expect(starts.map(({ id }) => [store.get(id)!.status, store.get(id)!.error]))
+    .toEqual([['done', null], ['failed', 'lead_running'], ['done', null]]);
+  // A start whose outcome is still open gets no card that calls it unknown.
+  store.finish(starts[2]!.id, 'delivery_unknown', null, 'send_pending');
+  await collect(config, store, client, event);
+  expect(posts).toHaveBeenCalledTimes(2);
+  store.finish(starts[2]!.id, 'done', null, null);
+  await collect(config, store, client, event);
+  await collect(config, store, client, event);
+  expect(posts.mock.calls.map(([args]) => args.thread_ts)).toEqual([undefined, undefined, undefined]);
+  const cards = starts.map(({ id }) => store.get(id)!.card_ts);
+  expect(new Set([...cards, proposal.card_ts]).size).toBe(4);
+
+  posts.mockClear();
+  update.mockClear();
+  const [run] = fires.ofProposal(starts[0]!.id);
+  expect(fires.claimRun(run!.fire_id, now)).toBe(true);
+  expect(await showAll(config, store, client, now, fires)).toBe(true);
+  expect(await showAll(config, store, client, now, fires)).toBe(true);
+  expect(posts.mock.calls.map(([args]) => [args.thread_ts, args.text])).toEqual([
+    [cards[1], 'Failed: lead_running. Nothing was written.'], [cards[0], 'The lead of example/queue#12 is at work.']]);
+  // The first card is updated once more too, so a failed update after the tap never leaves its buttons.
+  expect(update).toHaveBeenCalledWith(expect.objectContaining({ ts: proposal.card_ts }));
+  expect(update).toHaveBeenCalledTimes(4);
+  fires.close();
+});

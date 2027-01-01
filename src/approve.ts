@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { escape, slackPost } from './events.js';
-import { NO_CARD, parse, proposalDir, readProposals, UNATTENDED } from './proposal.js';
+import { NO_CARD, parse, proposalDir, readProposals, trackKey, UNATTENDED } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -13,7 +13,8 @@ export type CardClient = { chat: {
   update: (args: { channel: string; ts: string; text: string; blocks: unknown[] }) => Promise<unknown>;
 } };
 
-const titles = { github_issue_comment: 'Comment on a GitHub issue', github_pr_comment: 'Comment on a GitHub pull request',
+const titles: Record<Exclude<Action['kind'], 'unit_start' | 'lead_starts'>, string> = {
+  github_issue_comment: 'Comment on a GitHub issue', github_pr_comment: 'Comment on a GitHub pull request',
   github_issue_edit: 'Edit a GitHub issue', github_issue_create: 'Open a GitHub issue', lead_start: 'Start a run of a track lead' };
 // Slack's "Escaping text" rule (docs.slack.dev/messaging/formatting-message-text) applies to every
 // text object, plain_text included: &, < and > are control characters, sent as &amp;, &lt; and &gt;,
@@ -41,6 +42,17 @@ function pieces(text: string): string[] {
   return piece ? [...out, piece] : out;
 }
 
+// Whole lines packed into as few sections as fit, so no line is cut unless it alone is too long for one.
+function packed(lines: string[]): string[] {
+  const out: string[] = [];
+  for (const piece of lines.flatMap(pieces)) {
+    const last = out.at(-1);
+    if (last !== undefined && last.length + 1 + piece.length <= SECTION) out[out.length - 1] = `${last}\n${piece}`;
+    else out.push(piece);
+  }
+  return out;
+}
+
 // The header comment an unattended post carries, so no reader takes it for a person's approval.
 export function header(config: Config, row: Row): string {
   const { tag, attribution } = config.approvals!.unattended!;
@@ -61,13 +73,29 @@ export function outcome(row: Row): string {
   }
 }
 
+const weekday = (date: string) => new Date(date).toLocaleDateString('en-US',
+  { timeZone: 'UTC', weekday: 'long', month: 'long', day: 'numeric' });
+
+function titleOf(action: Action): string {
+  if (action.kind === 'unit_start') return `Start ${action.unit} on the server`;
+  if (action.kind === 'lead_starts') return `Start ${action.tracks.length} leads, until ${weekday(action.until)}`;
+  if (action.kind !== 'lead_start' || !action.name) return titles[action.kind];
+  return `Lead of ${action.name}${action.until ? `, until ${weekday(action.until)}` : ''}`;
+}
+
 // The card is rendered only from the stored row, so every version of it shows the stored content.
 export function card(row: Row): { text: string; blocks: unknown[] } {
   const action = parse(row.content);
-  const title = action.kind === 'unit_start' ? `Start ${action.unit} on the server` : titles[action.kind];
+  const title = titleOf(action);
   const lines = [title];
+  if (action.kind === 'lead_start' && action.goal) lines.push(`Goal: ${action.goal}`);
   if (action.kind === 'unit_start') {
     if (action.why) lines.push(`Why: ${action.why}`);
+  } else if (action.kind === 'lead_starts') {
+    // The track comes first, so no name or goal can pass for it.
+    lines.push(...action.tracks.map(({ name, goal, ...track }) =>
+      [trackKey(track), ...name ? [name] : [], ...goal ? [`Goal: ${goal}`] : []].join(' · ')),
+    'Each runs only when something in its track needs it.');
   } else {
     lines.push(`Repository: ${action.repo}`);
   }
@@ -89,9 +117,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   lines.push(...changes);
   // A lead start carries no text: the card names the track, and the run reads its own instructions.
   if (action.kind === 'lead_start' && action.until) {
-    const day = new Date(action.until).toLocaleDateString('en-US',
-      { timeZone: 'UTC', weekday: 'long', month: 'long', day: 'numeric' });
-    lines.push(`Until ${day}. It runs only when something in the track needs it.`);
+    lines.push(`${action.name ? '' : `Until ${weekday(action.until)}. `}It runs only when something in the track needs it.`);
   } else if (action.kind === 'lead_start' && (action.runs ?? 1) > 1) {
     lines.push(`Runs: up to ${action.runs}. Each run returns a plan of issue changes.`,
       'After the host applies the plan, the next run waits for a reason or the daily check. A failed run stops the sequence.');
@@ -99,7 +125,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   const content = 'body' in action ? action.body : undefined;
   const body = pieces(content ?? '');
   if (content !== undefined) lines.push(body.length ? 'Body:' : 'Body: (empty)');
-  const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain),
+  const blocks: unknown[] = [...packed(lines).map(plain), ...body.map(plain),
     { type: 'context', elements: [{ type: 'plain_text', emoji: false,
       text: `Proposal ${row.id} · sha256 ${row.sha256} · expires ${new Date(row.expires_at).toISOString()}` }] }];
   if (row.status === 'pending') {
@@ -112,7 +138,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   } else {
     blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: outcome(row) }] });
   }
-  return { text: [action.kind === 'unit_start' ? title : `${title} in ${action.repo}`, ...changes.map(escape)].join('\n'), blocks };
+  return { text: [escape('repo' in action ? `${title} in ${action.repo}` : title), ...changes.map(escape)].join('\n'), blocks };
 }
 
 // Whether Slack accepts the card as rendered. Sections are split to fit; a body too long to fit in
@@ -126,7 +152,8 @@ const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo
 // Intake and the executor apply the same unattended permissions.
 export function allowedUnattended(config: Config, action: Action): boolean {
   const rules = config.approvals!.unattended;
-  if (!rules?.enabled || action.kind === 'github_pr_comment' || action.kind === 'lead_start' || action.kind === 'unit_start') return false;
+  if (!rules?.enabled || action.kind === 'github_pr_comment' || action.kind === 'lead_start' || action.kind === 'lead_starts'
+    || action.kind === 'unit_start') return false;
   return !!rules.kinds?.includes(action.kind);
 }
 
@@ -193,7 +220,8 @@ async function reconcile(store: Proposals, client: CardClient, now: number): Pro
       const posted = await client.chat.postMessage({ channel: row.channel, ...(row.thread ? { thread_ts: row.thread } : {}), ...card(row) });
       if (!posted.ts) throw new FixedError('slack_send_failed');
       store.setCard(row.id, posted.ts);
-      log.info({ event: 'proposal_offered', ...fields(row), outcome: row.status === 'approved' ? 'unattended' : 'awaiting_tap' });
+      log.info({ event: 'proposal_offered', ...fields(row), outcome: row.decided_by === null ? 'awaiting_tap'
+        : row.decided_by === UNATTENDED ? 'unattended' : 'approved' });
     } catch (error) {
       ok = false;
       log.warn({ event: 'card_post_failed', ...fields(row), ...failure(error) });
