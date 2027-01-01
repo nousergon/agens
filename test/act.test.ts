@@ -114,10 +114,11 @@ it.each(['finished', 'running'])('one tap starts a job twice (%s)', async (state
 });
 
 // Stores one proposal per body and approves it, as a tap on its card would.
-async function approved(...bodies: string[]): Promise<Row[]> {
+async function approved(...bodies: (string | { kind: string; body: string })[]): Promise<Row[]> {
   const dir = proposalDir(config, 'Ev-1');
   mkdirSync(dir, { recursive: true });
-  bodies.forEach((body, n) => writeFileSync(join(dir, `${n}.json`), JSON.stringify({ ...comment, body })));
+  bodies.forEach((body, n) => writeFileSync(join(dir, `${n}.json`),
+    JSON.stringify({ ...comment, ...typeof body === 'string' ? { body } : body })));
   vi.spyOn(log, 'info').mockImplementation(() => log);
   await collect(config, store, slack, { event_id: 'Ev-1', channel: 'CWORK', thread: '100.000001' });
   vi.restoreAllMocks();
@@ -271,10 +272,10 @@ it('a write token file the model process could read stops it from starting, and 
   }
 }, 60_000);
 
-it('act refuses an approval whose repo or track inbox was removed from config after the tap, writing nothing', async () => {
-  config.approvals!.unattended = { enabled: true, inboxes: [{ repo: 'example/queue', number: 7 }], max_per_hour: 30,
+it('act refuses an approval whose repo or unattended permission was removed from config after the tap, writing nothing', async () => {
+  config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], max_per_hour: 30,
     tag: 'agent-instruction', attribution: 'not an approval' };
-  await approved('Unattended');
+  await approved({ kind: 'github_issue_comment', body: 'Unattended' });
   config.approvals!.unattended = { ...config.approvals!.unattended, enabled: false };
   const send = vi.fn(async () => 'https://github.example/x');
   vi.spyOn(log, 'warn').mockImplementation(() => log);

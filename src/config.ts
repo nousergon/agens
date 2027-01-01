@@ -146,10 +146,9 @@ const configSchema = <T extends z.ZodString | z.ZodOptional<z.ZodString>>(
     // Without it, GitHub writes need the host folder in leads.run.
     github_token_file: nonempty.optional(),
     github_api_url: endpoint.default('https://api.github.com'),
-    // Off unless enabled: listed issue kinds and PR inboxes share one limit, up to max_per_hour.
+    // Off unless enabled: listed issue kinds share one limit, up to max_per_hour.
     unattended: z.strictObject({
       enabled: z.boolean(),
-      inboxes: z.array(z.strictObject({ repo: repoName, number: z.int().min(1) })).default([]),
       kinds: z.array(z.enum(['github_issue_create', 'github_issue_comment', 'github_issue_edit'])).optional(),
       max_per_hour: z.int().min(1).max(1000).default(30),
       // The header's first word and last clause, around the proposal id and hash.
