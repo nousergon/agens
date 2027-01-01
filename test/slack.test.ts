@@ -248,7 +248,8 @@ it('serve retries a failed canvas read five minutes from startup even after a sl
   let reads = 0;
   vi.spyOn(WebClient.prototype, 'apiCall').mockImplementation(async (method) => {
     if (method === 'auth.test') return { ok: true, user_id: settings.bot_user, bot_id: 'BBOT' };
-    if (method === 'conversations.info') return { ok: true, channel: { properties: { canvas: { file_id: 'FCANVAS' } } } };
+    if (method === 'conversations.info') return { ok: true, channel: {} };
+    if (method === 'conversations.canvases.create') return { ok: true, canvas_id: 'FCANVAS' };
     if (method === 'canvases.edit') return { ok: true };
     if (method !== 'canvases.getContent') throw new Error('unexpected Slack method');
     if (++reads === 1) {
