@@ -4,9 +4,10 @@ import { z } from 'zod';
 import { readJson } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
+import { canvasLink } from './events.js';
 import { log } from './runtime.js';
 import { todoItem } from './state.js';
-import type { State } from './state.js';
+import type { State, TodoStep } from './state.js';
 
 const row = z.object({
   kind: z.enum(['merge', 'ask']), item: todoItem, url: z.string(),
@@ -25,11 +26,10 @@ const file = z.object({ generated_utc: z.iso.datetime({ offset: true }), rows: z
 const minute = 60_000;
 export const todoInterval = 5 * minute;
 const groups = ['Do', 'Merge', 'Run'] as const;
-const paste = 'Paste this to merge all of them:';
-const pasteSome = 'Paste this to merge those that have a command:';
-const noCommand = 'These have no command to paste. Merge each on its page.';
+const paste = 'Paste this into Terminal to merge all of them:';
+const pasteSome = 'Paste this into Terminal to merge those that have a command:';
 const empty = 'Nothing to do right now.';
-const footer = 'This page is rewritten by a program. Keep notes elsewhere.'
+const footer = 'This page is rewritten by a program. Keep notes elsewhere.';
 const document = (markdown: string) => ({ type: 'markdown', markdown });
 
 /** An address that can't be used refuses the whole file: without its page or its download, an item can't be acted on. */
@@ -61,6 +61,14 @@ const group = ({ kind, command }: Row) => kind === 'merge' ? 'Merge' : command ?
 const section = ({ done, starts }: Row, now: number) => done ? 'done' : starts && Date.parse(starts) > now ? 'later' : 'now';
 const fence = (commands: string[]) => '```\n' + commands.join('\n') + '\n```';
 
+const escape = (text: string) => text.replace(/[\\`*_{}[\]<>#|~&$]/g, '\\$&');
+
+/** The first sentence is a step's heading, and the others stand below it. */
+function parts(row: Row) {
+  const [, first, rest] = /^(.+?[.?!])\s+(\p{Lu}.*)$/u.exec(row.say) ?? [undefined, row.say, ''];
+  return { heading: `${group(row)}: ${first}`, rest: rest! };
+}
+
 /** The whole page below its title. */
 function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, now: number) {
   const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
@@ -71,36 +79,38 @@ function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Ro
     return day.format(Date.parse(at)) + (time === '12:00 AM' ? '' : `, ${time}`);
   };
   const line = (row: Row, at?: string | null) => {
-    const say = row.say.replace(/[\\`*_{}[\]<>#|~&$]/g, '\\$&');
-    return `- ${at ? `${date(at)} · ` : ''}**${group(row)}:** [${say}](${row.url})`;
+    return `- ${at ? `${date(at)} · ` : ''}**${group(row)}:** ${row.kind === 'merge' ? `[${escape(row.say)}](${row.url})` : escape(row.say)}`;
   };
   const inSection = (name: ReturnType<typeof section>) => [...rows.values()].filter((row) => section(row, now) === name);
   const open = inSection('now');
+  // The shared command gets no owner, so it takes only the pull requests of the owner that it is for.
+  const shared = new Map(merge && open.flatMap((row) => {
+    const [, owner, repository, number] = /^https:\/\/github\.com\/([^/]+)\/([\w.-]+)\/pull\/(\d+)(?:[?#]|$)/.exec(row.url) ?? [];
+    return row.kind === 'merge' && owner?.toLowerCase() === merge.owner.toLowerCase() ? [[row, `${repository}/${number}`]] : [];
+  }));
   const blocks = ['## Now'];
   for (const name of groups) {
     const members = open.filter((row) => group(row) === name);
     for (const row of members) {
-      blocks.push(line(row) + (row.link ? ` ([open it](${row.link}))` : ''));
-      if (name !== 'Merge' && row.command) blocks.push(fence([row.command]));
+      const { heading, rest } = parts(row);
+      const how = name === 'Merge' ? shared.has(row) || row.command ? `The command below merges [this change](${row.url}).` : `Press Merge on [the page of the change](${row.url}).`
+        : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
+          : row.link ? `[Open the page for it](${row.link}).` : '';
+      blocks.push(`### ${escape(heading)}`, ...[escape(rest), how].filter(Boolean));
+      if (name === 'Run') blocks.push(fence([row.command!]));
     }
     if (name !== 'Merge') continue;
-    // The shared command gets no owner, so it takes only the pull requests of the owner that it is for.
-    const shared = new Map(merge && members.flatMap((row) => {
-      const [, owner, repository, number] = /^https:\/\/github\.com\/([^/]+)\/([\w.-]+)\/pull\/(\d+)(?:[?#]|$)/.exec(row.url) ?? [];
-      return owner?.toLowerCase() === merge.owner.toLowerCase() ? [[row, `${repository}/${number}`]] : [];
-    }));
     const others = members.filter((row) => !shared.has(row)).flatMap(({ command }) => command ?? []);
     const commands = [...merge && shared.size ? [[merge.command, ...shared.values()].join(' ')] : [], ...others];
     const all = shared.size + others.length === members.length;
     if (commands.length) blocks.push(all ? paste : pasteSome, fence(commands));
-    else if (members.length) blocks.push(noCommand);
     if (merge && shared.size) blocks.push(merge.note);
   }
   if (!open.length) blocks.push(empty);
   const later = inSection('later').sort((a, b) => Date.parse(a.starts!) - Date.parse(b.starts!));
   if (later.length) blocks.push('## Scheduled', ...later.map((row) => line(row, row.starts)));
-  const done = inSection('done').sort((a, b) => Date.parse(b.done!) - Date.parse(a.done!));
-  if (done.length) blocks.push('## Recently completed', ...done.map((row) => line(row, row.done)));
+  const finished = inSection('done').sort((a, b) => Date.parse(b.done!) - Date.parse(a.done!));
+  if (finished.length) blocks.push('## Recently completed', ...finished.map((row) => line(row, row.done)));
   blocks.push(footer);
   // Items in a row are one list. A list that is cut by blank lines looks torn.
   return blocks.join('\n\n').replace(/^(- .*)\n\n(?=- )/gm, '$1\n');
@@ -113,6 +123,26 @@ async function call(client: Client, method: string, args: Record<string, unknown
   return z.looseObject({}).parse(result);
 }
 
+/**
+ * Finds each heading's ID, for links to the step. A step without one has no link, and the next pass looks again. Slack finds a heading by a part
+ * of it, so one that stands in another step's heading too is never looked up: what is found could be the other step.
+ */
+async function locate(client: Client, canvas: string, steps: TodoStep[]) {
+  let failed: unknown;
+  for (const step of steps.filter((one) => one.section === null &&
+    !steps.some((other) => other !== one && other.heading.toLowerCase().includes(one.heading.toLowerCase())))) {
+    try {
+      const { sections } = await call(client, 'canvases.sections.lookup', { canvas_id: canvas,
+        criteria: { section_types: ['h3'], contains_text: step.heading } });
+      const [found, ...others] = z.array(z.object({ id: z.string().regex(/^[\w:.-]+$/) })).parse(sections);
+      if (found && !others.length) step.section = found.id;
+    } catch (error) {
+      failed = error;
+    }
+  }
+  if (failed) log.warn({ event: 'todo_link_failed', ...failure(new FixedError('todo_pass_failed', failed)) });
+}
+
 type Saved = NonNullable<ReturnType<State['todo']>>;
 async function sync(config: Config, state: State, client: Client, { generated, rows }: ReturnType<typeof read>,
                     previous: Saved | undefined, clock: () => number) {
@@ -121,9 +151,12 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   if (previous?.canvas !== canvas) saved.text = '';
   const save = () => state.saveTodo(saved);
   save();
-  const body = list(config.todo!, rows, clock());
-  // The title is part of what is remembered, so that a new one reaches the canvas.
-  const text = `${title}\n${body}`;
+  const now = clock();
+  const open = new Map([...rows].filter(([, row]) => section(row, now) === 'now'));
+  const body = list(config.todo!, rows, now);
+  let steps: TodoStep[] = [...open].map(([page, row]) => ({ page, item: row.item, heading: parts(row).heading, section: null }));
+  // The title is part of what is remembered, so that a new one reaches the canvas. So is which step is whose, as two can read alike.
+  const text = [title, JSON.stringify(steps), body].join('\n');
   if (text !== saved.text) {
     saved.text = '';
     save();
@@ -137,17 +170,17 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     } catch (error) {
       log.warn({ event: 'todo_title_failed', ...failure(new FixedError('todo_pass_failed', error)) });
     }
-  }
-  const now = clock();
+  } else steps = state.todoSteps(canvas);
+  await locate(client, canvas, steps);
+  state.saveTodoSteps(text, steps);
   // What can't be begun yet is announced when its time comes, and what is done isn't.
-  const open = new Set([...rows].filter(([, row]) => section(row, now) === 'now').map(([key]) => key));
   for (const [key, seen] of Object.entries(saved.told)) {
     if (open.has(key)) saved.told[key] = now;
     else if (now - seen > 7 * 1440 * minute) delete saved.told[key];
   }
   save();
 
-  const pending = [...open].filter((key) => saved.told[key] === undefined);
+  const pending = [...open.keys()].filter((key) => saved.told[key] === undefined);
   const sendAt = clock();
   const hour = Number(new Intl.DateTimeFormat('en', { timeZone: tell.timezone, hour: 'numeric', hourCycle: 'h23' }).format(sendAt));
   if (!pending.length || hour < tell.from_hour || hour >= tell.to_hour ||
@@ -156,7 +189,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   saved.last = sendAt;
   save();
   const mentions = [...new Set(tell.users)].map((user) => `<@${user}>`).join(' ');
-  const link = `<https://slack.com/docs/${config.workspace}/${canvas}|${title}>`;
+  const link = `<${canvasLink(config.workspace, canvas)}|${title}>`;
   await call(client, 'chat.postMessage', { channel, text: `${mentions} ${pending.length} new · ${link}`,
     unfurl_links: false, unfurl_media: false });
 }
