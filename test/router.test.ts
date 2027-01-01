@@ -63,7 +63,7 @@ it('chat replies and scheduled jobs send distinct call sites to the router', asy
   try {
     await receive(config, state, vi.fn(), 'example-event');
     await job(config, state, router(config, 'Role'), {
-      members: async () => [config.bot_user], post: async () => '2.000',
+      members: async () => [config.bot_user], post: async () => '2.000', away: async () => false,
     }, { name: 'sweep', runId: 'one', channel: 'CEXAMPLE', prompt: 'Hello', timeout_s: 60 }, new AbortController().signal);
     expect(requests.mock.calls.every(([, init]) => !new Headers(init?.headers).has('traceparent'))).toBe(true);
     expect(requests.mock.calls.filter(([url]) => String(url).endsWith('/chat/completions'))

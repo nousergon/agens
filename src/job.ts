@@ -1,18 +1,20 @@
 import { pinnedFile } from './config.js';
 import type { Config } from './config.js';
-import { FixedError } from './errors.js';
+import { failure, FixedError } from './errors.js';
 import type { Router } from './router.js';
-import { modelNotices, offerProposals, proposalTurn, run, todoNote } from './runtime.js';
+import { log, modelNotices, offerProposals, proposalTurn, run, todoNote } from './runtime.js';
 import type { Offer } from './runtime.js';
-import type { Result, State } from './state.js';
+import type { HeldPost, Result, State } from './state.js';
 
 // The two Web API reads and writes a job makes, so a test can supply them without a network.
 export type JobSlack = {
   members: (channel: string, signal: AbortSignal) => Promise<string[]>;
   post: (channel: string, reply: string, dated?: boolean) => Promise<string>;
+  // Undefined when Slack can't tell.
+  away: (user: string) => Promise<boolean | undefined>;
 };
 export type JobSpec = { name: string; runId: string; channel: string; teammates?: readonly string[]; prompt: string;
-  timeout_s: number; quiet?: boolean };
+  timeout_s: number; quiet?: boolean; waits_for?: string };
 
 export const runId = /^[A-Za-z0-9:._-]{1,128}$/;
 
@@ -23,13 +25,13 @@ export function loadJob(config: Config, name: string, id: string): JobSpec {
   if (!job) throw new FixedError('unknown_job');
   if (!runId.test(id)) throw new FixedError('invalid_run_id');
   return { name, runId: id, channel: job.channel, ...(job.teammates ? { teammates: job.teammates } : {}), timeout_s: job.timeout_s,
-    ...(job.quiet ? { quiet: true } : {}),
+    ...(job.quiet ? { quiet: true } : {}), ...(job.waits_for ? { waits_for: job.waits_for } : {}),
     prompt: pinnedFile(job.prompt_path, job.prompt_sha256, 'prompt_pin_mismatch') };
 }
 
 // A report carries private text, so its channel may hold only this bot, allowed users and the job's named
 // teammates. The bot must be listed too: a list without it is not this channel's whole membership.
-async function privateChannel(config: Config, slack: JobSlack, spec: JobSpec, signal: AbortSignal) {
+async function privateChannel(config: Config, slack: JobSlack, spec: Pick<JobSpec, 'channel' | 'teammates'>, signal: AbortSignal) {
   const members = await slack.members(spec.channel, signal);
   const allowed = [config.bot_user, ...config.users, ...spec.teammates ?? []];
   if (!members.includes(config.bot_user) || !members.every((member) => allowed.includes(member))) {
@@ -37,10 +39,16 @@ async function privateChannel(config: Config, slack: JobSlack, spec: JobSpec, si
   }
 }
 
+const waitingNote = ({ text }: HeldPost, quiet?: boolean) =>
+  `[Program note, not the person's words. This update of yours waits, because the person has not been back since and has not seen it:\n\n${text}\n\n`
+  + 'What you write now replaces it, so that they get one update when they are back. Keep in it what still holds.'
+  + `${quiet ? ' With nothing to add or to change, reply NOTHING, and it stays as it is.' : ''}]\n\n`;
+
 // One scheduled post, at most once per run ID: a rerun returns the recorded result and posts nothing.
 export async function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
                           signal: AbortSignal, offer?: Offer): Promise<Result> {
   const event_id = `job:${spec.name}:${spec.runId}`;
+  let held: HeldPost | undefined;
   const result = await run(state, answer, {
     site: ['job', spec.name],
     model: config.router.model,
@@ -50,12 +58,21 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     finished: 'job_finished',
     prepare: async (signal) => {
       await privateChannel(config, slack, spec, signal);
-      return [proposalTurn(config, offer, event_id, todoNote(config, state) + spec.prompt)];
+      held = state.heldPosts().find((post) => post.channel === spec.channel);
+      return [proposalTurn(config, offer, event_id, todoNote(config, state) + (held ? waitingNote(held, spec.quiet) : '') + spec.prompt)];
     },
     refusal: 'job_channel_not_private',
     // Without a post there is no thread: a card that waits for a tap then stands in the channel itself.
-    deliver: async (reply) => ({ channel: spec.channel,
-      thread: spec.quiet && reply.trim() === 'NOTHING' ? '' : await slack.post(spec.channel, reply) }),
+    deliver: async (reply) => {
+      const { name, channel, waits_for } = spec;
+      if (spec.quiet && reply.trim() === 'NOTHING') return { channel, thread: '' };
+      if (waits_for) {
+        state.holdPost({ channel, job: name, text: reply, at: Date.now() }, held?.at);
+        log.info({ event: 'post_held', job: name, run_id: spec.runId });
+        return { channel, thread: '' };
+      }
+      return { channel, thread: await slack.post(channel, reply) };
+    },
   }, signal);
   const channel = config.channels[0];
   if (result.status === 'waiting' && channel) await modelNotices(state, (text) => slack.post(channel, text, true));
@@ -67,4 +84,39 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     });
   }
   return result;
+}
+
+// A shorter break is no absence: the person still knows what they read before it.
+const ABSENCE = 30 * 60_000;
+// Slack that fails now and then changes nothing. After an hour without one good look the posts go out, so none waits for ever.
+const BLIND = 60 * 60_000;
+
+// Posts what waits for a person who has come back. A job that no longer waits, or is gone from the config, keeps nothing back.
+export async function sendHeld(config: Config, state: State, slack: JobSlack, now = Date.now()): Promise<void> {
+  const waiting = Object.entries(config.jobs ?? {}).flatMap(([name, job]) => job.waits_for ? [{ name, user: job.waits_for }] : []);
+  for (const user of new Set(waiting.map((job) => job.user))) {
+    const away = await slack.away(user);
+    const { read_at, away_since } = state.seePresence(user, away, now);
+    const back = away === false && away_since !== null && now - away_since >= ABSENCE;
+    if (!back && !(away === undefined && now - read_at >= BLIND)) continue;
+    for (const job of waiting) if (job.user === user) state.releaseHeld(job.name);
+  }
+  for (const { channel, job: name, text, at, due } of state.heldPosts()) {
+    const job = config.jobs?.[name];
+    if (job?.waits_for && !due) continue;
+    try {
+      // Who is in the channel may have changed since the job looked.
+      await privateChannel(config, slack, { channel, teammates: job?.teammates ?? [] }, AbortSignal.timeout(30_000));
+      await slack.post(channel, text);
+      state.dropHeld(channel, at);
+      log.info({ event: 'held_sent', job: name });
+    } catch (error) {
+      log.warn({ event: 'held_unsent', job: name, ...failure(error) });
+    }
+  }
+}
+
+// Runs in the serving process. The next look starts a minute after the last one ended, so two never overlap.
+export function keepHeld(config: Config, state: State, slack: JobSlack): void {
+  void sendHeld(config, state, slack).finally(() => setTimeout(() => keepHeld(config, state, slack), 60_000).unref());
 }

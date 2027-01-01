@@ -405,6 +405,9 @@ describe('slack app manifest', () => {
       prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
     expect(scopes(output)).toEqual(['app_mentions:read', 'channels:read', 'chat:write',
       'groups:read', 'im:history', 'im:read', 'reactions:write']);
+    const waiting = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE', waits_for: 'UEXAMPLE',
+      prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
+    expect(scopes(waiting)).toEqual([...scopes(output), 'users:read']);
   });
 });
 

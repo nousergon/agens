@@ -588,7 +588,7 @@ it('one lead and three jobs at the same limit report once across processes', asy
   const postMessage = vi.fn(async () => ({ ts: '1.0' }));
   await keepNotices(config, { chat: { postMessage } })();
   for (const name of ['first', 'second', 'third']) {
-    await job(config, state, limited, { members: async () => [config.bot_user], post },
+    await job(config, state, limited, { members: async () => [config.bot_user], post, away: async () => false },
       { name, channel: 'CEXAMPLE', runId: '1', prompt: 'report', timeout_s: 60 }, new AbortController().signal);
   }
   expect(postMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({

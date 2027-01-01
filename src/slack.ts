@@ -13,6 +13,7 @@ import type { Catalog } from './catalog.js';
 import { ACKNOWLEDGED, log, modelNotices } from './runtime.js';
 import type { History, Offer, React, Runtime, Send } from './runtime.js';
 import { Proposals } from './proposal.js';
+import { keepHeld } from './job.js';
 import type { JobSlack } from './job.js';
 import { todoInterval, todoPass } from './todo.js';
 import { State } from './state.js';
@@ -30,6 +31,7 @@ function botScopes(config: Config): string[] {
   if (config.thread_history) scopes.push('channels:history', 'groups:history');
   if (config.todo) scopes.push('canvases:read', 'canvases:write');
   if (config.jobs) scopes.push('channels:read', 'groups:read');
+  if (Object.values(config.jobs ?? {}).some((job) => job.waits_for)) scopes.push('users:read');
   return scopes.sort();
 }
 
@@ -210,6 +212,7 @@ type MembersPage = { members?: string[]; response_metadata?: { next_cursor?: str
 export type JobClient = {
   conversations: { members: (args: { channel: string; limit: number; cursor?: string }) => Promise<MembersPage> };
   chat: { postMessage: (args: ReturnType<typeof slackPost>) => Promise<{ ts?: string }> };
+  users: { getPresence: (args: { user: string }) => Promise<{ presence?: string }> };
 };
 
 // A channel with more members than these pages is refused as unreadable.
@@ -231,6 +234,14 @@ export function jobSlack(client: JobClient): JobSlack {
       throw new FixedError('slack_members_failed');
     },
     post: (channel, reply, dated) => confirmedPost(client, channel, reply, dated),
+    async away(user) {
+      try {
+        return (await client.users.getPresence({ user })).presence === 'away';
+      } catch (error) {
+        log.warn({ event: 'presence_unread', ...failure(error) });
+        return undefined;
+      }
+    },
   };
 }
 
@@ -394,6 +405,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
       // Cards whose post failed are posted at start and on an interval, with or without new events.
       if (proposals) keepCards(proposals, app.client);
       keepNotices(config, app.client);
+      if (config.jobs) keepHeld(config, state, jobSlack(app.client));
       if (config.todo) {
         // todoPass skips the tick if the previous pass is still running.
         const tick = () => void todoPass(config, state, app.client);

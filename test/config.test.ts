@@ -81,6 +81,8 @@ it('names a wrong value and a missing field, and the fields of a rule across fie
 
   const config = { ...base(), jobs: { daily: { ...job(), channel: 'COTHER' } } };
   expect(failed(config)).toStrictEqual({ error: 'invalid_config', fields: ['jobs.daily.channel'] });
+  const waiting = { ...base(), jobs: { daily: { ...job(), waits_for: 'UNOBODY' } } };
+  expect(failed(waiting)).toStrictEqual({ error: 'invalid_config', fields: ['jobs.daily.waits_for'] });
 
   const both = { ...base(), router: { ...base().router, model: ' ' },
     jobs: { daily: { ...job(), channel: 'COTHER' } } };

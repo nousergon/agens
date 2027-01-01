@@ -12,7 +12,7 @@ import type { CardClient } from '../src/approve.js';
 import { forJob, loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { ModelError } from '../src/errors.js';
-import { job, loadJob } from '../src/job.js';
+import { job, loadJob, sendHeld } from '../src/job.js';
 import type { JobSpec } from '../src/job.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Router } from '../src/router.js';
@@ -42,8 +42,9 @@ function client(members: string[] | Error = ['UBOT', 'UREADER']) {
     return { members, response_metadata: { next_cursor: '' } };
   });
   const postMessage = vi.fn<CardClient['chat']['postMessage']>(async (args) => ({ ts: args.thread_ts ? cardTs : thread }));
-  const web = { conversations: { members: membersCall }, chat: { postMessage, update: vi.fn() } } satisfies JobClient & CardClient;
-  return { membersCall, postMessage, web, slack: jobSlack(web) };
+  const getPresence = vi.fn(async (): Promise<{ presence?: string }> => ({ presence: 'active' }));
+  const web = { conversations: { members: membersCall }, chat: { postMessage, update: vi.fn() }, users: { getPresence } } satisfies JobClient & CardClient;
+  return { membersCall, postMessage, getPresence, web, slack: jobSlack(web) };
 }
 const model = () => vi.fn(async () => ({ reply, served: 'example-served' }));
 
@@ -279,6 +280,69 @@ it('overlapping jobs share one notice until the selected model answers, even und
   }
 });
 
+it('a person gets a post for each run, one while they work, an old one, none at all, or the same one twice', async () => {
+  const { slack, postMessage, getPresence } = client();
+  config.jobs!.weekly!.waits_for = 'UREADER';
+  config.jobs!.weekly!.quiet = true;
+  const asked: string[] = [];
+  const say = (id: string, text: string, during = () => {}) => job(config, state, async ([turn]) => {
+    asked.push(turn!.content);
+    during();
+    return { reply: text, served: 'example-served' };
+  }, slack, spec(id), signal);
+  const posted = () => postMessage.mock.calls.map(([args]) => args.text);
+  const look = (minute: number, presence: string) => {
+    getPresence.mockResolvedValue({ presence });
+    return sendHeld(config, state, slack, minute * 60_000);
+  };
+
+  await look(0, 'active');
+  await say('1', 'One thing.');
+  await look(1, 'active');
+  await look(2, 'away');
+  await look(31, 'active');  // A break of 29 minutes is no absence.
+  await look(40, 'away');
+  expect(await say('2', 'One thing and another.')).toMatchObject({ status: 'delivered' });
+  await say('3', 'NOTHING');
+  await look(69, 'away');
+  expect(posted()).toEqual([]);
+  expect(asked[0]).toBe(prompt);
+  expect(asked[1]).toContain('\n\nOne thing.\n\n');
+  expect(asked[2]).toContain('\n\nOne thing and another.\n\n');
+  // Another job of the channel has put its own post there while this one was thinking.
+  await say('4', 'All of it.', () => state.holdPost({ channel: 'CREPORT', job: 'weekly', text: 'From the other job.', at: 1 }, state.heldPosts()[0]!.at));
+
+  postMessage.mockRejectedValueOnce(platformError('ratelimited'));
+  await look(70, 'active');
+  await look(71, 'active');
+  await say('5', 'While they work.');
+  await look(72, 'active');
+  expect(posted()).toEqual(Array(2).fill('From the other job.\n\nAll of it.'));
+
+  // The setting is gone: nothing is kept back.
+  delete config.jobs!.weekly!.waits_for;
+  await look(73, 'active');
+  expect(posted().slice(2)).toEqual(['While they work.']);
+});
+
+it('a post waits for ever because Slack does not say who is there, or reaches a channel that somebody joined meanwhile', async () => {
+  const warn = vi.spyOn(log, 'warn');
+  const { slack, postMessage, getPresence, membersCall } = client();
+  config.jobs!.weekly!.waits_for = 'UREADER';
+  await job(config, state, model(), slack, spec(), signal);
+  await sendHeld(config, state, slack, 0);
+  getPresence.mockRejectedValue(platformError('missing_scope'));
+  await sendHeld(config, state, slack, 59 * 60_000);
+  membersCall.mockResolvedValueOnce({ members: ['UBOT', 'UREADER', 'USTRANGER'], response_metadata: { next_cursor: '' } });
+  await sendHeld(config, state, slack, 60 * 60_000);
+  expect(postMessage).not.toHaveBeenCalled();
+  const unread = expect.objectContaining({ event: 'presence_unread', platform: 'missing_scope' });
+  expect(warn.mock.calls.map(([line]) => line)).toEqual([unread, unread,
+    expect.objectContaining({ event: 'held_unsent', error: 'job_channel_not_private' })]);
+  await sendHeld(config, state, slack, 61 * 60_000);
+  expect(postMessage).toHaveBeenCalledOnce();
+});
+
 it('a rejected wait notice survives for serve and a different reason gets its own notice', async () => {
   const { slack, postMessage, web } = client();
   postMessage.mockRejectedValueOnce(platformError('ratelimited'));
@@ -454,7 +518,7 @@ describe('privacy gate', () => {
       });
       const postMessage = vi.fn();
       const answer = model();
-      const slack = jobSlack({ conversations: { members }, chat: { postMessage } });
+      const slack = jobSlack({ ...client().web, conversations: { members }, chat: { postMessage } });
       expect(await job(config, state, answer, slack, spec(`run-${n}`), signal))
         .toMatchObject({ status: 'failed', error: 'job_channel_not_private' });
       expect(members).toHaveBeenCalledTimes(Math.min(pages.length, 10));
