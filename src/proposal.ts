@@ -419,8 +419,6 @@ export class Proposals {
   takeRefusals(eventId: string, now: number, tell: (row: Row) => boolean): void {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      // A failed job can run again under its ID. What its earlier note named is not told by this one.
-      this.db.prepare('UPDATE proposals SET told_by = NULL WHERE told_by = ?').run(eventId);
       this.db.prepare(`UPDATE proposals SET told_by = ?, told_at = ? WHERE id IN (
         SELECT p.id FROM proposals p LEFT JOIN events e ON e.event_id = p.told_by
         WHERE p.status = 'failed' AND p.kind LIKE 'github_%' AND p.error NOT IN ('repo_not_allowed', 'github_token_missing')

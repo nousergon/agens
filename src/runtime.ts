@@ -1,4 +1,4 @@
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import pino from 'pino';
 import { cites, uncited } from './cite.js';
@@ -510,13 +510,16 @@ function refusalNote(config: Config, eventId: string): string {
   }) ?? '';
 }
 
-// The refused proposal as it was stored, beside the folders that intake reads. The sandbox can write here too, so a
-// link it left is neither followed nor written through.
+// The refused proposal as it was stored, under its real path, the one the sandbox can read. The sandbox can write here
+// too, so a folder it linked elsewhere is refused, and the name is never one that intake reads (`*.json`).
 function refusedCopy(config: Config, row: Row): string {
-  const folder = join(config.approvals!.outbox_path, 'refused');
-  mkdirSync(folder, { recursive: true, mode: 0o700 });
-  if (outside(folder, config.bash!.workdir)) throw new FixedError('refused_folder_outside');
-  const path = join(folder, `${row.id}.json`);
+  const outbox = config.approvals!.outbox_path;
+  mkdirSync(join(outbox, 'refused'), { recursive: true, mode: 0o700 });
+  const folder = realpathSync(join(outbox, 'refused'));
+  if (folder !== join(realpathSync(outbox), 'refused') || outside(folder, config.bash!.workdir)) {
+    throw new FixedError('refused_folder_redirected');
+  }
+  const path = join(folder, `${row.id}.txt`);
   rmSync(path, { force: true });
   writeFileSync(path, row.content + '\n', { flag: 'wx', mode: 0o600 });
   return path;

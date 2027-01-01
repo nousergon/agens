@@ -207,12 +207,21 @@ export class State {
 
   // A job run that failed before any send is claimed again, so a retry with the same run id can
   // still post; 'failed' is only ever written before delivery starts. Events are never retaken.
+  // What the failed run's note named is given back in the same step, so a retry never counts as having told it.
   claim(record: { event_id: string; kind: Result['kind'] }): boolean {
-    const inserted = this.db.prepare(`INSERT INTO events (event_id, kind, status) VALUES (?, ?, 'unfinished')
-      ON CONFLICT (event_id) DO UPDATE SET status = 'unfinished', reply = NULL, seconds = NULL, served = NULL, error = NULL
-      WHERE events.kind = 'job' AND events.status = 'failed'`,
-    ).run(record.event_id, record.kind);
-    if (inserted.changes !== 1) return false;
+    const claimed = this.together(() => {
+      const inserted = this.db.prepare(`INSERT INTO events (event_id, kind, status) VALUES (?, ?, 'unfinished')
+        ON CONFLICT (event_id) DO UPDATE SET status = 'unfinished', reply = NULL, seconds = NULL, served = NULL, error = NULL
+        WHERE events.kind = 'job' AND events.status = 'failed'`,
+      ).run(record.event_id, record.kind);
+      if (inserted.changes !== 1) return false;
+      // Only a deployment with approvals has the table.
+      if (this.db.prepare("SELECT 1 FROM pragma_table_info('proposals') WHERE name = 'told_by'").get()) {
+        this.db.prepare('UPDATE proposals SET told_by = NULL WHERE told_by = ?').run(record.event_id);
+      }
+      return true;
+    });
+    if (!claimed) return false;
     this.active.add(record.event_id);
     return true;
   }

@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act } from '../src/act.js';
 import { loadRole } from '../src/config.js';
@@ -12,7 +12,7 @@ import { Health } from '../src/health.js';
 import { FixedError, ModelError } from '../src/errors.js';
 import { Catalog } from '../src/catalog.js';
 import { publishWrite } from '../src/lead-files.js';
-import { parse, Proposals } from '../src/proposal.js';
+import { parse, proposalDir, Proposals } from '../src/proposal.js';
 import type { GitHubAction } from '../src/proposal.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { threadHistory } from '../src/slack.js';
@@ -672,7 +672,7 @@ describe('refused proposals', () => {
     vi.spyOn(log, 'warn').mockImplementation(() => log);
     await act(config, store, undefined, undefined);
     expect(store.get(id)?.status).toBe('failed');
-    return { id, content, copy: join(config.approvals!.outbox_path, 'refused', `${id}.json`) };
+    return { id, content, copy: join(realpathSync(folder), 'work', 'outbox', 'refused', `${id}.txt`) };
   }
 
   const ask = (id: string, fail?: () => unknown) => new Runtime(config, state, async (turns) => {
@@ -735,11 +735,33 @@ describe('refused proposals', () => {
     expect(notes.map(titles)).toEqual([['Issue 1', 'Issue 2', 'Issue 3', 'Issue 4', 'Issue 5'], ['Issue 6']]);
   });
 
-  it('a folder the sandbox linked elsewhere receives the copy, or the refusal is lost with it', async () => {
+  it('a job that failed keeps its refusal when its retry succeeds without a note', async () => {
     await refused('Broken');
-    const elsewhere = join(folder, 'elsewhere');
-    mkdirSync(elsewhere);
-    mkdirSync(config.approvals!.outbox_path, { recursive: true });
+    const job = { event_id: 'job:weekly:1', kind: 'job' } as const;
+    const end = (status: 'failed' | 'delivered') => state.save({ ...job, status, reply: null, seconds: null, served: null, error: null });
+    state.claim(job);
+    store.takeRefusals(job.event_id, Date.now(), () => true);
+    expect(store.refusalsOf(job.event_id)).toHaveLength(1);
+    end('failed');
+    expect(state.claim(job)).toBe(true);
+    expect(store.refusalsOf(job.event_id)).toEqual([]);
+    end('delivered');
+    await ask('next');
+    expect(notes[0]).toContain('was refused');
+  });
+
+  it('a relative outbox names a copy that the shell, which runs in another folder, cannot find', async () => {
+    const { copy } = await refused('Broken');
+    config.approvals!.outbox_path = relative(process.cwd(), config.approvals!.outbox_path);
+    await ask('first');
+    expect(notes[0]).toContain(`read the copy in ${copy} and`);
+    expect(existsSync(copy)).toBe(true);
+  });
+
+  it('a folder the sandbox linked to a proposal folder receives the copy, or the refusal is lost with it', async () => {
+    await refused('Broken');
+    const elsewhere = proposalDir(config, 'first');
+    mkdirSync(elsewhere, { recursive: true });
     const link = join(config.approvals!.outbox_path, 'refused');
     symlinkSync(elsewhere, link);
     expect(await ask('first')).toMatchObject({ status: 'delivered' });
@@ -771,6 +793,6 @@ describe('refused proposals', () => {
     await ask('first');
     expect(notes[0]!.match(/was refused/g)).toHaveLength(1);
     expect(notes[0]).toContain('github_issue_comment in example/queue (#7)');
-    expect(notes[0]).toContain('/refused/recent.json');
+    expect(notes[0]).toContain('/refused/recent.txt');
   });
 });
