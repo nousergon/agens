@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http, { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import https from 'node:https';
@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { inspect } from 'node:util';
 import { WebClient } from '@slack/web-api';
-import { SocketModeReceiver } from '@slack/bolt';
+import { App, SocketModeReceiver } from '@slack/bolt';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
 import { failure } from '../src/errors.js';
@@ -16,6 +16,7 @@ import type { Event } from '../src/events.js';
 import { Health } from '../src/health.js';
 import { check, fire, Fires } from '../src/lead.js';
 import { Catalog } from '../src/catalog.js';
+import { proposalDir } from '../src/proposal.js';
 import { ACKNOWLEDGED, log, Runtime } from '../src/runtime.js';
 import { keepNotices, slack, slackManifest, slackScopeCheck, threadHistory } from '../src/slack.js';
 import type { RepliesClient } from '../src/slack.js';
@@ -587,4 +588,41 @@ describe('thread history reader', () => {
     expect(failure(error)).toStrictEqual({ error: 'slack_history_failed', name: 'Error', platform: 'missing_scope' });
     expect(inspect(error, { depth: Infinity, showHidden: true })).not.toMatch(/Stranger/);
   });
+});
+
+it('a tap redraws every start on the card, not only the one its button names', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'agens-starts-'));
+  const settings: Config = { ...config(dir, 0), state_path: join(dir, 'state.db'),
+    approvals: { approvers: ['UREADER'], repos: ['example/queue'], outbox_path: dir, expire_minutes: 60, github_api_url: 'https://api.github.example' },
+    leads: { tracks: [1, 2].map((number) => ({ runner: 'api' as const, repo: 'example/queue', number })), authors: ['lead-bot'],
+      silent_minutes: 60, max_live: 2, max_runs_per_day: 40 } };
+  const state = new State(settings);
+  vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
+  vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
+  vi.spyOn(log, 'info').mockImplementation(() => {});
+  vi.spyOn(App.prototype, 'init').mockResolvedValue();
+  vi.spyOn(App.prototype, 'start').mockResolvedValue(undefined as never);
+  const action = vi.spyOn(App.prototype, 'action');
+  const call = vi.spyOn(WebClient.prototype, 'apiCall').mockResolvedValue({ ok: true, ts: '2.000' } as never);
+  try {
+    const transport = slack(settings, state, new Catalog(async () => []));
+    await transport.start({} as Runtime);
+    const outbox = proposalDir(settings, 'Ev-1');
+    mkdirSync(outbox);
+    const until = new Date().toISOString().slice(0, 10);
+    for (const number of [1, 2]) {
+      writeFileSync(join(outbox, `${number}.json`), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number, until }));
+    }
+    await transport.offer!({ event_id: 'Ev-1', channel: 'DREADER', thread: '1.000' } as Event);
+    const { blocks } = call.mock.calls[0]![1] as { blocks: { elements?: { value?: string }[] }[] };
+    const update = vi.fn();
+    const approve = (action.mock.calls as unknown[][]).find(([id]) => id === 'proposal_approve')![1] as (args: object) => Promise<void>;
+    await approve({ ack: async () => {}, client: { chat: { update } }, body: { team: { id: settings.workspace },
+      api_app_id: settings.app, user: { id: 'UREADER' }, channel: { id: 'DREADER' }, message: { ts: '2.000' },
+      actions: [{ type: 'button', action_id: 'proposal_approve', value: blocks.at(-1)!.elements![0]!.value }] } });
+    expect(JSON.stringify(update.mock.calls).match(/Approved by <@UREADER>/g)).toHaveLength(2);
+  } finally {
+    state.close();
+    rmSync(dir, { recursive: true });
+  }
 });

@@ -385,7 +385,9 @@ export function slack(config: Config, state: State, catalog: Catalog,
           app.action<BlockAction>(action, async ({ ack, body, client }) => {
             await ack();
             const row = decide(config, proposals, body);
-            if (row?.card_ts) await client.chat.update({ channel: row.channel, ts: row.card_ts, ...card(row) });
+            if (row?.card_ts) {
+              await client.chat.update({ channel: row.channel, ts: row.card_ts, ...card(...proposals.onCard(row.id)) });
+            }
           });
         }
       }

@@ -3,7 +3,7 @@ import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { escape, slackPost } from './events.js';
-import { NO_CARD, parse, proposalDir, readProposals, UNATTENDED } from './proposal.js';
+import { approvedDeadline, NO_CARD, parse, proposalDir, readProposals, trackKey, UNATTENDED } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
 
@@ -23,6 +23,8 @@ const SECTION = 3000;
 // Block Kit's limits for one message: 50 blocks, and 4,000 characters of fallback text.
 const BLOCKS = 50;
 const TEXT = 4000;
+// The most lead starts on one card: their ids and hashes still fit in the one element of SECTION characters below them.
+const STARTS = 25;
 
 const plain = (text: string) => ({ type: 'section', text: { type: 'plain_text', text, emoji: false } });
 
@@ -61,8 +63,39 @@ export function outcome(row: Row): string {
   }
 }
 
-// The card is rendered only from the stored row, so every version of it shows the stored content.
-export function card(row: Row): { text: string; blocks: unknown[] } {
+const lastDay = (until: string) => new Date(until).toLocaleDateString('en-US',
+  { timeZone: 'UTC', weekday: 'long', month: 'long', day: 'numeric' });
+
+const buttons = (row: Row) => ({ type: 'actions', elements: [
+  { type: 'button', action_id: 'proposal_approve', style: 'primary', value: row.id,
+    text: { type: 'plain_text', text: 'Approve' } },
+  { type: 'button', action_id: 'proposal_reject', style: 'danger', value: row.id,
+    text: { type: 'plain_text', text: 'Reject' } },
+] });
+
+const identity = (rows: Row[]) => ({ type: 'context', elements: [{ type: 'plain_text', emoji: false,
+  text: `${rows.map((row) => `Proposal ${row.id} · sha256 ${row.sha256}`).join('\n')} · expires ${new Date(rows[0]!.expires_at).toISOString()}` }] });
+
+// One card for several lead starts with the same last day: a line for each, with its outcome once decided.
+function startsCard(rows: Row[]): { text: string; blocks: unknown[] } {
+  const starts = rows.flatMap((row) => {
+    const action = parse(row.content);
+    return action.kind === 'lead_start' ? [{ row, action }] : [];
+  });
+  const text = `Start ${starts.length} leads, until ${lastDay(starts[0]!.action.until!)}`;
+  const lines = starts.map(({ row, action }) => {
+    const line = plain(escape(`${action.name ? `${action.name} · ` : ''}${trackKey(action)}`));
+    return row.status === 'pending' ? line
+      : { type: 'context', elements: [line.text, { type: 'mrkdwn', text: outcome(row) }] };
+  });
+  return { text, blocks: [plain(text), ...lines, plain('Each runs only when something in its track needs it.'), identity(rows),
+    ...rows.some((row) => row.status === 'pending') ? [buttons(rows[0]!)] : []] };
+}
+
+// The card is rendered only from the stored rows, so every version of it shows the stored content.
+export function card(...rows: Row[]): { text: string; blocks: unknown[] } {
+  if (rows.length > 1) return startsCard(rows);
+  const row = rows[0]!;
   const action = parse(row.content);
   const title = action.kind === 'unit_start' ? `Start ${action.unit} on the server` : titles[action.kind];
   const lines = [title];
@@ -89,9 +122,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   lines.push(...changes);
   // A lead start carries no text: the card names the track, and the run reads its own instructions.
   if (action.kind === 'lead_start' && action.until) {
-    const day = new Date(action.until).toLocaleDateString('en-US',
-      { timeZone: 'UTC', weekday: 'long', month: 'long', day: 'numeric' });
-    lines.push(`Until ${day}. It runs only when something in the track needs it.`);
+    lines.push(`Until ${lastDay(action.until)}. It runs only when something in the track needs it.`);
   } else if (action.kind === 'lead_start' && (action.runs ?? 1) > 1) {
     lines.push(`Runs: up to ${action.runs}. Each run returns a plan of issue changes.`,
       'After the host applies the plan, the next run waits for a reason or the daily check. A failed run stops the sequence.');
@@ -99,16 +130,9 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   const content = 'body' in action ? action.body : undefined;
   const body = pieces(content ?? '');
   if (content !== undefined) lines.push(body.length ? 'Body:' : 'Body: (empty)');
-  const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain),
-    { type: 'context', elements: [{ type: 'plain_text', emoji: false,
-      text: `Proposal ${row.id} · sha256 ${row.sha256} · expires ${new Date(row.expires_at).toISOString()}` }] }];
+  const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain), identity([row])];
   if (row.status === 'pending') {
-    blocks.push({ type: 'actions', elements: [
-      { type: 'button', action_id: 'proposal_approve', style: 'primary', value: row.id,
-        text: { type: 'plain_text', text: 'Approve' } },
-      { type: 'button', action_id: 'proposal_reject', style: 'danger', value: row.id,
-        text: { type: 'plain_text', text: 'Reject' } },
-    ] });
+    blocks.push(buttons(row));
   } else {
     blocks.push({ type: 'context', elements: [{ type: 'mrkdwn', text: outcome(row) }] });
   }
@@ -152,16 +176,10 @@ async function intake(config: Config, store: Proposals, client: CardClient,
   const approvals = config.approvals!;
   const expires = now + approvals.expire_minutes * 60_000;
   const quiet = !!config.jobs?.[/^job:([^:]+):/.exec(event.event_id)?.[1] ?? '']?.quiet;
+  const refusals: { path: string; refused: string }[] = [];
   for (const { path, intake } of readProposals(proposalDir(config, event.event_id), config, now)) {
     if ('refused' in intake || !fits(card(draft(intake.content, expires)))) {
-      const refused = 'refused' in intake ? intake.refused : 'proposal_too_large_for_card';
-      log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
-      try {
-        await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${refused}`, event.thread));
-        rmSync(path, { force: true });
-      } catch (error) {
-        log.warn({ event: 'refusal_reply_failed', event_id: event.event_id, ...failure(error) });
-      }
+      refusals.push({ path, refused: 'refused' in intake ? intake.refused : 'proposal_too_large_for_card' });
       continue;
     }
     const limit = allowedUnattended(config, intake.action) ? approvals.unattended!.max_per_hour : undefined;
@@ -178,6 +196,27 @@ async function intake(config: Config, store: Proposals, client: CardClient,
     }
     rmSync(path, { force: true });
   }
+  // Replied to only now: a card pass during an earlier wait for Slack would split the starts of one answer.
+  for (const { path, refused } of refusals) {
+    log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
+    try {
+      await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${refused}`, event.thread));
+      rmSync(path, { force: true });
+    } catch (error) {
+      log.warn({ event: 'refusal_reply_failed', event_id: event.event_id, ...failure(error) });
+    }
+  }
+}
+
+// Lead starts that one intake stored for the same last day share a card, up to STARTS. Any other proposal has its own.
+// Starts of a later intake expire later, so they never join an earlier one's card.
+function byCard(rows: Row[]): Row[][] {
+  const groups = Map.groupBy(rows, (row) => {
+    const deadline = row.kind === 'lead_start' && row.event_id ? approvedDeadline(parse(row.content)) : undefined;
+    return deadline === undefined ? row.id : JSON.stringify([row.event_id, deadline, row.expires_at]);
+  });
+  return [...groups.values()].flatMap((group) =>
+    Array.from({ length: Math.ceil(group.length / STARTS) }, (_, n) => group.slice(n * STARTS, (n + 1) * STARTS)));
 }
 
 // A stored proposal still without a card after this long is logged as an error on each failed try.
@@ -186,22 +225,28 @@ const CARD_LATE = 10 * 60_000;
 // Posts every stored card still missing. Returns false when any post failed.
 async function reconcile(store: Proposals, client: CardClient, now: number): Promise<boolean> {
   let ok = true;
-  for (const row of store.uncarded(now)) {
+  for (const group of byCard(store.uncarded(now))) {
     const claimedAt = Date.now();
-    if (!store.takeCard(row.id, claimedAt)) continue;
+    const rows = store.takeCard(group, claimedAt);
+    const row = rows[0];
+    if (!row) continue;
     try {
-      const posted = await client.chat.postMessage({ channel: row.channel, ...(row.thread ? { thread_ts: row.thread } : {}), ...card(row) });
+      const posted = await client.chat.postMessage({ channel: row.channel, ...(row.thread ? { thread_ts: row.thread } : {}), ...card(...rows) });
       if (!posted.ts) throw new FixedError('slack_send_failed');
-      store.setCard(row.id, posted.ts);
-      log.info({ event: 'proposal_offered', ...fields(row), outcome: row.status === 'approved' ? 'unattended' : 'awaiting_tap' });
+      store.setCard(rows.map(({ id }) => id), posted.ts);
+      for (const each of rows) {
+        log.info({ event: 'proposal_offered', ...fields(each), outcome: each.status === 'approved' ? 'unattended' : 'awaiting_tap' });
+      }
     } catch (error) {
       ok = false;
-      log.warn({ event: 'card_post_failed', ...fields(row), ...failure(error) });
-      if (now - row.created_at > CARD_LATE) {
-        log.error({ event: 'card_missing', reason: 'card_not_posted', ...fields(row),
-          age_seconds: Math.round((now - row.created_at) / 1000) });
+      for (const each of rows) {
+        log.warn({ event: 'card_post_failed', ...fields(each), ...failure(error) });
+        if (now - each.created_at > CARD_LATE) {
+          log.error({ event: 'card_missing', reason: 'card_not_posted', ...fields(each),
+            age_seconds: Math.round((now - each.created_at) / 1000) });
+        }
       }
-      store.releaseCard(row.id, claimedAt);
+      store.releaseCard(rows, claimedAt);
     }
   }
   return ok;
@@ -232,7 +277,7 @@ const draft = (content: string, expires: number): Row => ({ id: '0'.repeat(32), 
   decided_by: null, decided_at: null, unit_state: null, url: null, error: null, shown: null });
 
 // One click on a card. Only an approver in this workspace and app, on the card the runtime posted,
-// can decide a pending proposal, once, before it expires. Returns the row when the card must change.
+// can decide the card's pending proposals, once, before they expire. Returns the clicked row when the card must change.
 export function decide(config: Config, store: Proposals, body: BlockAction, now = Date.now()): Row | undefined {
   const action = body.actions[0];
   const id = action?.type === 'button' ? action.value ?? '' : '';
@@ -246,11 +291,12 @@ export function decide(config: Config, store: Proposals, body: BlockAction, now 
   else if (row.expires_at <= now) reason = 'expired';
   const approve = action?.action_id === 'proposal_approve';
   // A click racing another click loses at the conditional update.
-  if (!reason && !store.decide(id, approve ? 'approved' : 'rejected', body.user.id, now)) reason = 'already_decided';
+  const decided = reason ? [] : store.decide(id, approve ? 'approved' : 'rejected', body.user.id, now);
+  if (!decided.length) reason ??= 'already_decided';
   if (reason) {
     log.warn({ event: 'proposal_click_refused', reason, user: body.user.id, ...row ? fields(row) : {} });
     return reason === 'expired' && store.expire(now).length ? store.get(id) : undefined;
   }
-  log.info({ event: 'proposal_decided', ...fields(row!), outcome: approve ? 'approved' : 'rejected' });
+  for (const each of decided) log.info({ event: 'proposal_decided', ...fields(each), outcome: approve ? 'approved' : 'rejected' });
   return store.get(id);
 }

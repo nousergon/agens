@@ -854,3 +854,36 @@ it('an incomplete issue read cannot authorize an issue edit', async () => {
     await expect(client.target(comment.repo, 7, AbortSignal.timeout(1000))).rejects.toThrow('github_unconfirmed');
   }
 });
+
+it('a start that cannot begin shows its reason in its own line while the others on the card start', async () => {
+  const numbers = [12, 13, 14, 15];
+  const leads = { tracks: numbers.map((number) => ({ runner: 'api' as const, repo: 'example/queue', number })),
+    authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 5, max_runs_per_day: 40, run: { brief_path: 'b',
+      brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: join(folder, 'runs'), workdir: join(folder, 'work'), max_steps: 50 } };
+  config.leads = leads;
+  vi.spyOn(log, 'info').mockImplementation(() => log);
+  const dir = proposalDir(config, 'Ev-9');
+  mkdirSync(dir, { recursive: true });
+  const until = new Date(Date.now() + 2 * 24 * 60 * 60_000).toISOString().slice(0, 10);
+  for (const number of numbers) {
+    writeFileSync(join(dir, `${number}.json`), JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number, until }));
+  }
+  await collect(config, store, slack, { event_id: 'Ev-9', channel: 'CWORK', thread: '100.000001' });
+  const rows = pendingRows();
+  approve(rows[0]!);
+  const fires = new Fires(config.state_path);
+  expect(fires.begin('manual', 'example/queue#13', Date.now(), 5)).toBe('ok');
+  await start(leads, fires, store, () => { throw new Error('api runs need no routine'); });
+  // The last start is being sent while the card is drawn: that is no unknown outcome.
+  db().prepare("UPDATE proposals SET status = 'delivery_unknown', error = 'send_pending' WHERE id = ?").run(rows[3]!.id);
+  expect(await showAll(config, store, slack, Date.now(), fires)).toBe(true);
+  const { blocks } = (update.mock.calls.at(-1) as unknown as [{ blocks: { type: string; elements?: { text: string }[] }[] }])[0];
+  expect(blocks.filter((block) => block.elements?.length === 2).map((block) => block.elements!.map(({ text }) => text))).toEqual([
+    ['example/queue#12', 'Done (approved by <@UAPPROVER>).'],
+    ['example/queue#13', 'Failed: lead_running. Nothing was written.'],
+    ['example/queue#14', 'Done (approved by <@UAPPROVER>).'],
+    ['example/queue#15', 'Approved by <@UAPPROVER>. Waiting for the lead unit.'],
+  ]);
+  expect(JSON.stringify(blocks)).not.toContain('proposal_approve');
+  fires.close();
+});

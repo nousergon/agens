@@ -122,7 +122,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
   let ok = true;
   const show = async (row: Row) => {
     if (!client || row.card_ts === NO_CARD) return;
-    if (!await showCard(client, row)) ok = false;
+    if (!await showCard(store, client, row)) ok = false;
     else if (row.kind === 'unit_start') store.setShown(row);
   };
   for (const row of store.approved('act')) {
@@ -204,7 +204,7 @@ async function showWrites(store: Proposals, client: CardClient): Promise<boolean
     }
     if (!store.takePost(row.id, Date.now())) continue;
     try {
-      if (await showCard(client, row) && await post(client, row, outcome(row), {})) store.setShown(row);
+      if (await showCard(store, client, row) && await post(client, row, outcome(row), {})) store.setShown(row);
       else ok = false;
     } finally {
       store.releasePost(row.id);
@@ -213,11 +213,11 @@ async function showWrites(store: Proposals, client: CardClient): Promise<boolean
   return ok;
 }
 
-// True when the card now shows the row; a failed update is logged and retried by a later pass.
-async function showCard(client: CardClient, row: Row): Promise<boolean> {
+// True when the card now shows the row, along with any others on that card; a failed update is logged and retried by a later pass.
+async function showCard(store: Proposals, client: CardClient, row: Row): Promise<boolean> {
   if (!row.card_ts) return false;
   try {
-    await client.chat.update({ channel: row.channel, ts: row.card_ts, ...card(row) });
+    await client.chat.update({ channel: row.channel, ts: row.card_ts, ...card(...store.onCard(row.id)) });
     return true;
   } catch (error) {
     log.warn({ event: 'card_update_failed', ...fields(row), ...failure(error) });
@@ -261,7 +261,7 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     }
     const refused = row.kind === 'lead_start' && row.status === 'failed' && row.error !== 'start_unwritten';
     const line = row.error === 'lead_limit' ? 'The start failed after waiting 24 hours for a free place (lead_limit).' : outcome(row);
-    if (await showCard(client, row) && (!refused || await post(client, row, line, {}))) store.setShown(row);
+    if (await showCard(store, client, row) && (!refused || await post(client, row, line, {}))) store.setShown(row);
     else ok = false;
   }
   for (const listed of store.lateApprovals(now - LATE_MS)) {

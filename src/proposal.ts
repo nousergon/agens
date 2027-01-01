@@ -25,7 +25,9 @@ const schema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('unit_start'), unit: unitName, why: z.string().max(300).optional() }),
   // Start a listed track's lead. The lead unit performs it, not `agens act`: only it holds the start key.
   z.strictObject({ kind: z.literal('lead_start'), repo: repoName, number: z.int().min(1),
-    runs: z.int().min(1).max(20).optional(), until: z.iso.date().optional() })
+    runs: z.int().min(1).max(20).optional(), until: z.iso.date().optional(),
+    // No control characters, line breaks or text-direction overrides, so a name cannot disguise its line on the card.
+    name: z.string().max(60).regex(/^(?=.*\S)[^\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]+$/u).optional() })
     .refine((start) => !start.until || start.runs === undefined),
 ]);
 export type Action = z.infer<typeof schema>;
@@ -42,7 +44,7 @@ function canonical(action: Action): string {
   }
   if (action.kind === 'github_issue_edit' || action.kind === 'unit_start') return JSON.stringify(action);
   if (action.kind === 'lead_start') {
-    return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number, until: action.until,
+    return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number, until: action.until, name: action.name,
       ...action.runs && action.runs > 1 ? { runs: action.runs } : {} });
   }
   return JSON.stringify({ kind: action.kind, repo: action.repo, number: action.number, body: action.body });
@@ -152,6 +154,7 @@ export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
   lead_checked_at?: number | null; unit_state: string | null; url: string | null; error: string | null; shown: string | null;
+  event_id?: string | null;
 };
 export const UNATTENDED = 'unattended';
 // The card_ts of a write that no post in Slack shows. Its outcome is in the log.
@@ -160,6 +163,9 @@ export const NO_CARD = '';
 const IN_FLIGHT_MS = 15 * 60_000;
 // What `shown` holds after a late notice.
 const LATE = 'approved:late';
+// The rows on one proposal's card. Only lead starts share a card, so a tap never decides another kind with them.
+const ON_CARD = `(id = ? OR (kind = 'lead_start'
+  AND (kind, channel, card_ts) = (SELECT kind, channel, card_ts FROM proposals WHERE id = ?)))`;
 // How far back an expired card is still updated: cards that expired before `shown` recorded them are shown once.
 const RECENT_MS = 7 * 24 * 60 * 60_000;
 
@@ -189,10 +195,10 @@ export class Proposals {
         id TEXT PRIMARY KEY REFERENCES proposals(id), directory TEXT NOT NULL, staged TEXT NOT NULL, posting_at INTEGER
       ) STRICT;
     `);
-    // The last shown lead outcome, and the lease shared by serving and one-shot card posters.
+    // The last shown lead outcome, the lease shared by serving and one-shot card posters, and the event that proposed it.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
     for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT'],
-      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER']]) {
+      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER'], ['event_id', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
@@ -225,11 +231,11 @@ export class Proposals {
     const id = sha256(`${eventId}\n${hash}`).slice(0, 32);
     // Insert and decide together, before a failed or overlapping intake can leave a listed action pending.
     const inserted = this.db.prepare(`INSERT OR IGNORE INTO proposals (id, kind, repo, content, sha256, channel, thread,
-      created_at, expires_at, status, decided_by, decided_at)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
+      created_at, expires_at, event_id, status, decided_by, decided_at)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
         CASE WHEN unattended THEN ? END, CASE WHEN unattended THEN ? END
       FROM (SELECT COUNT(*) < ? AND ? > ? AS unattended FROM proposals WHERE decided_by = ? AND decided_at > ?)`)
-      .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, now, expiresAt, UNATTENDED, now,
+      .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, now, expiresAt, eventId, UNATTENDED, now,
         unattendedLimit ?? 0, expiresAt, now, UNATTENDED, now - 3_600_000);
     return inserted.changes === 1 ? this.get(id) : undefined;
   }
@@ -247,23 +253,37 @@ export class Proposals {
   }
 
   // A job and serve can both see the same missing card. Only one may post it; a crashed sender's lease expires.
-  takeCard(id: string, now: number): boolean {
-    return this.db.prepare(`UPDATE proposals SET card_posting_at = ? WHERE id = ? AND card_ts IS NULL
-      AND (card_posting_at IS NULL OR card_posting_at < ?)`).run(now, id, now - IN_FLIGHT_MS).changes === 1;
+  // Returns the rows this caller may put on its card.
+  takeCard(rows: Row[], now: number): Row[] {
+    const taken = this.db.prepare(`UPDATE proposals SET card_posting_at = ? WHERE id IN (SELECT value FROM json_each(?))
+      AND card_ts IS NULL AND (card_posting_at IS NULL OR card_posting_at < ?) RETURNING id`)
+      .all(now, JSON.stringify(rows.map((row) => row.id)), now - IN_FLIGHT_MS);
+    return rows.filter((row) => taken.some(({ id }) => id === row.id));
   }
 
-  releaseCard(id: string, now: number): void {
-    this.db.prepare('UPDATE proposals SET card_posting_at = NULL WHERE id = ? AND card_posting_at = ?').run(id, now);
+  releaseCard(rows: Row[], now: number): void {
+    this.db.prepare(`UPDATE proposals SET card_posting_at = NULL
+      WHERE id IN (SELECT value FROM json_each(?)) AND card_posting_at = ?`).run(JSON.stringify(rows.map((row) => row.id)), now);
   }
 
-  setCard(id: string, ts: string): void {
-    this.db.prepare('UPDATE proposals SET card_ts = ?, card_posting_at = NULL WHERE id = ?').run(ts, id);
+  setCard(id: string | string[], ts: string): void {
+    this.db.prepare(`UPDATE proposals SET card_ts = ?, card_posting_at = NULL
+      WHERE id IN (SELECT value FROM json_each(?))`).run(ts, JSON.stringify([id].flat()));
   }
 
-  // One-shot: only a pending, unexpired proposal can be decided, so a second click changes nothing.
-  decide(id: string, status: 'approved' | 'rejected', by: string, now: number): boolean {
+  // Every row on the card that shows this proposal. Another start still being sent has no outcome yet, so it
+  // reads as approved until `unshown` would report it.
+  onCard(id: string, now = Date.now()): Row[] {
+    return (this.db.prepare(`SELECT * FROM proposals WHERE ${ON_CARD} ORDER BY rowid`).all(id, id) as Row[]).map((row) =>
+      row.id !== id && row.status === 'delivery_unknown' && row.error === 'send_pending'
+        && (row.lead_checked_at ?? row.decided_at!) >= now - IN_FLIGHT_MS ? { ...row, status: 'approved' } : row);
+  }
+
+  // One-shot: only pending, unexpired proposals can be decided, so a second click changes nothing.
+  // Returns the decided rows: every one on the card that shows this proposal.
+  decide(id: string, status: 'approved' | 'rejected', by: string, now: number): Row[] {
     return this.db.prepare(`UPDATE proposals SET status = ?, decided_by = ?, decided_at = ?
-      WHERE id = ? AND status = 'pending' AND expires_at > ?`).run(status, by, now, id, now).changes === 1;
+      WHERE ${ON_CARD} AND status = 'pending' AND expires_at > ? RETURNING *`).all(status, by, now, id, id, now) as Row[];
   }
 
   expire(now: number): Row[] {

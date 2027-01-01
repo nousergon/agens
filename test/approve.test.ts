@@ -691,3 +691,80 @@ it('a card approves an ambiguous, invalid or overlong sprint', async () => {
   expect(JSON.parse(pending().content)).toEqual(start);
   expect(shown(card(pending()).blocks)).toContain('Until Sunday, January 10. It runs only when something in the track needs it.');
 });
+
+describe('lead starts of one answer', () => {
+  const now = Date.parse('2026-12-27T12:00:00Z');
+  const start = (number: number, name?: string) => ({ kind: 'lead_start', repo: 'example/queue', number, until: '2027-01-10', name });
+  const cards = (slack: ReturnType<typeof slackClient>) => slack.postMessage.mock.calls.map(([args]) => args)
+    .filter((args) => shown(args.blocks ?? []).includes('proposal_approve'));
+  const sections = (blocks: unknown[]) => (blocks as { type: string; text?: { text: string } }[])
+    .filter((block) => block.type === 'section').map((block) => block.text!.text);
+
+  beforeEach(() => {
+    config.leads = { tracks: Array.from({ length: 30 }, (_, n) => ({ runner: 'api' as const, repo: 'example/queue', number: n + 1 })),
+      authors: ['lead-bot'], silent_minutes: 60, max_live: 4, max_runs_per_day: 40 };
+    vi.spyOn(log, 'warn').mockImplementation(() => log);
+  });
+
+  it('one tap on a card with three starts decides exactly these, and only for an approver', async () => {
+    const slack = await offered({ 'a.json': start(1, 'Alert <sorter>'), 'b.json': start(2), 'c.json': start(3, 'Docs'),
+      'd.json': { ...start(4), until: '2027-01-09' }, 'e.json': { ...start(5), until: undefined }, 'f.json': comment }, now);
+    expect(cards(slack)).toHaveLength(4);
+    expect(cards(slack)[0]!.text).toBe('Start 3 leads, until Sunday, January 10');
+    expect(sections(cards(slack)[0]!.blocks!)).toEqual(['Start 3 leads, until Sunday, January 10',
+      'Alert &lt;sorter&gt; · example/queue#1', 'example/queue#2', 'Docs · example/queue#3',
+      'Each runs only when something in its track needs it.']);
+    const statuses = () => rows().map((row) => row.status);
+    const first = rows()[0]!;
+    expect(decide(config, store, click(first, { user: 'UREADER' }), now)).toBeUndefined();
+    expect(statuses()).toEqual(Array(6).fill('pending'));
+    decide(config, store, click(first), now);
+    expect(statuses()).toEqual(['approved', 'approved', 'approved', 'pending', 'pending', 'pending']);
+    expect(decide(config, store, click(first, { action: 'proposal_reject' }), now)).toBeUndefined();
+    expect(statuses().slice(0, 3)).toEqual(Array(3).fill('approved'));
+  });
+
+  it('a card pass while a refusal waits for Slack does not split the other starts', async () => {
+    const until = new Date().toISOString().slice(0, 10);
+    propose({ 'a.json': { ...start(1), until }, 'b.json': { ...start(99), until }, 'c.json': { ...start(3), until } });
+    const slack = slackClient();
+    let stop = () => {};
+    slack.postMessage.mockImplementationOnce(async () => {
+      stop = keepCards(store, slack.client);
+      return { ts: '100.000002' };
+    });
+    await collect(config, store, slack.client, event);
+    stop();
+    expect(slack.postMessage.mock.calls[0]![0].text).toBe('Proposal refused: track_not_listed');
+    await vi.waitFor(() => expect(new Set(rows().map((row) => row.card_ts)).size).toBe(1));
+    expect(cards(slack).map(({ blocks }) => sections(blocks!).slice(1, -1))).toEqual([['example/queue#1', 'example/queue#3']]);
+  });
+
+  it('more starts than fit are split without losing one, and a failed post keeps them together', async () => {
+    propose(Object.fromEntries(Array.from({ length: 30 }, (_, n) => [`${n}.json`, start(n + 1, '&'.repeat(60))])));
+    const slack = slackClient();
+    slack.postMessage.mockRejectedValueOnce(new Error('down'));
+    await collect(config, store, slack.client, event, now);
+    await collect(config, store, slack.client, event, now);
+    expect(slack.postMessage.mock.calls.map(([args]) => args.text.split(',')[0]))
+      .toEqual(['Start 25 leads', 'Start 5 leads', 'Start 25 leads']);
+    expect(rows().every((row) => row.card_ts)).toBe(true);
+    const texts = JSON.stringify(slack.postMessage.mock.calls[2]![0].blocks).match(/"text":"[^"]*"/g)!;
+    expect(Math.max(...texts.map((text) => text.length - 9))).toBeLessThanOrEqual(3000);
+  });
+
+  it('a start stored after a stop gets a card of its own, and no tap on one decides the other', async () => {
+    store.add(event.event_id, JSON.stringify(start(1)), event, now, now + 60_000);
+    const slack = await offered({ 'b.json': start(2, 'Late') }, now + 1000);
+    expect(cards(slack).map(({ blocks }) => sections(blocks!)[0])).toEqual([1, 2].map((number) => 'Start a run of a track lead\n'
+      + `Repository: example/queue\nNumber: ${number}\nUntil Sunday, January 10. It runs only when something in the track needs it.`));
+    decide(config, store, click(rows()[1]!), now + 2000);
+    expect(rows().map((row) => row.status)).toEqual(['pending', 'approved']);
+  });
+
+  it('a name that could disguise its line is refused', async () => {
+    await offered(Object.fromEntries(['', ' ', 'a\nb', 'a\u2028b', 'a\u202eb', 'x'.repeat(61)]
+      .map((name, n) => [`${n}.json`, start(1, name)])), now);
+    expect(rows()).toEqual([]);
+  });
+});
