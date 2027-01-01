@@ -11,6 +11,7 @@ import { todoPass } from '../src/todo.js';
 // Like Slack: the whole canvas is replaced in one step.
 class Canvas {
   markdown = '';
+  title = 'Untitled';
   messages: string[] = [];
   locked = '';
   calls: string[] = [];
@@ -21,7 +22,12 @@ class Canvas {
       case 'canvases.edit': {
         if (this.locked === 'edit') throw Object.assign(new Error('private'), { data: { error: 'canvas_editing_locked' } });
         expect(args.canvas_id).toBe(config.todo!.canvas);
-        const [change] = args.changes as [{ document_content: { markdown: string } }];
+        const [change] = args.changes as [{ operation: string; document_content: { markdown: string }; title_content?: { markdown: string } }];
+        if (change.operation === 'rename') {
+          if (this.locked === 'title') throw new Error('private');
+          this.title = change.title_content!.markdown;
+          return { ok: true };
+        }
         expect(change).toEqual({ operation: 'replace', document_content: { type: 'markdown', markdown: expect.any(String) } });
         this.markdown = change.document_content.markdown;
         return { ok: this.locked !== 'reply' };
@@ -40,8 +46,8 @@ const merge = { kind: 'merge', item: 'widgets#12', say: 'A wrong price stops the
   url: 'https://example.org/widgets/12', command: null, link: null };
 const ask = { kind: 'ask', item: 'widgets#13', say: 'Answer which price counts.',
   url: 'https://github.com/example/widgets/issues/13', command: null, link: null };
-const mergeLine = '[A wrong price stops the order.](https://example.org/widgets/12)';
-const askLine = '[Answer which price counts.](https://github.com/example/widgets/issues/13)';
+const mergeLine = '**Merge:** [A wrong price stops the order.](https://example.org/widgets/12)';
+const askLine = '**Do:** [Answer which price counts.](https://github.com/example/widgets/issues/13)';
 const footer = '\n\nThis page is rewritten by a program. Keep notes elsewhere.';
 let dir: string;
 let config: Config;
@@ -73,21 +79,19 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-it('the reader gets a raw title, an empty group, a torn list or a command without its file', async () => {
+it('the reader gets an untitled page, an item that does not say what to do with it, a torn list or a command without its file', async () => {
   const run = { ...ask, item: 'widgets#14', say: 'Run the key file, so that the old key stops.',
     url: 'https://github.com/example/widgets/issues/14', command: 'bash ~/keys.sh', link: 'https://example.org/keys.sh' };
   write([run, { ...merge, command: 'merge 12' },
     { ...merge, item: 'widgets#15', say: 'Merge [this]* too.', url: 'https://example.org/widgets/15', command: 'merge 15' },
     { ...merge, item: 'widgets#16', say: null, url: 'https://example.org/widgets/16', command: 'merge 16' }]);
   await pass();
-  const merges = `# Reader's list
-
-## Merge
+  const merges = `## Now
 
 - ${mergeLine}
-- [Merge \\[this\\]\\* too.](https://example.org/widgets/15)
+- **Merge:** [Merge \\[this\\]\\* too.](https://example.org/widgets/15)
 
-### Paste this to merge all of them
+Paste this to merge all of them:
 
 \`\`\`
 merge 12
@@ -95,9 +99,7 @@ merge 15
 \`\`\``;
   expect(slack.markdown).toBe(`${merges}
 
-## Run
-
-- [Run the key file, so that the old key stops.](https://github.com/example/widgets/issues/14) ([open it](https://example.org/keys.sh))
+- **Run:** [Run the key file, so that the old key stops.](https://github.com/example/widgets/issues/14) ([open it](https://example.org/keys.sh))
 
 \`\`\`
 bash ~/keys.sh
@@ -105,10 +107,11 @@ bash ~/keys.sh
   expect(slack.messages).toEqual([expect.stringContaining(' 3 new ')]);
   write([ask]);
   await pass();
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- ${askLine}${footer}`);
+  expect(slack.markdown).toBe(`## Now\n\n- ${askLine}${footer}`);
   write([]);
   await pass();
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Nothing to do right now${footer}`);
+  expect(slack.markdown).toBe(`## Now\n\nNothing to do right now.${footer}`);
+  expect(slack.title).toBe("Reader's list");
 });
 
 it('the reader pastes a command per merge, or thinks that a block merges all of them', async () => {
@@ -122,14 +125,14 @@ it('the reader pastes a command per merge, or thinks that a block merges all of 
   // The shared command can't say whose widgets/12 it means.
   write([pull('example', 12), pull('other', 12)]);
   await pass();
-  expect(slack.markdown).toContain('### Paste this to merge all of them\n\n```\nbash yes.sh widgets/12\nmerge other 12\n```\n\nType all.');
+  expect(slack.markdown).toContain('Paste this to merge all of them:\n\n```\nbash yes.sh widgets/12\nmerge other 12\n```\n\nType all.');
   write([pull('example', 12), { ...pull('other', 12), command: null }]);
   await pass();
-  expect(slack.markdown).toContain('### Paste this to merge those that have a command\n\n```\nbash yes.sh widgets/12\n```');
+  expect(slack.markdown).toContain('Paste this to merge those that have a command:\n\n```\nbash yes.sh widgets/12\n```');
   delete config.todo!.merge;
   write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
   await pass();
-  expect(slack.markdown).toContain('### Paste this to merge those that have a command\n\n```\nmerge 5\n```');
+  expect(slack.markdown).toContain('Paste this to merge those that have a command:\n\n```\nmerge 5\n```');
   write([merge]);
   await pass();
   expect(slack.markdown).toContain(`- ${mergeLine}\n\nThese have no command to paste. Merge each on its page.`);
@@ -141,13 +144,49 @@ it('the reader pastes a command per merge, or thinks that a block merges all of 
 it('a pass without news writes, or a command that changes by one sign stays old', async () => {
   write([{ ...ask, command: 'deploy --dry-run' }]);
   await Promise.all([pass(), pass()]);
-  expect(slack.calls.filter((m) => m === 'canvases.edit')).toHaveLength(1);
+  expect(slack.calls).toEqual(['canvases.edit', 'canvases.edit', 'chat.postMessage']);
   slack.calls.length = 0;
   await pass();
   expect(slack.calls).toEqual([]);
   write([{ ...ask, command: 'deploy dry-run' }]);
   await pass();
   expect(slack.markdown).toContain('\ndeploy dry-run\n');
+});
+
+it('the reader begins too early, misses the start or is told of what is done', async () => {
+  const at = (time: number) => new Date(start + time * minute).toISOString();
+  const night = { ...ask, item: 'widgets#15', url: 'https://github.com/example/widgets/issues/15', starts: '2026-03-03T00:00:00+01:00' };
+  const later = { ...ask, command: 'bash ~/keys.sh', starts: at(45) };
+  write([night, later, { ...merge, done: at(-30) }]);
+  await pass();
+  expect(slack.markdown).toBe(`## Now
+
+Nothing to do right now.
+
+## Scheduled
+
+- Mon, Mar 2, 9:45 AM · **Run:** [Answer which price counts.](${ask.url})
+- Tue, Mar 3 · ${askLine.replace('/13', '/15')}
+
+## Recently completed
+
+- Mon, Mar 2, 8:30 AM · ${mergeLine}${footer}`);
+  expect(slack.messages).toEqual([]);
+  write([later], 45);
+  await pass(45);
+  expect(slack.markdown).toContain('## Now\n\n- **Run:** [Answer which price counts.]');
+  expect(slack.markdown).toContain('bash ~/keys.sh');
+  expect(slack.messages).toHaveLength(1);
+});
+
+it('a title that Slack refuses keeps the list or its notice away', async () => {
+  slack.locked = 'title';
+  write([ask]);
+  await pass();
+  expect(slack.markdown).toContain(askLine);
+  expect(slack.messages).toHaveLength(1);
+  expect(passStatus()).toBe('finished');
+  expect(log.warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ event: 'todo_title_failed' }));
 });
 
 it('a canvas that the operator names instead of the old one stays empty', async () => {
@@ -174,7 +213,7 @@ it('two owners with the same repository name and number lose the page or the sec
   const other = { ...ask, url: 'https://github.com/other/widgets/issues/13' };
   write([ask, other]);
   await pass();
-  expect(slack.markdown).toContain(`- ${askLine}\n- [${other.say}](${other.url})`);
+  expect(slack.markdown).toContain(`- ${askLine}\n- **Do:** [${other.say}](${other.url})`);
   write([ask], 30);
   await pass(30);
   write([ask, { ...other, url: 'https://github.com/third/widgets/issues/13' }], 60);

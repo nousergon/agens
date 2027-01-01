@@ -264,7 +264,8 @@ it('serve retries a failed canvas write five minutes from startup even after a s
     expect(writes).toBe(1);
     expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ error: 'todo_pass_failed', platform: 'canvas_not_found' }));
     await vi.advanceTimersByTimeAsync(1);
-    expect(writes).toBe(2);
+    // The list and the title are one write each.
+    expect(writes).toBe(3);
     expect(warn).toHaveBeenCalledTimes(1);
   } finally {
     vi.useRealTimers();
