@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Ajv from 'ajv';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { forJob, loadConfig } from '../src/config.js';
+import { checkConfig, forJob, loadConfig } from '../src/config.js';
 import { failure } from '../src/errors.js';
 import { readProposals } from '../src/proposal.js';
 import { proposalNote } from '../src/runtime.js';
@@ -185,6 +185,54 @@ it('names the App private key field when the agent or a job reads it', () => {
   expect(failedJob(bash, env)).toStrictEqual({
     error: 'invalid_config', fields: ['jobs.daily.bash.env', 'bash.github_app.private_key_env'],
   });
+});
+
+const check = () => cli(folder, 0, ['config', 'check', '--config', path], {});
+
+it('checks the job step limit before deployment without requiring prompt or context pins', async () => {
+  const settings = { ...base(), context_path: undefined, context_sha256: undefined, bash: { workdir: '/work' },
+    jobs: { daily: { channel: 'CEXAMPLE', bash: { max_steps: 80 } } } };
+  writeFileSync(path, JSON.stringify(settings));
+  expect(await check()).toMatchObject({ code: 1, stderr: '',
+    stdout: '{"event":"config_checked","ok":false,"error":"invalid_config","fields":["jobs.daily.bash.max_steps"]}\n' });
+  settings.jobs.daily.bash.max_steps = 50;
+  writeFileSync(path, JSON.stringify(settings));
+  expect(await check()).toMatchObject({ code: 0, stderr: '', stdout: '{"event":"config_checked","ok":true}\n' });
+}, 60_000);
+
+it('serve still requires the context hash', async () => {
+  writeFileSync(path, JSON.stringify({ ...base(), context_sha256: undefined }));
+  const run = await cli(folder, 0, ['serve', '--config', path], {});
+  expect(run.code).toBe(1);
+  expect(JSON.parse(run.stdout)).toMatchObject({ error: 'invalid_config', fields: ['context_sha256'] });
+}, 60_000);
+
+it('reports unreadable and malformed settings without echoing the file or parser error', async () => {
+  const refused = { code: 1, stderr: '',
+    stdout: '{"event":"config_checked","ok":false,"error":"invalid_config","fields":[]}\n' };
+  expect(await check()).toMatchObject(refused);
+  writeFileSync(path, 'rejected-value');
+  expect(await check()).toMatchObject(refused);
+}, 60_000);
+
+it('checks supplied deployer fields, unknown keys and cross-field rules even without wiki and lead pins', () => {
+  const settings = { ...base(), wiki: { author: 'example', secret_scan_config: 'scan' },
+    bash: { workdir: '/work', github_app: { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example',
+      permissions: { issues: 'read' } } },
+    leads: { tracks: [], authors: ['lead-bot'], run: { out_path: '/out', workdir: '/lead' } } };
+  writeFileSync(path, JSON.stringify(settings));
+  expect(checkConfig(path)).toEqual({ ok: true });
+  writeFileSync(path, JSON.stringify({ ...settings, context_sha256: 'rejected-value', typo: 'rejected-value',
+    wiki: { ...settings.wiki, prompt_path: ' ', inbox_path: '/work/inbox' } }));
+  expect(checkConfig(path)).toEqual({ ok: false, error: 'invalid_config',
+    fields: ['context_sha256', 'wiki.prompt_path', 'typo', 'wiki.inbox_path', 'bash.workdir'] });
+});
+
+it('still checks report separation from bash when the wiki paths are absent', () => {
+  const reports = { rules_path: 'rules', rules_sha256: '0'.repeat(64), outbox_path: '/work/out', link_base: 'https://example.org' };
+  writeFileSync(path, JSON.stringify({ ...base(), reports, bash: { workdir: '/work' },
+    wiki: { author: 'example', secret_scan_config: 'scan' } }));
+  expect(checkConfig(path)).toEqual({ ok: false, error: 'invalid_config', fields: ['reports.outbox_path', 'bash.workdir'] });
 });
 
 it('prints the schema without a config file and rejects unknown bash keys', async () => {

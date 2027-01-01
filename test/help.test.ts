@@ -14,7 +14,7 @@ afterEach(() => { rmSync(folder, { recursive: true, force: true }); });
 // the table does not know prints help on stderr.
 it('help_lists_every_command_on_stdout_prints_help_for_an_unknown_command_on_stderr_and_every_listed_command_reaches_its_handler', async () => {
   const names = ['serve', 'slack manifest', 'script', 'job', 'eval', 'act', 'wiki check', 'wiki note', 'wiki sync', 'wiki consolidate',
-    'wiki publish-reports', 'wiki publish-expert', 'lead fire', 'lead check', 'lead settle', 'lead run', 'lead list', 'config schema'];
+    'wiki publish-reports', 'wiki publish-expert', 'lead fire', 'lead check', 'lead settle', 'lead run', 'lead list', 'config check', 'config schema'];
   expect(helpText().trimEnd().split('\n').map((line) => line.split(/ --| {2}/)[0])).toEqual(names);
   expect(helpText()).toContain('wiki check --dir <dir>  ');
   expect(helpText()).toContain('[--models <models>] [--replies]  ');

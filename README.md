@@ -93,6 +93,14 @@ needs it.
 
 Relative file paths resolve from the process's working directory. The `invalid_config` log line lists up to ten distinct field paths in `fields` (for example, `jobs.daily.bash.env`) and omits their values.
 
+### Check a config before deployment
+
+Run `node dist/cli.js config check --config FILE` with the Agens version you plan to deploy. Like `nginx -t`, it checks the settings without starting the server. It reads only the config, compares paths without following symlinks, and needs no credentials or network access.
+
+The check rejects unknown keys. You can omit `context_path`, `context_sha256`, job and wiki `prompt_path` and `prompt_sha256`, `leads.run.brief_path` and `brief_sha256`, and the wiki's `repo_path` and `inbox_path`. Agens validates each supplied field. Runtime commands still require these fields in their respective sections.
+
+The command prints one JSON line. Success gives `{"event":"config_checked","ok":true}` and exit 0. A failure gives exit 1 and a result like `{"event":"config_checked","ok":false,"error":"invalid_config","fields":["jobs.daily.bash.max_steps"]}`. An unreadable file or invalid JSON gives an empty `fields` list.
+
 ### Config schema
 
 Run `node dist/cli.js config schema` with your pinned Agens version to print the draft 7 JSON Schema to stdout. The command needs no config file or credentials. Agens still checks rules the schema omits, including pinned file hashes, job channel membership and sandbox path separation.
