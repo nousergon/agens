@@ -245,6 +245,7 @@ it('limits todo to listed channels, recipients and a valid local time window', (
   writeFileSync(path, JSON.stringify({ ...base(), todo }));
   expect(loadConfig(path).todo).toEqual(todo);
   expect(failed({ ...base(), todo: { ...todo, canvas: undefined } }).fields).toEqual(['todo.canvas']);
+  expect(failed({ ...base(), todo: { ...todo, merge: { command: 'yes', note: 'All' } } }).fields).toEqual(['todo.merge.owner']);
   expect(failed({ ...base(), todo: { ...todo, channel: 'COTHER' } }).fields).toEqual(['todo.channel', 'channels']);
   const mixed = { ...tell, users: ['UREADER', 'UOTHER'] };
   expect(failed({ ...base(), todo: { ...todo, tell: mixed } }).fields).toEqual(['todo.tell.users', 'users']);

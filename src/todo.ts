@@ -65,10 +65,16 @@ function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, R
       if (name !== 'Merge' && row.command) blocks.push(fence([row.command]));
     }
     if (name !== 'Merge') continue;
-    const commands = merge && members.length
-      ? [[merge.command, ...members.map(({ item }) => item.replace('#', '/'))].join(' ')]
-      : members.flatMap(({ command }) => command ?? []);
-    if (commands.length) blocks.push(`### ${merge || commands.length === members.length ? paste : pasteSome}`, fence(commands), ...merge ? [merge.note] : []);
+    // The shared command gets no owner, so it takes only the pull requests of the owner that it is for.
+    const shared = new Map(merge && members.flatMap((row) => {
+      const [, owner, repository, number] = /^https:\/\/github\.com\/([^/]+)\/([\w.-]+)\/pull\/(\d+)(?:[?#]|$)/.exec(row.url) ?? [];
+      return owner?.toLowerCase() === merge.owner.toLowerCase() ? [[row, `${repository}/${number}`]] : [];
+    }));
+    const others = members.filter((row) => !shared.has(row)).flatMap(({ command }) => command ?? []);
+    const commands = [...merge && shared.size ? [[merge.command, ...shared.values()].join(' ')] : [], ...others];
+    const all = shared.size + others.length === members.length;
+    if (commands.length) blocks.push(`### ${all ? paste : pasteSome}`, fence(commands));
+    if (merge && shared.size) blocks.push(merge.note);
   }
   if (blocks.length === 1) blocks.push(`## ${empty}`);
   blocks.push(footer);

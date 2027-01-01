@@ -125,7 +125,8 @@ an hour and snapshots older than the latest accepted one. Only HTTPS rows count.
 
 The canvas is for its reader only. It has up to three groups in the order of the file: **Approve** (an `ask`), **Merge** and
 **Run** (an `ask` with a command). Each item is its linked sentence, and an `ask` shows its command and its `link`. All commands of the merges stand
-in one block, whose heading says so when a merge has no command. With `todo.merge` that block is its `command` followed by each item as `repository/number`, and its `note` below it.
+in one block, whose heading says so when a merge has no command. With `todo.merge` the pull requests
+of its `owner` share its `command`, which each follows as `repository/number`, and its `note` stands below.
 An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
 
 Nothing is read from the canvas. Agens rewrites the whole page when the list changes and leaves it alone otherwise.

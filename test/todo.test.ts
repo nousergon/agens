@@ -113,11 +113,20 @@ bash ~/keys.sh
 });
 
 it('the reader pastes a command per merge, or thinks that a block merges all of them', async () => {
-  config.todo!.merge = { command: 'bash yes.sh', note: "Type all. The site's own button doesn't count." };
-  write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
+  config.todo!.merge = { owner: 'example', command: 'bash yes.sh', note: "Type all. The site's own button doesn't count." };
+  const pull = (owner: string, number: number) => ({ ...merge, item: `widgets#${number}`, command: `merge ${owner} ${number}`,
+    url: `https://github.com/${owner}/widgets/pull/${number}` });
+  write([pull('example', 12), { ...pull('Example', 5), url: 'https://github.com/Example/gears/pull/5#top' }]);
   await pass();
   expect(slack.markdown).toContain(
     "```\nbash yes.sh widgets/12 gears/5\n```\n\nType all. The site's own button doesn't count.");
+  // The shared command can't say whose widgets/12 it means.
+  write([pull('example', 12), pull('other', 12)]);
+  await pass();
+  expect(slack.markdown).toContain('### Paste this to merge all of them\n\n```\nbash yes.sh widgets/12\nmerge other 12\n```\n\nType all.');
+  write([pull('example', 12), { ...pull('other', 12), command: null }]);
+  await pass();
+  expect(slack.markdown).toContain('### Paste this to merge those that have a command\n\n```\nbash yes.sh widgets/12\n```');
   delete config.todo!.merge;
   write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
   await pass();
@@ -257,6 +266,25 @@ it('an older snapshot within the hour cannot complete newer items after restart'
   expect(slack.calls).toEqual([]);
   expect(passStatus()).toBe('skipped');
   expect(log.warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ error: 'todo_file_invalid' }));
+});
+
+it('the first file after an upgrade is older than the last one and empties the page', async () => {
+  const path = join(dir, 'upgrade.db');
+  new State({ ...config, state_path: path }).close();
+  const db = new DatabaseSync(path);
+  db.exec('CREATE TABLE todo (channel TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT');
+  db.prepare('INSERT INTO todo VALUES (?, ?)').run('CEXAMPLE', JSON.stringify({ canvas: 'FCANVAS', generated: start, items: {} }));
+  db.close();
+  state.close();
+  config.state_path = path;
+  state = new State(config);
+  write([], -15);
+  await pass(5);
+  expect(slack.calls).toEqual([]);
+  expect(passStatus()).toBe('skipped');
+  write([ask], 5);
+  await pass(5);
+  expect(slack.markdown).toContain(askLine);
 });
 
 it('a stalled Slack call invalidates the previous result and raises an overdue alarm', async () => {

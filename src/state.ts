@@ -91,8 +91,12 @@ export class State {
       if (this.db.prepare('SELECT value FROM identity WHERE singleton = 1').get()?.value !== identity) {
         throw new FixedError('state_identity_mismatch');
       }
-      // The list of a release before 2027.
-      if (config.todo) this.db.exec('DROP TABLE IF EXISTS todo');
+      // The list of a release before 2027. Only the time of its last file counts, so that an older file stays refused.
+      if (config.todo && this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'todo'").get()) this.db.exec(`
+        INSERT OR IGNORE INTO todo_list SELECT channel, json_object('canvas', '', 'text', '', 'told', json('{}'),
+          'generated', json_extract(value, '$.generated')) FROM todo;
+        DROP TABLE todo;
+      `);
     } catch (error) {
       this.db.close();
       throw error;
