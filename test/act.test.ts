@@ -861,6 +861,7 @@ it('a start that cannot begin shows its reason in its own line while the others 
     authors: ['lead-bot'] as [string], silent_minutes: 60, max_live: 5, max_runs_per_day: 40, run: { brief_path: 'b',
       brief_sha256: '0'.repeat(64), timeout_s: 2700, out_path: join(folder, 'runs'), workdir: join(folder, 'work'), max_steps: 50 } };
   config.leads = leads;
+  slack.chat.postMessage.mockClear();
   vi.spyOn(log, 'info').mockImplementation(() => log);
   const dir = proposalDir(config, 'Ev-9');
   mkdirSync(dir, { recursive: true });
@@ -885,5 +886,29 @@ it('a start that cannot begin shows its reason in its own line while the others 
     ['example/queue#15', 'Approved by <@UAPPROVER>. Waiting for the lead unit.'],
   ]);
   expect(JSON.stringify(blocks)).not.toContain('proposal_approve');
+  // Every line in the shared thread says which track it is about.
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const now = Date.now();
+  db().prepare("UPDATE proposals SET status = 'approved', error = NULL, lead_checked_at = ? WHERE id = ?").run(now, rows[3]!.id);
+  for (const [n, count] of [[0, 1], [2, 0]] as const) {
+    const [run] = fires.ofProposal(rows[n]!.id);
+    fires.claimRun(run!.fire_id, now);
+    fires.move(run!.fire_id, ['running'], 'ended', { ended_at: now, action_count: count, stopped: 'All is said.' });
+    fires.setOutcome(run!.fire_id, 'applied');
+  }
+  for (const at of [now, now + 11 * 60_000]) expect(await showAll(config, store, slack, at, fires)).toBe(true);
+  store.refuse(rows[3]!.id, 'lead_limit');
+  expect(await showAll(config, store, slack, now, fires)).toBe(true);
+  const lines = (slack.chat.postMessage.mock.calls as unknown as [{ text: string; blocks?: unknown }][])
+    .map(([args]) => args).filter((args) => !args.blocks).map((args) => args.text);
+  expect(lines.filter((line) => !line.includes(' is at work'))).toEqual([
+    'example/queue#13: Failed: lead_running. Nothing was written.',
+    'example/queue#15: The start waits until another lead has finished its run.',
+    'The lead of example/queue#12 finished and changed its issues. All is said.',
+    'The lead of example/queue#14 finished and changed nothing. All is said.',
+    'example/queue#15: The host has not checked this waiting start for over 10 minutes. Check that lead check is running.',
+    expect.stringMatching(/^Run 1 on example\/queue#15 has not begun/),
+    'example/queue#15: The start failed after waiting 24 hours for a free place (lead_limit).',
+  ]);
   fires.close();
 });

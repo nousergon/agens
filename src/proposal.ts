@@ -222,6 +222,18 @@ export class Proposals {
     this.db.prepare('DELETE FROM proposal_intakes WHERE event_id = ? AND taken_at = ?').run(eventId, now);
   }
 
+  // Commits every change that `store` makes at once, so a card pass in another process sees all of one answer or none.
+  together(store: () => void): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      store();
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
   // The id is derived from the event and the content, so a file read twice is stored once.
   add(eventId: string, content: string, where: { channel: string; thread: string }, now: number, expiresAt: number,
       unattendedLimit?: number):

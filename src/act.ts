@@ -4,7 +4,7 @@ import type { CardClient } from './approve.js';
 import type { Config } from './config.js';
 import { failure, FixedError, lastAttempt } from './errors.js';
 import { plainPost } from './events.js';
-import { approvedDeadline, NO_CARD, parse, permissionRefusal, Proposals, UNATTENDED } from './proposal.js';
+import { approvedDeadline, NO_CARD, parse, permissionRefusal, Proposals, trackKey, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
 import { Fires, inTime, runReasons, START_WAIT_MS, steps } from './lead.js';
@@ -249,19 +249,25 @@ const LATE_MS = 10 * 60_000;
 export async function showAll(config: Config, store: Proposals, client: CardClient, now = Date.now(),
                               fires?: Fires): Promise<boolean> {
   let ok = await showWrites(store, client);
+  // Several starts on one card share its thread, so each line there names its track.
+  const shared = (row: Row) => store.onCard(row.id).length > 1;
+  const named = (row: Row, text: string) => {
+    const action = parse(row.content);
+    return action.kind === 'lead_start' && shared(row) ? `${trackKey(action)}: ${text}` : text;
+  };
   for (const row of store.expire(now)) log.info({ event: 'proposal_expired', ...fields(row) });
   // Expired cards, unit refusals before handoff and outcomes written by the lead unit.
   for (const row of store.unshown(now)) {
     if (row.status === 'approved') {
       // A place may have opened while an earlier card was being updated.
       if (store.get(row.id)?.status !== 'approved') continue;
-      if (await post(client, row, 'The start waits until another lead has finished its run.', {})) store.markWaiting(row.id, now);
+      if (await post(client, row, named(row, 'The start waits until another lead has finished its run.'), {})) store.markWaiting(row.id, now);
       else ok = false;
       continue;
     }
     const refused = row.kind === 'lead_start' && row.status === 'failed' && row.error !== 'start_unwritten';
     const line = row.error === 'lead_limit' ? 'The start failed after waiting 24 hours for a free place (lead_limit).' : outcome(row);
-    if (await showCard(store, client, row) && (!refused || await post(client, row, line, {}))) store.setShown(row);
+    if (await showCard(store, client, row) && (!refused || await post(client, row, named(row, line), {}))) store.setShown(row);
     else ok = false;
   }
   for (const listed of store.lateApprovals(now - LATE_MS)) {
@@ -276,7 +282,7 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
         + 'it goes out by itself, and the result will appear here.';
     const late = row.lead_checked_at == null ? LATE_START
       : 'The host has not checked this waiting start for over 10 minutes. Check that lead check is running.';
-    if (await post(client, row, lead ? late : write, {})) store.markLate(row);
+    if (await post(client, row, named(row, lead ? late : write), {})) store.markLate(row);
     else ok = false;
   }
   for (const listed of fires?.recentGranted(now) ?? []) {
@@ -290,7 +296,8 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     if (run.status === 'running' && run.run_claimed_at == null && now - run.fired_at > LATE_MS) due.unshift('late');
     for (const step of due.filter((each) => !posted.includes(each))) {
       if (step === 'late') log.warn({ event: 'lead_run_late', ...fields(row), fire: run.fire_id, reason: 'run_not_taken' });
-      const text = runLine(row, run, step, fires!, now, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run));
+      const text = runLine(row, run, step, fires!, now, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run),
+        shared(row));
       if (!await post(client, row, text, { fire: run.fire_id, step }, step === 'applied' || step === 'planned')) {
         ok = false;
         break;
@@ -305,7 +312,8 @@ const LATE_START = 'Approved more than 10 minutes ago, but no lead check has tak
   + 'The host\'s lead check may not be running.';
 
 // One line on a run. Plan completions are posted as plain text; older PR outcomes keep their explicit links.
-function runLine(row: Row, run: Fire, step: string, fires: Fires, now: number, late: boolean): string {
+function runLine(row: Row, run: Fire, step: string, fires: Fires, now: number, late: boolean,
+                 shared: boolean): string {
   const action = parse(row.content);
   const runs = action.kind === 'lead_start' ? action.runs ?? 1 : 1;
   const deadline = approvedDeadline(action);
@@ -342,12 +350,12 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, now: number, l
         : run.action_count === 0 ? 'finished and changed nothing'
         : kind === 'applied' ? 'finished and changed its issues'
           : 'finished. Its plan was recorded and nothing was written (record mode)';
-      // The lead's own words are the message. The count matters only when no further run follows.
+      // The lead's own words are the message, after its track when the thread is shared. The count matters only when no further run follows.
       const said = kind !== 'opened' && run.stopped;
       const next = !dated && n >= runs ? 'That was the last approved run.'
         : kind === 'planned' ? 'No further run starts until a new approval.'
         : !dated && late ? 'It ran past its deadline, so no further run starts until a new approval.' : '';
-      return [said && (kind === 'applied' || run.action_count === 0) ? said : `${lead} ${result}.${said ? ` ${said}` : ''}`, next]
+      return [said && !shared && (kind === 'applied' || run.action_count === 0) ? said : `${lead} ${result}.${said ? ` ${said}` : ''}`, next]
         .filter(Boolean).join(' ');
     }
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `

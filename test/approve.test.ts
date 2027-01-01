@@ -740,6 +740,24 @@ describe('lead starts of one answer', () => {
     expect(cards(slack).map(({ blocks }) => sections(blocks!).slice(1, -1))).toEqual([['example/queue#1', 'example/queue#3']]);
   });
 
+  it('a card pass of another process during intake sees no part of the answer', async () => {
+    const other = new Proposals(config.state_path);
+    const add = store.add.bind(store);
+    const seen: number[] = [];
+    vi.spyOn(store, 'add').mockImplementation((...args) => {
+      const added = add(...args);
+      seen.push(other.uncarded(now).length);
+      return added;
+    });
+    try {
+      const slack = await offered({ 'a.json': start(1), 'b.json': start(2), 'c.json': start(3) }, now);
+      expect(seen).toEqual([0, 0, 0]);
+      expect(cards(slack)).toHaveLength(1);
+    } finally {
+      other.close();
+    }
+  });
+
   it('more starts than fit are split without losing one, and a failed post keeps them together', async () => {
     propose(Object.fromEntries(Array.from({ length: 30 }, (_, n) => [`${n}.json`, start(n + 1, '&'.repeat(60))])));
     const slack = slackClient();

@@ -177,25 +177,30 @@ async function intake(config: Config, store: Proposals, client: CardClient,
   const expires = now + approvals.expire_minutes * 60_000;
   const quiet = !!config.jobs?.[/^job:([^:]+):/.exec(event.event_id)?.[1] ?? '']?.quiet;
   const refusals: { path: string; refused: string }[] = [];
-  for (const { path, intake } of readProposals(proposalDir(config, event.event_id), config, now)) {
-    if ('refused' in intake || !fits(card(draft(intake.content, expires)))) {
-      refusals.push({ path, refused: 'refused' in intake ? intake.refused : 'proposal_too_large_for_card' });
-      continue;
+  const settled: string[] = [];
+  const files = readProposals(proposalDir(config, event.event_id), config, now);
+  store.together(() => {
+    for (const { path, intake } of files) {
+      if ('refused' in intake || !fits(card(draft(intake.content, expires)))) {
+        refusals.push({ path, refused: 'refused' in intake ? intake.refused : 'proposal_too_large_for_card' });
+        continue;
+      }
+      const limit = allowedUnattended(config, intake.action) ? approvals.unattended!.max_per_hour : undefined;
+      // A quiet job never asks a person to approve a text on GitHub.
+      if (quiet && limit === undefined && intake.action.kind.startsWith('github_')) {
+        log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: 'tap_in_quiet_job' });
+        settled.push(path);
+        continue;
+      }
+      const added = store.add(event.event_id, intake.content, event, now, expires, limit);
+      if (quiet && added?.status === 'approved') store.setCard(added.id, NO_CARD);
+      if (added?.status === 'pending' && limit !== undefined) {
+        log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit, ...fields(added) });
+      }
+      settled.push(path);
     }
-    const limit = allowedUnattended(config, intake.action) ? approvals.unattended!.max_per_hour : undefined;
-    // A quiet job never asks a person to approve a text on GitHub.
-    if (quiet && limit === undefined && intake.action.kind.startsWith('github_')) {
-      log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: 'tap_in_quiet_job' });
-      rmSync(path, { force: true });
-      continue;
-    }
-    const added = store.add(event.event_id, intake.content, event, now, expires, limit);
-    if (quiet && added?.status === 'approved') store.setCard(added.id, NO_CARD);
-    if (added?.status === 'pending' && limit !== undefined) {
-      log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit, ...fields(added) });
-    }
-    rmSync(path, { force: true });
-  }
+  });
+  for (const path of settled) rmSync(path, { force: true });
   // Replied to only now: a card pass during an earlier wait for Slack would split the starts of one answer.
   for (const { path, refused } of refusals) {
     log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
