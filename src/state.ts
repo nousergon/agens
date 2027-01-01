@@ -83,7 +83,7 @@ export class State {
         ) STRICT;
       `);
       if (config.todo) this.db.exec(`
-        CREATE TABLE IF NOT EXISTS todo_list (channel TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_list (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_pass (channel TEXT PRIMARY KEY, at INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
@@ -91,21 +91,26 @@ export class State {
       if (this.db.prepare('SELECT value FROM identity WHERE singleton = 1').get()?.value !== identity) {
         throw new FixedError('state_identity_mismatch');
       }
-      // The list of a release before 2027. Only the time of its last file counts, so that an older file stays refused.
-      // After a rollback it is the newer of the two, and that release may have rewritten the page.
-      if (config.todo && this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'todo'").get()) this.db.exec(`
-        INSERT OR REPLACE INTO todo_list SELECT channel, json_object('canvas', '', 'text', '', 'told', json('{}'),
-          'generated', json_extract(value, '$.generated')) FROM todo;
-        DROP TABLE todo;
-      `);
+      // The list of a release before 2027, also when it is there again after a rollback. The newest time of a file counts,
+      // so that an older one stays refused. That release may have rewritten the page, so its text isn't confirmed.
+      // One step, because a job may open this file at the same time.
+      if (config.todo) this.db.exec('BEGIN IMMEDIATE');
+      if (config.todo && this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'todo'").get()) {
+        const last = Number(this.db.prepare("SELECT max(json_extract(value, '$.generated')) AS at FROM todo").get()?.at ?? 0);
+        const kept = this.todo();
+        this.saveTodo({ canvas: '', told: {}, ...kept, text: '', generated: Math.max(last, kept?.generated ?? 0) });
+        this.db.exec('DROP TABLE todo');
+      }
+      if (config.todo) this.db.exec('COMMIT');
     } catch (error) {
       this.db.close();
       throw error;
     }
   }
 
-  todo(channel: string): TodoState | undefined {
-    const row = this.db.prepare('SELECT value FROM todo_list WHERE channel = ?').get(channel);
+  // One state for the one list, so that no other channel's memory of the canvas can be out of date.
+  todo(): TodoState | undefined {
+    const row = this.db.prepare('SELECT value FROM todo_list').get();
     return row && todoState.parse(JSON.parse(String(row.value)));
   }
 
@@ -113,8 +118,8 @@ export class State {
     this.db.prepare('INSERT OR REPLACE INTO todo_pass VALUES (?, ?, ?)').run(channel, at, status);
   }
 
-  saveTodo(channel: string, value: TodoState): void {
-    this.db.prepare('INSERT OR REPLACE INTO todo_list VALUES (?, ?)').run(channel, JSON.stringify(value));
+  saveTodo(value: TodoState): void {
+    this.db.prepare('INSERT OR REPLACE INTO todo_list VALUES (1, ?)').run(JSON.stringify(value));
   }
 
   // A job run that failed before any send is claimed again, so a retry with the same run id can

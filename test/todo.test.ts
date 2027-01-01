@@ -143,6 +143,16 @@ it('a canvas that the operator names instead of the old one stays empty', async 
   expect(slack.messages).toHaveLength(1);
 });
 
+it('a channel that gets the canvas back shows the list of another one', async () => {
+  for (const [channel, rows] of [['CEXAMPLE', [ask]], ['COTHER', [merge]], ['CEXAMPLE', [ask]]] as const) {
+    config.todo!.channel = channel;
+    write([...rows]);
+    await pass();
+  }
+  expect(slack.markdown).toContain(askLine);
+  expect(slack.markdown).not.toContain(mergeLine);
+});
+
 it('two owners with the same repository name and number lose the page or the second notice', async () => {
   const other = { ...ask, url: 'https://github.com/other/widgets/issues/13' };
   write([ask, other]);
@@ -188,11 +198,13 @@ it('missing, broken, partial and stale snapshots never reach Slack', async () =>
   await pass();
   writeFileSync(config.todo!.items_path, '{');
   await pass();
-  write([merge, {}]);
-  await pass();
+  for (const broken of [{}, { ...ask, url: '' }, { ...ask, link: 'file' }, { ...ask, link: 'http://example.org/file' }]) {
+    write([merge, broken]);
+    await pass();
+  }
   write([], -61);
   await pass();
-  expect(log.warn).toHaveBeenCalledTimes(4);
+  expect(log.warn).toHaveBeenCalledTimes(7);
   expect(slack.calls).toEqual([]);
   write([merge]);
   await pass();
@@ -254,16 +266,17 @@ it('an older snapshot within the hour cannot complete newer items after restart'
 });
 
 it('after an upgrade, or a rollback and an upgrade, an older file empties the page or a foreign page stays', async () => {
-  for (const at of [0, 30]) {
+  // The last time, the old release has read an older file than this one.
+  for (const [at, old, older] of [[0, 0, -1], [30, 30, 29], [60, 10, 34]] as const) {
     const db = new DatabaseSync(config.state_path);
     db.exec('CREATE TABLE todo (channel TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT');
-    db.prepare('INSERT INTO todo VALUES (?, ?)').run('CEXAMPLE', JSON.stringify({ canvas: 'FCANVAS', generated: start + at * minute, items: {} }));
+    db.prepare('INSERT INTO todo VALUES (?, ?)').run('CEXAMPLE', JSON.stringify({ canvas: 'FCANVAS', generated: start + old * minute, items: {} }));
     db.close();
     slack.markdown = 'The page of the old release';
     state.close();
     state = new State(config);
     slack.calls.length = 0;
-    write([], at - 15);
+    write([], older);
     await pass(at + 5);
     expect(slack.calls).toEqual([]);
     expect(passStatus()).toBe('skipped');

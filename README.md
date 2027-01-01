@@ -120,7 +120,8 @@ and `every_minutes` to the minimum interval between mentions. Reinstall the app 
 ```
 
 Missing or malformed files leave the canvas alone. Agens also skips future timestamps, files older than
-an hour and snapshots older than the latest accepted one. Only HTTPS rows count.
+an hour and snapshots older than the latest accepted one. Only HTTPS rows count, and an address that can't
+be used, or a `link` that isn't HTTPS, makes the file malformed.
 `say` is the sentence that the reader gets; an item whose `say` is null is left out.
 
 The canvas is for its reader only. It has up to three groups in the order of the file: **Approve** (an `ask`), **Merge** and

@@ -28,8 +28,8 @@ const footer = 'This page is rewritten by a program. Keep notes elsewhere.'
 const document = (markdown: string) => ({ type: 'markdown', markdown });
 
 function secure(address: string) {
-  const url = URL.parse(address);
-  if (!url || url.protocol !== 'https:' || url.username || url.password) return;
+  const url = new URL(address);
+  if (url.protocol !== 'https:' || url.username || url.password) return;
   return url.href.replaceAll('(', '%28').replaceAll(')', '%29');
 }
 
@@ -40,12 +40,15 @@ function read(path: string, now: number) {
   const rows = new Map<string, Row>();
   for (const entry of data.rows) {
     const url = secure(entry.url);
+    const link = entry.link === null ? null : secure(entry.link);
+    // Without its page or its download, an item can't be acted on.
+    if (link === undefined) throw new TypeError();
     if (!url || entry.say === null) continue;
     // Its page without the spot on it. A short item name isn't enough, because two owners may use the same one.
     const { origin, pathname } = new URL(url);
     const key = origin + pathname;
     if (rows.has(key)) throw new TypeError();
-    rows.set(key, { ...entry, say: entry.say, url, link: entry.link && (secure(entry.link) ?? null) });
+    rows.set(key, { ...entry, say: entry.say, url, link });
   }
   return { generated, rows };
 }
@@ -87,7 +90,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   const { canvas, channel, tell, title } = config.todo!;
   const saved: Saved = { text: '', told: {}, ...previous, canvas, generated };
   if (previous?.canvas !== canvas) saved.text = '';
-  const save = () => state.saveTodo(channel, saved);
+  const save = () => state.saveTodo(saved);
   save();
   const text = list(title, rows);
   if (text !== saved.text) {
@@ -136,7 +139,7 @@ export async function todoPass(config: Config, state: State, client: Client, clo
     started = true;
     log.info({ event: 'todo_pass_started' });
     alarm = setTimeout(() => log.error({ event: 'todo_pass_overdue' }), todoInterval).unref();
-    const previous = state.todo(channel);
+    const previous = state.todo();
     let input;
     try {
       input = read(items_path, clock());
