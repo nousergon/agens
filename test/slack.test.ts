@@ -234,10 +234,10 @@ it('slack failures at start or after connecting never log a credential', async (
   }
 }, 60_000);
 
-it('serve retries a failed canvas read five minutes from startup even after a slow response', async () => {
+it('serve retries a failed canvas write five minutes from startup even after a slow response', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agens-canvas-'));
   const items_path = join(dir, 'items.json');
-  const settings: Config = { ...config(dir, 0), channels: ['CEXAMPLE'], todo: { channel: 'CEXAMPLE', items_path,
+  const settings: Config = { ...config(dir, 0), channels: ['CEXAMPLE'], todo: { canvas: 'FCANVAS', channel: 'CEXAMPLE', items_path, title: 'To-do list',
     tell: { users: ['UREADER'], timezone: 'UTC', from_hour: 8, to_hour: 18, every_minutes: 60 } } };
   const state = new State(settings);
   vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
@@ -245,16 +245,15 @@ it('serve retries a failed canvas read five minutes from startup even after a sl
   vi.spyOn(SocketModeReceiver.prototype, 'start').mockResolvedValue({ ok: true });
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => {});
   vi.spyOn(log, 'info').mockImplementation(() => {});
-  let reads = 0;
+  let writes = 0;
   vi.spyOn(WebClient.prototype, 'apiCall').mockImplementation(async (method) => {
     if (method === 'auth.test') return { ok: true, user_id: settings.bot_user, bot_id: 'BBOT' };
-    if (method === 'conversations.info') return { ok: true, channel: { properties: { canvas: { file_id: 'FCANVAS' } } } };
-    if (method !== 'canvases.getContent') throw new Error('unexpected Slack method');
-    if (++reads === 1) {
+    if (method !== 'canvases.edit') throw new Error('unexpected Slack method');
+    if (++writes === 1) {
       await new Promise((resolve) => setTimeout(resolve, 1000));
       throw Object.assign(new Error('private'), { data: { error: 'canvas_not_found' } });
     }
-    return { ok: true, document_content: { markdown: '## To do\n## Done this week' } };
+    return { ok: true };
   });
   vi.useFakeTimers();
   try {
@@ -262,10 +261,10 @@ it('serve retries a failed canvas read five minutes from startup even after a sl
     const transport = slack(settings, state, new Catalog(async () => []));
     await transport.start(new Runtime(settings, state, vi.fn(), transport.send, transport.history));
     await vi.advanceTimersByTimeAsync(299_999);
-    expect(reads).toBe(1);
+    expect(writes).toBe(1);
     expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ error: 'todo_pass_failed', platform: 'canvas_not_found' }));
     await vi.advanceTimersByTimeAsync(1);
-    expect(reads).toBe(2);
+    expect(writes).toBe(2);
     expect(warn).toHaveBeenCalledTimes(1);
   } finally {
     vi.useRealTimers();
@@ -388,12 +387,11 @@ describe('slack app manifest', () => {
       'groups:history', 'im:history', 'im:read', 'reactions:write']);
   });
 
-  it('todo adds the same canvas and channel grants to the manifest and the scope check', async () => {
-    const settings: Config = { ...base, channels: ['CEXAMPLE'], todo: { channel: 'CEXAMPLE', items_path: 'items.json',
+  it('todo adds the same canvas grant to the manifest and the scope check', async () => {
+    const settings: Config = { ...base, channels: ['CEXAMPLE'], todo: { canvas: 'FCANVAS', channel: 'CEXAMPLE', items_path: 'items.json', title: 'To-do list',
       tell: { users: ['UREADER'], timezone: 'UTC', from_hour: 8, to_hour: 18, every_minutes: 60 } } };
     const granted = scopes(slackManifest(base, 'Example'));
-    const extra = ['canvases:read', 'canvases:write', 'channels:read', 'groups:read'];
-    expect(granted).not.toContain('canvases:read');
+    const extra = ['canvases:write'];
     expect(scopes(slackManifest(settings, 'Example'))).toEqual([...granted, ...extra].sort());
     vi.spyOn(log, 'error').mockImplementation(() => {});
     const client = new WebClient(token);

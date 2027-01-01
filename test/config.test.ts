@@ -241,9 +241,10 @@ it('a unit start would have no host to take it', () => {
 
 it('limits todo to listed channels, recipients and a valid local time window', () => {
   const tell = { users: ['UREADER'], timezone: 'UTC', from_hour: 8, to_hour: 24, every_minutes: 10 };
-  const todo = { channel: 'CEXAMPLE', items_path: 'items.json', tell };
+  const todo = { canvas: 'FCANVAS', channel: 'CEXAMPLE', items_path: 'items.json', title: 'To-do list', tell };
   writeFileSync(path, JSON.stringify({ ...base(), todo }));
   expect(loadConfig(path).todo).toEqual(todo);
+  expect(failed({ ...base(), todo: { ...todo, canvas: undefined } }).fields).toEqual(['todo.canvas']);
   expect(failed({ ...base(), todo: { ...todo, channel: 'COTHER' } }).fields).toEqual(['todo.channel', 'channels']);
   const mixed = { ...tell, users: ['UREADER', 'UOTHER'] };
   expect(failed({ ...base(), todo: { ...todo, tell: mixed } }).fields).toEqual(['todo.tell.users', 'users']);
