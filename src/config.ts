@@ -103,7 +103,10 @@ const schema = z.object({
       '/etc/nsswitch.conf', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives']),
   }).optional(),
   todo: z.strictObject({
-    channel: id, items_path: nonempty,
+    // Named by the operator, because its whole content is replaced. The program neither looks for a canvas nor makes one.
+    canvas: id, channel: id, items_path: nonempty, title: nonempty.default('To-do list'),
+    // One command for all merges, in place of each row's own: the items follow it as `repository/number`.
+    merge: z.strictObject({ command: nonempty.regex(/^[^\r\n`]+$/), note: nonempty.regex(/^[^\r\n`]+$/) }).optional(),
     tell: z.strictObject({
       users: z.tuple([id], id),
       timezone: nonempty.refine((timeZone) => {

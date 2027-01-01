@@ -1,32 +1,37 @@
-import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type { WebClient } from '@slack/web-api';
 import { z } from 'zod';
-import { allowedUnattended } from './approve.js';
 import { readJson } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
-import { permissionRefusal } from './proposal.js';
-import type { Action, Proposals } from './proposal.js';
 import { log } from './runtime.js';
-import { canvasId, todoItem } from './state.js';
+import { todoItem } from './state.js';
 import type { State } from './state.js';
 
 const row = z.object({
-  kind: z.enum(['merge', 'ask']), item: todoItem,
-  title: z.string().trim().min(1), url: z.string(),
+  kind: z.enum(['merge', 'ask']), item: todoItem, url: z.string(),
+  // The one sentence that the reader gets. Without it the item isn't shown.
+  say: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullable(),
   command: z.string().min(1).refine((s) => !/[\r\n]/.test(s) && !s.includes('```')).nullable(),
+  // Where its reader goes for it: a file to download, or the page with the answer.
+  link: z.string().nullable(),
 });
-type Row = z.infer<typeof row>;
+type Row = z.infer<typeof row> & { say: string };
 const file = z.object({ generated_utc: z.iso.datetime({ offset: true }), rows: z.array(row) });
 const minute = 60_000;
 export const todoInterval = 5 * minute;
-const open = 'To do';
-const merges = 'All merges in one command';
-const done = 'Done this week';
-const heading = (name: string) => `## ${name}`;
+const groups = ['Approve', 'Merge', 'Run'] as const;
+const paste = 'Paste this to merge all of them';
+const pasteSome = 'Paste this to merge those that have a command';
+const empty = 'Nothing to do right now';
+const footer = 'This page is rewritten by a program. Keep notes elsewhere.'
 const document = (markdown: string) => ({ type: 'markdown', markdown });
-const marker = (item: string) => `(${item})`;
+
+function secure(address: string) {
+  const url = URL.parse(address);
+  if (!url || url.protocol !== 'https:' || url.username || url.password) return;
+  return url.href.replaceAll('(', '%28').replaceAll(')', '%29');
+}
 
 function read(path: string, now: number) {
   const data = file.parse(readJson(path));
@@ -34,37 +39,41 @@ function read(path: string, now: number) {
   if (!(generated <= now && now - generated <= 60 * minute)) throw new TypeError();
   const rows = new Map<string, Row>();
   for (const entry of data.rows) {
-    const url = URL.parse(entry.url);
-    if (!url || url.protocol !== 'https:' || url.username || url.password) continue;
-    if (rows.has(entry.item)) throw new TypeError();
-    rows.set(entry.item, { ...entry, url: url.href.replaceAll('(', '%28').replaceAll(')', '%29') });
+    const url = secure(entry.url);
+    if (!url || entry.say === null) continue;
+    // Its page without the spot on it. A short item name isn't enough, because two owners may use the same one.
+    const { origin, pathname } = new URL(url);
+    const key = origin + pathname;
+    if (rows.has(key)) throw new TypeError();
+    rows.set(key, { ...entry, say: entry.say, url, link: entry.link && (secure(entry.link) ?? null) });
   }
   return { generated, rows };
 }
 
-function line(row: Row) {
-  const title = [...row.title.replace(/[\r\n]+/g, ' ')].slice(0, 200).join('')
-    .replace(/[\\`*_{}[\]()<>#+.!|~&-]/g, '\\$&');
-  return `- [ ] [${title}](${row.url}) ${marker(row.item)}`;
-}
+const group = ({ kind, command }: Row) => kind === 'merge' ? 'Merge' : command ? 'Run' : 'Approve';
+const fence = (commands: string[]) => '```\n' + commands.join('\n') + '\n```';
 
-function closeAsk(config: Config, store: Proposals | undefined, row: Row, task: string, tick: string, now: number) {
-  const url = new URL(row.url);
-  const [, owner, name, number] = /^\/([^/]+)\/([^/]+)\/issues\/(\d+)\/?$/.exec(url.pathname) ?? [];
-  const action: Action = { kind: 'github_issue_edit', repo: `${owner}/${name}`, number: Number(number),
-    state: 'closed', reason: 'completed' };
-  const rules = config.approvals;
-  // A tick belongs to the displayed issue. Two owners can have the same short item name.
-  if (!task.endsWith(`](${row.url}) ${marker(row.item)}`) || !store || !rules
-    || url.hostname !== new URL(rules.github_api_url).hostname.replace(/^api\./, '')
-    || row.item !== `${name}#${number}` || !Number.isSafeInteger(action.number)
-    || permissionRefusal(config, action) || !allowedUnattended(config, action)) {
-    return false;
+/** The whole page. */
+function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>) {
+  const blocks = [`# ${title}`];
+  for (const name of groups) {
+    const members = [...rows.values()].filter((row) => group(row) === name);
+    if (members.length) blocks.push(`## ${name}`);
+    for (const row of members) {
+      const say = row.say.replace(/[\\`*_{}[\]<>#|~&$]/g, '\\$&');
+      blocks.push(`- [${say}](${row.url})${row.link ? ` ([open it](${row.link}))` : ''}`);
+      if (name !== 'Merge' && row.command) blocks.push(fence([row.command]));
+    }
+    if (name !== 'Merge') continue;
+    const commands = merge && members.length
+      ? [[merge.command, ...members.map(({ item }) => item.replace('#', '/'))].join(' ')]
+      : members.flatMap(({ command }) => command ?? []);
+    if (commands.length) blocks.push(`### ${merge || commands.length === members.length ? paste : pasteSome}`, fence(commands), ...merge ? [merge.note] : []);
   }
-  const added = store.add(`todo:${row.item}:${tick}`, JSON.stringify(action), { channel: config.todo!.channel, thread: '' },
-    now, now + rules.expire_minutes * minute, rules.unattended!.max_per_hour);
-  if (added?.status === 'pending') log.warn({ event: 'backstop_hit', backstop: 'unattended_max_per_hour' });
-  return true;
+  if (blocks.length === 1) blocks.push(`## ${empty}`);
+  blocks.push(footer);
+  // Items in a row are one list. A list that is cut by blank lines looks torn.
+  return blocks.join('\n\n').replace(/^(- .*)\n\n(?=- )/gm, '$1\n');
 }
 
 type Client = Pick<WebClient, 'apiCall'>;
@@ -74,228 +83,45 @@ async function call(client: Client, method: string, args: Record<string, unknown
   return z.looseObject({}).parse(result);
 }
 
-async function canvas(client: Client, channel: string) {
-  const info = await call(client, 'conversations.info', { channel });
-  const existing = z.object({ properties: z.object({ canvas: z.object({ file_id: canvasId }).optional() })
-    .optional() }).parse(info.channel);
-  if (existing.properties?.canvas) return existing.properties.canvas.file_id;
-  const created = await call(client, 'conversations.canvases.create', { channel_id: channel,
-    document_content: document([heading(open), heading(done)].join('\n')) });
-  return canvasId.parse(created.canvas_id);
-}
-
-function sections(markdown: string) {
-  const headers = new Set<string>();
-  const tasks = new Map<string, string>();
-  const dates = new Map<string, string>();
-  const duplicates = new Set<string>();
-  let section = '';
-  let code: string | undefined;
-  let fenced = false;
-  let commandBlock = false;
-  for (const line of markdown.split(/\r?\n/)) {
-    if (line.startsWith('```')) {
-      fenced = !fenced;
-      commandBlock = fenced && section === merges && code === undefined;
-      if (commandBlock) code = '';
-      continue;
-    }
-    if (fenced) {
-      if (commandBlock) code = code ? code + '\n' + line : line;
-      continue;
-    }
-    const title = /^#{1,6} (.+)$/.exec(line)?.[1];
-    if (title) {
-      section = title;
-      headers.add(title);
-      continue;
-    }
-    const match = /^- \[([ x])\] .+ \(([^()]+)\)(?:, still open| (\d{4}-\d\d-\d\d))?$/.exec(line);
-    if (!match || !todoItem.safeParse(match[2]).success) continue;
-    const item = match[2]!;
-    if (section === open) {
-      if (tasks.has(item)) duplicates.add(item);
-      tasks.set(item, line);
-    } else if (section === done && match[3]) {
-      if (dates.has(item)) duplicates.add(item);
-      dates.set(item, match[3]);
-    }
-  }
-  if (fenced) throw new TypeError();
-  return { headers, tasks, dates, duplicates, code };
-}
-
-async function sync(config: Config, state: State, client: Client, proposals: Proposals | undefined,
-                    input: ReturnType<typeof read>, previous: ReturnType<State['todo']>, clock: () => number,
-                    warn: (event: 'todo_section_unresolved' | 'todo_close_refused') => void) {
-  const { channel, tell } = config.todo!;
-  const { generated, rows } = input;
-  const saved: NonNullable<typeof previous> = previous ?? { canvas: await canvas(client, channel), generated, items: {} };
+type Saved = NonNullable<ReturnType<State['todo']>>;
+async function sync(config: Config, state: State, client: Client, { generated, rows }: ReturnType<typeof read>,
+                    previous: Saved | undefined, clock: () => number) {
+  const { canvas, channel, tell, title } = config.todo!;
+  const saved: Saved = { text: '', told: {}, ...previous, canvas, generated };
+  if (previous?.canvas !== canvas) saved.text = '';
   const save = () => state.saveTodo(channel, saved);
-  saved.generated = generated;
   save();
-  const canvas_id = saved.canvas;
-  const result = await call(client, 'canvases.getContent', { canvas_id });
-  const content = result.document_content ?? result.content ?? result.markdown;
-  const markdown = typeof content === 'string' ? content : z.object({ markdown: z.string() }).parse(content).markdown;
-  const { headers, tasks, dates, duplicates, code } = sections(markdown);
+  const text = list(config.todo!, rows);
+  if (text !== saved.text) {
+    saved.text = '';
+    save();
+    // Without a section ID Slack replaces the whole canvas, in one step.
+    await call(client, 'canvases.edit', { canvas_id: canvas, changes: [{ operation: 'replace', document_content: document(text) }] });
+    saved.text = text;
+  }
   const now = clock();
-  const edit = async (operation: 'insert_at_start' | 'insert_after' | 'delete' | 'replace', id?: string, text?: string) => {
-    if (operation !== 'insert_at_start' && !id) throw new TypeError();
-    await call(client, 'canvases.edit', { canvas_id, changes: [{ operation, section_id: id,
-      document_content: text === undefined ? undefined : document(text) }] });
-  };
-  const lookup = async (contains_text: string, header = false, moving?: string) => {
-    const response = await call(client, 'canvases.sections.lookup', { canvas_id,
-      criteria: { contains_text, ...(header && { section_types: ['any_header'] }) } });
-    const ids = z.array(z.object({ id: z.string().min(1) })).parse(response.sections);
-    // Only the original section recorded before our own interrupted move can disambiguate two copies.
-    if (moving && ids.length === 2 && ids.some(({ id }) => id === moving)) return moving;
-    if (ids.length === 1 && !moving) return ids[0]!.id;
-    warn('todo_section_unresolved');
-  };
-  const insert = async (title: string, text: string) => {
-    const id = await lookup(title, true);
-    if (id) await edit('insert_after', id, text);
-    return !!id;
-  };
-  // Persist every observed tick and untick before a Slack error can interrupt another item's move.
-  for (const [item, task] of tasks) {
-    if (!rows.has(item) && !saved.items[item]) continue;
-    const entry = saved.items[item] ??= { told: true, askTick: null };
-    if (duplicates.has(item) || (dates.has(item) && !entry.moving)) {
-      duplicates.add(item);
-      warn('todo_section_unresolved');
-      continue;
-    }
-    const checked = task.startsWith('- [x]') && rows.get(item)?.kind;
-    if (checked === 'ask') entry.askTick ??= randomUUID();
-    else entry.askTick = null;
-    if (checked === 'merge') entry.tick ??= now;
-    else delete entry.tick;
+  for (const [key, seen] of Object.entries(saved.told)) {
+    if (rows.has(key)) saved.told[key] = now;
+    else if (now - seen > 7 * 1440 * minute) delete saved.told[key];
   }
   save();
 
-  // Complete either direction of an interrupted move before acting on a newer snapshot.
-  for (const item of tasks.keys()) {
-    const entry = saved.items[item];
-    if (!entry?.moving || !dates.has(item) || duplicates.has(item)) continue;
-    const id = await lookup(marker(item), false, entry.moving.id);
-    if (!id) {
-      duplicates.add(item);
-      continue;
-    }
-    await edit('delete', id);
-    if (entry.moving.fromDone) dates.delete(item);
-    else tasks.delete(item);
-    delete entry.moving;
-    save();
-  }
-
-  const move = async (item: string, destination: typeof open | typeof done, text: string) => {
-    const id = await lookup(marker(item));
-    if (!id) return false;
-    const entry = saved.items[item]!;
-    entry.moving = { id, fromDone: destination === open };
-    save();
-    if (!await insert(destination, text)) {
-      delete entry.moving;
-      save();
-      return false;
-    }
-    await edit('delete', id);
-    delete entry.moving;
-    save();
-    return true;
-  };
-  if (!headers.has(done)) await edit('insert_at_start', undefined, heading(done));
-  if (!headers.has(open)) await edit('insert_at_start', undefined, heading(open));
-
-  async function updateCommands() {
-    const commands = [...rows.values()].flatMap(({ command }) => command ? [command] : []).join('\n');
-    const block = '```\n' + commands + '\n```';
-    if (code && code !== commands) {
-      const id = await lookup(code.split('\n')[0]!);
-      if (!id) return;
-      await edit(commands ? 'replace' : 'delete', id, commands ? block : undefined);
-    }
-    if (commands && !headers.has(merges)) {
-      const last = [...tasks.keys()].at(-1);
-      const id = last ? await lookup(marker(last)) : await lookup(open, true);
-      if (id) {
-        await edit('insert_after', id, heading(merges));
-        await insert(merges, block);
-      }
-    } else if (commands && !code) await insert(merges, block);
-    else if (!commands && headers.has(merges)) {
-      const id = await lookup(merges, true);
-      if (id) await edit('delete', id);
-    }
-  }
-  await updateCommands();
-
-  const date = new Date(now).toISOString().slice(0, 10);
-  for (const [item, task] of tasks) {
-    const entry = saved.items[item];
-    if (!entry || duplicates.has(item)) continue;
-    const row = rows.get(item);
-    if (!row) {
-      const ticked = task.replace('- [ ]', '- [x]').replace(/, still open$/, '');
-      await move(item, done, `${ticked} ${date}`);
-    } else if (entry.askTick) {
-      if (await lookup(marker(item)) && !closeAsk(config, proposals, row, task, entry.askTick, now)) warn('todo_close_refused');
-    } else if (entry.tick !== undefined && generated >= entry.tick + 10 * minute) {
-      const id = await lookup(marker(item));
-      if (id) {
-        await edit('replace', id, line(row) + ', still open');
-        delete entry.tick;
-      }
-    }
-  }
-  for (const [item, day] of dates) {
-    if (!saved.items[item] || tasks.has(item)) continue;
-    if (duplicates.has(item)) {
-      warn('todo_section_unresolved');
-      continue;
-    }
-    if (rows.has(item)) continue;
-    if (!(Date.parse(date) - Date.parse(day) > 7 * 86_400_000)) continue;
-    const id = await lookup(marker(item));
-    if (id) await edit('delete', id);
-  }
-  save();
-  for (const row of [...rows.values()].reverse()) {
-    if (tasks.has(row.item) || duplicates.has(row.item)) continue;
-    if (dates.has(row.item) && !saved.items[row.item]) {
-      warn('todo_section_unresolved');
-      continue;
-    }
-    const entry = saved.items[row.item] ??= { told: false, askTick: null };
-    delete entry.tick;
-    entry.askTick = null;
-    save();
-    const text = line(row);
-    const added = dates.has(row.item) ? await move(row.item, open, text) : await insert(open, text);
-    if (added) tasks.set(row.item, text);
-  }
-
-  const pending = [...rows.keys()].filter((item) =>
-    tasks.has(item) && !duplicates.has(item) && saved.items[item]?.told === false);
+  const pending = [...rows.keys()].filter((key) => saved.told[key] === undefined);
   const sendAt = clock();
   const hour = Number(new Intl.DateTimeFormat('en', { timeZone: tell.timezone, hour: 'numeric', hourCycle: 'h23' }).format(sendAt));
   if (!pending.length || hour < tell.from_hour || hour >= tell.to_hour ||
     (saved.last !== undefined && sendAt - saved.last < tell.every_minutes * minute)) return;
-  for (const item of pending) saved.items[item]!.told = true;
+  for (const key of pending) saved.told[key] = sendAt;
   saved.last = sendAt;
   save();
   const mentions = [...new Set(tell.users)].map((user) => `<@${user}>`).join(' ');
-  const link = `<https://slack.com/docs/${config.workspace}/${canvas_id}|To do>`;
+  const link = `<https://slack.com/docs/${config.workspace}/${canvas}|${title}>`;
   await call(client, 'chat.postMessage', { channel, text: `${mentions} ${pending.length} new · ${link}`,
     unfurl_links: false, unfurl_media: false });
 }
 
 const running = new WeakSet<State>();
-export async function todoPass(config: Config, state: State, client: Client, proposals?: Proposals, clock = Date.now) {
+export async function todoPass(config: Config, state: State, client: Client, clock = Date.now) {
   if (!config.todo || running.has(state)) return;
   running.add(state);
   const { channel, items_path } = config.todo;
@@ -322,14 +148,10 @@ export async function todoPass(config: Config, state: State, client: Client, pro
       log.warn({ event: 'todo_skipped', ...failure(new FixedError('todo_file_invalid', error)) });
       return;
     }
-    let partial = false;
-    await sync(config, state, client, proposals, input, previous, clock, (event) => {
-      partial = true;
-      log.warn({ event });
-    });
-    state.recordTodoPass(channel, clock(), partial ? 'partial' : 'finished');
+    await sync(config, state, client, input, previous, clock);
+    state.recordTodoPass(channel, clock(), 'finished');
   } catch (error) {
-    log.warn({ event: 'todo_failed', ...failure(new FixedError('todo_pass_failed', error)) });
+    log.warn({ event: 'todo_failed', ...failure(error instanceof FixedError ? error : new FixedError('todo_pass_failed', error)) });
     if (started) {
       try {
         state.recordTodoPass(channel, clock(), 'failed');

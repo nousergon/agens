@@ -99,11 +99,12 @@ Run `node dist/cli.js config schema` with your pinned Agens version to print the
 
 ### Channel to-do list
 
-Set `todo.channel` to a listed channel and `todo.items_path` to a JSON file supplied by the host.
+Make a canvas for the list, which the bot can edit as a member of its channel, and set `todo.canvas` to its ID, the
+last part of its link. Agens replaces everything on it. Set `todo.channel` to the listed channel for the notices, `todo.title` to the heading of the list and `todo.items_path` to a JSON file supplied by the host.
 Set `todo.tell.users` to a nonempty list of listed users, `timezone` to a time zone such as `UTC`,
 `from_hour` and `to_hour` to the start and exclusive end of a local window (for example 9 and 17),
 and `every_minutes` to the minimum interval between mentions. Reinstall the app with
-`canvases:read`, `canvases:write`, `channels:read` and `groups:read` for canvas access and channel lookup.
+`canvases:write`.
 
 `serve` reads the file at start and every five minutes, skipping a start if the previous pass is still running. Supply a fresh
 `generated_utc` timestamp and one row per item. For example,
@@ -112,33 +113,35 @@ and `every_minutes` to the minimum interval between mentions. Reinstall the app 
 {
   "generated_utc": "2026-03-02T08:00:00Z",
   "rows": [
-    {"kind": "ask", "item": "widgets#12", "title": "Confirm release", "url": "https://github.com/example/widgets/issues/12", "command": null}
+    {"kind": "ask", "item": "widgets#12", "say": "Approve the release, so that the fix goes out today.",
+     "url": "https://github.com/example/widgets/issues/12", "command": null, "link": null}
   ]
 }
 ```
 
 Missing or malformed files leave the canvas alone. Agens also skips future timestamps, files older than
 an hour and snapshots older than the latest accepted one. Only HTTPS rows count.
-A fresh empty list completes all tracked items. Agens adds checkboxes to **To do**, collects
-single-line commands in **All merges in one command** and moves vanished items to **Done this week**
-with the UTC date. It removes completed lines older than seven days. A checked `merge` reopens
-if a file generated at least ten minutes after the tick was seen still lists it.
+`say` is the sentence that the reader gets; an item whose `say` is null is left out.
 
-Anyone who can tick an `ask` can request its closure. Restrict canvas editing accordingly.
-The displayed issue URL must match the file, GitHub host, item and a repository in `approvals.repos`. Enable
-`approvals.unattended` with `github_issue_edit` in `kinds` and run the usual approved-actions executor.
-Agens submits one proposal per observed tick. The hourly approval limit still applies.
-To retry a failed or rejected close, uncheck the box, let a pass see it unchecked, then check it again.
-If the row disappears and returns, its new checkbox also starts unchecked.
+The canvas is for its reader only. It has up to three groups in the order of the file: **Approve** (an `ask`), **Merge** and
+**Run** (an `ask` with a command). Each item is its linked sentence, and an `ask` shows its command and its `link`. All commands of the merges stand
+in one block, whose heading says so when a merge has no command. With `todo.merge` that block is its `command` followed by each item as `repository/number`, and its `note` below it.
+An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
+
+Nothing is read from the canvas. Agens rewrites the whole page when the list changes and leaves it alone otherwise.
+Notes that somebody writes there go with the next change, as its last line says; Slack's version history keeps them.
+Agens makes no canvas and looks for none, so it changes only the one that is named here. A release before 2027 found its
+own: name that one to keep it.
+
 Only the new-item notice mentions the configured users. Agens records the batch before sending,
-so a failed send can lose a notice.
+so a failed send can lose a notice. An item that returns within a week isn't announced again.
 
 The SQLite table `todo_pass` records the latest `status` and `at` (epoch milliseconds) per channel.
-A pass starts as `running` and ends as `finished`, `partial`, `failed` or `skipped`.
-Alert on a missing record, a record older than five minutes plus scheduling slack, or a partial,
+A pass starts as `running` and ends as `finished`, `failed` or `skipped`.
+Alert on a missing record, a record older than five minutes plus scheduling slack, or a
 failed or skipped pass. A pass still running after five minutes logs `todo_pass_overdue`.
-Monitor `todo_record_failed` for storage failures and `todo_skipped`, `todo_failed`,
-`todo_section_unresolved` and `todo_close_refused` for the cause of a missed update.
+Monitor `todo_record_failed` for storage failures and `todo_skipped` and `todo_failed`
+for the cause of a missed update.
 
 ### Scheduled posts
 

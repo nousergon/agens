@@ -31,13 +31,12 @@ type LeadModel = { model: string; set_by: string; set_at: string; reason: string
 export type Pick = { model: string; picked_by: string; picked_at: string };
 
 export const todoItem = z.string().regex(/^[\w.-]+#[1-9]\d*$/);
-export const canvasId = z.string().regex(/^[A-Z0-9]+$/);
 const todoState = z.strictObject({
-  canvas: canvasId, generated: z.int(), last: z.int().optional(),
-  items: z.record(todoItem, z.strictObject({
-    told: z.boolean(), tick: z.int().optional(), askTick: z.uuidv4().nullable(),
-    moving: z.strictObject({ id: z.string().min(1), fromDone: z.boolean() }).optional(),
-  })),
+  canvas: z.string(), generated: z.int(), last: z.int().optional(),
+  // The page as it was last written. Empty while a write isn't confirmed.
+  text: z.string(),
+  // When each announced item was last in the file, by its page.
+  told: z.record(z.url(), z.int()),
 });
 type TodoState = z.infer<typeof todoState>;
 
@@ -84,7 +83,7 @@ export class State {
         ) STRICT;
       `);
       if (config.todo) this.db.exec(`
-        CREATE TABLE IF NOT EXISTS todo (channel TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_list (channel TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_pass (channel TEXT PRIMARY KEY, at INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
@@ -92,6 +91,8 @@ export class State {
       if (this.db.prepare('SELECT value FROM identity WHERE singleton = 1').get()?.value !== identity) {
         throw new FixedError('state_identity_mismatch');
       }
+      // The list of a release before 2027.
+      if (config.todo) this.db.exec('DROP TABLE IF EXISTS todo');
     } catch (error) {
       this.db.close();
       throw error;
@@ -99,16 +100,16 @@ export class State {
   }
 
   todo(channel: string): TodoState | undefined {
-    const row = this.db.prepare('SELECT value FROM todo WHERE channel = ?').get(channel);
+    const row = this.db.prepare('SELECT value FROM todo_list WHERE channel = ?').get(channel);
     return row && todoState.parse(JSON.parse(String(row.value)));
   }
 
-  recordTodoPass(channel: string, at: number, status: 'running' | 'finished' | 'partial' | 'failed' | 'skipped'): void {
+  recordTodoPass(channel: string, at: number, status: 'running' | 'finished' | 'failed' | 'skipped'): void {
     this.db.prepare('INSERT OR REPLACE INTO todo_pass VALUES (?, ?, ?)').run(channel, at, status);
   }
 
   saveTodo(channel: string, value: TodoState): void {
-    this.db.prepare('INSERT OR REPLACE INTO todo VALUES (?, ?)').run(channel, JSON.stringify(value));
+    this.db.prepare('INSERT OR REPLACE INTO todo_list VALUES (?, ?)').run(channel, JSON.stringify(value));
   }
 
   // A job run that failed before any send is claimed again, so a retry with the same run id can
