@@ -150,6 +150,10 @@ it('a link leads to the heading of another step, to one of an old page, or keeps
   write([ask, twin]);
   await pass();
   expect(links()).toEqual([['widgets#13', null], ['gears#13', null]]);
+  // Somebody removes one of the two headings.
+  slack.markdown = slack.markdown.replace(askStep, '');
+  await pass();
+  expect(links()).toEqual([['widgets#13', null], ['gears#13', null]]);
   // One that reads the same takes the place of another, and a page that Slack doesn't confirm has no links.
   write([ask]);
   await pass();

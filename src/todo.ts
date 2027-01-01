@@ -123,10 +123,14 @@ async function call(client: Client, method: string, args: Record<string, unknown
   return z.looseObject({}).parse(result);
 }
 
-/** Finds each heading's ID, for links to the step. A step without one has no link, and the next pass looks again. */
+/**
+ * Finds each heading's ID, for links to the step. A step without one has no link, and the next pass looks again. Slack finds a heading by a part
+ * of it, so one that stands in another step's heading too is never looked up: what is found could be the other step.
+ */
 async function locate(client: Client, canvas: string, steps: TodoStep[]) {
   let failed: unknown;
-  for (const step of steps.filter((one) => one.section === null)) {
+  for (const step of steps.filter((one) => one.section === null &&
+    !steps.some((other) => other !== one && other.heading.toLowerCase().includes(one.heading.toLowerCase())))) {
     try {
       const { sections } = await call(client, 'canvases.sections.lookup', { canvas_id: canvas,
         criteria: { section_types: ['h3'], contains_text: step.heading } });
