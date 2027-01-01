@@ -130,7 +130,7 @@ and `every_minutes` to the minimum interval between mentions. A mention names on
 Missing or malformed files leave the canvas alone. Agens also skips future timestamps, files older than
 an hour and snapshots older than the latest accepted one. An address that isn't HTTPS, or
 can't be used, makes the file malformed.
-`say` is the sentence that the reader gets; an item whose `say` is null is left out. The optional `holds` is one sentence, and an item without it can wait.
+`say` is the sentence that the reader gets; when it is null the optional `title` stands there, or else `item`. The optional `holds` is one sentence, and an item without it can wait.
 
 The canvas is for its reader only. It has up to three sections:
 

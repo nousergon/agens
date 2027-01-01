@@ -103,8 +103,7 @@ afterEach(() => {
 it('the reader gets an untitled page, a step that does not say what to do, or a link to an issue that does not say it either', async () => {
   const run = { ...ask, item: 'widgets#14', say: 'The old key stops. Takes 2 minutes, e.g. [now].',
     url: 'https://github.com/example/widgets/issues/14', command: 'bash ~/keys.sh', link: 'https://example.org/keys.sh' };
-  write([run, { ...merge, command: 'merge 12' }, { ...ask, link: 'https://example.org/prices' },
-    { ...merge, item: 'widgets#16', say: null, url: 'https://example.org/widgets/16', command: 'merge 16' }]);
+  write([run, { ...merge, command: 'merge 12' }, { ...ask, link: 'https://example.org/prices' }]);
   await pass();
   expect(slack.markdown).toBe(`## Now
 
@@ -145,6 +144,13 @@ bash ~/keys.sh
   await pass();
   expect(slack.markdown).toBe(`## Now\n\nNothing to do right now.${footer}`);
   expect(slack.title).toBe("Reader's list");
+});
+
+it('a change that waits for the reader is hidden, because nobody wrote a sentence for it', async () => {
+  write([{ ...merge, say: null, title: 'fix(prices): stop [old] ones', holds: null }, { ...ask, say: null, holds: null }]);
+  await pass();
+  expect(slack.markdown).toContain('### Merge: fix(prices): stop \\[old\\] ones\n');
+  expect(slack.markdown).toContain('### Do: widgets\\#13\n');
 });
 
 it('a tick is lost when the page is rewritten, or wakes an open editor', async () => {

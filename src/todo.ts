@@ -12,8 +12,9 @@ import { box, fitting, look, note, unticked } from './ticks.js';
 
 const row = z.object({
   kind: z.enum(['merge', 'ask']), item: todoItem, url: z.string(),
-  // The one sentence that the reader gets. Without it the item isn't shown.
+  // The one sentence that the reader gets. Without it the item's title stands there, so that nothing that waits is hidden.
   say: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullable(),
+  title: z.string().trim().min(1).optional(),
   command: z.string().min(1).refine((s) => !/[\r\n]/.test(s) && !s.includes('```')).nullable(),
   // What stands still until its reader did it. Without it the item can wait, and nobody is called for it.
   holds: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullish(),
@@ -53,12 +54,11 @@ function read(path: string, now: number) {
   for (const entry of data.rows) {
     const url = secure(entry.url);
     const link = entry.link === null ? null : secure(entry.link);
-    if (entry.say === null) continue;
     // Its page without the spot on it. A short item name isn't enough, because two owners may use the same one.
     const { origin, pathname } = new URL(url);
     const key = origin + pathname;
     if (rows.has(key)) throw new TypeError();
-    rows.set(key, { ...entry, say: entry.say, url, link });
+    rows.set(key, { ...entry, say: entry.say ?? (entry.title ?? entry.item).replace(/\s+/g, ' ').slice(0, 300), url, link });
   }
   return { generated, rows };
 }
