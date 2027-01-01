@@ -172,14 +172,13 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   const now = clock();
   const open = new Map([...rows].filter(([, row]) => section(row, now) === 'now'));
   const name = `${channel}/${canvas}`;
-  let ticks = state.ticks();
+  const ticks = state.ticks();
   if (ticks.length) {
     look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), ticks);
   }
   state.saveTicks(name, ticks);
   const over = ({ ticked }: Tick) => ticked > 1 && generated >= ticked + checkTime;
-  for (const tick of ticks.filter(over)) state.dropTick(tick.number);
-  ticks = ticks.filter((tick) => !over(tick));
+  for (const tick of ticks.filter(over)) state.retireTick(tick.number);
   const pages = new Map([...rows].map(([page, row]) => [row, page]));
   const shown = new Set<number>();
   const body = list(config.todo!, rows, now, (row, words) => {
@@ -187,6 +186,9 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     if (drawn) shown.add(drawn.number);
     return drawn?.line ?? '';
   });
+  // There is one list, so this goes for the checkboxes of an earlier canvas or channel too. It comes before the write, whose answer can get lost.
+  const gone = ticks.filter(({ number }) => !shown.has(number));
+  for (const { number } of gone) state.retireTick(number);
   let steps: TodoStep[] = [...open].map(([page, row]) => ({ page, item: row.item, heading: parts(row).heading, section: null }));
   // The title is part of what is remembered, so that a new one reaches the canvas. So is which step is whose,
   // as two can read alike. A tick isn't, as the page has it already.
@@ -198,8 +200,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     const edit = (change: Record<string, unknown>) => call(client, 'canvases.edit', { canvas_id: canvas, changes: [change] });
     await edit({ operation: 'replace', document_content: document(body) });
     saved.text = text;
-    // There is one list, so this goes for the checkboxes of an earlier canvas or channel too.
-    for (const { number } of ticks) if (!shown.has(number)) state.dropTick(number);
+    for (const { number } of gone) state.dropTick(number);
     // Slack keeps the title apart from the content and takes one change per call. A list without it is still right.
     try {
       await edit({ operation: 'rename', title_content: document(title) });

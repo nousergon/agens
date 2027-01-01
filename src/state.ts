@@ -164,11 +164,16 @@ export class State {
       for (const tick of ticks) {
         this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(tick.ticked, tick.number);
         if (tick.ticked === 0) this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(tick.number);
-        if (tick.ticked === 1 && tick.list === list) {
+        if (tick.ticked === 1 && tick.list.split('\n')[0] === list) {
           this.db.prepare('INSERT OR IGNORE INTO todo_questions VALUES (?, ?, ?)').run(tick.number, list, tick.words);
         }
       }
     });
+  }
+
+  /** Ends the life of a checkbox: its step gets a new one when it is drawn again. Until a page without it is confirmed it is still read there. */
+  retireTick(number: number): void {
+    this.db.prepare("UPDATE todo_ticks SET list = list || char(10) || 'retired ' || number WHERE number = ? AND instr(list, char(10)) = 0").run(number);
   }
 
   dropTick(number: number): void {

@@ -274,9 +274,28 @@ it('a tick counts for a step that left the list and came back, or ends early bec
   write([ask, merge], 46);
   await pass(46);
   expect(slack.markdown).toContain('[x]');
+  // While Slack refuses the page with the empty checkbox, the old one is still read.
+  slack.locked = 'edit';
   write([ask, merge], 50);
   await pass(50);
+  slack.tick('Merge: ', false);
+  await pass(51);
+  slack.tick('Merge: ');
+  await pass(52);
+  slack.locked = '';
+  await pass(53);
+  expect(asked(53)).toHaveLength(2);
   expect(slack.markdown).not.toContain('[x]');
+  // The page without the step arrives, but not its confirmation.
+  slack.tick('Merge: ');
+  slack.locked = 'reply';
+  write([ask], 54);
+  await pass(54);
+  slack.locked = '';
+  write([ask, merge], 55);
+  await pass(55);
+  expect(slack.markdown).not.toContain('[x]');
+  expect(asked(55)).toHaveLength(1);
 });
 
 it('ticks are marked as asked although their question is too long to arrive, or are asked about in another channel', async () => {
