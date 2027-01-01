@@ -9,54 +9,35 @@ import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
 import { todoPass } from '../src/todo.js';
 
-type Change = { operation: string; section_id?: string; document_content?: { markdown: string } };
-
-// IDs survive insertions. Like Slack, lookup matches substrings, including both copies during a move.
+// Like Slack: the whole canvas is replaced in one step, and read back as markdown.
 class Canvas {
-  parts: { id: string; text: string }[] = [];
+  markdown = '';
   messages: string[] = [];
-  next = 0;
-  beforeEdit?: () => void;
   locked = '';
-  missing = '';
   calls: string[] = [];
 
-  get markdown() { return this.parts.map(({ text }) => text).join('\n'); }
-  parse(markdown: string) {
-    return (markdown.match(/```[^]*?```|[^\n]+/g) ?? []).map((text) => ({ id: String(++this.next), text }));
-  }
-  tick(item: string, checked = true) {
-    const part = this.parts.find((p) => p.text.endsWith(`(${item})`))!;
-    part.text = part.text.replace(/^- \[[ x]\]/, checked ? '- [x]' : '- [ ]');
+  tick(words: string, checked = true) {
+    const before = this.markdown;
+    this.markdown = before.split('\n').map((line) =>
+      line.includes(words) ? line.replace(/^- \[[ x]\]/, checked ? '- [x]' : '- [ ]') : line).join('\n');
+    expect(this.markdown).not.toBe(before);
   }
 
   async apiCall(method: string, args: Record<string, unknown> = {}) {
     this.calls.push(method);
     switch (method) {
       case 'conversations.info':
-        return { ok: true, channel: this.parts.length ? { properties: { canvas: { file_id: 'FCANVAS' } } } : {} };
+        return { ok: true, channel: this.markdown ? { properties: { canvas: { file_id: 'FCANVAS' } } } : {} };
       case 'conversations.canvases.create':
-        this.parts = this.parse((args.document_content as { markdown: string }).markdown);
+        this.markdown = (args.document_content as { markdown: string }).markdown;
         return { ok: true, canvas_id: 'FCANVAS' };
       case 'canvases.getContent':
-        return { ok: true, document_content: { markdown: this.markdown } };
-      case 'canvases.sections.lookup': {
-        const { contains_text, section_types } = args.criteria as { contains_text: string; section_types?: string[] };
-        return { ok: true, sections: this.parts.filter(({ text }) => contains_text !== this.missing &&
-          (!section_types || text.startsWith('#')) && text.includes(contains_text)).map(({ id }) => ({ id })) };
-      }
+        return { ok: true, content: this.markdown };
       case 'canvases.edit': {
-        this.beforeEdit?.();
-        const [change] = args.changes as [Change];
-        const { operation, section_id, document_content } = change;
-        if (operation === this.locked) throw Object.assign(new Error('private'), { data: { error: 'canvas_editing_locked' } });
-        const index = this.parts.findIndex((p) => p.id === section_id);
-        if (index < 0 && operation !== 'insert_at_start') throw new Error('missing section');
-        const parts = document_content ? this.parse(document_content.markdown) : [];
-        if (operation === 'insert_at_start') this.parts.unshift(...parts);
-        else if (operation === 'insert_after') this.parts.splice(index + 1, 0, ...parts);
-        else if (operation === 'delete' || operation === 'replace') this.parts.splice(index, 1, ...parts);
-        else throw new Error('unexpected edit');
+        if (this.locked === 'edit') throw Object.assign(new Error('private'), { data: { error: 'canvas_editing_locked' } });
+        const [change] = args.changes as [{ document_content: { markdown: string } }];
+        expect(change).toEqual({ operation: 'replace', document_content: { type: 'markdown', markdown: expect.any(String) } });
+        this.markdown = change.document_content.markdown;
         return { ok: true };
       }
       case 'chat.postMessage':
@@ -69,8 +50,12 @@ class Canvas {
 
 const start = Date.parse('2026-03-02T08:00:00Z');
 const minute = 60_000;
-const merge = { kind: 'merge', item: 'widgets#12', title: 'Review', url: 'https://example.org/widgets/12', command: null };
-const ask = { kind: 'ask', item: 'widgets#13', title: 'Answer', url: 'https://github.com/example/widgets/issues/13', command: null };
+const merge = { kind: 'merge', item: 'widgets#12', say: 'Merge the price check, so that a wrong price stops.',
+  url: 'https://example.org/widgets/12', command: null, file: null };
+const ask = { kind: 'ask', item: 'widgets#13', say: 'Answer which price counts.',
+  url: 'https://github.com/example/widgets/issues/13', command: null, file: null };
+const mergeLine = '[Merge the price check, so that a wrong price stops.](https://example.org/widgets/12)';
+const askLine = '[Answer which price counts.](https://github.com/example/widgets/issues/13)';
 let dir: string;
 let config: Config;
 let state: State;
@@ -87,7 +72,7 @@ beforeEach(() => {
     workspace: 'TEXAMPLE', app: 'AEXAMPLE', bot_user: 'UBOT', users: ['UREADER'], channels: ['CEXAMPLE'],
     context_path: 'role.md', context_sha256: '0'.repeat(64), state_path: join(dir, 'state.db'),
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example' },
-    todo: { channel: 'CEXAMPLE', items_path: join(dir, 'items.json'),
+    todo: { channel: 'CEXAMPLE', items_path: join(dir, 'items.json'), title: "Reader's list",
       tell: { users: ['UREADER'], timezone: 'Europe/Paris', from_hour: 9, to_hour: 17, every_minutes: 30 } },
     approvals: { approvers: ['UREADER'], repos: ['example/widgets'], expire_minutes: 60, outbox_path: dir,
       github_api_url: 'https://api.github.com', unattended: { enabled: true, kinds: ['github_issue_edit'],
@@ -107,58 +92,126 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-it('keeps a concurrent tick while adding another row and never overlaps a pass', async () => {
+it('the reader gets a raw title, an empty group, a torn list or a command without its file', async () => {
+  const run = { ...ask, item: 'widgets#14', say: 'Run the key file, so that the old key stops.',
+    url: 'https://github.com/example/widgets/issues/14', command: 'bash ~/keys.sh', file: 'https://example.org/keys.sh' };
+  write([run, { ...merge, command: 'merge 12' },
+    { ...merge, item: 'widgets#15', say: 'Merge [this]* too.', url: 'https://example.org/widgets/15', command: 'merge 15' },
+    { ...merge, item: 'widgets#16', say: null, url: 'https://example.org/widgets/16', command: 'merge 16' },
+    { ...merge, item: 'widgets#17', url: 'http://example.org/17', command: 'merge 17' }]);
+  await pass();
+  const merges = `# Reader's list
+
+## Merge
+
+- [ ] ${mergeLine}
+- [ ] [Merge \\[this\\]\\* too.](https://example.org/widgets/15)
+
+### Paste this to merge all of them
+
+\`\`\`
+merge 12
+merge 15
+\`\`\``;
+  expect(slack.markdown).toBe(`${merges}
+
+## Run
+
+- [ ] [Run the key file, so that the old key stops.](https://github.com/example/widgets/issues/14) ([the file](https://example.org/keys.sh))
+
+\`\`\`
+bash ~/keys.sh
+\`\`\``);
+  expect(slack.messages).toEqual([expect.stringContaining(' 3 new ')]);
+  write([ask]);
+  await pass();
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}`);
+  write([]);
+  await pass();
+  expect(slack.markdown).toBe("# Reader's list\n\n## Nothing to do right now");
+});
+
+it('the list of an older release stays, or takes the reader’s own lines with it', async () => {
+  write([merge, ask]);
+  state.saveTodo('CEXAMPLE', { canvas: 'FCANVAS', generated: start - minute,
+    items: { 'widgets#9': { told: true, askTick: null }, 'widgets#12': { told: true, askTick: null } } });
+  const own = '- [ ] buy milk (private#9)\n  with  two spaces';
+  slack.markdown = `## To do\n- [ ] [Review](https://example.org/widgets/12) (widgets#12)\n${own}
+## All merges in one command\n\`\`\`\nmerge 12\n\`\`\`
+## Done this week\n- [x] [Old](https://example.org/widgets/9) (widgets#9) 2026-03-01`;
+  await pass();
+  const expected = `# Reader's list\n\n## Approve\n\n- [ ] ${askLine}\n\n## Merge\n\n- [ ] ${mergeLine}\n\n## Your own notes\n\n${own}`;
+  expect(slack.markdown).toBe(expected);
+  expect(slack.messages).toEqual([expect.stringContaining(' 1 new ')]);
+  // Slack may give the apostrophe back as another sign.
+  slack.markdown = slack.markdown.replace("Reader's", 'Reader’s') + '\n\n```\nmy code\n# no heading\n```\n### Mine';
+  write([ask]);
+  await pass();
+  expect(slack.markdown).toBe(expected.replace(`\n\n## Merge\n\n- [ ] ${mergeLine}`, '') + '\n\n```\nmy code\n# no heading\n```\n### Mine');
+});
+
+it('a pass without news overwrites what the reader just wrote, or a deleted item never comes back', async () => {
   write([merge]);
   await Promise.all([pass(), pass()]);
   expect(slack.calls.filter((m) => m === 'canvases.getContent')).toHaveLength(1);
-  slack.beforeEdit = () => slack.tick(merge.item);
+  slack.tick(merge.url);
+  slack.calls.length = 0;
+  await pass();
+  expect(slack.calls).toEqual(['canvases.getContent']);
   write([merge, ask]);
   await pass();
-  expect(slack.markdown).toContain('- [x] [Review]');
-  expect(slack.markdown).toContain('- [ ] [Answer]');
-});
-
-it('finishes a cut-short move once across restart and prunes only after seven days', async () => {
-  write([merge]);
+  expect(slack.markdown).toContain(`- [x] ${mergeLine}`);
+  slack.markdown = `# Reader's list\n\n- [ ] ${askLine}`;
   await pass();
-  write([]);
-  slack.locked = 'delete';
-  await pass();
-  expect(slack.markdown.match(/widgets#12/g)).toHaveLength(2);
-  expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_pass_failed', platform: 'canvas_editing_locked' }));
-  expect(JSON.stringify(vi.mocked(log.warn).mock.calls)).not.toContain('private');
-  slack.locked = '';
-  state.close();
-  state = new State(config);
-  await pass();
-  expect(slack.markdown).toBe('## To do\n## Done this week\n- [x] [Review](https://example.org/widgets/12) (widgets#12) 2026-03-02');
-  expect(slack.calls.filter((m) => m === 'conversations.info')).toHaveLength(1);
-  for (const days of [7, 8]) {
-    write([], days * 1440);
-    await pass(days * 1440);
-    expect(slack.markdown.includes(merge.item)).toBe(days === 7);
-  }
+  expect(slack.markdown).toContain(mergeLine);
 });
 
 it('reopens a ticked merge only with a file generated ten minutes after observation', async () => {
   write([merge]);
   await pass();
-  slack.tick(merge.item);
+  slack.tick(merge.url);
   await pass(5);
   write([merge], 14);
   await pass(20);
-  expect(slack.markdown).toContain('- [x]');
+  expect(slack.markdown).toContain(`- [x] ${mergeLine}`);
   write([merge], 15);
   await pass(21);
   await pass(22);
-  expect(slack.markdown).toContain('- [ ] [Review](https://example.org/widgets/12) (widgets#12), still open');
+  expect(slack.markdown).toContain(`- [ ] ${mergeLine}, still open`);
   expect(slack.messages).toHaveLength(1);
+});
+
+it('a failed edit loses a tick or announces an item that is not there', async () => {
+  write([ask]);
+  await pass();
+  slack.tick(ask.url);
+  write([ask, merge]);
+  slack.locked = 'edit';
+  await pass(40);
+  expect(passStatus()).toBe('failed');
+  expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_pass_failed', platform: 'canvas_editing_locked' }));
+  expect(JSON.stringify(vi.mocked(log.warn).mock.calls)).not.toContain('private');
+  expect(slack.messages).toHaveLength(1);
+  slack.locked = '';
+  await pass(45);
+  expect(slack.markdown).toContain(`- [x] ${askLine}`);
+  expect(slack.markdown).toContain(`- [ ] ${mergeLine}`);
+  expect(slack.messages).toHaveLength(2);
+  expect(proposals.uncarded(start)).toHaveLength(1);
+});
+
+it('an item that comes back within a week is announced again', async () => {
+  for (const [day, rows] of [[0, [merge]], [1, []], [7, [merge]], [8, []], [16, []], [17, [merge]]] as const) {
+    write([...rows], day * 1440);
+    await pass(day * 1440);
+    expect(slack.messages).toHaveLength(day < 17 ? 1 : 2);
+  }
 });
 
 it('a ticked ask needs both permissions and stores one completed close across passes', async () => {
   write([ask]);
   await pass();
-  slack.tick(ask.item);
+  slack.tick(ask.url);
   config.approvals!.repos = ['example/other'];
   await pass();
   config.approvals!.repos = ['example/widgets'];
@@ -174,16 +227,16 @@ it('a ticked ask needs both permissions and stores one completed close across pa
   expect(rows[0]).toMatchObject({ status: 'approved', decided_by: 'unattended' });
   expect(JSON.parse(rows[0]!.content)).toEqual({ kind: 'github_issue_edit', repo: 'example/widgets',
     number: 13, state: 'closed', reason: 'completed' });
-  expect(slack.markdown).toContain('- [x]');
+  expect(slack.markdown).toContain(`- [x] ${askLine}`);
 });
 
 it('a rejected ask can be ticked again without repeating a continuous tick after restart', async () => {
   config.approvals!.unattended!.max_per_hour = 1;
   write([ask, { ...ask, item: 'widgets#14', url: 'https://github.com/example/widgets/issues/14' }]);
   await pass();
-  slack.tick('widgets#14');
+  slack.tick('issues/14');
   await pass();
-  slack.tick(ask.item);
+  slack.tick(ask.url);
   await pass(5);
   const pending = proposals.uncarded(start).find((row) => row.status === 'pending')!;
   expect(proposals.decide(pending.id, 'rejected', 'UREADER', start + 6 * minute)).toBe(true);
@@ -191,9 +244,9 @@ it('a rejected ask can be ticked again without repeating a continuous tick after
   state = new State(config);
   await pass(10);
   expect(proposals.uncarded(start)).toHaveLength(1);
-  slack.tick(ask.item, false);
+  slack.tick(ask.url, false);
   await pass(15);
-  slack.tick(ask.item);
+  slack.tick(ask.url);
   write([ask], 65);
   await pass(65);
   await pass(70);
@@ -202,36 +255,17 @@ it('a rejected ask can be ticked again without repeating a continuous tick after
   expect(retry[1]).toMatchObject({ content: pending.content, status: 'approved', decided_by: 'unattended' });
 });
 
-it('remembers an untick even when resuming another item’s move fails', async () => {
-  write([merge, ask]);
-  await pass();
-  slack.tick(ask.item);
-  await pass();
-  write([ask]);
-  slack.locked = 'delete';
-  await pass();
-  expect(slack.markdown.match(/widgets#12/g)).toHaveLength(2);
-  slack.tick(ask.item, false);
-  await pass();
-  expect(passStatus()).toBe('failed');
-  slack.locked = '';
-  slack.tick(ask.item);
-  await pass();
-  await pass();
-  expect(proposals.uncarded(start)).toHaveLength(2);
-});
-
 it('a returned ask gets one new proposal when checked again', async () => {
   write([ask]);
   await pass();
-  slack.tick(ask.item);
+  slack.tick(ask.url);
   await pass();
   write([]);
   await pass();
   write([ask]);
   await pass();
   expect(proposals.uncarded(start)).toHaveLength(1);
-  slack.tick(ask.item);
+  slack.tick(ask.url);
   await pass();
   await pass();
   expect(proposals.uncarded(start)).toHaveLength(2);
@@ -255,19 +289,6 @@ it('missing, broken, partial and stale snapshots never reach Slack', async () =>
   expect(slack.markdown).toBe(original);
 });
 
-it('adopts a canvas without touching personal lines in ten passes', async () => {
-  const personal = '- [ ]  my *own* line (private#9)';
-  slack.parts = slack.parse('A note with  two spaces.');
-  write([merge]);
-  await pass();
-  slack.parts.splice(2, 0, ...slack.parse(personal));
-  for (let i = 0; i < 10; i++) await pass();
-  expect(slack.markdown.split('\n')).toContain(personal);
-  expect(slack.markdown).toContain('A note with  two spaces.');
-  expect(slack.markdown).toMatch(/^## To do\n- \[ \].*\n.*\n## Done this week/);
-  expect(slack.calls).not.toContain('conversations.canvases.create');
-});
-
 it('batches only new items in local hours, spaces mentions and never retries a failed send', async () => {
   write([merge], -5);
   await pass(-5);
@@ -276,7 +297,7 @@ it('batches only new items in local hours, spaces mentions and never retries a f
   await pass();
   write([merge, ask]);
   await pass(29);
-  expect(slack.messages).toEqual(['<@UREADER> 1 new · <https://slack.com/docs/TEXAMPLE/FCANVAS|To do>']);
+  expect(slack.messages).toEqual(["<@UREADER> 1 new · <https://slack.com/docs/TEXAMPLE/FCANVAS|Reader's list>"]);
   slack.locked = 'post';
   await pass(30);
   slack.locked = '';
@@ -286,49 +307,6 @@ it('batches only new items in local hours, spaces mentions and never retries a f
   write([{ ...merge, item: 'widgets#14' }], 480);
   await pass(480);
   expect(slack.messages).toHaveLength(2);
-});
-
-it('defers the whole batch if the window closes during editing', async () => {
-  write([merge, ask], 479);
-  let now = start + 479 * minute;
-  slack.beforeEdit = () => { now = start + 480 * minute; };
-  await todoPass(config, state, slack, proposals, () => now);
-  expect(slack.messages).toEqual([]);
-  state.close();
-  state = new State(config);
-  write([merge, ask], 1440);
-  await pass(1440);
-  expect(slack.messages).toEqual([expect.stringContaining('<@UREADER> 2 new')]);
-});
-
-it('leaves a missing or ambiguous item section alone', async () => {
-  write([merge]);
-  await pass();
-  write([]);
-  const before = slack.markdown;
-  slack.missing = '(widgets#12)';
-  await pass();
-  expect(slack.markdown).toBe(before);
-  slack.missing = '';
-  slack.parts.push(...slack.parse('my note (widgets#12)'));
-  await pass();
-  expect(slack.markdown).toBe(before + '\nmy note (widgets#12)');
-  expect(log.warn).toHaveBeenCalledTimes(2);
-});
-
-it('escapes titles, skips insecure URLs and refreshes the single command block', async () => {
-  write([{ ...merge, command: 'merge 12', title: '[a]*\n' + 'b'.repeat(220) },
-    { ...ask, command: 'merge 13' }, { ...ask, item: 'widgets#14', url: 'http://example.org' }]);
-  await pass();
-  expect(slack.markdown).toContain('\\[a\\]\\* ' + 'b'.repeat(195) + '](');
-  expect(slack.markdown).not.toContain('widgets#14');
-  expect(slack.markdown).toContain('## All merges in one command\n```\nmerge 12\nmerge 13\n```\n## Done this week');
-  write([{ ...merge, command: 'merge now' }, ask]);
-  await pass();
-  expect(slack.markdown).toContain('```\nmerge now\n```');
-  write([merge, ask]);
-  await pass();
-  expect(slack.markdown).not.toContain('merge');
 });
 
 it('creates no todo table without the setting', () => {
@@ -343,12 +321,12 @@ it('creates no todo table without the setting', () => {
 it('does not close a different allowed repository after the displayed ask was ticked', async () => {
   write([ask]);
   await pass();
-  slack.tick(ask.item);
+  slack.tick(ask.url);
   config.approvals!.repos.push('other/widgets');
   write([{ ...ask, url: 'https://github.com/other/widgets/issues/13' }], 1);
   await pass(1);
   expect(proposals.uncarded(start)).toEqual([]);
-  expect(slack.markdown).toContain('- [x] [Answer](https://github.com/example/widgets/issues/13)');
+  expect(slack.markdown).toContain('- [ ] [Answer which price counts.](https://github.com/other/widgets/issues/13)');
   expect(log.warn).toHaveBeenCalledWith({ event: 'todo_close_refused' });
   expect(passStatus()).toBe('partial');
 });
@@ -398,7 +376,7 @@ it('a stalled Slack call invalidates the previous result and raises an overdue a
 it('refuses a missing stored ask tick instead of proposing the same close again', async () => {
   write([ask]);
   await pass();
-  slack.tick(ask.item);
+  slack.tick(ask.url);
   await pass();
   const db = new DatabaseSync(config.state_path);
   try {
@@ -428,21 +406,3 @@ it('refuses partial stored notification state instead of sending a second mentio
   expect(passStatus()).toBe('failed');
 });
 
-it('a returned row survives an interrupted move back from Done and can finish again', async () => {
-  write([merge]);
-  await pass();
-  write([]);
-  await pass();
-  write([merge]);
-  slack.locked = 'delete';
-  await pass();
-  expect(slack.markdown.match(/widgets#12/g)).toHaveLength(2);
-  slack.locked = '';
-  await pass();
-  expect(slack.markdown.match(/widgets#12/g)).toHaveLength(1);
-  expect(slack.markdown).toContain('## To do\n- [ ] [Review]');
-  expect(slack.messages).toHaveLength(1);
-  write([]);
-  await pass();
-  expect(slack.markdown).toContain('## To do\n## Done this week\n- [x] [Review]');
-});

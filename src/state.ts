@@ -33,10 +33,11 @@ export type Pick = { model: string; picked_by: string; picked_at: string };
 export const todoItem = z.string().regex(/^[\w.-]+#[1-9]\d*$/);
 export const canvasId = z.string().regex(/^[A-Z0-9]+$/);
 const todoState = z.strictObject({
-  canvas: canvasId, generated: z.int(), last: z.int().optional(),
-  items: z.record(todoItem, z.strictObject({
+  canvas: canvasId, generated: z.int(), last: z.int().optional(), text: z.string().optional(),
+  // An entry without a link is from before 2027. An older release may have left a `moving` in it.
+  items: z.record(todoItem, z.object({
     told: z.boolean(), tick: z.int().optional(), askTick: z.uuidv4().nullable(),
-    moving: z.strictObject({ id: z.string().min(1), fromDone: z.boolean() }).optional(),
+    url: z.string().optional(), seen: z.int().optional(),
   })),
 });
 type TodoState = z.infer<typeof todoState>;

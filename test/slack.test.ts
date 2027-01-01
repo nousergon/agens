@@ -237,7 +237,7 @@ it('slack failures at start or after connecting never log a credential', async (
 it('serve retries a failed canvas read five minutes from startup even after a slow response', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agens-canvas-'));
   const items_path = join(dir, 'items.json');
-  const settings: Config = { ...config(dir, 0), channels: ['CEXAMPLE'], todo: { channel: 'CEXAMPLE', items_path,
+  const settings: Config = { ...config(dir, 0), channels: ['CEXAMPLE'], todo: { channel: 'CEXAMPLE', items_path, title: 'To-do list',
     tell: { users: ['UREADER'], timezone: 'UTC', from_hour: 8, to_hour: 18, every_minutes: 60 } } };
   const state = new State(settings);
   vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
@@ -249,12 +249,13 @@ it('serve retries a failed canvas read five minutes from startup even after a sl
   vi.spyOn(WebClient.prototype, 'apiCall').mockImplementation(async (method) => {
     if (method === 'auth.test') return { ok: true, user_id: settings.bot_user, bot_id: 'BBOT' };
     if (method === 'conversations.info') return { ok: true, channel: { properties: { canvas: { file_id: 'FCANVAS' } } } };
+    if (method === 'canvases.edit') return { ok: true };
     if (method !== 'canvases.getContent') throw new Error('unexpected Slack method');
     if (++reads === 1) {
       await new Promise((resolve) => setTimeout(resolve, 1000));
       throw Object.assign(new Error('private'), { data: { error: 'canvas_not_found' } });
     }
-    return { ok: true, document_content: { markdown: '## To do\n## Done this week' } };
+    return { ok: true, content: '# To-do list\n\n## Nothing to do right now' };
   });
   vi.useFakeTimers();
   try {
@@ -389,7 +390,7 @@ describe('slack app manifest', () => {
   });
 
   it('todo adds the same canvas and channel grants to the manifest and the scope check', async () => {
-    const settings: Config = { ...base, channels: ['CEXAMPLE'], todo: { channel: 'CEXAMPLE', items_path: 'items.json',
+    const settings: Config = { ...base, channels: ['CEXAMPLE'], todo: { channel: 'CEXAMPLE', items_path: 'items.json', title: 'To-do list',
       tell: { users: ['UREADER'], timezone: 'UTC', from_hour: 8, to_hour: 18, every_minutes: 60 } } };
     const granted = scopes(slackManifest(base, 'Example'));
     const extra = ['canvases:read', 'canvases:write', 'channels:read', 'groups:read'];

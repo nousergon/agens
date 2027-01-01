@@ -99,7 +99,7 @@ Run `node dist/cli.js config schema` with your pinned Agens version to print the
 
 ### Channel to-do list
 
-Set `todo.channel` to a listed channel and `todo.items_path` to a JSON file supplied by the host.
+Set `todo.channel` to a listed channel, `todo.title` to the heading of the list and `todo.items_path` to a JSON file supplied by the host.
 Set `todo.tell.users` to a nonempty list of listed users, `timezone` to a time zone such as `UTC`,
 `from_hour` and `to_hour` to the start and exclusive end of a local window (for example 9 and 17),
 and `every_minutes` to the minimum interval between mentions. Reinstall the app with
@@ -112,17 +112,24 @@ and `every_minutes` to the minimum interval between mentions. Reinstall the app 
 {
   "generated_utc": "2026-03-02T08:00:00Z",
   "rows": [
-    {"kind": "ask", "item": "widgets#12", "title": "Confirm release", "url": "https://github.com/example/widgets/issues/12", "command": null}
+    {"kind": "ask", "item": "widgets#12", "say": "Approve the release, so that the fix goes out today.",
+     "url": "https://github.com/example/widgets/issues/12", "command": null, "file": null}
   ]
 }
 ```
 
 Missing or malformed files leave the canvas alone. Agens also skips future timestamps, files older than
 an hour and snapshots older than the latest accepted one. Only HTTPS rows count.
-A fresh empty list completes all tracked items. Agens adds checkboxes to **To do**, collects
-single-line commands in **All merges in one command** and moves vanished items to **Done this week**
-with the UTC date. It removes completed lines older than seven days. A checked `merge` reopens
-if a file generated at least ten minutes after the tick was seen still lists it.
+`say` is the sentence that the reader gets; an item whose `say` is null is left out.
+
+The canvas is for its reader only. It has up to three groups in the order of the file: **Approve** (an `ask` whose
+sentence starts with Approve, Answer, Choose or Decide), **Merge** and **Run** (every other `ask`). Each item is a
+checkbox with its linked sentence. An `ask` shows its command and a link to its `file`. All commands of the merges stand
+in one block. An item that leaves the file leaves the canvas.
+Agens rewrites the whole canvas when the list changes or an item is missing, and leaves it alone otherwise. It keeps
+ticks, and moves every line that it didn't write under **Your own notes**, where code blocks are kept too. Something
+typed in the second between reading and writing is lost.
+A checked `merge` reopens if a file generated at least ten minutes after the tick was seen still lists it.
 
 Anyone who can tick an `ask` can request its closure. Restrict canvas editing accordingly.
 The displayed issue URL must match the file, GitHub host, item and a repository in `approvals.repos`. Enable
@@ -137,8 +144,8 @@ The SQLite table `todo_pass` records the latest `status` and `at` (epoch millise
 A pass starts as `running` and ends as `finished`, `partial`, `failed` or `skipped`.
 Alert on a missing record, a record older than five minutes plus scheduling slack, or a partial,
 failed or skipped pass. A pass still running after five minutes logs `todo_pass_overdue`.
-Monitor `todo_record_failed` for storage failures and `todo_skipped`, `todo_failed`,
-`todo_section_unresolved` and `todo_close_refused` for the cause of a missed update.
+Monitor `todo_record_failed` for storage failures and `todo_skipped`, `todo_failed`
+and `todo_close_refused` for the cause of a missed update.
 
 ### Scheduled posts
 

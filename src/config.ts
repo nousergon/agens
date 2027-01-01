@@ -103,7 +103,7 @@ const schema = z.object({
       '/etc/nsswitch.conf', '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives']),
   }).optional(),
   todo: z.strictObject({
-    channel: id, items_path: nonempty,
+    channel: id, items_path: nonempty, title: nonempty.default('To-do list'),
     tell: z.strictObject({
       users: z.tuple([id], id),
       timezone: nonempty.refine((timeZone) => {
