@@ -8,6 +8,7 @@ import { canvasLink } from './events.js';
 import { log } from './runtime.js';
 import { todoItem } from './state.js';
 import type { State, TodoStep } from './state.js';
+import { box, look, unticked } from './ticks.js';
 
 const row = z.object({
   kind: z.enum(['merge', 'ask']), item: todoItem, url: z.string(),
@@ -69,8 +70,8 @@ function parts(row: Row) {
   return { heading: `${group(row)}: ${first}`, rest: rest! };
 }
 
-/** The whole page below its title. */
-function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, now: number) {
+/** The whole page below its title. `draw` gives the checkbox of a step from everything that the page tells its reader to do for it. */
+function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, now: number, draw: (row: Row, words: string) => string) {
   const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
   const [day, clock] = [format({ weekday: 'short', month: 'short', day: 'numeric' }), format({ hour: 'numeric', minute: '2-digit' })];
   /** A start at midnight stands for the whole day. */
@@ -96,8 +97,10 @@ function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Ro
       const how = name === 'Merge' ? shared.has(row) || row.command ? `The command below merges [this change](${row.url}).` : `Press Merge on [the page of the change](${row.url}).`
         : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
           : row.link ? `[Open the page for it](${row.link}).` : '';
-      blocks.push(`### ${escape(heading)}`, ...[escape(rest), how].filter(Boolean));
-      if (name === 'Run') blocks.push(fence([row.command!]));
+      const text = [escape(rest), how, name === 'Run' ? fence([row.command!]) : ''].filter(Boolean);
+      const below = name !== 'Merge' ? [] : merge && shared.has(row) ? [fence([`${merge.command} ${shared.get(row)}`]), merge.note]
+        : row.command ? [fence([row.command])] : [];
+      blocks.push(`### ${escape(heading)}`, draw(row, [escape(heading), ...text, ...below].join('\n')), ...text);
     }
     if (name !== 'Merge') continue;
     const others = members.filter((row) => !shared.has(row)).flatMap(({ command }) => command ?? []);
@@ -153,10 +156,23 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   save();
   const now = clock();
   const open = new Map([...rows].filter(([, row]) => section(row, now) === 'now'));
-  const body = list(config.todo!, rows, now);
+  const name = `${channel}/${canvas}`;
+  const ticks = state.ticks(name);
+  if (ticks.length) {
+    look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), ticks);
+    for (const tick of ticks) state.saveTick(tick);
+  }
+  const pages = new Map([...rows].map(([page, row]) => [row, page]));
+  const shown = new Set<number>();
+  const body = list(config.todo!, rows, now, (row, words) => {
+    const { number, line } = box(state, name, `${row.item}, ${pages.get(row)}\n${words}`);
+    shown.add(number);
+    return line;
+  });
   let steps: TodoStep[] = [...open].map(([page, row]) => ({ page, item: row.item, heading: parts(row).heading, section: null }));
-  // The title is part of what is remembered, so that a new one reaches the canvas. So is which step is whose, as two can read alike.
-  const text = [title, JSON.stringify(steps), body].join('\n');
+  // The title is part of what is remembered, so that a new one reaches the canvas. So is which step is whose,
+  // as two can read alike. A tick isn't, as the page has it already.
+  const text = [title, JSON.stringify(steps), unticked(body)].join('\n');
   if (text !== saved.text) {
     saved.text = '';
     save();
@@ -164,6 +180,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     const edit = (change: Record<string, unknown>) => call(client, 'canvases.edit', { canvas_id: canvas, changes: [change] });
     await edit({ operation: 'replace', document_content: document(body) });
     saved.text = text;
+    for (const { number } of ticks) if (!shown.has(number)) state.dropTick(number);
     // Slack keeps the title apart from the content and takes one change per call. A list without it is still right.
     try {
       await edit({ operation: 'rename', title_content: document(title) });
