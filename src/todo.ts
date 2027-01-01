@@ -15,16 +15,20 @@ const row = z.object({
   command: z.string().min(1).refine((s) => !/[\r\n]/.test(s) && !s.includes('```')).nullable(),
   // Where its reader goes for it: a file to download, or the page with the answer.
   link: z.string().nullable(),
+  // When the reader can begin with it. Until then it waits under Scheduled, without its command.
+  starts: z.iso.datetime({ offset: true }).nullish(),
+  // When it was done. From then on the file lists it only so that the page can say so.
+  done: z.iso.datetime({ offset: true }).nullish(),
 });
 type Row = z.infer<typeof row> & { say: string };
 const file = z.object({ generated_utc: z.iso.datetime({ offset: true }), rows: z.array(row) });
 const minute = 60_000;
 export const todoInterval = 5 * minute;
-const groups = ['Approve', 'Merge', 'Run'] as const;
-const paste = 'Paste this to merge all of them';
-const pasteSome = 'Paste this to merge those that have a command';
+const groups = ['Do', 'Merge', 'Run'] as const;
+const paste = 'Paste this to merge all of them:';
+const pasteSome = 'Paste this to merge those that have a command:';
 const noCommand = 'These have no command to paste. Merge each on its page.';
-const empty = 'Nothing to do right now';
+const empty = 'Nothing to do right now.';
 const footer = 'This page is rewritten by a program. Keep notes elsewhere.'
 const document = (markdown: string) => ({ type: 'markdown', markdown });
 
@@ -53,18 +57,30 @@ function read(path: string, now: number) {
   return { generated, rows };
 }
 
-const group = ({ kind, command }: Row) => kind === 'merge' ? 'Merge' : command ? 'Run' : 'Approve';
+const group = ({ kind, command }: Row) => kind === 'merge' ? 'Merge' : command ? 'Run' : 'Do';
+const section = ({ done, starts }: Row, now: number) => done ? 'done' : starts && Date.parse(starts) > now ? 'later' : 'now';
 const fence = (commands: string[]) => '```\n' + commands.join('\n') + '\n```';
 
-/** The whole page. */
-function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>) {
-  const blocks = [`# ${title}`];
+/** The whole page below its title. */
+function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, now: number) {
+  const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
+  const [day, clock] = [format({ weekday: 'short', month: 'short', day: 'numeric' }), format({ hour: 'numeric', minute: '2-digit' })];
+  /** A start at midnight stands for the whole day. */
+  const date = (at: string) => {
+    const time = clock.format(Date.parse(at));
+    return day.format(Date.parse(at)) + (time === '12:00 AM' ? '' : `, ${time}`);
+  };
+  const line = (row: Row, at?: string | null) => {
+    const say = row.say.replace(/[\\`*_{}[\]<>#|~&$]/g, '\\$&');
+    return `- ${at ? `${date(at)} · ` : ''}**${group(row)}:** [${say}](${row.url})`;
+  };
+  const inSection = (name: ReturnType<typeof section>) => [...rows.values()].filter((row) => section(row, now) === name);
+  const open = inSection('now');
+  const blocks = ['## Now'];
   for (const name of groups) {
-    const members = [...rows.values()].filter((row) => group(row) === name);
-    if (members.length) blocks.push(`## ${name}`);
+    const members = open.filter((row) => group(row) === name);
     for (const row of members) {
-      const say = row.say.replace(/[\\`*_{}[\]<>#|~&$]/g, '\\$&');
-      blocks.push(`- [${say}](${row.url})${row.link ? ` ([open it](${row.link}))` : ''}`);
+      blocks.push(line(row) + (row.link ? ` ([open it](${row.link}))` : ''));
       if (name !== 'Merge' && row.command) blocks.push(fence([row.command]));
     }
     if (name !== 'Merge') continue;
@@ -76,11 +92,15 @@ function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, R
     const others = members.filter((row) => !shared.has(row)).flatMap(({ command }) => command ?? []);
     const commands = [...merge && shared.size ? [[merge.command, ...shared.values()].join(' ')] : [], ...others];
     const all = shared.size + others.length === members.length;
-    if (commands.length) blocks.push(`### ${all ? paste : pasteSome}`, fence(commands));
+    if (commands.length) blocks.push(all ? paste : pasteSome, fence(commands));
     else if (members.length) blocks.push(noCommand);
     if (merge && shared.size) blocks.push(merge.note);
   }
-  if (blocks.length === 1) blocks.push(`## ${empty}`);
+  if (!open.length) blocks.push(empty);
+  const later = inSection('later').sort((a, b) => Date.parse(a.starts!) - Date.parse(b.starts!));
+  if (later.length) blocks.push('## Scheduled', ...later.map((row) => line(row, row.starts)));
+  const done = inSection('done').sort((a, b) => Date.parse(b.done!) - Date.parse(a.done!));
+  if (done.length) blocks.push('## Recently completed', ...done.map((row) => line(row, row.done)));
   blocks.push(footer);
   // Items in a row are one list. A list that is cut by blank lines looks torn.
   return blocks.join('\n\n').replace(/^(- .*)\n\n(?=- )/gm, '$1\n');
@@ -101,22 +121,33 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   if (previous?.canvas !== canvas) saved.text = '';
   const save = () => state.saveTodo(saved);
   save();
-  const text = list(config.todo!, rows);
+  const body = list(config.todo!, rows, clock());
+  // The title is part of what is remembered, so that a new one reaches the canvas.
+  const text = `${title}\n${body}`;
   if (text !== saved.text) {
     saved.text = '';
     save();
     // Without a section ID Slack replaces the whole canvas, in one step.
-    await call(client, 'canvases.edit', { canvas_id: canvas, changes: [{ operation: 'replace', document_content: document(text) }] });
+    const edit = (change: Record<string, unknown>) => call(client, 'canvases.edit', { canvas_id: canvas, changes: [change] });
+    await edit({ operation: 'replace', document_content: document(body) });
     saved.text = text;
+    // Slack keeps the title apart from the content and takes one change per call. A list without it is still right.
+    try {
+      await edit({ operation: 'rename', title_content: document(title) });
+    } catch (error) {
+      log.warn({ event: 'todo_title_failed', ...failure(new FixedError('todo_pass_failed', error)) });
+    }
   }
   const now = clock();
+  // What can't be begun yet is announced when its time comes, and what is done isn't.
+  const open = new Set([...rows].filter(([, row]) => section(row, now) === 'now').map(([key]) => key));
   for (const [key, seen] of Object.entries(saved.told)) {
-    if (rows.has(key)) saved.told[key] = now;
+    if (open.has(key)) saved.told[key] = now;
     else if (now - seen > 7 * 1440 * minute) delete saved.told[key];
   }
   save();
 
-  const pending = [...rows.keys()].filter((key) => saved.told[key] === undefined);
+  const pending = [...open].filter((key) => saved.told[key] === undefined);
   const sendAt = clock();
   const hour = Number(new Intl.DateTimeFormat('en', { timeZone: tell.timezone, hour: 'numeric', hourCycle: 'h23' }).format(sendAt));
   if (!pending.length || hour < tell.from_hour || hour >= tell.to_hour ||

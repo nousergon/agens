@@ -108,7 +108,7 @@ Run `node dist/cli.js config schema` with your pinned Agens version to print the
 ### Channel to-do list
 
 Make a canvas for the list, which the bot can edit as a member of its channel, and set `todo.canvas` to its ID, the
-last part of its link. Agens replaces everything on it. Set `todo.channel` to the listed channel for the notices, `todo.title` to the heading of the list and `todo.items_path` to a JSON file supplied by the host.
+last part of its link. Agens replaces everything on it. Set `todo.channel` to the listed channel for the notices, `todo.title` to the title of the canvas and `todo.items_path` to a JSON file supplied by the host.
 Set `todo.tell.users` to a nonempty list of listed users, `timezone` to a time zone such as `UTC`,
 `from_hour` and `to_hour` to the start and exclusive end of a local window (for example 9 and 17),
 and `every_minutes` to the minimum interval between mentions. Reinstall the app with
@@ -132,10 +132,16 @@ an hour and snapshots older than the latest accepted one. An address that isn't 
 can't be used, makes the file malformed.
 `say` is the sentence that the reader gets; an item whose `say` is null is left out.
 
-The canvas is for its reader only. It has up to three groups in the order of the file: **Approve** (an `ask`), **Merge** and
-**Run** (an `ask` with a command). Each item is its linked sentence, and an `ask` shows its command and its `link`. All commands of the merges stand
-in one block, whose heading says so when a merge has no command. With `todo.merge` the pull requests
-of its `owner` share its `command`, which each follows as `repository/number`, and its `note` stands below.
+The canvas is for its reader only. It has up to three sections:
+
+- **Now:** each item is one line that begins with **Merge:**, **Run:** (an `ask` with a command) or **Do:** (any other `ask`), followed by its
+  linked sentence. An `ask` shows its command and its `link`. All commands of the merges stand in one block, and the line above it says so when a
+  merge has no command. With `todo.merge` the pull requests of its `owner` share its `command`, which each follows as
+  `repository/number`, and its `note` stands below.
+- **Scheduled:** items whose optional `starts` is still to come, by that time and without their command. A start at midnight shows only the day.
+  At that time the item moves to Now and is announced.
+- **Recently completed:** items with the optional `done`, newest first. The program that writes the file decides how long they stay.
+
 An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
 
 Nothing is read from the canvas. Agens rewrites the whole page when the list changes and leaves it alone otherwise.
