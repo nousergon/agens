@@ -4,7 +4,7 @@ import { parseArgs } from 'node:util';
 import { actCommand, keepShowing } from './act.js';
 import { collect } from './approve.js';
 import { connect } from './bash.js';
-import { configJsonSchema, forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
+import { checkConfig, configJsonSchema, forJob, loadConfig, loadRole, refuseReadableWriteToken } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { evaluate } from './eval.js';
@@ -41,6 +41,13 @@ async function main() {
   if (process.argv[2] === 'config' && process.argv[3] === 'schema') {
     parseArgs({ args: process.argv.slice(4), options: commands['config schema'].flags });
     process.stdout.write(`${JSON.stringify(configJsonSchema())}\n`);
+    return;
+  }
+  if (process.argv[2] === 'config' && process.argv[3] === 'check') {
+    const { values } = parseArgs({ args: process.argv.slice(4), options: commands['config check'].flags });
+    const result = checkConfig(required(values.config));
+    process.stdout.write(`${JSON.stringify({ event: 'config_checked', ...result })}\n`);
+    if (!result.ok) process.exitCode = 1;
     return;
   }
   process.umask(0o077);

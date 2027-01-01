@@ -31,14 +31,18 @@ function real(path: string): string {
     return resolve(path);
   }
 }
-// Neither path lies inside the other.
-const apart = (a: string, b: string) => outside(a, b) && outside(b, a);
+function outsidePath(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  return rel === '..' || rel.startsWith(`..${sep}`);
+}
 
 // Consolidation cleans the clone of untracked files, which would delete an inbox inside it.
 export function outside(path: string, root: string): boolean {
-  const rel = relative(real(root), real(path));
-  return rel === '..' || rel.startsWith(`..${sep}`);
+  return outsidePath(real(path), real(root));
 }
+// Neither path lies inside the other.
+const disjointPaths = (isOutside: typeof outside) => (a: string, b: string) => isOutside(a, b) && isOutside(b, a);
+
 // A job or teammate name: also a folder name in the wiki and part of a git author name.
 export const namePattern = /^[a-z][a-z0-9-]*$/;
 const jobName = z.string().regex(namePattern);
@@ -56,14 +60,17 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 const whenInvalid = { when: () => true };
 
 const slack = z.object({ bot_token_env: envName, app_token_env: envName });
-const schema = z.object({
+// Before deployment the pins and their paths may be absent, and path comparisons must stay lexical.
+const configSchema = <T extends z.ZodString | z.ZodOptional<z.ZodString>>(
+  deployPath: T, pin: T, apart: (a: string, b: string) => boolean,
+) => z.object({
   workspace: id,
   app: id,
   bot_user: id,
   users: z.tuple([id], id),
   channels: z.array(id),
-  context_path: nonempty,
-  context_sha256: digest,
+  context_path: deployPath,
+  context_sha256: pin,
   policy_context_path: nonempty.optional(),
   policy_context_sha256: digest.optional(),
   state_path: nonempty,
@@ -117,8 +124,8 @@ const schema = z.object({
   // gets them, because only `forJob` merges them in.
   // `teammates`: other agents' bots that may also be in the job's channel, and so may read its post.
   // `quiet`: the job posts only what a person must read. The reply NOTHING posts nothing, and its unattended writes get no card.
-  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), prompt_path: nonempty,
-    prompt_sha256: digest, quiet: z.boolean().optional(),
+  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), prompt_path: deployPath,
+    prompt_sha256: pin, quiet: z.boolean().optional(),
     timeout_s: z.int().min(10).max(3600).default(120),
     bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
       max_steps: z.int().min(1).max(50).optional() }).optional() })).optional(),
@@ -149,7 +156,7 @@ const schema = z.object({
   // The shared teammates wiki. This teammate's inbox is inbox_path/author; consolidation's prompt is pinned like a job's.
   // secret_scan_config is the gitleaks rules file every consolidation scans its staged pages with before it pushes.
   // notes_bytes caps the teammates' notes added to each request, newest first.
-  wiki: z.strictObject({ repo_path: nonempty, inbox_path: nonempty, prompt_path: nonempty, prompt_sha256: digest,
+  wiki: z.strictObject({ repo_path: deployPath, inbox_path: deployPath, prompt_path: deployPath, prompt_sha256: pin,
     author: jobName, secret_scan_config: nonempty, notes_bytes: z.int().min(0).max(65_536).default(8192) }).optional(),
   // Track leads, one run at a time per listed track. Only `agens lead` reads a track's token_file; a process that
   // calls the model refuses to start while it can read one. Track comments are read with `bash.github_app`'s
@@ -168,7 +175,7 @@ const schema = z.object({
     // For `api` tracks: the lead's pinned brief, its run deadline, and the folder its starts and results are written
     // to for the host, which starts each run and applies its plan through the operator's bot.
     // `max_steps` is the run's tool-call limit in place of `bash.max_steps`.
-    run: z.strictObject({ brief_path: nonempty, brief_sha256: digest, timeout_s: z.int().min(60).max(3600).default(2700),
+    run: z.strictObject({ brief_path: deployPath, brief_sha256: pin, timeout_s: z.int().min(60).max(3600).default(2700),
       out_path: absolute, workdir: absolute, max_steps: z.int().min(1).max(50).default(50) }).optional(),
     authors: z.tuple([login], login),
     builders: z.array(login).default([]).optional(),
@@ -357,7 +364,7 @@ const schema = z.object({
   const wiki = isRecord(config.wiki) ? config.wiki : undefined;
   if (!wiki || typeof wiki.inbox_path !== 'string' || typeof wiki.repo_path !== 'string'
     || !wiki.inbox_path.trim() || !wiki.repo_path.trim()) return;
-  if (!(outside(wiki.inbox_path, wiki.repo_path) && outside(wiki.repo_path, wiki.inbox_path))) {
+  if (!apart(wiki.inbox_path, wiki.repo_path)) {
     fail(ctx, [['wiki', 'inbox_path'], ['wiki', 'repo_path']]);
   }
 }, whenInvalid)
@@ -383,7 +390,7 @@ const schema = z.object({
   const bash = isRecord(config.bash) ? config.bash : undefined;
   if (!wiki || !bash || typeof wiki.inbox_path !== 'string' || !wiki.inbox_path.trim()
     || typeof bash.workdir !== 'string' || !bash.workdir.startsWith('/')) return;
-  if (!(outside(wiki.inbox_path, bash.workdir) && outside(bash.workdir, wiki.inbox_path))) {
+  if (!apart(wiki.inbox_path, bash.workdir)) {
     fail(ctx, [['wiki', 'inbox_path'], ['bash', 'workdir']]);
   }
 }, whenInvalid)
@@ -405,14 +412,21 @@ const schema = z.object({
     fail(ctx, paths);
     return;
   }
-  if (typeof wiki.repo_path !== 'string' || typeof wiki.inbox_path !== 'string'
-    || !wiki.repo_path.trim() || !wiki.inbox_path.trim()
-    || typeof bash.workdir !== 'string' || !bash.workdir.startsWith('/')) return;
-  if (!(apart(reports.outbox_path, bash.workdir) && apart(reports.outbox_path, wiki.repo_path)
-    && apart(reports.outbox_path, wiki.inbox_path))) {
-    fail(ctx, [['reports', 'outbox_path'], ['bash', 'workdir'], ['wiki', 'repo_path'], ['wiki', 'inbox_path']]);
+  if (typeof bash.workdir !== 'string' || !bash.workdir.startsWith('/')) return;
+  const paths = [['reports', 'outbox_path'], ['bash', 'workdir']];
+  let separate = apart(reports.outbox_path, bash.workdir);
+  for (const key of ['repo_path', 'inbox_path'] as const) {
+    const path = wiki[key];
+    if (typeof path !== 'string' || !path.trim()) continue;
+    paths.push(['wiki', key]);
+    if (!apart(reports.outbox_path, path)) separate = false;
   }
+  if (!separate) fail(ctx, paths);
 }, whenInvalid);
+
+const schema = configSchema(nonempty, digest, disjointPaths(outside));
+const checkSchema = configSchema(nonempty.optional(), digest.optional(), disjointPaths(outsidePath))
+  .strict().safeExtend({ slack: slack.strict().optional() });
 
 export type Config = z.infer<typeof schema>;
 
@@ -450,6 +464,17 @@ function configFields(issues: readonly z.core.$ZodIssue[], job?: string): Proper
     }
     return issue.code === 'unrecognized_keys' ? issue.keys.map((key) => [...path, key]) : [path];
   });
+}
+
+export function checkConfig(path: string) {
+  try {
+    const parsed = checkSchema.safeParse(readJson(path));
+    if (parsed.success) return { ok: true };
+    const error = new FixedError('invalid_config', undefined, configFields(parsed.error.issues));
+    return { ok: false, error: error.message, fields: error.fields };
+  } catch {
+    return { ok: false, error: 'invalid_config', fields: [] };
+  }
 }
 
 export function loadConfig(path: string): Config {
