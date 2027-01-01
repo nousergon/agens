@@ -42,6 +42,17 @@ function pieces(text: string): string[] {
   return piece ? [...out, piece] : out;
 }
 
+// Whole lines packed into as few sections as fit, so no line is cut unless it alone is too long for one.
+function packed(lines: string[]): string[] {
+  const out: string[] = [];
+  for (const piece of lines.flatMap(pieces)) {
+    const last = out.at(-1);
+    if (last !== undefined && last.length + 1 + piece.length <= SECTION) out[out.length - 1] = `${last}\n${piece}`;
+    else out.push(piece);
+  }
+  return out;
+}
+
 // The header comment an unattended post carries, so no reader takes it for a person's approval.
 export function header(config: Config, row: Row): string {
   const { tag, attribution } = config.approvals!.unattended!;
@@ -77,12 +88,13 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   const action = parse(row.content);
   const title = titleOf(action);
   const lines = [title];
-  if (action.kind === 'lead_start' && action.goal) lines.push(action.goal);
+  if (action.kind === 'lead_start' && action.goal) lines.push(`Goal: ${action.goal}`);
   if (action.kind === 'unit_start') {
     if (action.why) lines.push(`Why: ${action.why}`);
   } else if (action.kind === 'lead_starts') {
+    // The track comes first, so no name or goal can pass for it.
     lines.push(...action.tracks.map(({ name, goal, ...track }) =>
-      `${name ? `${name} (${trackKey(track)})` : trackKey(track)}${goal ? `: ${goal}` : ''}`),
+      [trackKey(track), ...name ? [name] : [], ...goal ? [`Goal: ${goal}`] : []].join(' · ')),
     'Each runs only when something in its track needs it.');
   } else {
     lines.push(`Repository: ${action.repo}`);
@@ -113,7 +125,7 @@ export function card(row: Row): { text: string; blocks: unknown[] } {
   const content = 'body' in action ? action.body : undefined;
   const body = pieces(content ?? '');
   if (content !== undefined) lines.push(body.length ? 'Body:' : 'Body: (empty)');
-  const blocks: unknown[] = [...pieces(lines.join('\n')).map(plain), ...body.map(plain),
+  const blocks: unknown[] = [...packed(lines).map(plain), ...body.map(plain),
     { type: 'context', elements: [{ type: 'plain_text', emoji: false,
       text: `Proposal ${row.id} · sha256 ${row.sha256} · expires ${new Date(row.expires_at).toISOString()}` }] }];
   if (row.status === 'pending') {

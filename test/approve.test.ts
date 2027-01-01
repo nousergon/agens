@@ -704,10 +704,13 @@ describe('one card for the leads of several tracks', () => {
   });
 
   it('one bad track among good ones is refused whole, before anything is stored', async () => {
+    // The config may list one issue under two spellings.
+    config.approvals!.repos.push('Example/queue');
+    config.leads!.tracks.push({ runner: 'api', repo: 'Example/queue', number: 7 });
     config.leads!.tracks.push({ runner: 'routine', repo: 'example/queue', number: 10, fire_url: 'https://routine.example', token_file: 't' });
     const first = tracks[0]!;
     const bad = (track: object) => ({ ...starts, tracks: [first, track] });
-    const slack = await offered({ 'a.json': bad({ repo: 'example/queue', number: 99 }), 'b.json': bad({ ...first, name: 'Twin' }),
+    const slack = await offered({ 'a.json': bad({ repo: 'example/queue', number: 99 }), 'b.json': bad({ ...first, repo: 'Example/queue' }),
       'c.json': bad({ repo: 'example/queue', number: 10 }), 'd.json': bad({ repo: 'example/other', number: 7 }),
       'e.json': bad({ repo: 'example/queue', number: 8, name: 'Two\nlines' }), 'f.json': { ...starts, tracks: [first] },
       'g.json': { ...starts, until: '2027-01-16' } }, now);
@@ -742,13 +745,25 @@ describe('one card for the leads of several tracks', () => {
       .filter((block) => block.type === 'section').map((block) => block.text.text).join('\n').split('\n');
     expect(slack.postMessage).toHaveBeenCalledTimes(1);
     expect(sections(pending())).toEqual(['Start 3 leads, until Sunday, January 10',
-      'Alert &lt;sorter&gt; (example/queue#7): Sort every alert', 'example/queue#8', 'Reports (example/queue#9)',
+      'example/queue#7 · Alert &lt;sorter&gt; · Goal: Sort every alert', 'example/queue#8', 'example/queue#9 · Reports',
       'Each runs only when something in its track needs it.']);
     decide(config, store, click(pending()), now);
     const [named, unnamed] = store.approved('lead_start') as [Row, Row];
-    expect(sections(named).slice(0, 2)).toEqual(['Lead of Alert &lt;sorter&gt;, until Sunday, January 10', 'Sort every alert']);
+    expect(sections(named).slice(0, 2)).toEqual(['Lead of Alert &lt;sorter&gt;, until Sunday, January 10', 'Goal: Sort every alert']);
     expect(card(named).text).toBe('Lead of Alert &lt;sorter&gt;, until Sunday, January 10 in example/queue');
     expect(sections(unnamed)[0]).toBe('Start a run of a track lead');
+  });
+
+  it('a long card cuts a track line between two sections', async () => {
+    const many = Array.from({ length: 10 }, (_, i) => ({ repo: 'example/queue', number: 12340 + i, name: '&'.repeat(60), goal: 'g'.repeat(195) }));
+    config.leads!.tracks = many.map(({ repo, number }) => ({ runner: 'api', repo, number }));
+    await offered({ 'a.json': { ...starts, tracks: many } }, now);
+    const sections = (card(pending()).blocks as { type: string; text: { text: string } }[])
+      .filter((block) => block.type === 'section').map((block) => block.text.text);
+    expect(sections.length).toBeGreaterThan(1);
+    expect(sections.every((text) => text.length <= 3000)).toBe(true);
+    expect(sections.flatMap((text) => text.split('\n')).slice(1, -1)).toEqual(many.map(({ number }) =>
+      `example/queue#${number} · ${'&amp;'.repeat(60)} · Goal: ${'g'.repeat(195)}`));
   });
 
   it('the program note names the kind with its track fields only when two tracks can use it', () => {

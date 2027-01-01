@@ -36,7 +36,9 @@ const schema = z.discriminatedUnion('kind', [
     .refine((start) => !start.until || start.runs === undefined),
   // Start the leads of several tracks. Its approval stores one approved lead_start per track.
   z.strictObject({ kind: z.literal('lead_starts'), until: z.iso.date(),
-    tracks: z.array(z.strictObject(leadTrack)).min(MIN_TRACKS).max(MAX_TRACKS).refine((tracks) => new Set(tracks.map(trackKey)).size === tracks.length) }),
+    // GitHub ignores the case of a repository's name, so two spellings of one issue are one track.
+    tracks: z.array(z.strictObject(leadTrack)).min(MIN_TRACKS).max(MAX_TRACKS)
+      .refine((tracks) => new Set(tracks.map((track) => trackKey(track).toLowerCase())).size === tracks.length) }),
 ]);
 export type Action = z.infer<typeof schema>;
 export type WriteAction = Exclude<Action, { kind: 'lead_start' | 'lead_starts' }>;
