@@ -103,7 +103,7 @@ function proposingJob() {
 
 it.each([false, true])('stores the sandbox proposal and replies under the job post (unattended: %s)', async (unattended) => {
   const { dir, run, store, postMessage, answer } = proposingJob();
-  if (unattended) config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], inboxes: [],
+  if (unattended) config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'],
     max_per_hour: 1, tag: 'agent', attribution: 'agent text' };
   // Capture the stored proposals before the card makes them disappear from the missing-card list.
   const uncarded = vi.spyOn(store, 'uncarded');
@@ -128,7 +128,7 @@ it.each([false, true])('stores the sandbox proposal and replies under the job po
 it('a quiet job with nothing to say stays out of the channel and still hands on its unattended write', async () => {
   const { dir, eventId, run, store, postMessage, answer } = proposingJob();
   config.jobs!.weekly!.quiet = true;
-  config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], inboxes: [], max_per_hour: 9, tag: 'agent', attribution: 'agent text' };
+  config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], max_per_hour: 9, tag: 'agent', attribution: 'agent text' };
   answer.mockImplementation(async () => {
     propose(dir);
     writeFileSync(join(dir, 'pull.json'), JSON.stringify({ ...comment, kind: 'github_pr_comment' }));

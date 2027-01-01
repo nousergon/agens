@@ -48,8 +48,7 @@ export function header(config: Config, row: Row): string {
 }
 
 export function outcome(row: Row): string {
-  const by = row.decided_by !== UNATTENDED ? `<@${row.decided_by}>`
-    : row.kind === 'github_pr_comment' ? 'a track inbox, without a tap' : 'the unattended issue policy, without a tap';
+  const by = row.decided_by !== UNATTENDED ? `<@${row.decided_by}>` : 'the unattended issue policy, without a tap';
   switch (row.status) {
     case 'approved': return `Approved by ${by}. Waiting for the ${row.kind === 'lead_start' ? 'lead unit' : 'executor'}.`;
     case 'rejected': return `Rejected by ${by}.`;
@@ -127,10 +126,8 @@ const fields = (row: Row) => ({ proposal: row.id, kind: row.kind, repo: row.repo
 // Intake and the executor apply the same unattended permissions.
 export function allowedUnattended(config: Config, action: Action): boolean {
   const rules = config.approvals!.unattended;
-  if (!rules?.enabled || action.kind === 'lead_start' || action.kind === 'unit_start') return false;
-  return action.kind === 'github_pr_comment'
-    ? rules.inboxes.some((listed) => listed.repo === action.repo && listed.number === action.number)
-    : !!rules.kinds?.includes(action.kind);
+  if (!rules?.enabled || action.kind === 'github_pr_comment' || action.kind === 'lead_start' || action.kind === 'unit_start') return false;
+  return !!rules.kinds?.includes(action.kind);
 }
 
 // Turns the work's proposal files into stored proposals, then posts every missing card.

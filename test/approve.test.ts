@@ -281,49 +281,27 @@ it('a card is posted on the interval once Slack recovers, and a card missing pas
   stop();
 });
 
-describe('unattended track inboxes', () => {
-  const inbox = { kind: 'github_pr_comment', repo: 'example/queue', number: 7, body: 'Next step.' };
-
-  it('with unattended off, even a listed inbox PR comment waits for a tap', async () => {
-    config.approvals!.unattended = { enabled: false, inboxes: [{ repo: 'example/queue', number: 7 }], max_per_hour: 30,
-      tag: 'agent-instruction', attribution: 'not an approval' };
-    const slack = await offered({ 'a.json': inbox });
-    expect(pending()).toMatchObject({ status: 'pending', decided_by: null });
-    expect(log.info).toHaveBeenCalledWith({ event: 'proposal_offered', proposal: pending().id, kind: 'github_pr_comment',
-      repo: 'example/queue', outcome: 'awaiting_tap' });
-    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('proposal_approve');
-  });
-
-  it('with unattended on, a listed inbox number in another allowed repository waits for a tap', async () => {
-    config.approvals!.repos = ['example/queue', 'example/other'];
-    config.approvals!.unattended = { enabled: true, inboxes: [{ repo: 'example/queue', number: 7 }], max_per_hour: 30,
-      tag: 'agent-instruction', attribution: 'not an approval' };
-    const slack = await offered({ 'a.json': { ...inbox, repo: 'example/other' } });
-    expect(pending()).toMatchObject({ status: 'pending', decided_by: null, repo: 'example/other' });
-    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('proposal_approve');
-  });
-
-  it('with unattended on, only listed inbox PR comments post without a tap, with the header, up to the hourly backstop', async () => {
-    config.approvals!.unattended = { enabled: true, inboxes: [{ repo: 'example/queue', number: 7 }], max_per_hour: 2,
-      tag: 'agent-instruction', attribution: 'not an approval' };
-    const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
-    const now = Date.now();
-    const slack = await offered({ 'a.json': inbox, 'b.json': { ...inbox, number: 8 }, 'c.json': { ...comment, number: 7 },
-      'd.json': { ...inbox, body: 'Two.' }, 'e.json': { ...inbox, body: 'Three.' } }, now);
-    const send = vi.fn<GitHub['post']>(async () => 'https://github.example/x');
-    await act(config, store, gh(send, 'pull_request'), slack.client);
-    const [first] = rows() as [Row];
-    expect(send.mock.calls.map(([action]) => action)).toEqual([
-      { ...inbox, body: `agent-instruction ${first.id} · hash ${first.sha256} · not an approval\n\nNext step.` },
-      { ...inbox, body: expect.stringMatching(/^agent-instruction [0-9a-f]{32} · hash [0-9a-f]{64} · not an approval\n\nTwo\.$/) },
-    ]);
-    expect(slack.postMessage.mock.calls.filter(([call]) => shown(call.blocks!).includes('proposal_approve'))).toHaveLength(3);
-    expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('Approved by a track inbox, without a tap.');
-    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit: 2 }));
-    // An hour later the backstop has room again.
-    await offered({ 'f.json': { ...inbox, body: 'Four.' } }, now + 3_600_001);
-    expect(pending()).toMatchObject({ status: 'approved', decided_by: 'unattended' });
-  });
+it('with unattended on, only listed kinds post without a tap, with the header, up to the hourly backstop', async () => {
+  config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], max_per_hour: 2,
+    tag: 'agent-instruction', attribution: 'not an approval' };
+  const listed = { ...comment, body: 'Next step.' };
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const now = Date.now();
+  const slack = await offered({ 'a.json': listed, 'b.json': { ...listed, kind: 'github_pr_comment' },
+    'c.json': { ...listed, body: 'Two.' }, 'd.json': { ...listed, body: 'Three.' } }, now);
+  const send = vi.fn<GitHub['post']>(async () => 'https://github.example/x');
+  await act(config, store, gh(send), slack.client);
+  const [first] = rows() as [Row];
+  expect(send.mock.calls.map(([action]) => action)).toEqual([
+    { ...listed, body: `agent-instruction ${first.id} · hash ${first.sha256} · not an approval\n\nNext step.` },
+    { ...listed, body: expect.stringMatching(/^agent-instruction [0-9a-f]{32} · hash [0-9a-f]{64} · not an approval\n\nTwo\.$/) },
+  ]);
+  expect(slack.postMessage.mock.calls.filter(([call]) => shown(call.blocks!).includes('proposal_approve'))).toHaveLength(2);
+  expect(shown(slack.postMessage.mock.calls[0]![0].blocks!)).toContain('Approved by the unattended issue policy, without a tap.');
+  expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'backstop_hit', backstop: 'unattended_max_per_hour', limit: 2 }));
+  // An hour later the backstop has room again.
+  await offered({ 'e.json': { ...listed, body: 'Four.' } }, now + 3_600_001);
+  expect(pending()).toMatchObject({ status: 'approved', decided_by: 'unattended' });
 });
 
 it('a GitHub write proposed without a write token is refused at intake, so no tap can approve one', async () => {
@@ -419,7 +397,7 @@ describe('host writes', () => {
 
   beforeEach(() => {
     delete config.approvals!.github_token_file;
-    config.approvals!.unattended = { enabled: true, inboxes: [], kinds: ['github_issue_create', 'github_issue_comment'],
+    config.approvals!.unattended = { enabled: true, kinds: ['github_issue_create', 'github_issue_comment'],
       max_per_hour: 1, tag: 'agent', attribution: 'agent text' };
     config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 12 }], authors: ['lead-bot'],
       silent_minutes: 60, max_live: 1, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
