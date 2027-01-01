@@ -4,7 +4,6 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import type { Config } from '../src/config.js';
-import { Proposals } from '../src/proposal.js';
 import { log } from '../src/runtime.js';
 import { State } from '../src/state.js';
 import { todoPass } from '../src/todo.js';
@@ -16,13 +15,6 @@ class Canvas {
   messages: string[] = [];
   locked = '';
   calls: string[] = [];
-
-  tick(words: string, checked = true) {
-    const before = this.markdown;
-    this.markdown = before.split('\n').map((line) =>
-      line.includes(words) ? line.replace(/^- \[[ x]\]/, checked ? '- [x]' : '- [ ]') : line).join('\n');
-    expect(this.markdown).not.toBe(before);
-  }
 
   async apiCall(method: string, args: Record<string, unknown> = {}) {
     this.calls.push(method);
@@ -62,9 +54,8 @@ const footer = '\n\nThis page is rewritten by a program. Keep notes elsewhere.';
 let dir: string;
 let config: Config;
 let state: State;
-let proposals: Proposals;
 let slack: Canvas;
-const pass = (at = 0) => todoPass(config, state, slack, proposals, () => start + at * minute);
+const pass = (at = 0) => todoPass(config, state, slack, () => start + at * minute);
 function write(rows: unknown[], at = 0) {
   writeFileSync(config.todo!.items_path, JSON.stringify({ rows, generated_utc: new Date(start + at * minute).toISOString() }));
 }
@@ -77,12 +68,8 @@ beforeEach(() => {
     router: { base_url: 'https://router.example/v1', key_env: 'EXAMPLE_KEY', model: 'example' },
     todo: { channel: 'CEXAMPLE', items_path: join(dir, 'items.json'), title: "Reader's list",
       tell: { users: ['UREADER'], timezone: 'Europe/Paris', from_hour: 9, to_hour: 17, every_minutes: 30 } },
-    approvals: { approvers: ['UREADER'], repos: ['example/widgets'], expire_minutes: 60, outbox_path: dir,
-      github_api_url: 'https://api.github.com', unattended: { enabled: true, kinds: ['github_issue_edit'],
-        max_per_hour: 10, inboxes: [], tag: 'example', attribution: 'example' } },
   };
   state = new State(config);
-  proposals = new Proposals(config.state_path);
   slack = new Canvas();
   vi.spyOn(log, 'info').mockImplementation(() => {});
   vi.spyOn(log, 'warn').mockImplementation(() => {});
@@ -90,7 +77,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
-  proposals.close();
   state.close();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -107,8 +93,8 @@ it('the reader gets a raw title, an empty group, a torn list or a command withou
 
 ## Merge
 
-- [ ] ${mergeLine}
-- [ ] [Merge \\[this\\]\\* too.](https://example.org/widgets/15)
+- ${mergeLine}
+- [Merge \\[this\\]\\* too.](https://example.org/widgets/15)
 
 ### Paste this to merge all of them
 
@@ -120,7 +106,7 @@ merge 15
 
 ## Run
 
-- [ ] [Run the key file, so that the old key stops.](https://github.com/example/widgets/issues/14) ([open it](https://example.org/keys.sh))
+- [Run the key file, so that the old key stops.](https://github.com/example/widgets/issues/14) ([open it](https://example.org/keys.sh))
 
 \`\`\`
 bash ~/keys.sh
@@ -128,10 +114,33 @@ bash ~/keys.sh
   expect(slack.messages).toEqual([expect.stringContaining(' 3 new ')]);
   write([ask]);
   await pass();
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}${footer}`);
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- ${askLine}${footer}`);
   write([]);
   await pass();
   expect(slack.markdown).toBe(`# Reader's list\n\n## Nothing to do right now${footer}`);
+});
+
+it('the reader pastes a command per merge', async () => {
+  config.todo!.merge = { command: 'bash yes.sh', note: "Type all. The site's own button doesn't count." };
+  write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
+  await pass();
+  expect(slack.markdown).toContain(
+    "```\nbash yes.sh widgets/12 gears/5\n```\n\nType all. The site's own button doesn't count.");
+  write([ask]);
+  await pass();
+  expect(slack.markdown).not.toContain('yes.sh');
+});
+
+it('a pass without news writes, or a command that changes by one sign stays old', async () => {
+  write([{ ...ask, command: 'deploy --dry-run' }]);
+  await Promise.all([pass(), pass()]);
+  expect(slack.calls.filter((m) => m === 'canvases.edit')).toHaveLength(1);
+  slack.calls.length = 0;
+  await pass();
+  expect(slack.calls).toEqual([]);
+  write([{ ...ask, command: 'deploy dry-run' }]);
+  await pass();
+  expect(slack.markdown).toContain('\ndeploy dry-run\n');
 });
 
 it('a canvas that somebody else filled is overwritten, or the own one is never found again', async () => {
@@ -140,6 +149,7 @@ it('a canvas that somebody else filled is overwritten, or the own one is never f
   write([ask]);
   await pass();
   expect(slack.markdown).toBe('The plan of the whole team');
+  expect(passStatus()).toBe('failed');
   expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_canvas_in_use' }));
   slack.markdown = '';
   slack.exists = false;
@@ -154,140 +164,25 @@ it('a canvas that somebody else filled is overwritten, or the own one is never f
   expect(slack.markdown).toContain(askLine);
 });
 
-it('a box in pasted code, a second link or one of two copies closes an ask', async () => {
+it('a write that fails leaves a finished item on the page or announces one that is not there', async () => {
   write([ask]);
   await pass();
-  const page = slack.markdown;
-  slack.markdown += `\n\`\`\`\n- [x] ${askLine}\n\`\`\`\n- [x] see ${askLine}\n    - [x] ${askLine}\n~~~~\n~~~ md\n- [x] ${askLine}\n~~~~\n\`\`\`\n- [x] ${askLine}`;
-  await pass();
-  expect(passStatus()).toBe('finished');
-  slack.markdown = `${page}\n- [x] ${askLine}`;
-  await pass();
-  expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_copies_disagree' }));
-  expect(proposals.uncarded(start)).toEqual([]);
-  slack.tick(ask.url);
-  await pass();
-  slack.markdown += `\n- [ ] ${askLine}`;
-  await pass();
-  slack.markdown = page.replace('- [ ]', '- [x]');
-  await pass();
-  expect(proposals.uncarded(start)).toHaveLength(1);
-});
-
-it('a command or an address that changes by one sign stays old on the canvas, or its twin gets the tick', async () => {
-  const twin = { ...ask, url: 'https://github.com/exam-ple/widgets/issues/13' };
-  write([{ ...ask, command: 'deploy --dry-run' }]);
-  await pass();
-  write([{ ...ask, command: 'deploy dry-run' }]);
-  await pass();
-  expect(slack.markdown).toContain('\ndeploy dry-run\n');
-  slack.tick(ask.url);
-  config.approvals!.repos.push('exam-ple/widgets');
-  write([twin]);
-  await pass();
-  expect(slack.markdown).toContain(`- [ ] [Answer which price counts.](${twin.url})`);
-  expect(proposals.uncarded(start)).toEqual([]);
-});
-
-it('a write that fails leaves an old line, closes an ask twice or never reopens a merge', async () => {
-  write([merge, ask]);
-  await pass();
-  slack.tick(ask.url);
-  slack.tick(merge.url);
-  await pass();
-  write([{ ...merge, say: 'Another sentence.' }], 11);
-  slack.locked = 'reply';
-  await pass(11);
-  expect(slack.markdown).toContain('- [ ] [Another sentence.]');
-  // The list goes back to what it was. The second failure doesn't reach the canvas.
-  write([merge, ask], 12);
-  slack.locked = 'edit';
-  slack.tick(merge.url);
-  await pass(12);
-  slack.locked = '';
-  await pass(13);
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}\n\n## Merge\n\n- [ ] ${mergeLine}, still open${footer}`);
-  expect(proposals.uncarded(start)).toHaveLength(1);
-});
-
-it('an ask that comes back before its ticked box could go is closed without a new tick', async () => {
-  write([ask]);
-  await pass();
-  slack.tick(ask.url);
-  await pass();
-  slack.locked = 'edit';
-  write([]);
-  await pass();
-  write([ask]);
-  await pass();
-  slack.locked = '';
-  await pass();
-  expect(proposals.uncarded(start)).toHaveLength(1);
-});
-
-it('the reader pastes a command per merge, or the note under it piles up', async () => {
-  config.todo!.merge = { command: 'bash yes.sh', note: "Type all. The site's own button doesn't count." };
-  write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
-  await pass();
-  const block = "```\nbash yes.sh widgets/12 gears/5\n```\n\nType all. The site's own button doesn't count.";
-  expect(slack.markdown).toContain(block);
-  slack.markdown = slack.markdown.replaceAll("'", '’');
-  write([merge]);
-  await pass();
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Merge\n\n- [ ] ${mergeLine}\n\n### Paste this to merge all of them\n\n${block.replace(' gears/5', '')}${footer}`);
-  write([ask]);
-  await pass();
-  expect(slack.markdown).not.toContain('yes.sh');
-});
-
-it('a pass without news overwrites what the reader just wrote, or a deleted item never comes back', async () => {
-  write([merge]);
-  await Promise.all([pass(), pass()]);
-  expect(slack.calls.filter((m) => m === 'canvases.getContent')).toHaveLength(1);
-  slack.tick(merge.url);
-  slack.calls.length = 0;
-  await pass();
-  expect(slack.calls).toEqual(['canvases.getContent']);
-  write([merge, ask]);
-  await pass();
-  expect(slack.markdown).toContain(`- [x] ${mergeLine}`);
-  slack.markdown = `# Reader's list\n\n- [ ] ${askLine}`;
-  await pass();
-  expect(slack.markdown).toContain(mergeLine);
-});
-
-it('reopens a ticked merge only with a file generated ten minutes after observation', async () => {
-  write([merge]);
-  await pass();
-  slack.tick(merge.url);
-  await pass(5);
-  write([merge], 14);
-  await pass(20);
-  expect(slack.markdown).toContain(`- [x] ${mergeLine}`);
-  write([merge], 15);
-  await pass(21);
-  await pass(22);
-  expect(slack.markdown).toContain(`- [ ] ${mergeLine}, still open`);
-  expect(slack.messages).toHaveLength(1);
-});
-
-it('a failed edit loses a tick or announces an item that is not there', async () => {
-  write([ask]);
-  await pass();
-  slack.tick(ask.url);
-  write([ask, merge]);
+  write([ask, merge], 40);
   slack.locked = 'edit';
   await pass(40);
   expect(passStatus()).toBe('failed');
   expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_pass_failed', platform: 'canvas_editing_locked' }));
   expect(JSON.stringify(vi.mocked(log.warn).mock.calls)).not.toContain('private');
   expect(slack.messages).toHaveLength(1);
-  slack.locked = '';
+  // This write arrives, but its answer doesn't. Then the list goes back to what was confirmed last.
+  slack.locked = 'reply';
   await pass(45);
-  expect(slack.markdown).toContain(`- [x] ${askLine}`);
-  expect(slack.markdown).toContain(`- [ ] ${mergeLine}`);
-  expect(slack.messages).toHaveLength(2);
-  expect(proposals.uncarded(start)).toHaveLength(1);
+  expect(slack.markdown).toContain(mergeLine);
+  slack.locked = '';
+  write([ask], 50);
+  await pass(50);
+  expect(slack.markdown).not.toContain(mergeLine);
+  expect(slack.messages).toHaveLength(1);
 });
 
 it('an item that comes back within a week is announced again', async () => {
@@ -296,69 +191,6 @@ it('an item that comes back within a week is announced again', async () => {
     await pass(day * 1440);
     expect(slack.messages).toHaveLength(day < 17 ? 1 : 2);
   }
-});
-
-it('a ticked ask needs both permissions and stores one completed close across passes', async () => {
-  write([ask]);
-  await pass();
-  slack.tick(ask.url);
-  config.approvals!.repos = ['example/other'];
-  await pass();
-  config.approvals!.repos = ['example/widgets'];
-  config.approvals!.unattended!.enabled = false;
-  await pass();
-  expect(log.warn).toHaveBeenCalledTimes(2);
-  expect(proposals.uncarded(start)).toHaveLength(0);
-  config.approvals!.unattended!.enabled = true;
-  await pass();
-  await pass();
-  const rows = proposals.uncarded(start);
-  expect(rows).toHaveLength(1);
-  expect(rows[0]).toMatchObject({ status: 'approved', decided_by: 'unattended' });
-  expect(JSON.parse(rows[0]!.content)).toEqual({ kind: 'github_issue_edit', repo: 'example/widgets',
-    number: 13, state: 'closed', reason: 'completed' });
-  expect(slack.markdown).toContain(`- [x] ${askLine}`);
-});
-
-it('a rejected ask can be ticked again without repeating a continuous tick after restart', async () => {
-  config.approvals!.unattended!.max_per_hour = 1;
-  write([ask, { ...ask, item: 'widgets#14', url: 'https://github.com/example/widgets/issues/14' }]);
-  await pass();
-  slack.tick('issues/14');
-  await pass();
-  slack.tick(ask.url);
-  await pass(5);
-  const pending = proposals.uncarded(start).find((row) => row.status === 'pending')!;
-  expect(proposals.decide(pending.id, 'rejected', 'UREADER', start + 6 * minute)).toBe(true);
-  state.close();
-  state = new State(config);
-  await pass(10);
-  expect(proposals.uncarded(start)).toHaveLength(1);
-  slack.tick(ask.url, false);
-  await pass(15);
-  slack.tick(ask.url);
-  write([ask], 65);
-  await pass(65);
-  await pass(70);
-  const retry = proposals.uncarded(start + 70 * minute);
-  expect(retry).toHaveLength(2);
-  expect(retry[1]).toMatchObject({ content: pending.content, status: 'approved', decided_by: 'unattended' });
-});
-
-it('a returned ask gets one new proposal when checked again', async () => {
-  write([ask]);
-  await pass();
-  slack.tick(ask.url);
-  await pass();
-  write([]);
-  await pass();
-  write([ask]);
-  await pass();
-  expect(proposals.uncarded(start)).toHaveLength(1);
-  slack.tick(ask.url);
-  await pass();
-  await pass();
-  expect(proposals.uncarded(start)).toHaveLength(2);
 });
 
 it('missing, broken, partial and stale snapshots never reach Slack', async () => {
@@ -404,19 +236,8 @@ it('creates no todo table without the setting', () => {
   const path = join(dir, 'other.db');
   new State({ ...config, state_path: path }).close();
   const db = new DatabaseSync(path);
-  expect(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'todo'").get()).toBeUndefined();
+  expect(db.prepare("SELECT name FROM sqlite_schema WHERE name = 'todo_list'").get()).toBeUndefined();
   db.close();
-});
-
-it('does not close a different allowed repository after the displayed ask was ticked', async () => {
-  write([ask]);
-  await pass();
-  slack.tick(ask.url);
-  config.approvals!.repos.push('other/widgets');
-  write([{ ...ask, url: 'https://github.com/other/widgets/issues/13' }], 1);
-  await pass(1);
-  expect(proposals.uncarded(start)).toEqual([]);
-  expect(slack.markdown).toContain('- [ ] [Answer which price counts.](https://github.com/other/widgets/issues/13)');
 });
 
 function passStatus() {
@@ -445,11 +266,12 @@ it('a stalled Slack call invalidates the previous result and raises an overdue a
   write([]);
   await pass();
   expect(passStatus()).toBe('finished');
+  write([ask]);
   const error = vi.spyOn(log, 'error').mockImplementation(() => {});
   const stalled = Promise.withResolvers<{ ok: boolean }>();
   vi.useFakeTimers();
   try {
-    const running = todoPass(config, state, { apiCall: () => stalled.promise }, proposals, () => start);
+    const running = todoPass(config, state, { apiCall: () => stalled.promise }, () => start);
     expect(passStatus()).toBe('running');
     await vi.advanceTimersByTimeAsync(5 * minute);
     expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'todo_pass_overdue' });
@@ -461,32 +283,11 @@ it('a stalled Slack call invalidates the previous result and raises an overdue a
   }
 });
 
-it('refuses a missing stored ask tick instead of proposing the same close again', async () => {
-  write([ask]);
-  await pass();
-  slack.tick(ask.url);
-  await pass();
-  const db = new DatabaseSync(config.state_path);
-  try {
-    db.prepare("UPDATE todo_list SET value = json_remove(value, ?)").run(`$.items."${ask.url}".askTick`);
-    const stored = () => db.prepare('SELECT value FROM todo_list').get();
-    const damaged = stored();
-    slack.calls.length = 0;
-    await pass();
-    expect(passStatus()).toBe('failed');
-    expect(slack.calls).toEqual([]);
-    expect(stored()).toEqual(damaged);
-    expect(proposals.uncarded(start)).toHaveLength(1);
-  } finally {
-    db.close();
-  }
-});
-
 it('refuses partial stored notification state instead of sending a second mention', async () => {
   write([merge]);
   await pass();
   const db = new DatabaseSync(config.state_path);
-  db.exec("UPDATE todo_list SET value = json_remove(value, '$.items')");
+  db.exec("UPDATE todo_list SET value = json_remove(value, '$.told')");
   db.close();
   slack.calls.length = 0;
   await pass();

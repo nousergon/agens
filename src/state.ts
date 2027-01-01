@@ -34,11 +34,10 @@ export const todoItem = z.string().regex(/^[\w.-]+#[1-9]\d*$/);
 export const canvasId = z.string().regex(/^[A-Z0-9]+$/);
 const todoState = z.strictObject({
   canvas: canvasId, generated: z.int(), last: z.int().optional(),
-  // The list as it was last written, with every box open. Empty while a write isn't confirmed, absent before the first.
+  // The page as it was last written. Empty while a write isn't confirmed, absent before the first.
   text: z.string().optional(),
-  items: z.record(z.url(), z.strictObject({
-    told: z.boolean(), seen: z.int(), tick: z.int().optional(), open: z.boolean().optional(), askTick: z.uuidv4().nullable(),
-  })),
+  // When each announced item was last in the file, by its link.
+  told: z.record(z.url(), z.int()),
 });
 type TodoState = z.infer<typeof todoState>;
 
@@ -106,7 +105,7 @@ export class State {
     return row && todoState.parse(JSON.parse(String(row.value)));
   }
 
-  recordTodoPass(channel: string, at: number, status: 'running' | 'finished' | 'partial' | 'failed' | 'skipped'): void {
+  recordTodoPass(channel: string, at: number, status: 'running' | 'finished' | 'failed' | 'skipped'): void {
     this.db.prepare('INSERT OR REPLACE INTO todo_pass VALUES (?, ?, ?)').run(channel, at, status);
   }
 

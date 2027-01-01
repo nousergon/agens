@@ -122,32 +122,25 @@ Missing or malformed files leave the canvas alone. Agens also skips future times
 an hour and snapshots older than the latest accepted one. Only HTTPS rows count.
 `say` is the sentence that the reader gets; an item whose `say` is null is left out.
 
-The canvas is for its reader only. It has up to three groups in the order of the file: **Approve** (an `ask` whose
-sentence starts with Answer, Approve, Choose, Decide or Tell), **Merge** and **Run** (every other `ask`). Each item is a
-checkbox with its linked sentence. An `ask` shows its command and its `link`. All commands of the merges stand
-in one block. With `todo.merge` that block is its `command` followed by each item as `repository/number`, and its `note` below it. An item that leaves the file leaves the canvas.
-The canvas belongs to Agens. It rewrites the whole page when the list changes or a box differs from what it knows, keeps ticks, and
-leaves the page alone otherwise. Notes that somebody writes there go with the next rewrite, as its last line says; Slack's version history keeps them.
+The canvas is for its reader only. It has up to three groups in the order of the file: **Approve** (an `ask`), **Merge** and
+**Run** (an `ask` with a command). Each item is its linked sentence, and an `ask` shows its command and its `link`. All commands of the merges stand
+in one block. With `todo.merge` that block is its `command` followed by each item as `repository/number`, and its `note` below it.
+An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
+
+The canvas belongs to Agens, and nothing is read from it. It rewrites the whole page when the list changes and leaves it alone otherwise.
+Notes that somebody writes there go with the next change, as its last line says; Slack's version history keeps them.
 Agens takes over no canvas that it didn't make: it logs `todo_canvas_in_use` until the channel's canvas is empty or deleted. That
 holds once for the list of a release before 2027 too.
-A box is known by the exact link of its sentence. While copies of a box disagree, the pass fails with `todo_copies_disagree` and changes nothing.
-A checked `merge` reopens if a file generated at least ten minutes after the tick was seen still lists it.
 
-Anyone who can tick an `ask` can request its closure. Restrict canvas editing accordingly.
-The displayed issue URL must match the file, GitHub host, item and a repository in `approvals.repos`. Enable
-`approvals.unattended` with `github_issue_edit` in `kinds` and run the usual approved-actions executor.
-Agens submits one proposal per observed tick. The hourly approval limit still applies.
-To retry a failed or rejected close, uncheck the box, let a pass see it unchecked, then check it again.
-If the row disappears and returns, its new checkbox also starts unchecked.
 Only the new-item notice mentions the configured users. Agens records the batch before sending,
-so a failed send can lose a notice.
+so a failed send can lose a notice. An item that returns within a week isn't announced again.
 
 The SQLite table `todo_pass` records the latest `status` and `at` (epoch milliseconds) per channel.
-A pass starts as `running` and ends as `finished`, `partial`, `failed` or `skipped`.
-Alert on a missing record, a record older than five minutes plus scheduling slack, or a partial,
+A pass starts as `running` and ends as `finished`, `failed` or `skipped`.
+Alert on a missing record, a record older than five minutes plus scheduling slack, or a
 failed or skipped pass. A pass still running after five minutes logs `todo_pass_overdue`.
-Monitor `todo_record_failed` for storage failures and `todo_skipped`, `todo_failed`
-and `todo_close_refused` for the cause of a missed update.
+Monitor `todo_record_failed` for storage failures and `todo_skipped` and `todo_failed`
+for the cause of a missed update.
 
 ### Scheduled posts
 

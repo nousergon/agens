@@ -396,7 +396,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
       keepNotices(config, app.client);
       if (config.todo) {
         // todoPass skips the tick if the previous pass is still running.
-        const tick = () => void todoPass(config, state, app.client, proposals);
+        const tick = () => void todoPass(config, state, app.client);
         tick();
         setInterval(tick, todoInterval).unref();
       }
