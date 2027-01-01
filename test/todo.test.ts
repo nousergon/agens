@@ -120,15 +120,19 @@ bash ~/keys.sh
   expect(slack.markdown).toBe(`# Reader's list\n\n## Nothing to do right now${footer}`);
 });
 
-it('the reader pastes a command per merge', async () => {
+it('the reader pastes a command per merge, or thinks that a block merges all of them', async () => {
   config.todo!.merge = { command: 'bash yes.sh', note: "Type all. The site's own button doesn't count." };
   write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
   await pass();
   expect(slack.markdown).toContain(
     "```\nbash yes.sh widgets/12 gears/5\n```\n\nType all. The site's own button doesn't count.");
+  delete config.todo!.merge;
+  write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
+  await pass();
+  expect(slack.markdown).toContain('### Paste this to merge those that have a command\n\n```\nmerge 5\n```');
   write([ask]);
   await pass();
-  expect(slack.markdown).not.toContain('yes.sh');
+  expect(slack.markdown).not.toContain('Paste');
 });
 
 it('a pass without news writes, or a command that changes by one sign stays old', async () => {
@@ -145,10 +149,12 @@ it('a pass without news writes, or a command that changes by one sign stays old'
 
 it('a canvas that somebody else filled is overwritten, or the own one is never found again', async () => {
   slack.exists = true;
-  slack.markdown = 'The plan of the whole team';
+  const plan = `The plan of the whole team, with a quote: ${footer}`;
+  slack.markdown = plan;
   write([ask]);
   await pass();
-  expect(slack.markdown).toBe('The plan of the whole team');
+  await pass();
+  expect(slack.markdown).toBe(plan);
   expect(passStatus()).toBe('failed');
   expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_canvas_in_use' }));
   slack.markdown = '';
@@ -185,8 +191,8 @@ it('a write that fails leaves a finished item on the page or announces one that 
   expect(slack.messages).toHaveLength(1);
 });
 
-it('an item that comes back within a week is announced again', async () => {
-  for (const [day, rows] of [[0, [merge]], [1, []], [7, [merge]], [8, []], [16, []], [17, [merge]]] as const) {
+it('an item that comes back within a week, or whose address changes, is announced again', async () => {
+  for (const [day, rows] of [[0, [merge]], [1, []], [7, [{ ...merge, url: `${merge.url}#top` }]], [8, []], [16, []], [17, [merge]]] as const) {
     write([...rows], day * 1440);
     await pass(day * 1440);
     expect(slack.messages).toHaveLength(day < 17 ? 1 : 2);

@@ -22,6 +22,7 @@ const minute = 60_000;
 export const todoInterval = 5 * minute;
 const groups = ['Approve', 'Merge', 'Run'] as const;
 const paste = 'Paste this to merge all of them';
+const pasteSome = 'Paste this to merge those that have a command';
 const empty = 'Nothing to do right now';
 const footer = 'This page is rewritten by a program. Keep notes elsewhere.'
 const document = (markdown: string) => ({ type: 'markdown', markdown });
@@ -40,8 +41,8 @@ function read(path: string, now: number) {
   for (const entry of data.rows) {
     const url = secure(entry.url);
     if (!url || entry.say === null) continue;
-    if (rows.has(url)) throw new TypeError();
-    rows.set(url, { ...entry, say: entry.say, url, link: entry.link && (secure(entry.link) ?? null) });
+    if (rows.has(entry.item)) throw new TypeError();
+    rows.set(entry.item, { ...entry, say: entry.say, url, link: entry.link && (secure(entry.link) ?? null) });
   }
   return { generated, rows };
 }
@@ -64,7 +65,7 @@ function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, R
     const commands = merge && members.length
       ? [[merge.command, ...members.map(({ item }) => item.replace('#', '/'))].join(' ')]
       : members.flatMap(({ command }) => command ?? []);
-    if (commands.length) blocks.push(`### ${paste}`, fence(commands), ...merge ? [merge.note] : []);
+    if (commands.length) blocks.push(`### ${merge || commands.length === members.length ? paste : pasteSome}`, fence(commands), ...merge ? [merge.note] : []);
   }
   if (blocks.length === 1) blocks.push(`## ${empty}`);
   blocks.push(footer);
@@ -94,35 +95,38 @@ async function sync(config: Config, state: State, client: Client, { generated, r
                     previous: Saved | undefined, clock: () => number) {
   const { channel, tell, title } = config.todo!;
   // Looked up again until a write is confirmed, because a canvas that is in use may be deleted to make room.
-  const canvas_id = previous?.text === undefined ? await canvas(client, channel) : previous.canvas;
-  const saved: Saved = { told: {}, ...previous, canvas: canvas_id, generated };
+  const canvas_id = previous?.own ? previous.canvas : await canvas(client, channel);
+  const saved: Saved = { own: false, told: {}, ...previous, canvas: canvas_id, generated };
+  if (previous?.canvas !== canvas_id) delete saved.text;
   const save = () => state.saveTodo(channel, saved);
   save();
   const text = list(config.todo!, rows);
   if (text !== saved.text) {
-    if (saved.text === undefined) {
+    if (!saved.own) {
       const { content } = z.object({ content: z.string() }).parse(await call(client, 'canvases.getContent', { canvas_id }));
-      // Our own page may be there already, when Slack's answer to the first write got lost.
-      if (content.trim() && !content.includes(footer)) throw new FixedError('todo_canvas_in_use');
-    } else saved.text = '';
+      // Our page may be there already, when this very canvas was empty and Slack's answer to the first write got lost.
+      if (content.trim() && !(saved.text !== undefined && content.includes(footer))) throw new FixedError('todo_canvas_in_use');
+    }
+    saved.text = '';
     save();
     // Without a section ID Slack replaces the whole canvas, in one step.
     await call(client, 'canvases.edit', { canvas_id, changes: [{ operation: 'replace', document_content: document(text) }] });
     saved.text = text;
+    saved.own = true;
   }
   const now = clock();
-  for (const [url, seen] of Object.entries(saved.told)) {
-    if (rows.has(url)) saved.told[url] = now;
-    else if (now - seen > 7 * 1440 * minute) delete saved.told[url];
+  for (const [item, seen] of Object.entries(saved.told)) {
+    if (rows.has(item)) saved.told[item] = now;
+    else if (now - seen > 7 * 1440 * minute) delete saved.told[item];
   }
   save();
 
-  const pending = [...rows.keys()].filter((url) => saved.told[url] === undefined);
+  const pending = [...rows.keys()].filter((item) => saved.told[item] === undefined);
   const sendAt = clock();
   const hour = Number(new Intl.DateTimeFormat('en', { timeZone: tell.timezone, hour: 'numeric', hourCycle: 'h23' }).format(sendAt));
   if (!pending.length || hour < tell.from_hour || hour >= tell.to_hour ||
     (saved.last !== undefined && sendAt - saved.last < tell.every_minutes * minute)) return;
-  for (const url of pending) saved.told[url] = sendAt;
+  for (const item of pending) saved.told[item] = sendAt;
   saved.last = sendAt;
   save();
   const mentions = [...new Set(tell.users)].map((user) => `<@${user}>`).join(' ');

@@ -36,8 +36,10 @@ const todoState = z.strictObject({
   canvas: canvasId, generated: z.int(), last: z.int().optional(),
   // The page as it was last written. Empty while a write isn't confirmed, absent before the first.
   text: z.string().optional(),
-  // When each announced item was last in the file, by its link.
-  told: z.record(z.url(), z.int()),
+  // Since a first write was confirmed. Until then the canvas may become somebody else's.
+  own: z.boolean(),
+  // When each announced item was last in the file.
+  told: z.record(todoItem, z.int()),
 });
 type TodoState = z.infer<typeof todoState>;
 
