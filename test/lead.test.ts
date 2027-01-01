@@ -779,6 +779,51 @@ it('more waits for the gap, starts once across overlapping checks and cannot rep
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
+const refused = { action: 'create_issue', repo: 'example/strategy', outcome: 'refused', title: 'Work', bot_reason: 'paths' };
+
+function applied(minute: number, actions?: unknown) {
+  const fire = fires.live()[0]!.fire_id;
+  fires.move(fire, ['running'], 'ended', { ended_at: minute * MIN, stopped: 'done' });
+  writeFileSync(join(folder, `outcome-${fire}.json`), JSON.stringify({ fire, outcome: 'applied', actions }));
+  return fire;
+}
+
+it('a partial refusal starts one repair after the gap on an unchanged track, even if the repair is refused', async () => {
+  const { pass, proposals, show, postMessage } = await watch(5, 'done', false);
+  try {
+    leads.gap_minutes = 5;
+    const first = applied(1, [refused, { ...refused, outcome: 'created', number: 2, extra: true }]);
+    expect(await pass(5, [sub(1)])).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    expect(fires.get(first)).toMatchObject({ outcome: 'applied', refused_count: 1 });
+    rmSync(join(folder, `outcome-${first}.json`));
+    expect(await pass(6, [sub(1)])).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'refused', item: null }]);
+    expect(fires.claimRun(fires.live()[0]!.fire_id, 6 * MIN)).toBe(true);
+    await show(6 * MIN);
+    expect(postMessage.mock.calls.at(-1)![0].text).toContain('the bot refused a part of the last plan');
+    const repair = applied(7, [refused]);
+    expect(await pass(12, [sub(1)])).toBe(true);
+    expect(fires.get(repair)?.refused_count).toBe(1);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
+it.each([
+  { kind: 'missing', actions: undefined, warnings: 0 },
+  { kind: 'malformed', actions: [refused, { ...refused, number: 'bad' }], warnings: 1 },
+])('$kind actions leave the plan applied without starting a repair', async ({ actions, warnings }) => {
+  const { pass, proposals, warn } = await watch(5, 'done', false);
+  try {
+    const fire = applied(1, actions);
+    expect(await pass(21, [sub(1)])).toBe(true);
+    expect(await pass(22, [sub(1)])).toBe(true);
+    expect(fires.get(fire)).toMatchObject({ status: 'ended', outcome: 'applied', refused_count: 0 });
+    expect(fires.live()).toHaveLength(0);
+    expect(warn).toHaveBeenCalledTimes(warnings);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
 const closedItem = (number: number, minute: number) =>
   ({ ...sub(number, minute), state: 'closed', closed_at: time(minute) });
 

@@ -323,6 +323,7 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, now: number, l
           case 'empty': return 'no open items left';
           case 'stuck': return `${item} is stuck`;
           case 'more': return 'there was more to plan';
+          case 'refused': return 'the bot refused a part of the last plan';
           case 'live': return `${item} is live`;
           case 'closed': return `${item} closed`;
           case 'added': return `${item} was added`;

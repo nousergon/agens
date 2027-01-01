@@ -29,7 +29,7 @@ export type Fire = { fire_id: string; track: string; status: Status; session_url
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
   outcome: string | null; posted: string | null; silenced_at: number | null;
   decision: string | null; stopped: string | null; action_count: number | null; run_claimed_at?: number | null;
-  more?: number | null; reasons?: string | null; watch?: string | null;
+  more?: number | null; refused_count?: number; reasons?: string | null; watch?: string | null;
   open_items?: number | null; newest_item_at?: string | null; served?: string | null; tried?: string | null };
 export type Comment = { body: string; author: string; at: number; edit?: boolean; bot?: boolean };
 
@@ -37,7 +37,7 @@ export type Comment = { body: string; author: string; at: number; edit?: boolean
 export type Routine = (text: string, signal: AbortSignal) => Promise<{ session_url: string }>;
 export type Comments = (track: Track, since: number, signal: AbortSignal) => Promise<Comment[]>;
 type ItemSummary = { open_items: number; newest_item_at: string | null; items: z.infer<typeof SubIssues> };
-type Reason = { reason: 'more' | 'live' | 'closed' | 'added' | 'sent_back' | 'answered' | 'stuck' | 'empty' | 'daily'; item: string | null };
+type Reason = { reason: 'more' | 'refused' | 'live' | 'closed' | 'added' | 'sent_back' | 'answered' | 'stuck' | 'empty' | 'daily'; item: string | null };
 type Watch = { known: Record<string, string>; held?: Record<string, number>;
   closures?: Record<string, string>; pending: Reason[]; given: string[]; empty: boolean };
 type Begun = 'ok' | 'running' | 'limit' | 'capped' | 'taken' | 'lead_daily_limit' | 'lead_expired';
@@ -96,7 +96,7 @@ export class Fires {
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['served', 'TEXT'], ['tried', 'TEXT'], ['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
       ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT'],
-      ['reasons', 'TEXT'], ['watch', 'TEXT'], ['more', 'INTEGER'],
+      ['reasons', 'TEXT'], ['watch', 'TEXT'], ['more', 'INTEGER'], ['refused_count', 'INTEGER NOT NULL DEFAULT 0'],
       ['stopped', 'TEXT'], ['action_count', 'INTEGER'], ['open_items', 'INTEGER'], ['newest_item_at', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
@@ -314,9 +314,10 @@ export class Fires {
 
   // Each settlement of an ended run's host outcome changes the run only while it is unsettled, in one statement, so of
   // two overlapping checks the first wins and the second changes nothing.
-  setOutcome(fire: string, outcome: string): boolean {
-    return this.db.prepare(`UPDATE lead_fires SET outcome = ? WHERE fire_id = ? AND status = 'ended' AND outcome IS NULL`)
-      .run(outcome, fire).changes === 1;
+  setOutcome(fire: string, outcome: string, refusedCount = 0): boolean {
+    return this.db.prepare(`UPDATE lead_fires SET outcome = ?, refused_count = ?
+      WHERE fire_id = ? AND status = 'ended' AND outcome IS NULL`)
+      .run(outcome, refusedCount, fire).changes === 1;
   }
 
   // A check that waited on GitHub must not overwrite another check's observations.
@@ -682,7 +683,10 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
 // How long an ended api run of an approved start may wait for the host to report its outcome.
 const OUTCOME_WAIT_MS = 90 * 60_000;
 const OutcomeFile = z.union([
-  z.object({ fire: z.string(), outcome: z.literal('applied') }),
+  z.object({ fire: z.string(), outcome: z.literal('applied'), actions: z.array(z.object({
+    action: z.string().min(1), repo: repoName, outcome: z.string().min(1),
+    number: z.int().positive().optional(), title: z.string().optional(), bot_reason: z.string().optional(),
+  })).nullable().catch(null).optional() }),
   z.object({ fire: z.string(), outcome: z.literal('planned') }),
   z.object({ fire: z.string(), outcome: z.literal('opened'), url: z.string().refine((url) => Buffer.byteLength(url) <= 4096).pipe(z.url()).nullish() }),
   z.object({ fire: z.string(), outcome: z.literal('failed'), reason: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/) }),
@@ -728,7 +732,12 @@ function settleOutcomes(outPath: string, fires: Fires, apiTracks: string[], now:
       continue;
     }
     if (parsed.data.outcome === 'applied' || parsed.data.outcome === 'planned') {
-      if (fires.setOutcome(run.fire_id, parsed.data.outcome)) log.info({ event: `lead_${parsed.data.outcome}`, ...fields(run) });
+      const actions = parsed.data.outcome === 'applied' ? parsed.data.actions : undefined;
+      const refused = actions?.filter((entry) => entry.outcome === 'refused').length;
+      if (fires.setOutcome(run.fire_id, parsed.data.outcome, refused)) {
+        if (actions === null) log.warn({ event: 'lead_actions_invalid', ...fields(run) });
+        log.info({ event: `lead_${parsed.data.outcome}`, ...fields(run) });
+      }
     } else if (parsed.data.outcome === 'opened') {
       if (fires.setOutcome(run.fire_id, parsed.data.url ?? 'opened')) {
         log.info({ event: 'lead_opened', ...fields(run), url: parsed.data.url ?? null });
@@ -918,6 +927,10 @@ async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSum
   }
   const reasons = [...pending];
   if (last.more && (last.action_count ?? 0) > 0 && last.outcome === 'applied') reasons.push({ reason: 'more', item: null });
+  if (last.refused_count && last.outcome === 'applied') {
+    const previous = runReasons(last);
+    if (previous.length !== 1 || previous[0]!.reason !== 'refused') reasons.push({ reason: 'refused', item: null });
+  }
   const empty = !open.size && !!prior?.empty;
   if (!open.size && !empty && !Object.keys(held).length) reasons.push({ reason: 'empty', item: null });
   if (now - since >= DAY) reasons.push({ reason: 'daily', item: null });
