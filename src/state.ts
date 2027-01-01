@@ -42,8 +42,11 @@ type TodoState = z.infer<typeof todoState>;
 // One step under Now with its heading's ID in Slack, which ends when the page is rewritten.
 const todoStep = z.strictObject({ page: z.string(), item: z.string(), heading: z.string(), section: z.string().nullable() });
 export type TodoStep = z.infer<typeof todoStep>;
-// The checkbox of a step on one list. Its number stands there for exactly these words and is never used again.
+// The checkbox of a step on one list. Its number stands there for exactly these words and is never used again. `ticked` is 0 without a tick, 1 with
+// one whose question waits, and from then on the time of the question.
 export type Tick = { number: number; list: string; words: string; ticked: number };
+/** What the agent is still to be asked about a tick: the step as it stood on the page. */
+export type Question = { number: number; words: string };
 
 export class State {
   private readonly db: DatabaseSync;
@@ -93,6 +96,8 @@ export class State {
         CREATE TABLE IF NOT EXISTS todo_steps (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), text TEXT NOT NULL, value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_ticks (number INTEGER PRIMARY KEY AUTOINCREMENT, list TEXT NOT NULL, words TEXT NOT NULL,
           ticked INTEGER NOT NULL DEFAULT 0, UNIQUE (list, words)) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_questions (number INTEGER PRIMARY KEY, list TEXT NOT NULL, words TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_thread (channel TEXT PRIMARY KEY, ts TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
       this.db.prepare('INSERT OR IGNORE INTO identity VALUES (1, ?)').run(identity);
@@ -152,12 +157,52 @@ export class State {
       ?? this.db.prepare('INSERT INTO todo_ticks (list, words) VALUES (?, ?) RETURNING *').get(list, words)) as Tick;
   }
 
-  saveTick({ number, ticked }: Tick): void {
-    this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(ticked, number);
+  /** Stores what the page shows. The question about a tick is its own from here on, so that the checkbox can go with its step. */
+  saveTicks(list: string, ticks: readonly Tick[]): void {
+    this.together(() => {
+      this.db.prepare('DELETE FROM todo_questions WHERE list <> ?').run(list);
+      for (const tick of ticks) {
+        this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(tick.ticked, tick.number);
+        if (tick.ticked === 0) this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(tick.number);
+        if (tick.ticked === 1 && tick.list.split('\n')[0] === list) {
+          this.db.prepare('INSERT OR IGNORE INTO todo_questions VALUES (?, ?, ?)').run(tick.number, list, tick.words);
+        }
+      }
+    });
+  }
+
+  /** Ends the life of a checkbox: its step gets a new one when it is drawn again. Until a page without it is confirmed it is still read there. */
+  retireTick(number: number): void {
+    this.db.prepare("UPDATE todo_ticks SET list = list || char(10) || 'retired ' || number WHERE number = ? AND instr(list, char(10)) = 0").run(number);
   }
 
   dropTick(number: number): void {
     this.db.prepare('DELETE FROM todo_ticks WHERE number = ?').run(number);
+  }
+
+  questions(): Question[] {
+    return this.db.prepare('SELECT number, words FROM todo_questions ORDER BY number').all() as Question[];
+  }
+
+  /** Turns these questions into one follow-up. */
+  askQuestions(questions: readonly Question[], ask: { channel: string; thread: string; user: string; note: string; now: number }): void {
+    this.together(() => {
+      for (const { number } of questions) {
+        this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(number);
+        this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(ask.now, number);
+      }
+      this.db.prepare('INSERT INTO reminders (channel, thread, user, note, set_at, due_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(ask.channel, ask.thread, ask.user, ask.note, ask.now, ask.now);
+    });
+  }
+
+  /** The channel's thread in which ticks are checked, unless it began before `since`. */
+  tickThread(channel: string, since: number): string | undefined {
+    return (this.db.prepare('SELECT ts FROM todo_thread WHERE channel = ? AND at >= ?').get(channel, since) as { ts: string } | undefined)?.ts;
+  }
+
+  saveTickThread(channel: string, ts: string, at: number): void {
+    this.db.prepare('INSERT OR REPLACE INTO todo_thread VALUES (?, ?, ?)').run(channel, ts, at);
   }
 
   // A job run that failed before any send is claimed again, so a retry with the same run id can
@@ -180,17 +225,12 @@ export class State {
       save();
       return;
     }
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.together(() => {
       save();
       if (wait) this.db.prepare(`INSERT INTO model_waits(event_id, model, error, notice) VALUES (?, ?, ?, ?)
         ON CONFLICT(model, error) DO NOTHING`).run(result.event_id, wait.model, result.error, wait.notice);
       if (post) this.db.prepare('INSERT INTO job_posts VALUES (?, ?, ?)').run(result.event_id, post.channel, post.thread);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   modelAnswered(model: string): void {
@@ -317,13 +357,21 @@ export class State {
   // Turns every follow-up that is due into a held request, in one transaction: from here on it is a request like a
   // person's, and `orphans` finds it if this process dies.
   dueReminders(now: number): Reminder[] {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    return this.together(() => {
       const due = this.db.prepare('DELETE FROM reminders WHERE due_at <= ? RETURNING *').all(now) as Omit<Reminder, 'event_id'>[];
       const rows = due.map((row) => ({ ...row, event_id: `reminder:${row.id}` }));
       for (const row of rows) this.hold(row.event_id, row.channel, row.thread, now);
-      this.db.exec('COMMIT');
       return rows;
+    });
+  }
+
+  /** All of a change or nothing of it. */
+  private together<T>(change: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = change();
+      this.db.exec('COMMIT');
+      return result;
     } catch (error) {
       this.db.exec('ROLLBACK');
       throw error;
