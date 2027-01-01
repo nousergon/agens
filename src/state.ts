@@ -33,11 +33,12 @@ export type Pick = { model: string; picked_by: string; picked_at: string };
 export const todoItem = z.string().regex(/^[\w.-]+#[1-9]\d*$/);
 export const canvasId = z.string().regex(/^[A-Z0-9]+$/);
 const todoState = z.strictObject({
-  canvas: canvasId, generated: z.int(), last: z.int().optional(), text: z.string().optional(),
-  // An entry without a link is from before 2027. An older release may have left a `moving` in it.
-  items: z.record(todoItem, z.object({
-    told: z.boolean(), tick: z.int().optional(), askTick: z.uuidv4().nullable(),
-    url: z.string().optional(), seen: z.int().optional(),
+  canvas: canvasId, generated: z.int(), last: z.int().optional(),
+  // What is on the canvas, and what a write that wasn't confirmed may have put there. Without `text` the canvas
+  // still holds the list of a release before 2027.
+  text: z.string().optional(), next: z.string().optional(),
+  items: z.record(z.url(), z.strictObject({
+    told: z.boolean(), seen: z.int(), tick: z.int().optional(), open: z.boolean().optional(), askTick: z.uuidv4().nullable(),
   })),
 });
 type TodoState = z.infer<typeof todoState>;
@@ -101,7 +102,9 @@ export class State {
 
   todo(channel: string): TodoState | undefined {
     const row = this.db.prepare('SELECT value FROM todo WHERE channel = ?').get(channel);
-    return row && todoState.parse(JSON.parse(String(row.value)));
+    if (!row) return;
+    const value = JSON.parse(String(row.value));
+    return todoState.parse('text' in value || 'next' in value ? value : { ...value, items: {} });
   }
 
   recordTodoPass(channel: string, at: number, status: 'running' | 'finished' | 'partial' | 'failed' | 'skipped'): void {

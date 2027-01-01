@@ -28,8 +28,11 @@ const groups = ['Approve', 'Merge', 'Run'] as const;
 const paste = 'Paste this to merge all of them';
 const empty = 'Nothing to do right now';
 const notes = 'Your own notes';
-// Slack may give a quote back as another sign, so a line of ours is known by its letters and digits.
+// Slack may give a quote back as another sign, so a line is compared by its letters and digits, and by what it is.
 const plain = (text: string) => text.replace(/[^\p{L}\p{N}]+/gu, '');
+const boxed = /^\s*[-*] \[([ xX])\] /;
+const key = (line: string) => (line.startsWith('```') ? 'code ' : /^#+ /.test(line) ? 'heading ' : boxed.test(line) ? 'box ' : 'text ')
+  + plain(line.replace(boxed, ''));
 const document = (markdown: string) => ({ type: 'markdown', markdown });
 
 function secure(address: string) {
@@ -46,8 +49,8 @@ function read(path: string, now: number) {
   for (const entry of data.rows) {
     const url = secure(entry.url);
     if (!url || entry.say === null) continue;
-    if (rows.has(entry.item)) throw new TypeError();
-    rows.set(entry.item, { ...entry, say: entry.say, url, link: entry.link && (secure(entry.link) ?? null) });
+    if (rows.has(url)) throw new TypeError();
+    rows.set(url, { ...entry, say: entry.say, url, link: entry.link && (secure(entry.link) ?? null) });
   }
   return { generated, rows };
 }
@@ -56,14 +59,14 @@ const group = ({ kind, say }: Row) =>
   kind === 'merge' ? 'Merge' : /^(?:Answer|Approve|Choose|Decide|Tell)\b/.test(say) ? 'Approve' : 'Run';
 const fence = (commands: string[]) => '```\n' + commands.join('\n') + '\n```';
 
-/** Everything above the reader's own notes. `mark` holds the box and the remark of an item. */
-function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, mark: (item: string) => [string, string]) {
+/** Everything above the reader's own notes. `mark` holds the box and the remark of the item with that link. */
+function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, mark: (url: string) => [string, string]) {
   const blocks = [`# ${title}`];
   for (const name of groups) {
     const members = [...rows.values()].filter((row) => group(row) === name);
     if (members.length) blocks.push(`## ${name}`);
     for (const row of members) {
-      const [box, remark] = mark(row.item);
+      const [box, remark] = mark(row.url);
       const say = row.say.replace(/[\\`*_{}[\]<>#|~]/g, '\\$&');
       blocks.push(`- [${box}] [${say}](${row.url})${row.link ? ` ([open it](${row.link}))` : ''}${remark}`);
       if (name !== 'Merge' && row.command) blocks.push(fence([row.command]));
@@ -116,96 +119,90 @@ async function canvas(client: Client, channel: string, title: string) {
 
 type Saved = NonNullable<ReturnType<State['todo']>>;
 
-/** The boxes of known items by their link, and the lines that the reader wrote. */
-function parse(markdown: string, { title, merge }: NonNullable<Config['todo']>, items: Saved['items']) {
-  // The last three are headings of the list before 2027; they go with the first rewrite.
-  const texts = new Set([title, ...groups, paste, empty, merge?.note ?? '', 'To do', 'All merges in one command', 'Done this week']
-    .map(plain));
-  const known = new Map(Object.entries(items).map(([item, { url }]) => [url ?? `(${item})`, item]));
+/** One line, or a whole block of code. */
+const parts = (markdown: string) => markdown.match(/^```[^\n]*\n(?:[^]*?\n)??```[^\n]*$|^.*$/gm) ?? [];
+
+/**
+ * Only a line that this program wrote is its own. Every other line, and all below the notes' heading, is the reader's.
+ * The boxes are keyed by the link of their item. A copied line counts as ticked when every copy is.
+ */
+function parse(markdown: string, written: string[]) {
+  const ours = new Map(written.flatMap(parts).map((part) => [key(part), /\]\((https:[^\s()]+)\)/.exec(part)?.[1]]));
   const boxes = new Map<string, boolean>();
-  const own: string[] = [];
-  let ours = true;
-  let fenced = false;
-  for (const line of markdown.split(/\r?\n/)) {
-    const code = line.startsWith('```');
-    const text = fenced || code ? '' : plain(line);
-    if (code) fenced = !fenced;
-    if (text === plain(notes) || (ours && text && texts.has(text))) {
-      ours = text !== plain(notes);
-      continue;
-    }
-    if (fenced || code) {
-      if (!ours) own.push(line);
-      continue;
-    }
-    const box = /^\s*[-*] \[([ xX])\] /.exec(line)?.[1];
-    const item = box && (line.match(/https:\/\/[^\s()<>]+|\([\w.-]+#\d+\)/g) ?? []).map((one) => known.get(one)).find(Boolean);
-    if (item) boxes.set(item, boxes.get(item) || box !== ' ');
-    else if (line.trim() || (own.length && !ours)) own.push(line);
-  }
-  if (fenced) throw new TypeError();
-  return { boxes, own: own.join('\n').trimEnd() };
+  const all = parts(markdown.replaceAll('\r\n', '\n'));
+  const end = all.findIndex((part) => key(part) === key(`## ${notes}`));
+  const own = all.slice(0, end < 0 ? undefined : end).filter((part) => {
+    if (!ours.has(key(part))) return part.trim();
+    const url = ours.get(key(part));
+    const box = boxed.exec(part)?.[1];
+    if (url && box) boxes.set(url, box !== ' ' && (boxes.get(url) ?? true));
+    return false;
+  });
+  if (end >= 0) own.push(...all.slice(end + 1));
+  return { boxes, own: own.join('\n').replace(/^\s*\n|\s+$/g, '') };
 }
 
 async function sync(config: Config, state: State, client: Client, proposals: Proposals | undefined,
                     input: ReturnType<typeof read>, previous: Saved | undefined, clock: () => number, refused: () => void) {
   const { channel, tell, title } = config.todo!;
   const { generated, rows } = input;
-  const saved: Saved = previous ?? { canvas: await canvas(client, channel, title), generated, items: {} };
+  const saved: Saved = previous ?? { canvas: await canvas(client, channel, title), generated, text: `# ${title}`, items: {} };
   const save = () => state.saveTodo(channel, saved);
   saved.generated = generated;
   save();
   const canvas_id = saved.canvas;
   const { content } = z.object({ content: z.string() }).parse(await call(client, 'canvases.getContent', { canvas_id }));
-  const { boxes, own } = parse(content, config.todo!, saved.items);
+  const { boxes, own } = parse(content, [saved.text ?? '', saved.next ?? '']);
   const now = clock();
 
-  const reopened = new Set<string>();
-  for (const [item, entry] of Object.entries(saved.items)) {
-    const row = rows.get(item);
-    let ticked = row && boxes.get(item) ? row.kind : undefined;
-    // A tick belongs to the issue on the canvas. Another owner can have the same short item name.
-    if (ticked === 'ask' && entry.url && entry.url !== row!.url) {
-      refused();
-      ticked = undefined;
-    }
-    entry.askTick = ticked === 'ask' ? entry.askTick ?? randomUUID() : null;
-    if (ticked !== 'merge') delete entry.tick;
-    else if (generated >= (entry.tick ??= now) + 10 * minute) {
-      reopened.add(item);
+  for (const url of rows.keys()) saved.items[url] ??= { told: false, seen: now, askTick: null };
+  for (const [url, entry] of Object.entries(saved.items)) {
+    const ticked = boxes.get(url);
+    // A tick lasts as long as its box is ticked on the canvas, also when its item left the file before the box could go.
+    if (!ticked) {
+      entry.askTick = null;
       delete entry.tick;
-    }
-    if (row) entry.seen = now;
-    else if (now - (entry.seen ??= now) > 7 * 1440 * minute && !boxes.has(item)) delete saved.items[item];
+    } else if (rows.get(url)?.kind === 'ask') entry.askTick ??= randomUUID();
+    else if (rows.has(url) && generated >= (entry.tick ??= now) + 10 * minute) entry.open = true;
+    if (rows.has(url)) entry.seen = now;
+    else if (now - entry.seen > 7 * 1440 * minute && !boxes.has(url)) delete saved.items[url];
   }
   // Keep every tick before a Slack error can interrupt the pass.
   save();
-  for (const [item, { askTick }] of Object.entries(saved.items)) {
-    if (askTick && !closeAsk(config, proposals, rows.get(item)!, askTick, now)) refused();
+  for (const [url, row] of rows) {
+    const { askTick } = saved.items[url]!;
+    if (row.kind === 'ask' && askTick && !closeAsk(config, proposals, row, askTick, now)) refused();
   }
 
-  const text = list(config.todo!, rows, () => [' ', '']);
-  if (text !== saved.text || reopened.size || [...rows.keys()].some((item) => !boxes.has(item))) {
-    const shown = list(config.todo!, rows, (item) => {
-      const { tick, askTick } = saved.items[item] ?? {};
-      return [tick !== undefined || askTick ? 'x' : ' ', reopened.has(item) ? ', still open' : ''];
-    });
-    // A link must be known before it is on the canvas, or the next pass takes its line for the reader's own.
-    for (const [item, { url }] of rows) saved.items[item] = { told: false, askTick: null, ...saved.items[item], url, seen: now };
+  const reopen = (url: string) => generated >= (saved.items[url]!.tick ?? Infinity) + 10 * minute;
+  const shown = list(config.todo!, rows, (url) =>
+    [boxes.get(url) && !reopen(url) ? 'x' : ' ', saved.items[url]!.open ? ', still open' : '']);
+  const lines = (text = '') => parts(text).map(key).join('\n');
+  if (saved.next || lines(shown) !== lines(saved.text) || [...rows.keys()].some((url) => !boxes.has(url) || reopen(url))) {
+    // Kept until a write is confirmed: a failed one may have reached the canvas, and its lines aren't the reader's.
+    saved.next = [...new Set([...parts(saved.next ?? ''), ...parts(shown)])].join('\n');
     save();
+    // The list of a release before 2027 goes as a whole. Slack's version history keeps it.
+    const kept = previous && previous.text === undefined ? '' : own;
     // Without a section ID Slack replaces the whole canvas, in one step.
     await call(client, 'canvases.edit', { canvas_id, changes: [{ operation: 'replace',
-      document_content: document(own ? `${shown}\n\n## ${notes}\n\n${own}` : shown) }] });
-    saved.text = text;
+      document_content: document(kept ? `${shown}\n\n## ${notes}\n\n${kept}` : shown) }] });
+    for (const [url, entry] of Object.entries(saved.items)) {
+      if (!rows.has(url)) entry.askTick = null;
+      else if (reopen(url)) delete entry.tick;
+    }
+    saved.text = shown;
+    delete saved.next;
     save();
+    log.info({ event: 'todo_written', items: rows.size, own_lines: kept ? kept.split('\n').length : 0 });
   }
 
-  const pending = [...rows.keys()].filter((item) => saved.items[item]?.told === false);
+  const pending = [...rows.keys()].filter((url) => !saved.items[url]!.told);
   const sendAt = clock();
   const hour = Number(new Intl.DateTimeFormat('en', { timeZone: tell.timezone, hour: 'numeric', hourCycle: 'h23' }).format(sendAt));
   if (!pending.length || hour < tell.from_hour || hour >= tell.to_hour ||
     (saved.last !== undefined && sendAt - saved.last < tell.every_minutes * minute)) return;
-  for (const item of pending) saved.items[item]!.told = true;
+  for (const url of pending) saved.items[url]!.told = true;
   saved.last = sendAt;
   save();
   const mentions = [...new Set(tell.users)].map((user) => `<@${user}>`).join(' ');

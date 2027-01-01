@@ -38,7 +38,7 @@ class Canvas {
         const [change] = args.changes as [{ document_content: { markdown: string } }];
         expect(change).toEqual({ operation: 'replace', document_content: { type: 'markdown', markdown: expect.any(String) } });
         this.markdown = change.document_content.markdown;
-        return { ok: true };
+        return { ok: this.locked !== 'reply' };
       }
       case 'chat.postMessage':
         this.messages.push(String(args.text));
@@ -131,23 +131,89 @@ bash ~/keys.sh
   expect(slack.markdown).toBe("# Reader's list\n\n## Nothing to do right now");
 });
 
-it('the list of an older release stays, or takes the reader’s own lines with it', async () => {
+it('the list of an older release stays, or its boxes close an ask that nobody ticked', async () => {
+  const db = new DatabaseSync(config.state_path);
+  db.prepare('INSERT INTO todo VALUES (?, ?)').run('CEXAMPLE', JSON.stringify({ canvas: 'FCANVAS', generated: start - minute,
+    items: { 'widgets#13': { told: true, askTick: null, moving: { id: 'old', fromDone: true } } } }));
+  db.close();
+  slack.markdown = `## To do\n- [ ] [Review](${merge.url}) (widgets#12)\n## Done this week\n- [x] [Old](${ask.url}) (widgets#13) 2026-03-01`;
+  write([ask]);
+  slack.locked = 'edit';
+  await pass();
+  slack.locked = '';
+  await pass();
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}`);
+  await pass();
+  expect(proposals.uncarded(start)).toEqual([]);
+});
+
+it('a line of the reader is lost or closes an ask, because it looks like one of the list', async () => {
+  const own = `- [ ] Run
+Approve?
+- [x] first look at ${ask.url}
+\`\`\`
+# my code
+\`\`\``;
+  slack.markdown = own;
   write([merge, ask]);
-  state.saveTodo('CEXAMPLE', { canvas: 'FCANVAS', generated: start - minute,
-    items: { 'widgets#9': { told: true, askTick: null }, 'widgets#12': { told: true, askTick: null } } });
-  const own = '- [ ] buy milk (private#9)\n  with  two spaces';
-  slack.markdown = `## To do\n- [ ] [Review](https://example.org/widgets/12) (widgets#12)\n${own}
-## All merges in one command\n\`\`\`\nmerge 12\n\`\`\`
-## Done this week\n- [x] [Old](https://example.org/widgets/9) (widgets#9) 2026-03-01`;
   await pass();
   const expected = `# Reader's list\n\n## Approve\n\n- [ ] ${askLine}\n\n## Merge\n\n- [ ] ${mergeLine}\n\n## Your own notes\n\n${own}`;
   expect(slack.markdown).toBe(expected);
-  expect(slack.messages).toEqual([expect.stringContaining(' 1 new ')]);
   // Slack may give the apostrophe back as another sign.
-  slack.markdown = slack.markdown.replace("Reader's", 'Reader’s') + '\n\n```\nmy code\n# no heading\n```\n### Mine';
+  const more = `\n\n## Your own notes\n- [x] ${askLine}\n  two  spaces`;
+  slack.markdown = slack.markdown.replace("Reader's", 'Reader’s') + more;
   write([ask]);
   await pass();
-  expect(slack.markdown).toBe(expected.replace(`\n\n## Merge\n\n- [ ] ${mergeLine}`, '') + '\n\n```\nmy code\n# no heading\n```\n### Mine');
+  await pass();
+  expect(slack.markdown).toBe(expected.replace(`\n\n## Merge\n\n- [ ] ${mergeLine}`, '') + more);
+  expect(proposals.uncarded(start)).toEqual([]);
+});
+
+it('one of two copies of a box is ticked and closes the ask', async () => {
+  write([ask]);
+  await pass();
+  slack.markdown += `\n- [x] ${askLine}`;
+  await pass();
+  expect(proposals.uncarded(start)).toEqual([]);
+  slack.tick(ask.url);
+  await pass();
+  expect(proposals.uncarded(start)).toHaveLength(1);
+});
+
+it('a write that fails leaves an old line, closes an ask twice or never reopens a merge', async () => {
+  write([merge, ask]);
+  await pass();
+  slack.tick(ask.url);
+  slack.tick(merge.url);
+  await pass();
+  write([{ ...merge, say: 'Another sentence.' }], 11);
+  slack.locked = 'reply';
+  await pass(11);
+  expect(slack.markdown).toContain('- [ ] [Another sentence.]');
+  // The second failure doesn't reach the canvas.
+  write([merge, ask], 12);
+  slack.locked = 'edit';
+  slack.tick(merge.url);
+  await pass(12);
+  slack.locked = '';
+  await pass(13);
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}\n\n## Merge\n\n- [ ] ${mergeLine}, still open`);
+  expect(proposals.uncarded(start)).toHaveLength(1);
+});
+
+it('an ask that comes back before its ticked box could go is closed without a new tick', async () => {
+  write([ask]);
+  await pass();
+  slack.tick(ask.url);
+  await pass();
+  slack.locked = 'edit';
+  write([]);
+  await pass();
+  write([ask]);
+  await pass();
+  slack.locked = '';
+  await pass();
+  expect(proposals.uncarded(start)).toHaveLength(1);
 });
 
 it('the reader pastes a command per merge, or the note under it piles up', async () => {
@@ -342,8 +408,6 @@ it('does not close a different allowed repository after the displayed ask was ti
   await pass(1);
   expect(proposals.uncarded(start)).toEqual([]);
   expect(slack.markdown).toContain('- [ ] [Answer which price counts.](https://github.com/other/widgets/issues/13)');
-  expect(log.warn).toHaveBeenCalledWith({ event: 'todo_close_refused' });
-  expect(passStatus()).toBe('partial');
 });
 
 function passStatus() {
@@ -395,7 +459,7 @@ it('refuses a missing stored ask tick instead of proposing the same close again'
   await pass();
   const db = new DatabaseSync(config.state_path);
   try {
-    db.prepare("UPDATE todo SET value = json_remove(value, ?)").run(`$.items."${ask.item}".askTick`);
+    db.prepare("UPDATE todo SET value = json_remove(value, ?)").run(`$.items."${ask.url}".askTick`);
     const stored = () => db.prepare('SELECT value FROM todo').get();
     const damaged = stored();
     slack.calls.length = 0;
