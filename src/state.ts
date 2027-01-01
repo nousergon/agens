@@ -39,6 +39,9 @@ const todoState = z.strictObject({
   told: z.record(z.url(), z.int()),
 });
 type TodoState = z.infer<typeof todoState>;
+// One step under Now with its heading's ID in Slack, which ends when the page is rewritten.
+const todoStep = z.strictObject({ page: z.string(), item: z.string(), heading: z.string(), section: z.string().nullable() });
+export type TodoStep = z.infer<typeof todoStep>;
 
 export class State {
   private readonly db: DatabaseSync;
@@ -85,6 +88,7 @@ export class State {
       if (config.todo) this.db.exec(`
         CREATE TABLE IF NOT EXISTS todo_list (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_pass (channel TEXT PRIMARY KEY, at INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_steps (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), text TEXT NOT NULL, value TEXT NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
       this.db.prepare('INSERT OR IGNORE INTO identity VALUES (1, ?)').run(identity);
@@ -120,6 +124,17 @@ export class State {
 
   saveTodo(value: TodoState): void {
     this.db.prepare('INSERT OR REPLACE INTO todo_list VALUES (1, ?)').run(JSON.stringify(value));
+  }
+
+  /** Only for the page that was confirmed last, on this canvas: the steps are stored with the text that they belong to. */
+  todoSteps(canvas: string): TodoStep[] {
+    const found = this.db.prepare(`SELECT todo_steps.value FROM todo_steps, todo_list
+      WHERE todo_list.value ->> 'canvas' = ? AND todo_list.value ->> 'text' = todo_steps.text`).get(canvas) as { value: string } | undefined;
+    return found ? z.array(todoStep).parse(JSON.parse(found.value)) : [];
+  }
+
+  saveTodoSteps(text: string, steps: readonly TodoStep[]): void {
+    this.db.prepare('INSERT OR REPLACE INTO todo_steps VALUES (1, ?, ?)').run(text, JSON.stringify(steps));
   }
 
   // A job run that failed before any send is claimed again, so a retry with the same run id can
