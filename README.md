@@ -126,12 +126,10 @@ The canvas is for its reader only. It has up to three groups in the order of the
 sentence starts with Answer, Approve, Choose, Decide or Tell), **Merge** and **Run** (every other `ask`). Each item is a
 checkbox with its linked sentence. An `ask` shows its command and its `link`. All commands of the merges stand
 in one block. With `todo.merge` that block is its `command` followed by each item as `repository/number`, and its `note` below it. An item that leaves the file leaves the canvas.
-Agens rewrites the whole canvas when the list changes or an item is missing, and leaves it alone otherwise. It stores
-what it wrote, and keeps ticks. Every line that it didn't write, code blocks too, moves under **Your own notes**. What stands below that
-heading is the reader's alone: a box there closes nothing. If a line of the list is copied above it, the item counts as ticked when every copy is.
-Something typed in the second between reading and writing is lost. The first pass after a release before 2027 replaces the
-old list as a whole; Slack's version history keeps it.
-`todo_written` logs the number of items and of the reader's own lines; own lines that grow by themselves mean that Slack gives the list back in another form.
+The canvas belongs to Agens. It rewrites the whole page when the list changes or a box differs from what it knows, keeps ticks, and
+leaves the page alone otherwise. Notes that somebody writes there go with the next rewrite, as its last line says; Slack's version history keeps them.
+Agens takes over no canvas that somebody else filled: it logs `todo_canvas_in_use` until that canvas is empty.
+A box is known by the exact link of its sentence. While copies of a box disagree, nothing follows from them.
 A checked `merge` reopens if a file generated at least ten minutes after the tick was seen still lists it.
 
 Anyone who can tick an `ask` can request its closure. Restrict canvas editing accordingly.

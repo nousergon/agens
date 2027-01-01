@@ -34,11 +34,11 @@ export const todoItem = z.string().regex(/^[\w.-]+#[1-9]\d*$/);
 export const canvasId = z.string().regex(/^[A-Z0-9]+$/);
 const todoState = z.strictObject({
   canvas: canvasId, generated: z.int(), last: z.int().optional(),
-  // What is on the canvas, and what a write that wasn't confirmed may have put there. Without `text` the canvas
-  // still holds the list of a release before 2027.
-  text: z.string().optional(), next: z.string().optional(),
-  items: z.record(z.url(), z.strictObject({
-    told: z.boolean(), seen: z.int(), tick: z.int().optional(), open: z.boolean().optional(), askTick: z.uuidv4().nullable(),
+  // The list as it was last written, with every box open. Without it the canvas still holds the list of a release before 2027.
+  text: z.string().optional(),
+  // By link. Entries of a release before 2027 are by item and leave with the first pass.
+  items: z.record(z.string(), z.object({
+    told: z.boolean(), seen: z.int().default(0), tick: z.int().optional(), open: z.boolean().optional(), askTick: z.uuidv4().nullable(),
   })),
 });
 type TodoState = z.infer<typeof todoState>;
@@ -102,9 +102,7 @@ export class State {
 
   todo(channel: string): TodoState | undefined {
     const row = this.db.prepare('SELECT value FROM todo WHERE channel = ?').get(channel);
-    if (!row) return;
-    const value = JSON.parse(String(row.value));
-    return todoState.parse('text' in value || 'next' in value ? value : { ...value, items: {} });
+    return row && todoState.parse(JSON.parse(String(row.value)));
   }
 
   recordTodoPass(channel: string, at: number, status: 'running' | 'finished' | 'partial' | 'failed' | 'skipped'): void {

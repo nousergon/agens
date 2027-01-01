@@ -27,12 +27,7 @@ export const todoInterval = 5 * minute;
 const groups = ['Approve', 'Merge', 'Run'] as const;
 const paste = 'Paste this to merge all of them';
 const empty = 'Nothing to do right now';
-const notes = 'Your own notes';
-// Slack may give a quote back as another sign, so a line is compared by its letters and digits, and by what it is.
-const plain = (text: string) => text.replace(/[^\p{L}\p{N}]+/gu, '');
-const boxed = /^\s*[-*] \[([ xX])\] /;
-const key = (line: string) => (line.startsWith('```') ? 'code ' : /^#+ /.test(line) ? 'heading ' : boxed.test(line) ? 'box ' : 'text ')
-  + plain(line.replace(boxed, ''));
+const footer = 'This page is rewritten by a program. Keep notes elsewhere.'
 const document = (markdown: string) => ({ type: 'markdown', markdown });
 
 function secure(address: string) {
@@ -59,7 +54,7 @@ const group = ({ kind, say }: Row) =>
   kind === 'merge' ? 'Merge' : /^(?:Answer|Approve|Choose|Decide|Tell)\b/.test(say) ? 'Approve' : 'Run';
 const fence = (commands: string[]) => '```\n' + commands.join('\n') + '\n```';
 
-/** Everything above the reader's own notes. `mark` holds the box and the remark of the item with that link. */
+/** The whole page. `mark` holds the box and the remark of the item with that link. */
 function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, mark: (url: string) => [string, string]) {
   const blocks = [`# ${title}`];
   for (const name of groups) {
@@ -78,6 +73,7 @@ function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, R
     if (commands.length) blocks.push(`### ${paste}`, fence(commands), ...merge ? [merge.note] : []);
   }
   if (blocks.length === 1) blocks.push(`## ${empty}`);
+  blocks.push(footer);
   // Boxes in a row are one list. A list that is cut by blank lines looks torn.
   return blocks.join('\n\n').replace(/^(- .*)\n\n(?=- )/gm, '$1\n');
 }
@@ -111,7 +107,12 @@ async function canvas(client: Client, channel: string, title: string) {
   const info = await call(client, 'conversations.info', { channel });
   const existing = z.object({ properties: z.object({ canvas: z.object({ file_id: canvasId }).optional() })
     .optional() }).parse(info.channel);
-  if (existing.properties?.canvas) return existing.properties.canvas.file_id;
+  if (existing.properties?.canvas) {
+    const canvas_id = existing.properties.canvas.file_id;
+    const { content } = await call(client, 'canvases.getContent', { canvas_id });
+    if (z.string().parse(content).trim()) throw new FixedError('todo_canvas_in_use');
+    return canvas_id;
+  }
   const created = await call(client, 'conversations.canvases.create', { channel_id: channel,
     document_content: document(`# ${title}`) });
   return canvasId.parse(created.canvas_id);
@@ -119,51 +120,47 @@ async function canvas(client: Client, channel: string, title: string) {
 
 type Saved = NonNullable<ReturnType<State['todo']>>;
 
-/** One line, or a whole block of code. */
-const parts = (markdown: string) => markdown.match(/^```[^\n]*\n(?:[^]*?\n)??```[^\n]*$|^.*$/gm) ?? [];
-
-/**
- * Only a line that this program wrote is its own. Every other line, and all below the notes' heading, is the reader's.
- * The boxes are keyed by the link of their item. A copied line counts as ticked when every copy is.
- */
-function parse(markdown: string, written: string[]) {
-  const ours = new Map(written.flatMap(parts).map((part) => [key(part), /\]\((https:[^\s()]+)\)/.exec(part)?.[1]]));
-  const boxes = new Map<string, boolean>();
-  const all = parts(markdown.replaceAll('\r\n', '\n'));
-  const end = all.findIndex((part) => key(part) === key(`## ${notes}`));
-  const own = all.slice(0, end < 0 ? undefined : end).filter((part) => {
-    if (!ours.has(key(part))) return part.trim();
-    const url = ours.get(key(part));
-    const box = boxed.exec(part)?.[1];
-    if (url && box) boxes.set(url, box !== ' ' && (boxes.get(url) ?? true));
-    return false;
-  });
-  if (end >= 0) own.push(...all.slice(end + 1));
-  return { boxes, own: own.join('\n').replace(/^\s*\n|\s+$/g, '') };
+/** Each item's box, known by the exact link behind its sentence. Null when copies of it disagree. */
+function parse(markdown: string) {
+  const boxes = new Map<string, boolean | null>();
+  for (const line of markdown.split(/\r?\n/)) {
+    const [, box, link = ''] = /^\s*[-*] \[([ xX])\] .*?(?<!\\)\]\((https:[^\s()]+)\)/.exec(line) ?? [];
+    const url = secure(link);
+    if (!url) continue;
+    const ticked = box !== ' ';
+    boxes.set(url, (boxes.get(url) ?? ticked) === ticked && boxes.get(url) !== null ? ticked : null);
+  }
+  return boxes;
 }
 
 async function sync(config: Config, state: State, client: Client, proposals: Proposals | undefined,
                     input: ReturnType<typeof read>, previous: Saved | undefined, clock: () => number, refused: () => void) {
   const { channel, tell, title } = config.todo!;
   const { generated, rows } = input;
-  const saved: Saved = previous ?? { canvas: await canvas(client, channel, title), generated, text: `# ${title}`, items: {} };
+  const saved: Saved = previous ?? { canvas: await canvas(client, channel, title), generated, text: '', items: {} };
   const save = () => state.saveTodo(channel, saved);
   saved.generated = generated;
   save();
   const canvas_id = saved.canvas;
   const { content } = z.object({ content: z.string() }).parse(await call(client, 'canvases.getContent', { canvas_id }));
-  const { boxes, own } = parse(content, [saved.text ?? '', saved.next ?? '']);
+  // The boxes of a release before 2027 also say what was finished, so they are no wish of the reader's.
+  const boxes = saved.text === undefined ? new Map<string, never>() : parse(content);
   const now = clock();
 
-  for (const url of rows.keys()) saved.items[url] ??= { told: false, seen: now, askTick: null };
+  for (const [url, { item }] of rows) {
+    saved.items[url] ??= { told: saved.items[item]?.told ?? false, seen: now, askTick: null };
+  }
+  const due = (url: string) => generated >= (saved.items[url]!.tick ?? Infinity) + 10 * minute;
   for (const [url, entry] of Object.entries(saved.items)) {
     const ticked = boxes.get(url);
     // A tick lasts as long as its box is ticked on the canvas, also when its item left the file before the box could go.
-    if (!ticked) {
+    if (ticked === true && rows.get(url)?.kind === 'ask') entry.askTick ??= randomUUID();
+    if (ticked === true && rows.get(url)?.kind === 'merge') entry.tick ??= now;
+    if (!ticked && ticked !== null) {
       entry.askTick = null;
       delete entry.tick;
-    } else if (rows.get(url)?.kind === 'ask') entry.askTick ??= randomUUID();
-    else if (rows.has(url) && generated >= (entry.tick ??= now) + 10 * minute) entry.open = true;
+    }
+    if (due(url)) entry.open = true;
     if (rows.has(url)) entry.seen = now;
     else if (now - entry.seen > 7 * 1440 * minute && !boxes.has(url)) delete saved.items[url];
   }
@@ -174,27 +171,19 @@ async function sync(config: Config, state: State, client: Client, proposals: Pro
     if (row.kind === 'ask' && askTick && !closeAsk(config, proposals, row, askTick, now)) refused();
   }
 
-  const reopen = (url: string) => generated >= (saved.items[url]!.tick ?? Infinity) + 10 * minute;
-  const shown = list(config.todo!, rows, (url) =>
-    [boxes.get(url) && !reopen(url) ? 'x' : ' ', saved.items[url]!.open ? ', still open' : '']);
-  const lines = (text = '') => parts(text).map(key).join('\n');
-  if (saved.next || lines(shown) !== lines(saved.text) || [...rows.keys()].some((url) => !boxes.has(url) || reopen(url))) {
-    // Kept until a write is confirmed: a failed one may have reached the canvas, and its lines aren't the reader's.
-    saved.next = [...new Set([...parts(saved.next ?? ''), ...parts(shown)])].join('\n');
-    save();
-    // The list of a release before 2027 goes as a whole. Slack's version history keeps it.
-    const kept = previous && previous.text === undefined ? '' : own;
+  const box = (url: string) => Boolean(saved.items[url]!.askTick) || (saved.items[url]!.tick !== undefined && !due(url));
+  const page = (ticks: boolean) => list(config.todo!, rows, (url) =>
+    [ticks && box(url) ? 'x' : ' ', saved.items[url]!.open ? ', still open' : '']);
+  const text = page(false);
+  if (text !== saved.text || [...rows.keys()].some((url) => boxes.get(url) !== box(url))) {
     // Without a section ID Slack replaces the whole canvas, in one step.
-    await call(client, 'canvases.edit', { canvas_id, changes: [{ operation: 'replace',
-      document_content: document(kept ? `${shown}\n\n## ${notes}\n\n${kept}` : shown) }] });
+    await call(client, 'canvases.edit', { canvas_id, changes: [{ operation: 'replace', document_content: document(page(true)) }] });
     for (const [url, entry] of Object.entries(saved.items)) {
       if (!rows.has(url)) entry.askTick = null;
-      else if (reopen(url)) delete entry.tick;
+      if (!rows.has(url) || due(url)) delete entry.tick;
     }
-    saved.text = shown;
-    delete saved.next;
+    saved.text = text;
     save();
-    log.info({ event: 'todo_written', items: rows.size, own_lines: kept ? kept.split('\n').length : 0 });
   }
 
   const pending = [...rows.keys()].filter((url) => !saved.items[url]!.told);
@@ -246,7 +235,7 @@ export async function todoPass(config: Config, state: State, client: Client, pro
     });
     state.recordTodoPass(channel, clock(), partial ? 'partial' : 'finished');
   } catch (error) {
-    log.warn({ event: 'todo_failed', ...failure(new FixedError('todo_pass_failed', error)) });
+    log.warn({ event: 'todo_failed', ...failure(error instanceof FixedError ? error : new FixedError('todo_pass_failed', error)) });
     if (started) {
       try {
         state.recordTodoPass(channel, clock(), 'failed');

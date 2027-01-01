@@ -56,6 +56,7 @@ const ask = { kind: 'ask', item: 'widgets#13', say: 'Answer which price counts.'
   url: 'https://github.com/example/widgets/issues/13', command: null, link: null };
 const mergeLine = '[A wrong price stops the order.](https://example.org/widgets/12)';
 const askLine = '[Answer which price counts.](https://github.com/example/widgets/issues/13)';
+const footer = '\n\nThis page is rewritten by a program. Keep notes elsewhere.';
 let dir: string;
 let config: Config;
 let state: State;
@@ -121,17 +122,17 @@ merge 15
 
 \`\`\`
 bash ~/keys.sh
-\`\`\``);
+\`\`\`${footer}`);
   expect(slack.messages).toEqual([expect.stringContaining(' 3 new ')]);
   write([ask]);
   await pass();
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}`);
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}${footer}`);
   write([]);
   await pass();
-  expect(slack.markdown).toBe("# Reader's list\n\n## Nothing to do right now");
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Nothing to do right now${footer}`);
 });
 
-it('the list of an older release stays, or its boxes close an ask that nobody ticked', async () => {
+it('the list of an older release stays, its boxes close an ask, or its items are announced again', async () => {
   const db = new DatabaseSync(config.state_path);
   db.prepare('INSERT INTO todo VALUES (?, ?)').run('CEXAMPLE', JSON.stringify({ canvas: 'FCANVAS', generated: start - minute,
     items: { 'widgets#13': { told: true, askTick: null, moving: { id: 'old', fromDone: true } } } }));
@@ -142,42 +143,49 @@ it('the list of an older release stays, or its boxes close an ask that nobody ti
   await pass();
   slack.locked = '';
   await pass();
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}`);
   await pass();
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}${footer}`);
   expect(proposals.uncarded(start)).toEqual([]);
+  expect(slack.messages).toEqual([]);
 });
 
-it('a line of the reader is lost or closes an ask, because it looks like one of the list', async () => {
-  const own = `- [ ] Run
-Approve?
-- [x] first look at ${ask.url}
-\`\`\`
-# my code
-\`\`\``;
-  slack.markdown = own;
-  write([merge, ask]);
-  await pass();
-  const expected = `# Reader's list\n\n## Approve\n\n- [ ] ${askLine}\n\n## Merge\n\n- [ ] ${mergeLine}\n\n## Your own notes\n\n${own}`;
-  expect(slack.markdown).toBe(expected);
-  // Slack may give the apostrophe back as another sign.
-  const more = `\n\n## Your own notes\n- [x] ${askLine}\n  two  spaces`;
-  slack.markdown = slack.markdown.replace("Reader's", 'Reader’s') + more;
+it('a canvas that somebody else filled is overwritten', async () => {
+  slack.markdown = 'The plan of the whole team';
   write([ask]);
   await pass();
-  await pass();
-  expect(slack.markdown).toBe(expected.replace(`\n\n## Merge\n\n- [ ] ${mergeLine}`, '') + more);
-  expect(proposals.uncarded(start)).toEqual([]);
+  expect(slack.markdown).toBe('The plan of the whole team');
+  expect(passStatus()).toBe('failed');
+  expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_canvas_in_use' }));
 });
 
-it('one of two copies of a box is ticked and closes the ask', async () => {
+it('a copied box closes an ask against its twin, or a repeated tick closes it twice', async () => {
   write([ask]);
   await pass();
-  slack.markdown += `\n- [x] ${askLine}`;
+  slack.markdown += `\n- [x] ${askLine}\n- [ ] ${askLine}`;
   await pass();
   expect(proposals.uncarded(start)).toEqual([]);
   slack.tick(ask.url);
   await pass();
+  slack.markdown += `\n- [ ] ${askLine}`;
+  await pass();
+  await pass();
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [x] ${askLine}${footer}`);
   expect(proposals.uncarded(start)).toHaveLength(1);
+});
+
+it('a command or an address that changes by one sign stays old on the canvas, or its twin gets the tick', async () => {
+  const twin = { ...ask, url: 'https://github.com/exam-ple/widgets/issues/13' };
+  write([{ ...ask, command: 'deploy --dry-run' }]);
+  await pass();
+  write([{ ...ask, command: 'deploy dry-run' }]);
+  await pass();
+  expect(slack.markdown).toContain('\ndeploy dry-run\n');
+  slack.tick(ask.url);
+  config.approvals!.repos.push('exam-ple/widgets');
+  write([twin]);
+  await pass();
+  expect(slack.markdown).toContain(`- [ ] [Answer which price counts.](${twin.url})`);
+  expect(proposals.uncarded(start)).toEqual([]);
 });
 
 it('a write that fails leaves an old line, closes an ask twice or never reopens a merge', async () => {
@@ -197,7 +205,7 @@ it('a write that fails leaves an old line, closes an ask twice or never reopens 
   await pass(12);
   slack.locked = '';
   await pass(13);
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}\n\n## Merge\n\n- [ ] ${mergeLine}, still open`);
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Approve\n\n- [ ] ${askLine}\n\n## Merge\n\n- [ ] ${mergeLine}, still open${footer}`);
   expect(proposals.uncarded(start)).toHaveLength(1);
 });
 
@@ -225,7 +233,7 @@ it('the reader pastes a command per merge, or the note under it piles up', async
   slack.markdown = slack.markdown.replaceAll("'", '’');
   write([merge]);
   await pass();
-  expect(slack.markdown).toBe(`# Reader's list\n\n## Merge\n\n- [ ] ${mergeLine}\n\n### Paste this to merge all of them\n\n${block.replace(' gears/5', '')}`);
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Merge\n\n- [ ] ${mergeLine}\n\n### Paste this to merge all of them\n\n${block.replace(' gears/5', '')}${footer}`);
   write([ask]);
   await pass();
   expect(slack.markdown).not.toContain('yes.sh');
