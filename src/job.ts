@@ -2,7 +2,7 @@ import { pinnedFile } from './config.js';
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import type { Router } from './router.js';
-import { modelNotices, offerProposals, proposalTurn, run, todoNote } from './runtime.js';
+import { modelNotices, offerProposals, proposalTurn, refusalsTold, run, todoNote } from './runtime.js';
 import type { Offer } from './runtime.js';
 import type { Result, State } from './state.js';
 
@@ -53,6 +53,7 @@ export async function job(config: Config, state: State, answer: Router, slack: J
       return [proposalTurn(config, offer, event_id, todoNote(config, state) + spec.prompt)];
     },
     refusal: 'job_channel_not_private',
+    answered: () => refusalsTold(config, event_id),
     // Without a post there is no thread: a card that waits for a tap then stands in the channel itself.
     deliver: async (reply) => ({ channel: spec.channel,
       thread: spec.quiet && reply.trim() === 'NOTHING' ? '' : await slack.post(spec.channel, reply) }),

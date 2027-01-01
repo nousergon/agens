@@ -1,14 +1,19 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act } from '../src/act.js';
 import { loadRole } from '../src/config.js';
 import { admit } from '../src/events.js';
 import type { Config } from '../src/config.js';
 import { Health } from '../src/health.js';
-import { FixedError } from '../src/errors.js';
+import { FixedError, ModelError } from '../src/errors.js';
 import { Catalog } from '../src/catalog.js';
+import { publishWrite } from '../src/lead-files.js';
+import { parse, Proposals } from '../src/proposal.js';
+import type { GitHubAction } from '../src/proposal.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { threadHistory } from '../src/slack.js';
 import { State } from '../src/state.js';
@@ -634,5 +639,138 @@ describe('channel thread replies', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('refused proposals', () => {
+  const HOUR = 3_600_000;
+  let store: Proposals;
+  let notes: string[];
+  let told: ReturnType<typeof vi.spyOn>;
+
+  beforeEach(() => {
+    config.bash = { workdir: join(folder, 'work') } as Config['bash'];
+    config.approvals = { approvers: ['UREADER'], repos: ['example/queue'], outbox_path: join(folder, 'work', 'outbox'),
+      expire_minutes: 60, github_token_file: join(folder, 'absent'), github_api_url: 'https://api.github.example' };
+    store = new Proposals(config.state_path);
+    notes = [];
+    told = vi.spyOn(log, 'info').mockImplementation(() => log);
+  });
+
+  afterEach(() => {
+    store.close();
+    vi.restoreAllMocks();
+  });
+
+  // Stores an approved issue and lets the host refuse it.
+  async function refused(title: string, detail?: string) {
+    const content = JSON.stringify({ kind: 'github_issue_create', repo: 'example/queue', title, body: 'Secret body', labels: [] });
+    const now = Date.now();
+    const { id } = store.add(title, content, { channel: 'C', thread: '1' }, now, now + HOUR, 100)!;
+    publishWrite(store, folder, id, parse(content) as GitHubAction);
+    writeFileSync(join(folder, `outcome-${id}.json`), JSON.stringify({ proposal: id, outcome: 'failed', reason: 'write_refused', detail }));
+    vi.spyOn(log, 'warn').mockImplementation(() => log);
+    await act(config, store, undefined, undefined);
+    expect(store.get(id)?.status).toBe('failed');
+    return { id, content, copy: join(config.approvals!.outbox_path, 'refused', `${id}.json`) };
+  }
+
+  const ask = (id: string, fail?: () => unknown) => new Runtime(config, state, async (turns) => {
+    notes.push(turns.at(-1)!.content);
+    await fail?.();
+    return { reply: 'ok', served: 'm' };
+  }, async () => {}, none, async () => {}).receive({ ...envelope, event_id: id }, signal);
+  const toldLines = () => (told.mock.calls as [{ event: string }][]).map(([line]) => line)
+    .filter((line) => line.event === 'proposal_refusal_told');
+
+  it('a refused text is lost because its agent never hears of it, or hears of it in every note', async () => {
+    const { id, content, copy } = await refused('Broken "issue"', 'files_not_paths');
+    await ask('first');
+    expect(notes[0]).toContain(`Your github_issue_create in example/queue ("Broken \\"issue\\"") was refused and not written, with the `
+      + `reason write_refused (files_not_paths): read the copy in ${copy} and repair it`);
+    expect(notes[0]).not.toContain('Secret body');
+    expect(readFileSync(copy, 'utf8')).toBe(content + '\n');
+    await ask('second');
+    expect(notes[1]).not.toContain('was refused');
+    expect(toldLines()).toEqual([{ event: 'proposal_refusal_told', proposal: id, reason: 'write_refused' }]);
+  });
+
+  it('a model error uses up the only telling, and a work beside it names the refusal too', async () => {
+    await refused('Broken');
+    await ask('first', async () => {
+      await ask('beside');
+      throw new ModelError('model_limit');
+    });
+    expect(notes[0]).toContain('reason write_refused: read');
+    expect(notes[1]).not.toContain('was refused');
+    expect(toldLines()).toEqual([]);
+    await ask('second');
+    expect(notes[2]).toContain('was refused');
+    await ask('third');
+    expect(notes[3]).not.toContain('was refused');
+  });
+
+  it('a killed work keeps its refusal for ever', async () => {
+    await refused('Broken');
+    state.claim({ event_id: 'killed', kind: 'dm' });
+    const now = Date.now();
+    const take = (id: string, at: number) => {
+      const tell = vi.fn(() => true);
+      store.takeRefusals(id, at, tell);
+      return tell.mock.calls.length;
+    };
+    // A store that fails before the commit has told nothing.
+    expect(() => store.takeRefusals('killed', now, () => { throw new Error('disk'); })).toThrow('disk');
+    expect(store.refusalsOf('killed')).toEqual([]);
+    expect(take('killed', now)).toBe(1);
+    expect(take('next', now + HOUR)).toBe(0);
+    expect(take('next', now + 2 * HOUR)).toBe(1);
+  });
+
+  it('a note of many refusals grows without limit or drops the newest', async () => {
+    for (let n = 1; n <= 6; n += 1) await refused(`Issue ${n}`);
+    await ask('first');
+    await ask('second');
+    const titles = (note: string) => [...note.matchAll(/\("(Issue \d)"\)/g)].map((match) => match[1]);
+    expect(notes.map(titles)).toEqual([['Issue 1', 'Issue 2', 'Issue 3', 'Issue 4', 'Issue 5'], ['Issue 6']]);
+  });
+
+  it('a folder the sandbox linked elsewhere receives the copy, or the refusal is lost with it', async () => {
+    await refused('Broken');
+    const elsewhere = join(folder, 'elsewhere');
+    mkdirSync(elsewhere);
+    mkdirSync(config.approvals!.outbox_path, { recursive: true });
+    const link = join(config.approvals!.outbox_path, 'refused');
+    symlinkSync(elsewhere, link);
+    expect(await ask('first')).toMatchObject({ status: 'delivered' });
+    expect(notes[0]).not.toContain('was refused');
+    expect(readdirSync(elsewhere)).toEqual([]);
+    rmSync(link);
+    await ask('second');
+    expect(notes[1]).toContain('was refused');
+  });
+
+  it('a database of the release before does not open, or tells refusals that are old or only an operator can solve', async () => {
+    config.state_path = join(folder, 'before.db');
+    const old = new DatabaseSync(config.state_path);
+    old.exec(`CREATE TABLE proposals (
+      id TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL,
+      channel TEXT NOT NULL, thread TEXT NOT NULL, card_ts TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL,
+      decided_by TEXT, decided_at INTEGER, url TEXT, error TEXT, shown TEXT, card_posting_at INTEGER, unit_state TEXT,
+      lead_checked_at INTEGER, wait_posted_at INTEGER) STRICT`);
+    const insert = old.prepare(`INSERT INTO proposals (id, kind, repo, content, sha256, channel, thread, created_at, expires_at, status,
+      decided_at, error) VALUES (?, ?, 'example/queue', ?, '', 'C', '1', 0, 0, 'failed', ?, ?)`);
+    for (const [id, kind, hours, error] of [['old', 'github_issue_comment', 25, 'write_refused'],
+      ['recent', 'github_issue_comment', 23, 'write_refused'], ['token', 'github_issue_comment', 1, 'github_token_missing'],
+      ['unit', 'unit_start', 1, 'unit_not_allowed']] as const) {
+      insert.run(id, kind, JSON.stringify({ kind, repo: 'example/queue', number: 7, body: 'B' }), Date.now() - hours * HOUR, error);
+    }
+    old.close();
+    state.close();
+    state = new State(config);
+    await ask('first');
+    expect(notes[0]!.match(/was refused/g)).toHaveLength(1);
+    expect(notes[0]).toContain('github_issue_comment in example/queue (#7)');
+    expect(notes[0]).toContain('/refused/recent.json');
   });
 });

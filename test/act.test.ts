@@ -144,6 +144,22 @@ it('a write that waits for an update reads as a failure', async () => {
   }));
 });
 
+it('a refusal detail that could carry text makes the outcome invalid, and a valid code is kept with the proposal', async () => {
+  const [row] = await approved(comment.body);
+  publishWrite(store, folder, row!.id, { ...comment, kind: 'github_pr_comment' });
+  const result = (detail?: string) => writeFileSync(join(folder, `outcome-${row!.id}.json`),
+    JSON.stringify({ proposal: row!.id, outcome: 'failed', reason: 'write_refused', detail }));
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  for (const detail of ['', 'two words', 'line\n', 'x'.repeat(65)]) {
+    result(detail);
+    expect(await act(config, store, undefined, slack)).toBe(false);
+    expect(store.get(row!.id)?.status).toBe('approved');
+  }
+  result('files_not_paths');
+  await act(config, store, undefined, slack);
+  expect(store.get(row!.id)).toMatchObject({ status: 'failed', error: 'write_refused', error_detail: 'files_not_paths' });
+});
+
 it('an executor crash mid-send leaves delivery unknown, and no later run sends it again', async () => {
   const [claimed, dropped] = await approved('First', 'Second');
   const lines: unknown[] = [];

@@ -1,3 +1,5 @@
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import pino from 'pino';
 import { cites, uncited } from './cite.js';
 import type { Config } from './config.js';
@@ -6,7 +8,8 @@ import { failure, FixedError, ModelError } from './errors.js';
 import type { Attempt } from './errors.js';
 import { admit, canvasLink, escape } from './events.js';
 import type { Event } from './events.js';
-import { proposable, proposalDir, trackKey } from './proposal.js';
+import { parse, proposable, proposalDir, Proposals, trackKey } from './proposal.js';
+import type { Row } from './proposal.js';
 import type { CallSite, Router, Turn } from './router.js';
 import type { Post, Result, State } from './state.js';
 
@@ -42,6 +45,8 @@ export type Work = {
   // Builds the turns. A throw fails the work closed with `refusal` before any model call.
   prepare: (signal: AbortSignal) => Promise<Turn[]>;
   refusal: string;
+  // The model has answered, so what its note said counts as told.
+  answered?: () => void;
   deliver: (reply: string, dated?: boolean) => Promise<void | Post>;
   model?: string;
   // A person is waiting on this reply: send a notice if the model cannot answer.
@@ -269,6 +274,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
   // A crash after this write leaves delivery unknown; a repeat cannot send again, even across
   // processes or restarts. After a restart the row counts as failed.
   state.save({ ...result, status: 'delivery_unknown', error: 'send_pending' });
+  work.answered?.();
   let post: Post | void;
   try {
     post = await work.deliver(result.reply);
@@ -402,6 +408,7 @@ export class Runtime {
           todoNote(this.config, this.state) + event.text)];
       },
       refusal: 'thread_history_failed',
+      answered: () => refusalsTold(this.config, event.event_id),
       model: this.config.router.model,
       deliver: async (reply, dated) => {
         sending = true;
@@ -477,5 +484,59 @@ export function proposalNote(config: Config, eventId: string): string {
   return `[Program note, not the person's words. An action may run without a tap under unattended rules. To propose one, write it as `
     + `one JSON object, {"kind": ..., ...}, in its own .json file in ${proposalDir(config, eventId)} (create the folder). `
     + `Kinds: ${kinds.join(', ')}. Repositories: ${approvals.repos.join(', ')}.`
-    + (tracks.length ? ` Tracks a lead_start may name: ${tracks.join(', ')}.` : '') + ']\n\n';
+    + (tracks.length ? ` Tracks a lead_start may name: ${tracks.join(', ')}.` : '') + refusalNote(config, eventId) + ']\n\n';
+}
+
+// One sentence for each refused GitHub write this work is the one to hear of. A refusal that cannot be read or copied
+// stays for a later note and never stops the answer.
+function refusalNote(config: Config, eventId: string): string {
+  return withProposals(config, eventId, (store) => {
+    let note = '';
+    store.takeRefusals(eventId, Date.now(), (row) => {
+      try {
+        const path = refusedCopy(config, row);
+        const action = parse(row.content);
+        const item = 'title' in action ? JSON.stringify(action.title) : 'number' in action ? `#${action.number}` : '';
+        note += ` Your ${row.kind} in ${row.repo} (${item}) was refused and not written, with the reason ${row.error}`
+          + `${row.error_detail ? ` (${row.error_detail})` : ''}: read the copy in ${path} and repair it and propose it again, `
+          + 'or leave it if it is no longer needed.';
+        return true;
+      } catch (error) {
+        log.warn({ event: 'proposal_refusal_untold', proposal: row.id, ...failure(error) });
+        return false;
+      }
+    });
+    return note;
+  }) ?? '';
+}
+
+// The refused proposal as it was stored, beside the folders that intake reads. The sandbox can write here too, so a
+// link it left is neither followed nor written through.
+function refusedCopy(config: Config, row: Row): string {
+  const folder = join(config.approvals!.outbox_path, 'refused');
+  mkdirSync(folder, { recursive: true, mode: 0o700 });
+  if (outside(folder, config.bash!.workdir)) throw new FixedError('refused_folder_outside');
+  const path = join(folder, `${row.id}.json`);
+  rmSync(path, { force: true });
+  writeFileSync(path, row.content + '\n', { flag: 'wx', mode: 0o600 });
+  return path;
+}
+
+export function refusalsTold(config: Config, eventId: string): void {
+  if (!config.approvals) return;
+  withProposals(config, eventId, (store) => {
+    for (const row of store.refusalsOf(eventId)) log.info({ event: 'proposal_refusal_told', proposal: row.id, reason: row.error });
+  });
+}
+
+function withProposals<T>(config: Config, eventId: string, use: (store: Proposals) => T): T | undefined {
+  let store: Proposals | undefined;
+  try {
+    store = new Proposals(config.state_path);
+    return use(store);
+  } catch (error) {
+    log.warn({ event: 'proposal_refusals_unread', event_id: eventId, ...failure(error) });
+  } finally {
+    store?.close();
+  }
 }

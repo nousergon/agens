@@ -106,7 +106,8 @@ function settleWrite(store: Proposals, row: Row, directory: string): boolean {
       return false;
     }
     const error = result.outcome === 'failed' ? result.reason : null;
-    if (store.settleWrite(row.id, 'url' in result ? result.url : null, error, 'state' in result ? result.state : null)) {
+    const detail = 'detail' in result ? result.detail ?? null : null;
+    if (store.settleWrite(row.id, 'url' in result ? result.url : null, error, 'state' in result ? result.state : null, detail)) {
       log.info({ event: 'action_finished', ...fields(row), outcome: result.outcome, error });
     }
     return !error;

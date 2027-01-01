@@ -152,12 +152,15 @@ export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
   lead_checked_at?: number | null; unit_state: string | null; url: string | null; error: string | null; shown: string | null;
+  error_detail?: string | null;
 };
 export const UNATTENDED = 'unattended';
 // The card_ts of a write that no post in Slack shows. Its outcome is in the log.
 export const NO_CARD = '';
 // Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
 const IN_FLIGHT_MS = 15 * 60_000;
+// The longest a work may run is an hour (a job's `timeout_s`), so a note taken before this was cut short by a kill.
+const NOTE_MS = 65 * 60_000;
 // What `shown` holds after a late notice.
 const LATE = 'approved:late';
 // How far back an expired card is still updated: cards that expired before `shown` recorded them are shown once.
@@ -192,7 +195,9 @@ export class Proposals {
     // The last shown lead outcome, and the lease shared by serving and one-shot card posters.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
     for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT'],
-      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER']]) {
+      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER'],
+      // The code beside `error`, when the proposal ended, and the work whose note names its refusal.
+      ['error_detail', 'TEXT'], ['ended_at', 'INTEGER'], ['told_by', 'TEXT'], ['told_at', 'INTEGER']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
@@ -353,10 +358,10 @@ export class Proposals {
     rmSync(unsent, { force: true });
   }
 
-  settleWrite(id: string, url: string | null, error: string | null, state: string | null): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ?, unit_state = ?
+  settleWrite(id: string, url: string | null, error: string | null, state: string | null, detail: string | null): boolean {
+    return this.db.prepare(`UPDATE proposals SET status = ?, url = ?, error = ?, unit_state = ?, error_detail = ?, ended_at = ?
       WHERE id = ? AND status = 'approved' AND id IN (SELECT id FROM host_writes)`)
-      .run(error ? 'failed' : 'done', url, error, state, id).changes === 1;
+      .run(error ? 'failed' : 'done', url, error, state, detail, Date.now(), id).changes === 1;
   }
 
   // Only host writes have thread outcomes. A crashed Slack sender's lease expires.
@@ -398,13 +403,44 @@ export class Proposals {
 
   // Refused before any claim, so nothing was sent.
   refuse(id: string, error: string, checkedAt?: number): boolean {
-    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?, lead_checked_at = COALESCE(?, lead_checked_at)
+    return this.db.prepare(`UPDATE proposals SET status = 'failed', error = ?, lead_checked_at = COALESCE(?, lead_checked_at), ended_at = ?
       WHERE id = ? AND status = 'approved' AND id NOT IN (SELECT id FROM host_writes)`)
-      .run(error, checkedAt ?? null, id).changes === 1;
+      .run(error, checkedAt ?? null, Date.now(), id).changes === 1;
   }
 
   finish(id: string, status: 'done' | 'failed' | 'delivery_unknown', url: string | null, error: string | null): void {
-    this.db.prepare('UPDATE proposals SET status = ?, url = ?, error = ? WHERE id = ?').run(status, url, error, id);
+    this.db.prepare('UPDATE proposals SET status = ?, url = ?, error = ?, ended_at = ? WHERE id = ?').run(status, url, error, Date.now(), id);
+  }
+
+  // Gives one work the oldest refused GitHub writes of the last day that no other work has told or is telling. The
+  // work's own event says how it ended, so one that failed, waits or was cut short needs no write to give them back.
+  // Left out are the refusals only an operator can solve. Rows from before `ended_at` count from their approval.
+  // `tell` runs before the commit: false gives one back, and a throw gives back all.
+  takeRefusals(eventId: string, now: number, tell: (row: Row) => boolean): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      // A failed job can run again under its ID. What its earlier note named is not told by this one.
+      this.db.prepare('UPDATE proposals SET told_by = NULL WHERE told_by = ?').run(eventId);
+      this.db.prepare(`UPDATE proposals SET told_by = ?, told_at = ? WHERE id IN (
+        SELECT p.id FROM proposals p LEFT JOIN events e ON e.event_id = p.told_by
+        WHERE p.status = 'failed' AND p.kind LIKE 'github_%' AND p.error NOT IN ('repo_not_allowed', 'github_token_missing')
+          AND COALESCE(p.ended_at, p.decided_at) > ?
+          AND (p.told_by IS NULL OR e.status IN ('failed', 'waiting')
+            OR (e.status = 'unfinished' AND (e.error IS NOT NULL OR p.told_at < ?)))
+        ORDER BY COALESCE(p.ended_at, p.decided_at), p.rowid LIMIT 5)`).run(eventId, now, now - DAY, now - NOTE_MS);
+      for (const row of this.refusalsOf(eventId)) {
+        if (!tell(row)) this.db.prepare('UPDATE proposals SET told_by = NULL WHERE id = ?').run(row.id);
+      }
+      this.db.exec('COMMIT');
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  refusalsOf(eventId: string): Row[] {
+    return this.db.prepare('SELECT * FROM proposals WHERE told_by = ? ORDER BY COALESCE(ended_at, decided_at), rowid')
+      .all(eventId) as Row[];
   }
 
   close(): void {
