@@ -251,6 +251,32 @@ it('a tick is asked about twice, or stays although the step is not done', async 
   await pass(55);
   expect(asked(55)).toHaveLength(1);
   expect(slack.messages).toHaveLength(2);
+  // Somebody copies the line of the checkbox and leaves the copy empty.
+  slack.markdown = slack.markdown.replace('- [x] Done (step 3)', '- [ ] Done (step 3)\n- [x] Done (step 3)');
+  await pass(60);
+  expect(asked(60)).toEqual([]);
+});
+
+it('a tick counts for a step that left the list and came back, or ends early because Slack was slow', async () => {
+  write([ask, merge]);
+  await pass();
+  slack.tick('Merge: ');
+  write([ask], 5);
+  await pass(5);
+  expect(asked(5)).toHaveLength(1);
+  write([ask, merge], 10);
+  await pass(10);
+  expect(slack.markdown).not.toContain('[x]');
+  slack.tick('Merge: ');
+  let now = start + 15 * minute;
+  // Each look at the clock is a minute later.
+  await todoPass(config, state, slack, () => now += minute);
+  write([ask, merge], 46);
+  await pass(46);
+  expect(slack.markdown).toContain('[x]');
+  write([ask, merge], 50);
+  await pass(50);
+  expect(slack.markdown).not.toContain('[x]');
 });
 
 it('ticks are marked as asked although their question is too long to arrive, or are asked about in another channel', async () => {
@@ -275,6 +301,12 @@ it('ticks are marked as asked although their question is too long to arrive, or 
   // What a message may hold, less the words around a follow-up.
   for (const note of notes) expect(Buffer.byteLength(note)).toBeLessThan(18_000);
   for (const { url } of many) expect(notes.filter((note) => note.includes(`${url}\nRun: `) && note.includes('€'.repeat(2_000)))).toHaveLength(1);
+  // An earlier release gave such a step a checkbox too.
+  state.saveTick({ ...state.numberStep('CEXAMPLE/FCANVAS', '€'.repeat(6_000)), ticked: 1 });
+  await pass(25);
+  const [cut] = asked(25);
+  expect(cut).toContain('[Cut here');
+  expect(Buffer.byteLength(cut!)).toBeLessThan(18_000);
 });
 
 it('a tick is forgotten, as its step leaves the list, the page comes back empty or the thread cannot be opened', async () => {

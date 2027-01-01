@@ -149,16 +149,16 @@ async function locate(client: Client, canvas: string, steps: TodoStep[]) {
 }
 
 /** Asks the agent about new ticks. The thread is opened at most once a day, and opening it asks nothing yet. */
-async function ask(config: Config, state: State, client: Client, ticks: Tick[], now: number) {
+async function ask(config: Config, state: State, client: Client, ticks: Tick[], shown: Set<number>, clock: () => number) {
   const { canvas, channel, tell, title } = config.todo!;
-  let thread = state.tickThread(channel, now - 1440 * minute);
+  let thread = state.tickThread(channel, clock() - 1440 * minute);
   if (thread === undefined) {
     const { ts } = await call(client, 'chat.postMessage', { channel,
       text: `I check what you tick on <${canvasLink(config.workspace, canvas)}|${title}> in this thread.`, unfurl_links: false, unfurl_media: false });
     thread = z.string().min(1).parse(ts);
-    state.saveTickThread(channel, thread, now);
+    state.saveTickThread(channel, thread, clock());
   }
-  state.askTicks(ticks, { channel, thread, user: tell.users[0], note: question(ticks), now });
+  state.askTicks(ticks, shown, { channel, thread, user: tell.users[0], note: question(ticks), now: clock() });
 }
 
 type Saved = NonNullable<ReturnType<State['todo']>>;
@@ -177,10 +177,10 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), ticks);
     for (const tick of ticks) state.saveTick(tick);
   }
-  const over = ({ asked }: Tick) => asked !== null && generated >= asked + checkTime;
+  const over = ({ ticked }: Tick) => ticked > 1 && generated >= ticked + checkTime;
   for (const tick of ticks.filter(over)) state.dropTick(tick.number);
   ticks = ticks.filter((tick) => !over(tick));
-  const isNew = (tick: Tick) => tick.list === name && Boolean(tick.ticked) && tick.asked === null;
+  const isNew = (tick: Tick) => tick.list === name && tick.ticked === 1;
   const pages = new Map([...rows].map(([page, row]) => [row, page]));
   const shown = new Set<number>();
   const body = list(config.todo!, rows, now, (row, words) => {
@@ -217,7 +217,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   }
   save();
   const news = fitting(ticks.filter(isNew));
-  if (news.length) await ask(config, state, client, news, now);
+  if (news.length) await ask(config, state, client, news, shown, clock);
 
   const pending = [...open.keys()].filter((key) => saved.told[key] === undefined);
   const sendAt = clock();
