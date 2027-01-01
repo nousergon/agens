@@ -53,3 +53,11 @@ jobs:
         env:
           VITEST_TEST_COUNT: ${{ steps.tests.outputs.count }}
         run: node scripts/unique_kills.mjs
+      - name: Upload mutation report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mutation-report
+          path: reports/mutation/mutation.json
+          if-no-files-found: warn
+          overwrite: true

@@ -40,10 +40,10 @@ const rows = [...tests.values()].sort((a, b) =>
   a.file.localeCompare(b.file) || a.name.localeCompare(b.name));
 const { mutationScore } = calculateMetrics(report.files).metrics;
 const score = Number.isFinite(mutationScore) ? `${mutationScore.toFixed(2)}%` : 'Unavailable';
+const zeroUnique = rows.filter(({ unique }) => unique === 0);
+const totals = [`Mutation score: ${score}`, `Tests: ${rows.length}`];
 const output = [
-  `Mutation score: ${score}`,
-  '',
-  `Tests: ${rows.length}`,
+  totals.join('\n\n'),
   '',
   '| File | Test | Mutants killed | Unique kills |',
   '| --- | --- | ---: | ---: |',
@@ -51,9 +51,12 @@ const output = [
     `| ${cell(file)} | ${cell(name)} | ${kills} | ${unique} |`),
 ].join('\n');
 console.log(output);
-if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${output}\n`);
+if (process.env.GITHUB_STEP_SUMMARY) {
+  const summary = [...totals, `Tests with zero unique kills: ${zeroUnique.length}`].join('  \n');
+  appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
+}
 
-for (const { file, name } of rows.filter(({ unique }) => unique === 0)) {
+for (const { file, name } of zeroUnique) {
   console.error(`Zero unique kills: ${file}: ${name}`);
   process.exitCode = 1;
 }
