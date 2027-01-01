@@ -141,8 +141,8 @@ export class State {
     this.db.prepare('INSERT OR REPLACE INTO todo_steps VALUES (1, ?, ?)').run(text, JSON.stringify(steps));
   }
 
-  ticks(list: string): Tick[] {
-    return this.db.prepare('SELECT * FROM todo_ticks WHERE list = ? ORDER BY number').all(list) as Tick[];
+  ticks(): Tick[] {
+    return this.db.prepare('SELECT * FROM todo_ticks ORDER BY number').all() as Tick[];
   }
 
   /** Gives a step its number. A tick says that these words were followed, so other words are another step. */

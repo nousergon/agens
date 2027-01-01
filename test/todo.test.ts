@@ -161,6 +161,14 @@ it('a tick is lost when the page is rewritten, or wakes an open editor', async (
   await pass(15);
   expect(slack.markdown).toContain('- [ ] Done (step 2)');
   expect(slack.markdown).not.toContain('[x]');
+  // In another channel all checkboxes begin anew, and again on the way back.
+  slack.tick('Merge: ');
+  await pass(20);
+  for (const channel of ['COTHER', 'CEXAMPLE']) {
+    config.todo!.channel = channel;
+    await pass(20);
+    expect(slack.markdown).not.toContain('[x]');
+  }
 });
 
 it('a tick counts for another step, as the page is not the one that was confirmed last, or a note counts as one', async () => {
@@ -168,7 +176,7 @@ it('a tick counts for another step, as the page is not the one that was confirme
   write([ask]);
   await pass();
   slack.markdown = slack.markdown.replace('- [ ] Done', '- [x] Done with the bank\n- [ ] Done');
-  const ticked = () => state.ticks('CEXAMPLE/FCANVAS').filter((tick) => tick.ticked).map(({ words }) => words);
+  const ticked = () => state.ticks().filter((tick) => tick.ticked).map(({ words }) => words);
   await pass(5);
   expect(ticked()).toEqual([]);
   // The new page arrives without its confirmation, or it never arrives.

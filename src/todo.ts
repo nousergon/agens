@@ -156,8 +156,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   save();
   const now = clock();
   const open = new Map([...rows].filter(([, row]) => section(row, now) === 'now'));
-  const name = `${channel}/${canvas}`;
-  const ticks = state.ticks(name);
+  const ticks = state.ticks();
   if (ticks.length) {
     look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), ticks);
     for (const tick of ticks) state.saveTick(tick);
@@ -165,7 +164,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   const pages = new Map([...rows].map(([page, row]) => [row, page]));
   const shown = new Set<number>();
   const body = list(config.todo!, rows, now, (row, words) => {
-    const { number, line } = box(state, name, `${row.item}, ${pages.get(row)}\n${words}`);
+    const { number, line } = box(state, `${channel}/${canvas}`, `${row.item}, ${pages.get(row)}\n${words}`);
     shown.add(number);
     return line;
   });
@@ -180,6 +179,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     const edit = (change: Record<string, unknown>) => call(client, 'canvases.edit', { canvas_id: canvas, changes: [change] });
     await edit({ operation: 'replace', document_content: document(body) });
     saved.text = text;
+    // There is one list, so this goes for the checkboxes of an earlier canvas or channel too.
     for (const { number } of ticks) if (!shown.has(number)) state.dropTick(number);
     // Slack keeps the title apart from the content and takes one change per call. A list without it is still right.
     try {

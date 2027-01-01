@@ -147,7 +147,8 @@ An item leaves the canvas when it leaves the file, so the program that writes th
 
 **A checkbox** lets the reader mark a step under Now as done, and is never an approval. Its step number stands for everything that the page tells
 its reader to do for the step, and is never used again: another command or note makes it a new step with an empty checkbox. Each pass reads the
-checkboxes before it writes, so a tick stays when the page is rewritten, as long as its step is on the list. A tick that is set in the second in
+checkboxes before it writes, so a tick stays when the page is rewritten, as long as its step is on the list. Another
+`todo.canvas` or `todo.channel` starts all checkboxes anew. A tick that is set in the second in
 which the page is rewritten can be lost; its checkbox is empty then.
 
 Every request and job gets a link to each step's heading in a program note. Slack gives a heading a new ID when the page is
