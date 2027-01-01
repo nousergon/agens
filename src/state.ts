@@ -42,8 +42,8 @@ type TodoState = z.infer<typeof todoState>;
 // One step under Now with its heading's ID in Slack, which ends when the page is rewritten.
 const todoStep = z.strictObject({ page: z.string(), item: z.string(), heading: z.string(), section: z.string().nullable() });
 export type TodoStep = z.infer<typeof todoStep>;
-// The checkbox of a step. Its number stands on the page for exactly these words and is never used again. `asked` is when the agent was asked to check the tick.
-export type Tick = { number: number; page: string; item: string; heading: string; ticked: number; asked: number | null };
+// The checkbox of a step on one list. Its number stands there for exactly these words and is never used again. `asked` is when the agent was asked to check the tick.
+export type Tick = { number: number; list: string; words: string; ticked: number; asked: number | null };
 
 export class State {
   private readonly db: DatabaseSync;
@@ -91,8 +91,8 @@ export class State {
         CREATE TABLE IF NOT EXISTS todo_list (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_pass (channel TEXT PRIMARY KEY, at INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_steps (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), text TEXT NOT NULL, value TEXT NOT NULL) STRICT;
-        CREATE TABLE IF NOT EXISTS todo_ticks (number INTEGER PRIMARY KEY AUTOINCREMENT, page TEXT NOT NULL, words TEXT NOT NULL,
-          item TEXT NOT NULL, heading TEXT NOT NULL, ticked INTEGER NOT NULL DEFAULT 0, asked INTEGER, UNIQUE (page, words)) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_ticks (number INTEGER PRIMARY KEY AUTOINCREMENT, list TEXT NOT NULL, words TEXT NOT NULL,
+          ticked INTEGER NOT NULL DEFAULT 0, asked INTEGER, UNIQUE (list, words)) STRICT;
         CREATE TABLE IF NOT EXISTS todo_thread (channel TEXT PRIMARY KEY, ts TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
@@ -142,16 +142,15 @@ export class State {
     this.db.prepare('INSERT OR REPLACE INTO todo_steps VALUES (1, ?, ?)').run(text, JSON.stringify(steps));
   }
 
-  ticks(): Tick[] {
-    return this.db.prepare('SELECT * FROM todo_ticks ORDER BY number').all() as Tick[];
+  ticks(list: string): Tick[] {
+    return this.db.prepare('SELECT * FROM todo_ticks WHERE list = ? ORDER BY number').all(list) as Tick[];
   }
 
   /** Gives a step its number. A tick says that these words were followed, so other words are another step. */
-  numberStep(page: string, words: string, item: string, heading: string): Tick {
+  numberStep(list: string, words: string): Tick {
     // An insert that meets the step itself would use up a number each time.
-    return (this.db.prepare('SELECT * FROM todo_ticks WHERE page = ? AND words = ?').get(page, words)
-      ?? this.db.prepare('INSERT INTO todo_ticks (page, words, item, heading) VALUES (?, ?, ?, ?) RETURNING *')
-        .get(page, words, item, heading)) as Tick;
+    return (this.db.prepare('SELECT * FROM todo_ticks WHERE list = ? AND words = ?').get(list, words)
+      ?? this.db.prepare('INSERT INTO todo_ticks (list, words) VALUES (?, ?) RETURNING *').get(list, words)) as Tick;
   }
 
   /** Changes these ticks, and with a follow-up the agent is asked about them: both together or neither. */

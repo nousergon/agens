@@ -158,7 +158,7 @@ it('a tick is lost when the page is rewritten, asked about twice, or stays altho
   const [{ note, ...follow }, ...others] = state.dueReminders(start + 5 * minute) as [{ note: string }, ...unknown[]];
   expect(others).toEqual([]);
   expect(follow).toMatchObject({ channel: 'CEXAMPLE', thread: '2.5', user: 'UREADER' });
-  expect(note).toContain(`- step 2, Merge: A wrong price stops the order. (widgets#12, ${merge.url})`);
+  expect(note).toContain(`Step 2: widgets#12, ${merge.url}\nMerge: A wrong price stops the order.\nPress Merge on [`);
   expect(note).not.toContain(ask.url);
   expect(note).toContain('leave its issue open unless your standing instructions say otherwise');
 
@@ -215,7 +215,38 @@ it('a tick for one command stands at another one that took its place', async () 
   write([{ ...ask, command: 'second' }], 5);
   await pass(5);
   expect(slack.markdown).toContain('- [ ] Done (step 2)');
-  expect(asked(5)).toEqual([expect.stringContaining('step 1')]);
+  expect(asked(5)).toEqual([expect.stringMatching(/Step 1: [^]*\nfirst\n/)]);
+  // The command that all merges share stands in the settings, not in the file.
+  const own = { ...merge, url: 'https://github.com/example/widgets/pull/12' };
+  config.todo!.merge = { owner: 'example', command: 'bash yes.sh', note: 'Type all.' };
+  write([own], 10);
+  await pass(10);
+  slack.tick('Merge: ');
+  config.todo!.merge.command = 'bash no.sh';
+  await pass(10);
+  expect(slack.markdown).toContain('- [ ] Done (step 4)');
+  expect(asked(10)).toEqual([expect.stringContaining('\nbash yes.sh widgets/12\n')]);
+});
+
+it('ticks are marked as asked although their question is too long to arrive, or are asked about in another channel', async () => {
+  const many = Array.from({ length: 6 }, (_, at) => ({ ...ask, item: `widgets#${at + 20}`, say: 'ä'.repeat(300), command: '€'.repeat(9_000),
+    url: `https://github.com/example/widgets/issues/${at + 20}` }));
+  write(many);
+  await pass();
+  slack.markdown = slack.markdown.replaceAll('- [ ] Done (', '- [x] Done (');
+  slack.locked = 'post';
+  await pass(5);
+  slack.locked = '';
+  config.todo!.channel = 'COTHER';
+  await pass(5);
+  expect(asked(5)).toEqual([]);
+  config.todo!.channel = 'CEXAMPLE';
+  await pass(10);
+  await pass(15);
+  const notes = asked(15);
+  // What a message may hold, less the words around a follow-up.
+  for (const note of notes) expect(Buffer.byteLength(note)).toBeLessThan(19_000);
+  for (const { url } of many) expect(notes.filter((note) => note.includes(url))).toHaveLength(1);
 });
 
 it('a tick is forgotten, as its step leaves the list, the page comes back empty or the thread cannot be opened', async () => {

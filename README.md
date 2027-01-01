@@ -146,9 +146,9 @@ The canvas is for its reader only. It has up to three sections:
 An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
 
 **A tick** says "I did this" and is never an approval. Anyone who can edit the canvas can set one. Each step has a number, which stands at its
-checkbox and is never used again; other words or another command make it a new step. Each pass reads these checkboxes, and a tick stays when the page is rewritten. Agens asks the model once to
+checkbox and is never used again; anything else that the page tells its reader to do for it, such as another command or note, makes it a new step. Each pass reads these checkboxes, and a tick stays when the page is rewritten. Agens asks the model once to
 check a new tick, in a thread that it opens in the channel at most once a day: it closes the issue of a step that a record shows as done, or says
-what is missing. What to do when no record can show it is up to the agent's instructions. To close one, `approvals.unattended` needs
+what is missing. The question quotes each step as it stood there, up to 1,000 characters, and names at most four; the others follow in the next pass. What to do when no record can show it is up to the agent's instructions. To close one, `approvals.unattended` needs
 `github_issue_edit`. A step that is still in a file written 30 minutes after the question gets a new
 number and an empty checkbox. A tick that is set in the second in which the page is rewritten can be lost; its checkbox is empty then.
 

@@ -71,8 +71,8 @@ function parts(row: Row) {
   return { heading: `${group(row)}: ${first}`, rest: rest! };
 }
 
-/** The whole page below its title. */
-function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, now: number, boxes: Map<Row, string>) {
+/** The whole page below its title. `box` draws the checkbox of a step from everything that the page tells its reader to do for it. */
+function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, now: number, box: (row: Row, words: string) => string) {
   const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
   const [day, clock] = [format({ weekday: 'short', month: 'short', day: 'numeric' }), format({ hour: 'numeric', minute: '2-digit' })];
   /** A start at midnight stands for the whole day. */
@@ -98,8 +98,10 @@ function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Ro
       const how = name === 'Merge' ? shared.has(row) || row.command ? `The command below merges [this change](${row.url}).` : `Press Merge on [the page of the change](${row.url}).`
         : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
           : row.link ? `[Open the page for it](${row.link}).` : '';
-      blocks.push(`### ${escape(heading)}`, boxes.get(row)!, ...[escape(rest), how].filter(Boolean));
-      if (name === 'Run') blocks.push(fence([row.command!]));
+      const text = [escape(rest), how, name === 'Run' ? fence([row.command!]) : ''].filter(Boolean);
+      const below = name !== 'Merge' ? [] : merge && shared.has(row) ? [fence([`${merge.command} ${shared.get(row)}`]), merge.note]
+        : row.command ? [fence([row.command])] : [];
+      blocks.push(`### ${escape(heading)}`, box(row, [escape(heading), ...text, ...below].join('\n')), ...text);
     }
     if (name !== 'Merge') continue;
     const others = members.filter((row) => !shared.has(row)).flatMap(({ command }) => command ?? []);
@@ -154,9 +156,12 @@ function look(markdown: string, ticks: readonly Tick[]) {
   }
 }
 
+/** So many steps of this length fit into one follow-up, whatever they say. The others are asked about in the next pass. */
+const [atOnce, longest] = [4, 1000];
 /** What the agent is asked to do about ticks. Only the operator's file speaks here, never the canvas, which others can edit. */
-const check = (ticks: Tick[]) => `The person ticked ${ticks.length === 1 ? 'this step' : 'these steps'} on the to-do list:
-${ticks.map(({ number, heading, item, page }) => `- step ${number}, ${heading} (${item}, ${page})`).join('\n')}
+const check = (ticks: Tick[]) => `The person ticked ${ticks.length === 1 ? 'this step' : 'these steps'} on the to-do list. Each is quoted as it stood there, `
+  + `up to ${longest} characters:
+${ticks.map(({ number, words }) => `\nStep ${number}: ${words.slice(0, longest)}\n`).join('')}
 A tick says "I did this". It is never an approval. Look in the records whether each step is done. Close the issue of a step only if a record `
   + `shows that it is done, with a comment that names the record. If one isn't done, say in one sentence what is missing. If no record can show it, `
   + `say so, and leave its issue open unless your standing instructions say otherwise. The tick is taken off when the step is still on the list `
@@ -185,7 +190,8 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   save();
   const now = clock();
   const open = new Map([...rows].filter(([, row]) => section(row, now) === 'now'));
-  let ticks = state.ticks();
+  const name = `${channel}/${canvas}`;
+  let ticks = state.ticks(name);
   if (ticks.length) {
     look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), ticks);
     state.saveTicks(ticks);
@@ -194,11 +200,13 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   const over = ({ asked }: Tick) => asked !== null && generated >= asked + checkTime;
   for (const tick of ticks.filter(over)) state.dropTick(tick.number);
   ticks = ticks.filter((tick) => !over(tick));
-  const ordered = groups.flatMap((name) => [...open].filter(([, row]) => group(row) === name));
-  const shown = new Map(ordered.map(([page, row]) =>
-    [row, state.numberStep(page, JSON.stringify([row.kind, row.say, row.command, row.link]), row.item, parts(row).heading)]));
-  const box = (tick: Tick) => `- [${tick.ticked ? 'x' : ' '}] Done (step ${tick.number})`;
-  const body = list(config.todo!, rows, now, new Map([...shown].map(([row, tick]) => [row, box(tick)])));
+  const pages = new Map([...rows].map(([page, row]) => [row, page]));
+  const shown = new Set<number>();
+  const body = list(config.todo!, rows, now, (row, words) => {
+    const { number, ticked } = state.numberStep(name, `${row.item}, ${pages.get(row)}\n${words}`);
+    shown.add(number);
+    return `- [${ticked ? 'x' : ' '}] Done (step ${number})`;
+  });
   let steps: TodoStep[] = [...open].map(([page, row]) => ({ page, item: row.item, heading: parts(row).heading, section: null }));
   // The title is part of what is remembered, so that a new one reaches the canvas. So is which step is whose,
   // as two can read alike. A tick isn't, as the page has it already.
@@ -210,8 +218,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     const edit = (change: Record<string, unknown>) => call(client, 'canvases.edit', { canvas_id: canvas, changes: [change] });
     await edit({ operation: 'replace', document_content: document(body) });
     saved.text = text;
-    const numbers = new Set([...shown.values()].map(({ number }) => number));
-    for (const tick of ticks) if (!numbers.has(tick.number) && !(tick.ticked && tick.asked === null)) state.dropTick(tick.number);
+    for (const tick of ticks) if (!shown.has(tick.number) && !(tick.ticked && tick.asked === null)) state.dropTick(tick.number);
     // Slack keeps the title apart from the content and takes one change per call. A list without it is still right.
     try {
       await edit({ operation: 'rename', title_content: document(title) });
@@ -228,7 +235,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   }
   save();
   // A tick stays new until the agent was asked, also when its step has left the list.
-  const news = ticks.filter((tick) => tick.ticked && tick.asked === null);
+  const news = ticks.filter((tick) => tick.ticked && tick.asked === null).slice(0, atOnce);
   if (news.length) await ask(config, state, client, news, now);
 
   const pending = [...open.keys()].filter((key) => saved.told[key] === undefined);
