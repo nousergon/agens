@@ -4,7 +4,7 @@ import type { Config } from './config.js';
 import { outside, REPLY_DEADLINE_S } from './config.js';
 import { failure, FixedError, ModelError } from './errors.js';
 import type { Attempt } from './errors.js';
-import { admit, escape } from './events.js';
+import { admit, canvasLink, escape } from './events.js';
 import type { Event } from './events.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
 import type { CallSite, Router, Turn } from './router.js';
@@ -398,7 +398,8 @@ export class Runtime {
       prepare: async (signal) => {
         const turns = earlier ?? (this.config.thread_history && event.threaded ? await this.history(event, signal) : []);
         if (!turns) throw new FixedError('slack_history_failed');
-        return [...turns, proposalTurn(this.config, this.offer, event.event_id, event.text)];
+        return [...turns, proposalTurn(this.config, this.offer, event.event_id,
+          todoNote(this.config, this.state) + event.text)];
       },
       refusal: 'thread_history_failed',
       model: this.config.router.model,
@@ -455,6 +456,14 @@ export async function offerProposals(eventId: string, offer: () => Promise<void>
 // Only work with a collector tells the model where to write proposals.
 export function proposalTurn(config: Config, offer: Offer | undefined, eventId: string, text: string): Turn {
   return { role: 'user', content: (offer ? proposalNote(config, eventId) : '') + text };
+}
+
+// Where each step stands on the person's to-do list, so that an answer can link the step itself.
+export function todoNote(config: Config, state: State): string {
+  const { todo, workspace } = config;
+  const links = (todo ? state.todoSteps() : []).flatMap(({ item, section }) =>
+    section ? [`${item} ${canvasLink(workspace, todo!.canvas, section)}`] : []);
+  return links.length ? `[Program note, not the person's words. Links to the steps on the to-do list: ${links.join(' · ')}]\n\n` : '';
 }
 
 // Where this work's sandbox may write proposals, and what intake admits. Only when the sandbox can

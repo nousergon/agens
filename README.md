@@ -112,7 +112,7 @@ last part of its link. Agens replaces everything on it. Set `todo.channel` to th
 Set `todo.tell.users` to a nonempty list of listed users, `timezone` to a time zone such as `UTC`,
 `from_hour` and `to_hour` to the start and exclusive end of a local window (for example 9 and 17),
 and `every_minutes` to the minimum interval between mentions. Reinstall the app with
-`canvases:write`.
+`canvases:read` and `canvases:write`.
 
 `serve` reads the file at start and every five minutes, skipping a start if the previous pass is still running. Supply a fresh
 `generated_utc` timestamp and one row per item. For example,
@@ -134,9 +134,10 @@ can't be used, makes the file malformed.
 
 The canvas is for its reader only. It has up to three sections:
 
-- **Now:** each item is one line that begins with **Merge:**, **Run:** (an `ask` with a command) or **Do:** (any other `ask`), followed by its
-  linked sentence. An `ask` shows its command and its `link`. All commands of the merges stand in one block, and the line above it says so when a
-  merge has no command. With `todo.merge` the pull requests of its `owner` share its `command`, which each follows as
+- **Now:** each item is a step with a heading, which is **Merge:**, **Run:** (an `ask` with a command) or **Do:** (any other `ask`) and the first
+  sentence of `say`. Below stand a checkbox, the other sentences and how to do it: the link to the pull request, the command, or `link`. The page
+  of an `ask` isn't linked, since nobody can see there what to do. All commands of the merges stand in one block, and the line above it says so when a
+  merge has none. With `todo.merge` the pull requests of its `owner` share its `command`, which each follows as
   `repository/number`, and its `note` stands below.
 - **Scheduled:** items whose optional `starts` is still to come, by that time and without their command. A start at midnight shows only the day.
   At that time the item moves to Now and is announced.
@@ -144,7 +145,15 @@ The canvas is for its reader only. It has up to three sections:
 
 An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
 
-Nothing is read from the canvas. Agens rewrites the whole page when the list changes and leaves it alone otherwise.
+**A tick** says "I did this" and is never an approval. Anyone who can edit the canvas can set one. Each pass reads the checkboxes, and a tick
+stays when the page is rewritten. For new ticks Agens posts one message in the channel and asks the model in its thread to check them: it
+closes the issue of a step that is done, or says what is missing. To close one, `approvals.unattended` needs `github_issue_edit`. A step that
+is still in a file written 30 minutes after its tick loses the tick.
+
+Every request and job gets a link to each step's heading in a program note. Slack gives a heading a new ID when the page is
+rewritten, so an older link opens the page at its top.
+
+Nothing else is read from the canvas. Agens rewrites the whole page when the list changes and leaves it alone otherwise.
 Notes that somebody writes there go with the next change, as its last line says; Slack's version history keeps them.
 Agens makes no canvas and looks for none, so it changes only the one that is named here. A release before 2027 found its
 own: name that one to keep it.

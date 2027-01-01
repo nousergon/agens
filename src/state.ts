@@ -39,6 +39,9 @@ const todoState = z.strictObject({
   told: z.record(z.url(), z.int()),
 });
 type TodoState = z.infer<typeof todoState>;
+// One step under Now, as the page shows it. `section` is its heading's ID in Slack until the page is rewritten.
+// `asked` says that the agent was told of the tick.
+export type TodoStep = { page: string; item: string; heading: string; section: string | null; ticked_at: number | null; asked: number };
 
 export class State {
   private readonly db: DatabaseSync;
@@ -85,6 +88,8 @@ export class State {
       if (config.todo) this.db.exec(`
         CREATE TABLE IF NOT EXISTS todo_list (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_pass (channel TEXT PRIMARY KEY, at INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_steps (page TEXT PRIMARY KEY, item TEXT NOT NULL, heading TEXT NOT NULL,
+          section TEXT, ticked_at INTEGER, asked INTEGER NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
       this.db.prepare('INSERT OR IGNORE INTO identity VALUES (1, ?)').run(identity);
@@ -120,6 +125,23 @@ export class State {
 
   saveTodo(value: TodoState): void {
     this.db.prepare('INSERT OR REPLACE INTO todo_list VALUES (1, ?)').run(JSON.stringify(value));
+  }
+
+  todoSteps(): TodoStep[] {
+    return this.db.prepare('SELECT * FROM todo_steps ORDER BY rowid').all() as TodoStep[];
+  }
+
+  saveTodoSteps(steps: readonly TodoStep[]): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('DELETE FROM todo_steps');
+      const insert = this.db.prepare('INSERT INTO todo_steps VALUES (?, ?, ?, ?, ?, ?)');
+      for (const { page, item, heading, section, ticked_at, asked } of steps) insert.run(page, item, heading, section, ticked_at, asked);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   // A job run that failed before any send is claimed again, so a retry with the same run id can
@@ -274,6 +296,12 @@ export class State {
     return this.db.prepare(`INSERT INTO reminders (channel, thread, user, note, set_at, due_at)
       SELECT channel, thread, ?, ?, ?, ? FROM pending WHERE event_id = ? AND (SELECT COUNT(*) FROM reminders) < ?`)
       .run(user, note, now, due, eventId, max).changes === 1;
+  }
+
+  // A follow-up that the program itself promised in a thread, due at once.
+  promiseNow(channel: string, thread: string, user: string, note: string, now: number): void {
+    this.db.prepare('INSERT INTO reminders (channel, thread, user, note, set_at, due_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(channel, thread, user, note, now, now);
   }
 
   // Turns every follow-up that is due into a held request, in one transaction: from here on it is a request like a

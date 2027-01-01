@@ -63,6 +63,10 @@ export function slackReply(event: Event, reply: string, dated = false) {
   return slackPost(event.channel, reply, event.thread);
 }
 
+// A canvas, opened at one of its headings when `section` is given.
+export const canvasLink = (workspace: string, canvas: string, section?: string) =>
+  `https://slack.com/docs/${workspace}/${canvas}${section ? `?focus_section_id=${section}` : ''}`;
+
 // Slack's three escapes, so text can never mention or link.
 export const escape = (text: string) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
