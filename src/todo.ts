@@ -26,8 +26,8 @@ const file = z.object({ generated_utc: z.iso.datetime({ offset: true }), rows: z
 const minute = 60_000;
 export const todoInterval = 5 * minute;
 const groups = ['Do', 'Merge', 'Run'] as const;
-const paste = 'Or paste this into Terminal to merge all of them:';
-const pasteSome = 'Or paste this into Terminal to merge those that have a command:';
+const paste = 'Paste this into Terminal to merge all of them:';
+const pasteSome = 'Paste this into Terminal to merge those that have a command:';
 const [done, undone] = ['- [x] Done', '- [ ] Done'];
 /** A step that is still on the list this long after its tick isn't done, and the tick is taken off. */
 const tickStands = 30 * minute;
@@ -72,20 +72,33 @@ function parts(row: Row) {
   return { heading: `${group(row)}: ${first}`, rest: rest! };
 }
 
-/** The pages of the steps that are ticked on the canvas. Slack may escape a heading in its own way, so only letters and digits count. */
-function ticked(markdown: string, steps: readonly TodoStep[]) {
+/**
+ * The steps with what the person ticked or unticked. A step whose own checkbox isn't on the page keeps what was known of it.
+ * Slack may escape a heading in its own way, so only letters and digits count.
+ */
+function look(markdown: string, stored: readonly TodoStep[], now: number) {
   const bare = (text: string) => text.replace(/[^\p{L}\p{N}]/gu, '');
+  const lines = markdown.split(/\r?\n/).map((text) => ({ text, heading: /^###\s+(.+)$/.exec(text)?.[1] }));
+  const shown = lines.flatMap(({ heading }) => heading ? [bare(heading)] : []);
+  // After a rewrite that Slack didn't confirm, the page is the new one only if it has just the new headings.
+  const [drafts, confirmed] = [stored.filter(({ draft }) => draft), stored.filter(({ draft }) => !draft)];
+  const isDraft = drafts.length > 0 && shown.join('\n') === drafts.map(({ heading }) => bare(heading)).join('\n');
+  const unasked = confirmed.filter(({ page, ticked_at, asked }) => ticked_at !== null && !asked && !drafts.some((one) => one.page === page));
+  const steps = (isDraft ? [...drafts, ...unasked] : confirmed).map((step) => ({ ...step, draft: 0 }));
   const left = [...steps];
-  const found = new Set<string>();
   let step: TodoStep | undefined;
-  for (const text of markdown.split(/\r?\n/)) {
-    const heading = /^#{1,6}\s+(.+)$/.exec(text)?.[1];
+  for (const { text, heading } of lines) {
     if (heading) {
       const at = left.findIndex((one) => bare(one.heading) === bare(heading));
       step = at < 0 ? undefined : left.splice(at, 1)[0];
-    } else if (step && /^\s*[-*+]\s+\[x\]/i.test(text)) found.add(step.page);
+    }
+    const box = /^\s*[-*+]\s+\[([ x])\]\s+Done\s*$/i.exec(text)?.[1];
+    if (!step || !box) continue;
+    if (box === ' ') Object.assign(step, { ticked_at: null, asked: 0 });
+    else step.ticked_at ??= now;
+    step = undefined;
   }
-  return found;
+  return steps;
 }
 
 /** The whole page below its title. */
@@ -102,11 +115,16 @@ function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Ro
   };
   const inSection = (name: ReturnType<typeof section>) => [...rows.values()].filter((row) => section(row, now) === name);
   const open = [...rows].filter(([, row]) => section(row, now) === 'now');
+  // The shared command gets no owner, so it takes only the pull requests of the owner that it is for.
+  const shared = new Map(merge && open.flatMap(([, row]) => {
+    const [, owner, repository, number] = /^https:\/\/github\.com\/([^/]+)\/([\w.-]+)\/pull\/(\d+)(?:[?#]|$)/.exec(row.url) ?? [];
+    return row.kind === 'merge' && owner?.toLowerCase() === merge.owner.toLowerCase() ? [[row, `${repository}/${number}`]] : [];
+  }));
   const blocks = ['## Now'];
   for (const name of groups) {
     const members = open.filter(([, row]) => group(row) === name).map(([key, row]) => {
       const { heading, rest } = parts(row);
-      const how = name === 'Merge' ? `Press Merge on [the page of the change](${row.url}).`
+      const how = name === 'Merge' ? shared.has(row) || row.command ? `The command below merges [this change](${row.url}).` : `Press Merge on [the page of the change](${row.url}).`
         : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
           : row.link ? `[Open the page for it](${row.link}).` : '';
       blocks.push(`### ${escape(heading)}`, ticks.has(key) ? done : undone, ...[escape(rest), how].filter(Boolean));
@@ -114,11 +132,6 @@ function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Ro
       return row;
     });
     if (name !== 'Merge') continue;
-    // The shared command gets no owner, so it takes only the pull requests of the owner that it is for.
-    const shared = new Map(merge && members.flatMap((row) => {
-      const [, owner, repository, number] = /^https:\/\/github\.com\/([^/]+)\/([\w.-]+)\/pull\/(\d+)(?:[?#]|$)/.exec(row.url) ?? [];
-      return owner?.toLowerCase() === merge.owner.toLowerCase() ? [[row, `${repository}/${number}`]] : [];
-    }));
     const others = members.filter((row) => !shared.has(row)).flatMap(({ command }) => command ?? []);
     const commands = [...merge && shared.size ? [[merge.command, ...shared.values()].join(' ')] : [], ...others];
     const all = shared.size + others.length === members.length;
@@ -160,9 +173,10 @@ async function locate(client: Client, canvas: string, steps: TodoStep[]) {
 /** What the agent is asked to do about ticks. Only the operator's file speaks here, never the canvas, which others can edit. */
 const check = (steps: TodoStep[]) => `The person ticked ${steps.length === 1 ? 'this step' : 'these steps'} on the to-do list:
 ${steps.map(({ heading, item, page }) => `- ${heading} (${item}, ${page})`).join('\n')}
-A tick says "I did this". It is never an approval. Look in the records whether each step is done. Close the issue of a step that is done, `
-  + `and of one that no record can show, with a comment that says how you know, or that only the tick says so. `
-  + `If one isn't done, say in one sentence what is missing. Its tick is taken off when the step is still on the list 30 minutes after it.`;
+A tick says "I did this". It is never an approval. Look in the records whether each step is done. Close the issue of a step only if a record `
+  + `shows that it is done, with a comment that names the record. If one isn't done, say in one sentence what is missing. If no record can show it, `
+  + `say so, and leave its issue open unless your standing instructions say otherwise. The tick is taken off when the step is still on the list `
+  + '30 minutes after it.';
 
 type Saved = NonNullable<ReturnType<State['todo']>>;
 async function sync(config: Config, state: State, client: Client, { generated, rows }: ReturnType<typeof read>,
@@ -172,29 +186,50 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   if (previous?.canvas !== canvas) saved.text = '';
   const save = () => state.saveTodo(saved);
   save();
-  // What the person ticked or unticked since the last look. The canvas is the one record of a tick.
-  let steps = previous?.canvas === canvas ? state.todoSteps() : [];
-  const ticks = steps.length ? ticked(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), steps)
-    : new Set<string>();
-  steps = steps.map((step) => ticks.has(step.page) ? { ...step, ticked_at: step.ticked_at ?? clock() } : { ...step, ticked_at: null, asked: 0 });
-  state.saveTodoSteps(steps);
-  const known = new Map(steps.map((step) => [step.page, step]));
-  const standing = new Set([...ticks].filter((page) => generated < known.get(page)!.ticked_at! + tickStands));
-  const body = list(config.todo!, rows, clock(), standing);
-  // The title is part of what is remembered, so that a new one reaches the canvas.
-  const text = `${title}\n${body.replaceAll(done, undone)}`;
-  if (text !== saved.text || ticks.size > standing.size) {
+  // The canvas is the one record of a tick.
+  const seen = clock();
+  const stored = previous?.canvas === canvas ? state.todoSteps() : [];
+  let steps = stored.length ? look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), stored, seen) : [];
+  // Before the page changes, so that a tick counts although the step leaves the list. A failure is tried again in the next pass, and the
+  // page is brought up to date first.
+  const news = steps.filter((step) => step.ticked_at !== null && !step.asked);
+  let unasked: unknown;
+  if (news.length) {
+    try {
+      const { ts } = await call(client, 'chat.postMessage', { channel,
+        text: `You ticked ${news.length === 1 ? 'a step' : `${news.length} steps`}. I'm checking ${news.length === 1 ? 'it' : 'them'}.` });
+      const thread = z.string().parse(ts);
+      state.saveTodoSteps(steps.map((step) => news.includes(step) ? { ...step, asked: 1 } : step),
+        { channel, thread, user: tell.users[0], note: check(news), now: seen });
+      for (const step of news) step.asked = 1;
+    } catch (error) {
+      unasked = error;
+    }
+  }
+  const ticks = new Map(steps.flatMap((step) => step.ticked_at === null ? [] : [[step.page, step]]));
+  const standing = new Map([...ticks].filter(([, step]) => generated < step.ticked_at! + tickStands));
+  // In the order of the page.
+  const now = [...rows].filter(([, row]) => section(row, seen) === 'now');
+  const next: TodoStep[] = groups.flatMap((name) => now.filter(([, row]) => group(row) === name)).map(([page, row]) => {
+    const { ticked_at, asked } = standing.get(page) ?? { ticked_at: null, asked: 0 };
+    return { page, item: row.item, heading: parts(row).heading, section: null, ticked_at, asked, draft: 0 };
+  });
+  const shows = new Set(next.map(({ page }) => page));
+  // One that left the list before the agent could be asked is kept until then.
+  const waiting = news.filter((step) => !step.asked && !shows.has(step.page)).map((step) => ({ ...step, section: null }));
+  const body = list(config.todo!, rows, seen, new Set(standing.keys()));
+  // The title is part of what is remembered, so that a new one reaches the canvas. So are the steps, as two can read alike.
+  const text = [title, ...shows, body.replaceAll(done, undone)].join('\n');
+  if (text !== saved.text || [...ticks.keys()].some((page) => shows.has(page) && !standing.has(page))) {
     saved.text = '';
     save();
+    state.saveTodoSteps([...steps, ...next.map((step) => ({ ...step, draft: 1 }))]);
     // Without a section ID Slack replaces the whole canvas, in one step.
     const edit = (change: Record<string, unknown>) => call(client, 'canvases.edit', { canvas_id: canvas, changes: [change] });
     await edit({ operation: 'replace', document_content: document(body) });
     saved.text = text;
-    steps = [...rows].filter(([, row]) => section(row, clock()) === 'now').map(([page, row]) => {
-      const { ticked_at = null, asked = 0 } = standing.has(page) ? known.get(page)! : {};
-      return { page, item: row.item, heading: parts(row).heading, section: null, ticked_at, asked };
-    });
-    state.saveTodoSteps(steps);
+    steps = next;
+    state.saveTodoSteps([...steps, ...waiting]);
     // Slack keeps the title apart from the content and takes one change per call. A list without it is still right.
     try {
       await edit({ operation: 'rename', title_content: document(title) });
@@ -202,26 +237,18 @@ async function sync(config: Config, state: State, client: Client, { generated, r
       log.warn({ event: 'todo_title_failed', ...failure(new FixedError('todo_pass_failed', error)) });
     }
   }
+  steps = steps.filter(({ page }) => shows.has(page));
   await locate(client, canvas, steps);
-  state.saveTodoSteps(steps);
-  const now = clock();
-  const news = steps.filter((step) => step.ticked_at !== null && !step.asked);
-  if (news.length) {
-    for (const step of news) step.asked = 1;
-    state.saveTodoSteps(steps);
-    const { ts } = await call(client, 'chat.postMessage', { channel,
-      text: `You ticked ${news.length === 1 ? 'a step' : `${news.length} steps`}. I'm checking ${news.length === 1 ? 'it' : 'them'}.` });
-    state.promiseNow(channel, z.string().parse(ts), tell.users[0], check(news), now);
-  }
+  state.saveTodoSteps([...steps, ...waiting]);
   // What can't be begun yet is announced when its time comes, and what is done isn't.
-  const open = new Set([...rows].filter(([, row]) => section(row, now) === 'now').map(([key]) => key));
-  for (const [key, seen] of Object.entries(saved.told)) {
-    if (open.has(key)) saved.told[key] = now;
-    else if (now - seen > 7 * 1440 * minute) delete saved.told[key];
+  for (const [key, last] of Object.entries(saved.told)) {
+    if (shows.has(key)) saved.told[key] = seen;
+    else if (seen - last > 7 * 1440 * minute) delete saved.told[key];
   }
   save();
+  if (unasked) throw unasked;
 
-  const pending = [...open].filter((key) => saved.told[key] === undefined);
+  const pending = [...shows].filter((key) => saved.told[key] === undefined);
   const sendAt = clock();
   const hour = Number(new Intl.DateTimeFormat('en', { timeZone: tell.timezone, hour: 'numeric', hourCycle: 'h23' }).format(sendAt));
   if (!pending.length || hour < tell.from_hour || hour >= tell.to_hour ||

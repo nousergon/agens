@@ -145,10 +145,11 @@ The canvas is for its reader only. It has up to three sections:
 
 An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
 
-**A tick** says "I did this" and is never an approval. Anyone who can edit the canvas can set one. Each pass reads the checkboxes, and a tick
-stays when the page is rewritten. For new ticks Agens posts one message in the channel and asks the model in its thread to check them: it
-closes the issue of a step that is done, or says what is missing. To close one, `approvals.unattended` needs `github_issue_edit`. A step that
-is still in a file written 30 minutes after its tick loses the tick.
+**A tick** says "I did this" and is never an approval. Anyone who can edit the canvas can set one. Each pass reads the steps' own checkboxes, and
+a tick stays when the page is rewritten. For new ticks Agens posts one message in the channel and asks the model in its thread to check them: it
+closes the issue of a step that a record shows as done, or says what is missing. What to do when no record can show it is up to the
+instructions of the agent. To close one, `approvals.unattended` needs `github_issue_edit`. A step that is still in a file written 30 minutes
+after its tick loses the tick. A question that can't be sent is tried again in the next pass.
 
 Every request and job gets a link to each step's heading in a program note. Slack gives a heading a new ID when the page is
 rewritten, so an older link opens the page at its top.

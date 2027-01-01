@@ -115,9 +115,9 @@ ${askStep}
 
 [Open the page for it](https://example.org/prices).
 
-${mergeStep}
+${mergeStep.replace(/Press.*/, 'The command below merges [this change](https://example.org/widgets/12).')}
 
-Or paste this into Terminal to merge all of them:
+Paste this into Terminal to merge all of them:
 
 \`\`\`
 merge 12
@@ -162,6 +162,7 @@ it('a tick is lost when the page is rewritten, asked about twice, or stays altho
   expect(asked!.note).toContain(`- Do: Run *it* for widgets_12. (widgets#14, ${odd.url})`);
   expect(asked!.note).toContain(`- Merge: A wrong price stops the order. (widgets#12, ${merge.url})`);
   expect(asked!.note).not.toContain(ask.url);
+  expect(asked!.note).toContain('leave its issue open unless your standing instructions say otherwise');
 
   write([merge, odd], 10);
   await pass(10);
@@ -182,6 +183,79 @@ it('a tick is lost when the page is rewritten, asked about twice, or stays altho
   await pass(40);
   expect(slack.messages.at(-1)).toBe("You ticked a step. I'm checking it.");
   expect(state.dueReminders(start + 40 * minute)).toHaveLength(1);
+});
+
+it('a note with a checkbox counts as a tick, or a page that comes back empty takes a tick off', async () => {
+  write([ask, merge]);
+  await pass();
+  slack.markdown = slack.markdown.replace('- [ ] Done', '- [x] Call the bank\n- [ ] Done');
+  await pass(5);
+  expect(slack.messages).toHaveLength(1);
+  slack.tick('Merge: ');
+  await pass(10);
+  expect(slack.messages.at(-1)).toBe("You ticked a step. I'm checking it.");
+  const page = slack.markdown;
+  slack.markdown = '';
+  await pass(15);
+  slack.markdown = page;
+  await pass(20);
+  expect(slack.messages).toHaveLength(2);
+});
+
+it('a tick is asked about under the name of another item that reads the same', async () => {
+  const twin = { ...ask, item: 'gears#13', url: 'https://github.com/example/gears/issues/13' };
+  write([ask]);
+  await pass();
+  write([twin]);
+  await pass(5);
+  slack.tick('Do: ');
+  await pass(10);
+  expect(state.dueReminders(start + 10 * minute)[0]!.note).toContain(twin.url);
+});
+
+it('a tick is lost on a page whose write Slack did not confirm, or on a step that leaves the list', async () => {
+  write([ask]);
+  await pass();
+  slack.locked = 'reply';
+  write([merge, ask], 5);
+  await pass(5);
+  slack.locked = '';
+  slack.tick('Merge: ');
+  write([ask], 10);
+  await pass(10);
+  expect(slack.markdown).not.toContain(mergeStep);
+  expect(state.dueReminders(start + 10 * minute)[0]!.note).toContain(merge.url);
+  // The other way round, the page is still the old one.
+  slack.locked = 'edit';
+  write([merge], 15);
+  await pass(15);
+  slack.locked = '';
+  slack.tick('Do: ');
+  await pass(20);
+  expect(state.dueReminders(start + 20 * minute)[0]!.note).toContain(ask.url);
+});
+
+it('a question about a tick that fails is never asked again, or keeps the page old', async () => {
+  write([ask, merge]);
+  await pass();
+  slack.tick('Merge: ');
+  slack.tick('Do: ');
+  slack.locked = 'post';
+  write([merge], 5);
+  await pass(5);
+  expect(passStatus()).toBe('failed');
+  expect(slack.markdown).not.toContain(askStep);
+  expect(state.dueReminders(start + 5 * minute)).toEqual([]);
+  slack.locked = '';
+  await pass(10);
+  expect(passStatus()).toBe('finished');
+  const [asked, ...others] = state.dueReminders(start + 10 * minute);
+  expect(others).toEqual([]);
+  expect(asked!.note).toContain(merge.url);
+  expect(asked!.note).toContain(ask.url);
+  await pass(15);
+  expect(slack.messages).toHaveLength(3);
+  expect(state.todoSteps().map(({ page }) => page)).toEqual([merge.url]);
 });
 
 it('a link leads to the heading of another step, to one of an old page, or keeps the list away', async () => {
@@ -212,17 +286,18 @@ it('the reader pastes a command per merge, or thinks that a block merges all of 
   await pass();
   expect(slack.markdown).toContain(
     "```\nbash yes.sh widgets/12 gears/5\n```\n\nType all. The site's own button doesn't count.");
+  expect(slack.markdown).not.toContain('Press Merge');
   // The shared command can't say whose widgets/12 it means.
   write([pull('example', 12), pull('other', 12)]);
   await pass();
-  expect(slack.markdown).toContain('Or paste this into Terminal to merge all of them:\n\n```\nbash yes.sh widgets/12\nmerge other 12\n```\n\nType all.');
+  expect(slack.markdown).toContain('Paste this into Terminal to merge all of them:\n\n```\nbash yes.sh widgets/12\nmerge other 12\n```\n\nType all.');
   write([pull('example', 12), { ...pull('other', 12), command: null }]);
   await pass();
-  expect(slack.markdown).toContain('Or paste this into Terminal to merge those that have a command:\n\n```\nbash yes.sh widgets/12\n```');
+  expect(slack.markdown).toContain('Paste this into Terminal to merge those that have a command:\n\n```\nbash yes.sh widgets/12\n```');
   delete config.todo!.merge;
   write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
   await pass();
-  expect(slack.markdown).toContain('Or paste this into Terminal to merge those that have a command:\n\n```\nmerge 5\n```');
+  expect(slack.markdown).toContain('Paste this into Terminal to merge those that have a command:\n\n```\nmerge 5\n```');
   write([merge]);
   await pass();
   expect(slack.markdown).not.toContain('paste');
