@@ -142,7 +142,7 @@ export async function act(config: Config, store: Proposals, gh: GitHub | undefin
       continue;
     }
     const action = parse(row.content);
-    if (action.kind === 'lead_start') continue;
+    if (action.kind === 'lead_start' || action.kind === 'lead_starts') continue;
     const dir = config.leads?.run?.out_path;
     const host = action.kind === 'unit_start' || !gh;
     let refusal: string | undefined = permissionRefusal(config, action);
