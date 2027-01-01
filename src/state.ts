@@ -42,6 +42,8 @@ type TodoState = z.infer<typeof todoState>;
 // One step under Now with its heading's ID in Slack, which ends when the page is rewritten.
 const todoStep = z.strictObject({ page: z.string(), item: z.string(), heading: z.string(), section: z.string().nullable() });
 export type TodoStep = z.infer<typeof todoStep>;
+// The checkbox of a step on one list. Its number stands there for exactly these words and is never used again.
+export type Tick = { number: number; list: string; words: string; ticked: number };
 
 export class State {
   private readonly db: DatabaseSync;
@@ -89,6 +91,8 @@ export class State {
         CREATE TABLE IF NOT EXISTS todo_list (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), value TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_pass (channel TEXT PRIMARY KEY, at INTEGER NOT NULL, status TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_steps (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), text TEXT NOT NULL, value TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_ticks (number INTEGER PRIMARY KEY AUTOINCREMENT, list TEXT NOT NULL, words TEXT NOT NULL,
+          ticked INTEGER NOT NULL DEFAULT 0, UNIQUE (list, words)) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
       this.db.prepare('INSERT OR IGNORE INTO identity VALUES (1, ?)').run(identity);
@@ -135,6 +139,25 @@ export class State {
 
   saveTodoSteps(text: string, steps: readonly TodoStep[]): void {
     this.db.prepare('INSERT OR REPLACE INTO todo_steps VALUES (1, ?, ?)').run(text, JSON.stringify(steps));
+  }
+
+  ticks(): Tick[] {
+    return this.db.prepare('SELECT * FROM todo_ticks ORDER BY number').all() as Tick[];
+  }
+
+  /** Gives a step its number. A tick says that these words were followed, so other words are another step. */
+  numberStep(list: string, words: string): Tick {
+    // An insert that meets the step itself would use up a number each time.
+    return (this.db.prepare('SELECT * FROM todo_ticks WHERE list = ? AND words = ?').get(list, words)
+      ?? this.db.prepare('INSERT INTO todo_ticks (list, words) VALUES (?, ?) RETURNING *').get(list, words)) as Tick;
+  }
+
+  saveTick({ number, ticked }: Tick): void {
+    this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(ticked, number);
+  }
+
+  dropTick(number: number): void {
+    this.db.prepare('DELETE FROM todo_ticks WHERE number = ?').run(number);
   }
 
   // A job run that failed before any send is claimed again, so a retry with the same run id can
