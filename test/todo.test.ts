@@ -50,11 +50,11 @@ class Canvas {
 
 const start = Date.parse('2026-03-02T08:00:00Z');
 const minute = 60_000;
-const merge = { kind: 'merge', item: 'widgets#12', say: 'Merge the price check, so that a wrong price stops.',
-  url: 'https://example.org/widgets/12', command: null, file: null };
+const merge = { kind: 'merge', item: 'widgets#12', say: 'A wrong price stops the order.',
+  url: 'https://example.org/widgets/12', command: null, link: null };
 const ask = { kind: 'ask', item: 'widgets#13', say: 'Answer which price counts.',
-  url: 'https://github.com/example/widgets/issues/13', command: null, file: null };
-const mergeLine = '[Merge the price check, so that a wrong price stops.](https://example.org/widgets/12)';
+  url: 'https://github.com/example/widgets/issues/13', command: null, link: null };
+const mergeLine = '[A wrong price stops the order.](https://example.org/widgets/12)';
 const askLine = '[Answer which price counts.](https://github.com/example/widgets/issues/13)';
 let dir: string;
 let config: Config;
@@ -94,7 +94,7 @@ afterEach(() => {
 
 it('the reader gets a raw title, an empty group, a torn list or a command without its file', async () => {
   const run = { ...ask, item: 'widgets#14', say: 'Run the key file, so that the old key stops.',
-    url: 'https://github.com/example/widgets/issues/14', command: 'bash ~/keys.sh', file: 'https://example.org/keys.sh' };
+    url: 'https://github.com/example/widgets/issues/14', command: 'bash ~/keys.sh', link: 'https://example.org/keys.sh' };
   write([run, { ...merge, command: 'merge 12' },
     { ...merge, item: 'widgets#15', say: 'Merge [this]* too.', url: 'https://example.org/widgets/15', command: 'merge 15' },
     { ...merge, item: 'widgets#16', say: null, url: 'https://example.org/widgets/16', command: 'merge 16' },
@@ -117,7 +117,7 @@ merge 15
 
 ## Run
 
-- [ ] [Run the key file, so that the old key stops.](https://github.com/example/widgets/issues/14) ([the file](https://example.org/keys.sh))
+- [ ] [Run the key file, so that the old key stops.](https://github.com/example/widgets/issues/14) ([open it](https://example.org/keys.sh))
 
 \`\`\`
 bash ~/keys.sh
@@ -148,6 +148,21 @@ it('the list of an older release stays, or takes the reader’s own lines with i
   write([ask]);
   await pass();
   expect(slack.markdown).toBe(expected.replace(`\n\n## Merge\n\n- [ ] ${mergeLine}`, '') + '\n\n```\nmy code\n# no heading\n```\n### Mine');
+});
+
+it('the reader pastes a command per merge, or the note under it piles up', async () => {
+  config.todo!.merge = { command: 'bash yes.sh', note: "Type all. The site's own button doesn't count." };
+  write([merge, { ...merge, item: 'gears#5', url: 'https://example.org/gears/5', command: 'merge 5' }]);
+  await pass();
+  const block = "```\nbash yes.sh widgets/12 gears/5\n```\n\nType all. The site's own button doesn't count.";
+  expect(slack.markdown).toContain(block);
+  slack.markdown = slack.markdown.replaceAll("'", '’');
+  write([merge]);
+  await pass();
+  expect(slack.markdown).toBe(`# Reader's list\n\n## Merge\n\n- [ ] ${mergeLine}\n\n### Paste this to merge all of them\n\n${block.replace(' gears/5', '')}`);
+  write([ask]);
+  await pass();
+  expect(slack.markdown).not.toContain('yes.sh');
 });
 
 it('a pass without news overwrites what the reader just wrote, or a deleted item never comes back', async () => {

@@ -113,7 +113,7 @@ and `every_minutes` to the minimum interval between mentions. Reinstall the app 
   "generated_utc": "2026-03-02T08:00:00Z",
   "rows": [
     {"kind": "ask", "item": "widgets#12", "say": "Approve the release, so that the fix goes out today.",
-     "url": "https://github.com/example/widgets/issues/12", "command": null, "file": null}
+     "url": "https://github.com/example/widgets/issues/12", "command": null, "link": null}
   ]
 }
 ```
@@ -123,9 +123,9 @@ an hour and snapshots older than the latest accepted one. Only HTTPS rows count.
 `say` is the sentence that the reader gets; an item whose `say` is null is left out.
 
 The canvas is for its reader only. It has up to three groups in the order of the file: **Approve** (an `ask` whose
-sentence starts with Approve, Answer, Choose or Decide), **Merge** and **Run** (every other `ask`). Each item is a
-checkbox with its linked sentence. An `ask` shows its command and a link to its `file`. All commands of the merges stand
-in one block. An item that leaves the file leaves the canvas.
+sentence starts with Answer, Approve, Choose, Decide or Tell), **Merge** and **Run** (every other `ask`). Each item is a
+checkbox with its linked sentence. An `ask` shows its command and its `link`. All commands of the merges stand
+in one block. With `todo.merge` that block is its `command` followed by each item as `repository/number`, and its `note` below it. An item that leaves the file leaves the canvas.
 Agens rewrites the whole canvas when the list changes or an item is missing, and leaves it alone otherwise. It keeps
 ticks, and moves every line that it didn't write under **Your own notes**, where code blocks are kept too. Something
 typed in the second between reading and writing is lost.

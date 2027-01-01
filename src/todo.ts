@@ -17,7 +17,8 @@ const row = z.object({
   // The one sentence that the reader gets. Without it the item isn't shown.
   say: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullable(),
   command: z.string().min(1).refine((s) => !/[\r\n]/.test(s) && !s.includes('```')).nullable(),
-  file: z.string().nullable(),
+  // Where its reader goes for it: a file to download, or the page with the answer.
+  link: z.string().nullable(),
 });
 type Row = z.infer<typeof row> & { say: string };
 const file = z.object({ generated_utc: z.iso.datetime({ offset: true }), rows: z.array(row) });
@@ -27,8 +28,8 @@ const groups = ['Approve', 'Merge', 'Run'] as const;
 const paste = 'Paste this to merge all of them';
 const empty = 'Nothing to do right now';
 const notes = 'Your own notes';
-// The last three are headings of the list before 2027; they go with the first rewrite.
-const headings = new Set<string>([...groups, paste, empty, 'To do', 'All merges in one command', 'Done this week']);
+// Slack may give a quote back as another sign, so a line of ours is known by its letters and digits.
+const plain = (text: string) => text.replace(/[^\p{L}\p{N}]+/gu, '');
 const document = (markdown: string) => ({ type: 'markdown', markdown });
 
 function secure(address: string) {
@@ -46,17 +47,17 @@ function read(path: string, now: number) {
     const url = secure(entry.url);
     if (!url || entry.say === null) continue;
     if (rows.has(entry.item)) throw new TypeError();
-    rows.set(entry.item, { ...entry, say: entry.say, url, file: entry.file && (secure(entry.file) ?? null) });
+    rows.set(entry.item, { ...entry, say: entry.say, url, link: entry.link && (secure(entry.link) ?? null) });
   }
   return { generated, rows };
 }
 
 const group = ({ kind, say }: Row) =>
-  kind === 'merge' ? 'Merge' : /^(?:Answer|Approve|Choose|Decide)\b/.test(say) ? 'Approve' : 'Run';
+  kind === 'merge' ? 'Merge' : /^(?:Answer|Approve|Choose|Decide|Tell)\b/.test(say) ? 'Approve' : 'Run';
 const fence = (commands: string[]) => '```\n' + commands.join('\n') + '\n```';
 
 /** Everything above the reader's own notes. `mark` holds the box and the remark of an item. */
-function list(title: string, rows: Map<string, Row>, mark: (item: string) => [string, string]) {
+function list({ title, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, mark: (item: string) => [string, string]) {
   const blocks = [`# ${title}`];
   for (const name of groups) {
     const members = [...rows.values()].filter((row) => group(row) === name);
@@ -64,11 +65,14 @@ function list(title: string, rows: Map<string, Row>, mark: (item: string) => [st
     for (const row of members) {
       const [box, remark] = mark(row.item);
       const say = row.say.replace(/[\\`*_{}[\]<>#|~]/g, '\\$&');
-      blocks.push(`- [${box}] [${say}](${row.url})${row.file ? ` ([the file](${row.file}))` : ''}${remark}`);
+      blocks.push(`- [${box}] [${say}](${row.url})${row.link ? ` ([open it](${row.link}))` : ''}${remark}`);
       if (name !== 'Merge' && row.command) blocks.push(fence([row.command]));
     }
-    const commands = members.flatMap(({ command }) => command ?? []);
-    if (name === 'Merge' && commands.length) blocks.push(`### ${paste}`, fence(commands));
+    if (name !== 'Merge') continue;
+    const commands = merge && members.length
+      ? [[merge.command, ...members.map(({ item }) => item.replace('#', '/'))].join(' ')]
+      : members.flatMap(({ command }) => command ?? []);
+    if (commands.length) blocks.push(`### ${paste}`, fence(commands), ...merge ? [merge.note] : []);
   }
   if (blocks.length === 1) blocks.push(`## ${empty}`);
   // Boxes in a row are one list. A list that is cut by blank lines looks torn.
@@ -113,7 +117,10 @@ async function canvas(client: Client, channel: string, title: string) {
 type Saved = NonNullable<ReturnType<State['todo']>>;
 
 /** The boxes of known items by their link, and the lines that the reader wrote. */
-function parse(markdown: string, items: Saved['items']) {
+function parse(markdown: string, { title, merge }: NonNullable<Config['todo']>, items: Saved['items']) {
+  // The last three are headings of the list before 2027; they go with the first rewrite.
+  const texts = new Set([title, ...groups, paste, empty, merge?.note ?? '', 'To do', 'All merges in one command', 'Done this week']
+    .map(plain));
   const known = new Map(Object.entries(items).map(([item, { url }]) => [url ?? `(${item})`, item]));
   const boxes = new Map<string, boolean>();
   const own: string[] = [];
@@ -121,11 +128,10 @@ function parse(markdown: string, items: Saved['items']) {
   let fenced = false;
   for (const line of markdown.split(/\r?\n/)) {
     const code = line.startsWith('```');
-    const name = fenced || code ? undefined : /^#{1,6} (.+?)\s*$/.exec(line)?.[1]?.replaceAll('\\', '');
+    const text = fenced || code ? '' : plain(line);
     if (code) fenced = !fenced;
-    // Above the notes every main heading is the list's own, also if Slack changed its apostrophe.
-    if (name === notes || (ours && name && line.startsWith('# ')) || (name && headings.has(name))) {
-      ours = name !== notes;
+    if (text === plain(notes) || (ours && text && texts.has(text))) {
+      ours = text !== plain(notes);
       continue;
     }
     if (fenced || code) {
@@ -151,7 +157,7 @@ async function sync(config: Config, state: State, client: Client, proposals: Pro
   save();
   const canvas_id = saved.canvas;
   const { content } = z.object({ content: z.string() }).parse(await call(client, 'canvases.getContent', { canvas_id }));
-  const { boxes, own } = parse(content, saved.items);
+  const { boxes, own } = parse(content, config.todo!, saved.items);
   const now = clock();
 
   const reopened = new Set<string>();
@@ -178,9 +184,9 @@ async function sync(config: Config, state: State, client: Client, proposals: Pro
     if (askTick && !closeAsk(config, proposals, rows.get(item)!, askTick, now)) refused();
   }
 
-  const text = list(title, rows, () => [' ', '']);
+  const text = list(config.todo!, rows, () => [' ', '']);
   if (text !== saved.text || reopened.size || [...rows.keys()].some((item) => !boxes.has(item))) {
-    const shown = list(title, rows, (item) => {
+    const shown = list(config.todo!, rows, (item) => {
       const { tick, askTick } = saved.items[item] ?? {};
       return [tick !== undefined || askTick ? 'x' : ' ', reopened.has(item) ? ', still open' : ''];
     });
