@@ -28,8 +28,8 @@ function scalar(value: string): string {
 function botScopes(config: Config): string[] {
   const scopes = ['app_mentions:read', 'chat:write', 'im:read', 'im:history', 'reactions:write'];
   if (config.thread_history) scopes.push('channels:history', 'groups:history');
-  if (config.todo) scopes.push('canvases:read', 'canvases:write');
-  if (config.jobs || config.todo) scopes.push('channels:read', 'groups:read');
+  if (config.todo) scopes.push('canvases:write');
+  if (config.jobs) scopes.push('channels:read', 'groups:read');
   return scopes.sort();
 }
 
@@ -396,7 +396,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
       keepNotices(config, app.client);
       if (config.todo) {
         // todoPass skips the tick if the previous pass is still running.
-        const tick = () => void todoPass(config, state, app.client, proposals);
+        const tick = () => void todoPass(config, state, app.client);
         tick();
         setInterval(tick, todoInterval).unref();
       }
