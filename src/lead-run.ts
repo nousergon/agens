@@ -37,10 +37,19 @@ export const plan = z.strictObject({
   actions: z.array(z.union([actions('kind'), actions('action')])).max(20),
   stopped: z.string().min(1).max(500),
 });
+// What the lead's waiting rows name, as `owner/repo#number`. The lead writes `on` as it likes: a name without its owner or repository
+// is one beside the track, and a row that names no issue waits for a person.
+function awaited(rows: z.infer<typeof plan>['rows'], track: Track): string[] | undefined {
+  const [owner] = track.repo.split('/');
+  return rows && [...new Set(rows.filter((row) => row.state === 'waits').flatMap(({ on = '' }) =>
+    [...on.matchAll(/(?<![\w./-])(?:(?:([A-Za-z0-9-]+)\/)?([\w.-]+))?#([1-9]\d*)\b/g)].map(([, by = owner, repo, number]) =>
+      trackKey({ repo: repo ? `${by}/${repo}` : track.repo, number: Number(number) }).toLowerCase())))];
+}
+
 type LeadResult = Omit<z.infer<typeof plan>, 'more' | 'rows'> & { fire: string; track: string; served: string | null };
 const replyFormat = '\n\n## Reply format\nReply with one JSON object matching this schema. Each action is flat and tagged by `kind`.\n'
   + '`rows`: every open piece of work on the track. `ready`: an open issue or change covers it. `written`: this reply does. '
-  + '`waits` and `person`: `on` names the change or the person. `next`: you could plan it now, and a later run will.\n'
+  + '`waits` and `person`: `on` names the change, as `owner/repo#number`, or the person. `next`: you could plan it now, and a later run will.\n'
   + '`more`: true only if there is work that you could plan now and had no room for.\n'
   + JSON.stringify(z.toJSONSchema(plan));
 
@@ -170,17 +179,20 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const tried = outcome.attempt ? [{ ...outcome.attempt, leadOverride: !!saved }] : [];
   fires.recordModels(fireId, outcome.served, tried);
   let error = outcome.status === 'delivered' ? undefined : outcome.error ?? 'lead_run_failed';
-  let details: { item?: number; stopped: string; action_count: number; more: boolean } | undefined;
+  let details: { item?: number; stopped: string; action_count: number; more: boolean; awaits?: string[] } | undefined;
   const written: string[] = [];
   if (!error) {
     try {
       // A retry after a crash finds the reply stored rather than delivered again.
-      const { rows = [], more = false, ...result } = parseReply(outcome.reply || '', target);
+      const { rows: given, more = false, ...result } = parseReply(outcome.reply || '', target);
+      const rows = given ?? [];
+      const awaits = awaited(given, target);
       const named = Number(/#(\d+)\b/.exec(result.stopped)?.[1]);
       const item = Number.isSafeInteger(named) && named > 0 ? named
         : result.actions.findLast((action) => 'number' in action)?.number;
       log.info({ event: 'lead_rows', fire: fireId, track: fire.track, rows });
-      details = { more: more || rows.some(({ state }) => state === 'next'), stopped: result.stopped, action_count: result.actions.length, ...item ? { item } : {} };
+      details = { more: more || rows.some(({ state }) => state === 'next'), stopped: result.stopped, action_count: result.actions.length,
+        ...item ? { item } : {}, ...awaits ? { awaits } : {} };
       // A fire a person settled, or one that was called stopped, while the model worked gets nothing to apply.
       if (!['running', 'silent'].includes(fires.get(fireId)?.status ?? '')) throw new FixedError('lead_fire_settled');
       const name = `${fireId}.json`;

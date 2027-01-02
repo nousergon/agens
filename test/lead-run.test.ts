@@ -204,6 +204,19 @@ it('a row that a later run can plan starts that run, whatever the lead says abou
   expect(fires.get(run.fire_id)).toMatchObject({ status: 'ended', more: 1 });
 });
 
+it('a run forgets which issues its waiting rows name, or takes a person for one', async () => {
+  const of = async (rows: object[] | undefined) => {
+    const run = queue(config.leads!, fires, track, 0);
+    expect(await leadRun(config, fires, state, answer(plan([create], rows ? { rows } : {})), sandbox(), run.fire_id)).toBe(true);
+    return fires.get(run.fire_id)!.awaits;
+  };
+  const waits = ['#13', 'app#7', 'Brian', 'Other/App#9 and #13, then v2#x', ''].map((on) => ({ item: 'x', state: 'waits', on }));
+  const others = [{ item: 'x', state: 'waits' }, { item: 'x', state: 'person', on: '#14' }];
+  expect(JSON.parse((await of([...waits, ...others]))!)).toEqual(['example/strategy#13', 'example/app#7', 'other/app#9']);
+  expect(await of([])).toBe('[]');
+  expect(await of(undefined)).toBeNull();
+});
+
 const multi = { ...track, repo: 'example/plan', repos: ['example/app'] };
 const blocked = { kind: 'blocked_by', number: 12, by: 13 };
 

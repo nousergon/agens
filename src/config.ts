@@ -186,6 +186,10 @@ const configSchema = <T extends z.ZodString | z.ZodOptional<z.ZodString>>(
     live_path: absolute.optional(),
     stuck_path: absolute.optional(),
     gap_minutes: z.int().min(1).max(1440).default(defaultLeadGap).optional(),
+    // How long issues that closed, went live or were added may wait for each other before they start a run. The ones that the
+    // last run waits for, and added ones with an urgent label, start one at once.
+    gather_minutes: z.int().min(1).max(1440).optional(),
+    urgent_labels: z.array(nonempty).optional(),
     silent_minutes: z.int().min(10).max(2880).default(240),
     // `agent`: the program posts no question or failure of a lead; the agent reads them in `lead list` and tells the person.
     notices: z.enum(['channel', 'agent']).optional(),

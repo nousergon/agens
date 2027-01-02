@@ -558,7 +558,7 @@ async function watch(runs: number | string = 10, stopped = 'done', finishFirst =
   proposals.setCard(row.id, 'card');
   proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
   await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), 2);
-  const end = (minute: number, details: { more?: boolean; action_count?: number } = {}) => {
+  const end = (minute: number, details: { more?: boolean; action_count?: number; awaits?: string[] } = {}) => {
     const id = fires.live()[0]!.fire_id;
     fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped, ...details });
     fires.setOutcome(id, 'applied');
@@ -842,6 +842,33 @@ it.each([
 
 const closedItem = (number: number, minute: number) =>
   ({ ...sub(number, minute), state: 'closed', closed_at: time(minute) });
+
+it.each([
+  ['a change that nothing waits for starts a run of its own, or is lost', [closedItem(1, 11), sub(2)], {}, 360, ['closed 1']],
+  ['a change that the last run waits for is gathered too', [closedItem(1, 11), closedItem(3, 15), sub(2)], {}, 21, ['closed 1', 'closed 3']],
+  ['an urgent issue is gathered', [closedItem(1, 11), sub(2), { ...sub(4, 12), created_at: time(12), labels: [{ name: 'p0' }] }], {}, 21, ['closed 1', 'added 4']],
+  ['an added issue without an urgent label hurries', [sub(2), { ...sub(4, 12), created_at: time(12), labels: [{ name: 'P2' }] }], {}, 360, ['added 4']],
+  ['more waits with the rest', [closedItem(1, 11), sub(2)], { more: true, action_count: 1 }, 21, ['closed 1', 'more null']],
+  ['a lead without the setting gathers', [closedItem(1, 11), sub(2)], { gather: false }, 21, ['closed 1']],
+  ['a run without rows gathers', [closedItem(1, 11), sub(2)], { rows: false }, 21, ['closed 1']],
+] as const)('%s', async (_name, items, last, starts, reasons) => {
+  const { pass, end, proposals } = await watch(5, 'done', false);
+  try {
+    const { rows = true, gather = true, ...details } = last as { rows?: boolean; gather?: boolean };
+    if (gather) Object.assign(leads, { gather_minutes: 360, urgent_labels: ['P0'] });
+    end(1, { ...details, ...rows ? { awaits: ['example/strategy#3'] } : {} });
+    // Each check sees a changed item once, and keeps why it matters in the database.
+    const changed = items.filter((item) => item.updated_at !== time(0));
+    expect(await pass(16, [...items], ...changed.map(() => changes(null)))).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    for (const minute of [starts, starts + 1]) {
+      expect(fires.live()).toHaveLength(0);
+      expect(await pass(minute, [...items])).toBe(true);
+      if (starts === 21 || minute > starts) break;
+    }
+    expect(runReasons(fires.live()[0]!).map(({ reason, item }) => `${reason} ${item && item.split('#')[1]}`)).toEqual(reasons);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
 
 it('merges before and during a manual run wait for deployment even if no check saw them close', async () => {
   const { pass, end, proposals } = await watch();
