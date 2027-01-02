@@ -1058,7 +1058,8 @@ it('a broken lead stops for good, runs without a pause, or nobody hears of it', 
     await pass(52, []);
     fail(53, 'lead_reply_invalid');
     await show(53 * MIN);
-    expect(postMessage.mock.calls.at(-1)![0].text).toContain('That is failure 2 in a row. It tries again by itself in an hour.');
+    expect(postMessage.mock.calls.at(-1)![0].text).toContain(
+      `That is failure 2 in a row. It tries again by itself, at the earliest at <!date^${113 * 60}^`);
     // Not even a new reason shortens the pause, and the lead's need is listed meanwhile.
     await pass(112, [sub(1)]);
     expect(fires.live()).toHaveLength(0);
@@ -1082,6 +1083,10 @@ it('a broken lead stops for good, runs without a pause, or nobody hears of it', 
     await notices(leads, fires, post);
     await notices(leads, fires, post);
     expect(post).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('failed twice'));
+    await pass(337, []);
+    fail(10_075);
+    await show(10_076 * MIN);
+    expect(postMessage.mock.calls.at(-1)![0].text).toContain('That is failure 3 in a row. The approval ends before the next try');
     expect([2, 3, 6, 7, 40].map((failed) => failurePause(failed) / (60 * MIN))).toEqual([1, 2, 16, 24, 24]);
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });

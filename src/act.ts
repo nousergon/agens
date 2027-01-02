@@ -301,6 +301,15 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
   return ok;
 }
 
+// Counted from the stored end of the run, like the try itself.
+function nextTry(run: Fire, failed: number, deadline: number): string {
+  if (run.ended_at === null) throw new FixedError('lead_state_outdated');
+  const at = run.ended_at + failurePause(failed);
+  return at >= deadline ? 'The approval ends before the next try, so no further run starts.'
+    : `It tries again by itself, at the earliest at <!date^${Math.ceil(at / 1000)}^{date_short} {time}|${new Date(at).toUTCString()}>. `
+      + 'The daily limit of runs can delay that.';
+}
+
 const LATE_START = 'Approved more than 10 minutes ago, but no lead check has taken this start yet, so no run has begun. '
   + 'The host\'s lead check may not be running.';
 
@@ -358,9 +367,8 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, now: number, l
       if (dated && n < series.length) {
         next = 'The approval continued after this failure.';
       } else if (dated && now < deadline && !fires.seriesEnd(row.id, deadline)) {
-        const hours = failurePause(failed) / 3_600_000;
         next = failed < 2 ? 'The lead will wait for the next reason to run.'
-          : `That is failure ${failed} in a row. It tries again by itself ${hours === 1 ? 'in an hour' : `in ${hours} hours`}.`;
+          : `That is failure ${failed} in a row. ${nextTry(run, failed, deadline)}`;
       }
       const attempt = lastAttempt(run.tried);
       if (attempt && attempt.error === run.error) {
