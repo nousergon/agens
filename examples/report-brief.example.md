@@ -33,8 +33,17 @@ something out if the reader needs to know.
 ## Save it and reply
 
 Call `report` with `title` and `body`. The report is saved only when the
-answer has a `link`. If it has an `error`, repair what it names and call
-again. If you can't, say that the report wasn't saved.
+answer has a `link`.
+
+An `error` can also come after the save, while the tool waits for the page.
+So look at what it says:
+
+- `report_invalid`, `report_too_long` or `wiki_secret_found`: nothing was
+  saved. Repair the title, the length or the text and call again. If you
+  can't, say that the report wasn't saved.
+- Anything else: don't call again, because that could save the report
+  twice. Say that you don't know whether the report was saved, and give the
+  `error` as the tool returned it.
 
 Then reply with two or three sentences that give the outcome, and the
 `link` as the tool returned it. Follow the `note` beside it:
