@@ -63,9 +63,11 @@ class Canvas {
 const start = Date.parse('2026-03-02T08:00:00Z');
 const minute = 60_000;
 const merge = { kind: 'merge', item: 'widgets#12', say: 'A wrong price stops the order.',
-  url: 'https://example.org/widgets/12', command: null, link: null };
+  url: 'https://example.org/widgets/12', command: null, link: null, holds: 'Every order waits for it.' };
 const ask = { kind: 'ask', item: 'widgets#13', say: 'Answer which price counts.',
-  url: 'https://github.com/example/widgets/issues/13', command: null, link: null };
+  url: 'https://github.com/example/widgets/issues/13', command: null, link: null, holds: 'The report <draft> waits.' };
+/** How many steps each message names. */
+const named = () => slack.messages.map((text) => text.split('\n• ').length - 1);
 const mergeStep = `### Merge: A wrong price stops the order.
 
 Press Merge on [the page of the change](https://example.org/widgets/12).`;
@@ -134,7 +136,7 @@ Takes 2 minutes, e.g. \\[now\\].
 \`\`\`
 bash ~/keys.sh
 \`\`\`${footer}`);
-  expect(slack.messages).toEqual([expect.stringContaining(' 3 new ')]);
+  expect(named()).toEqual([3]);
   write([ask]);
   await pass();
   expect(slack.markdown).toBe(`## Now\n\n${askStep}\n\n- [ ] Done (step 4)${footer}`);
@@ -523,7 +525,10 @@ it('two owners with the same repository name and number lose the page or the sec
   await pass(30);
   write([ask, { ...other, url: 'https://github.com/third/widgets/issues/13' }], 60);
   await pass(60);
-  expect(slack.messages).toEqual([expect.stringContaining(' 2 new '), expect.stringContaining(' 1 new ')]);
+  expect(named()).toEqual([2, 1]);
+  // Both headings read alike, so Slack can't tell them apart.
+  expect(slack.messages[0]).toContain(`<${ask.url}|`);
+  expect(slack.messages[0]).toContain(`<${other.url}|`);
 });
 
 it('a write that fails leaves a finished item on the page or announces one that is not there', async () => {
@@ -575,24 +580,42 @@ it('missing, broken, partial and stale snapshots never reach Slack', async () =>
   expect(slack.markdown).toBe(original);
 });
 
-it('batches only new items in local hours, spaces mentions and never retries a failed send', async () => {
+it('the reader is called for a step that can wait, outside his hours, twice, or never because Slack failed once', async () => {
+  const waits = { ...merge, item: 'widgets#14', say: 'The help page is shorter.', url: 'https://example.org/widgets/14', holds: null };
   write([merge], -5);
   await pass(-5);
   expect(slack.messages).toEqual([]);
+  write([waits, merge]);
   await pass();
   await pass();
-  write([merge, ask]);
+  expect(slack.messages).toEqual(['<@UREADER> Work waits for you:\n'
+    + '• <https://slack.com/docs/TEXAMPLE/FCANVAS?focus_section_id=temp:C:2-1|Merge: A wrong price stops the order.> Every order waits for it.']);
+  write([waits, merge, ask]);
   await pass(29);
-  expect(slack.messages).toEqual(["<@UREADER> 1 new · <https://slack.com/docs/TEXAMPLE/FCANVAS|Reader's list>"]);
+  expect(slack.messages).toHaveLength(1);
   slack.locked = 'post';
   await pass(30);
-  slack.locked = '';
-  await pass(60);
-  expect(slack.messages).toHaveLength(2);
   expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ error: 'todo_pass_failed' }));
-  write([{ ...merge, item: 'widgets#14' }], 480);
+  slack.locked = '';
+  await pass(35);
+  await pass(70);
+  expect(slack.messages).toHaveLength(3);
+  expect(slack.messages[2]).toMatch(/^<@UREADER> Work waits for you:\n• <[^|]+\|Do: Answer which price counts\.> The report &lt;draft&gt; waits\.$/);
+  write([{ ...waits, holds: 'The night run waits for it.' }], 480);
   await pass(480);
-  expect(slack.messages).toHaveLength(2);
+  expect(slack.messages).toHaveLength(3);
+});
+
+it('a step is never called for, because a message with all of them is too long for Slack', async () => {
+  const many = Array.from({ length: 80 }, (_, n) => ({ ...merge, item: `widgets#${n + 1}`, url: `https://example.org/widgets/${n + 1}`,
+    say: `${n + 1} ${'&'.repeat(200)}`, holds: 'x'.repeat(300) }));
+  write(many);
+  await pass();
+  await pass(30);
+  write(many, 60);
+  await pass(60);
+  expect(Math.max(...slack.messages.map((text) => text.length))).toBeLessThan(40_000);
+  expect(named().reduce((sum, n) => sum + n)).toBe(80);
 });
 
 it('creates no todo table without the setting', () => {

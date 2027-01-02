@@ -35,7 +35,7 @@ const todoState = z.strictObject({
   canvas: z.string(), generated: z.int(), last: z.int().optional(),
   // The page as it was last written. Empty while a write isn't confirmed.
   text: z.string(),
-  // When each announced item was last in the file, by its page.
+  // When each step that held up work, and was announced, was last in the file, by its page.
   told: z.record(z.url(), z.int()),
 });
 type TodoState = z.infer<typeof todoState>;
