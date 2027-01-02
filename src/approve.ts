@@ -12,6 +12,10 @@ export type CardClient = { chat: {
   postMessage: (args: { channel: string; thread_ts?: string; text: string; blocks?: unknown[]; parse?: 'none' }) => Promise<{ ts?: string }>;
   update: (args: { channel: string; ts: string; text: string; blocks: unknown[] }) => Promise<unknown>;
 } };
+// Posting the cards also asks for the address of a lead start's card.
+export type PosterClient = CardClient & { chat: {
+  getPermalink: (args: { channel: string; message_ts: string }) => Promise<{ permalink?: string }>;
+} };
 
 const titles: Record<Exclude<Action['kind'], 'unit_start' | 'lead_starts'>, string> = {
   github_issue_comment: 'Comment on a GitHub issue', github_pr_comment: 'Comment on a GitHub pull request',
@@ -161,7 +165,7 @@ export function allowedUnattended(config: Config, action: Action): boolean {
 // A file is removed only after its proposal is stored or its refusal is sent, and a card is posted
 // from the stored row, so a failed Slack call loses nothing: the next pass retries it. Only these
 // files can propose; nothing in a reply or a tool result is read as a proposal.
-export async function collect(config: Config, store: Proposals, client: CardClient,
+export async function collect(config: Config, store: Proposals, client: PosterClient,
                               event: { event_id: string; channel: string; thread: string }, now = Date.now()) {
   const takenAt = Date.now();
   if (store.takeIntake(event.event_id, takenAt)) {
@@ -210,8 +214,9 @@ async function intake(config: Config, store: Proposals, client: CardClient,
 // A stored proposal still without a card after this long is logged as an error on each failed try.
 const CARD_LATE = 10 * 60_000;
 
-// Posts every stored card still missing. Returns false when any post failed.
-async function reconcile(store: Proposals, client: CardClient, now: number): Promise<boolean> {
+// Posts every stored card still missing, then asks for each missing address of a lead start's card. Returns false when
+// any post failed. A missing address is asked for on the next pass, and never slows the posting of cards.
+async function reconcile(store: Proposals, client: PosterClient, now: number): Promise<boolean> {
   let ok = true;
   for (const row of store.uncarded(now)) {
     const claimedAt = Date.now();
@@ -232,13 +237,22 @@ async function reconcile(store: Proposals, client: CardClient, now: number): Pro
       store.releaseCard(row.id, claimedAt);
     }
   }
+  for (const row of store.unlinked(now)) {
+    try {
+      const { permalink } = await client.chat.getPermalink({ channel: row.channel, message_ts: row.card_ts! });
+      if (!permalink) throw new FixedError('slack_send_failed');
+      store.setLink(row.id, permalink);
+    } catch (error) {
+      log.warn({ event: 'card_link_failed', ...fields(row), ...failure(error) });
+    }
+  }
   return ok;
 }
 
 // Reconciles cards at start and then on an interval, independent of conversation traffic, so a
 // card whose post failed is posted once Slack recovers. A failed pass doubles the wait up to the
 // ceiling. Returns a function that stops the loop.
-export function keepCards(store: Proposals, client: CardClient, every = 60_000, ceiling = 15 * 60_000): () => void {
+export function keepCards(store: Proposals, client: PosterClient, every = 60_000, ceiling = 15 * 60_000): () => void {
   let delay = every;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;

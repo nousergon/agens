@@ -52,7 +52,9 @@ function slackClient() {
   const postMessage = vi.fn<(args: { text: string; blocks?: unknown[] }) => Promise<{ ts: string }>>(
     async () => ({ ts: `200.00000${++ts}` }));
   const update = vi.fn<(args: { ts: string; blocks: unknown[] }) => Promise<unknown>>(async () => ({ ok: true }));
-  return { postMessage, update, client: { chat: { postMessage, update } } };
+  const getPermalink = vi.fn<(args: { channel: string; message_ts: string }) => Promise<{ permalink?: string }>>(
+    async ({ message_ts }) => ({ permalink: `https://slack.example/${message_ts}` }));
+  return { postMessage, update, getPermalink, client: { chat: { postMessage, update, getPermalink } } };
 }
 
 async function offered(files: Record<string, unknown>, now = Date.now()) {
@@ -752,6 +754,25 @@ describe('one card for the leads of several tracks', () => {
     expect(sections(named).slice(0, 2)).toEqual(['Lead of Alert &lt;sorter&gt;, until Sunday, January 10', 'Goal: Sort every alert']);
     expect(card(named).text).toBe('Lead of Alert &lt;sorter&gt;, until Sunday, January 10 in example/queue');
     expect(sections(unnamed)[0]).toBe('Start a run of a track lead');
+  });
+
+  it('an address Slack refused once is lost, or asking again posts a second card', async () => {
+    propose({ 'a.json': { kind: 'lead_start', repo: 'example/queue', number: 7 }, 'b.json': comment });
+    const slack = slackClient();
+    slack.getPermalink.mockRejectedValueOnce(new Error('down')).mockResolvedValueOnce({});
+    for (const link of ['', '', 'https://slack.example/200.000001', 'https://slack.example/200.000001']) {
+      await collect(config, store, slack.client, event, now);
+      expect(rows().map((row) => row.permalink)).toEqual([link, null]);
+    }
+    expect(slack.getPermalink.mock.calls).toEqual(Array(3).fill([{ channel: 'CWORK', message_ts: '200.000001' }]));
+    expect(slack.postMessage).toHaveBeenCalledTimes(2);
+    expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'card_link_failed', proposal: rows()[0]!.id }));
+    // A card from before the column has no address and is not asked for.
+    const db = new DatabaseSync(config.state_path);
+    db.exec('UPDATE proposals SET permalink = NULL');
+    db.close();
+    await collect(config, store, slack.client, event, now);
+    expect(slack.getPermalink).toHaveBeenCalledTimes(3);
   });
 
   it('a long card cuts a track line between two sections', async () => {

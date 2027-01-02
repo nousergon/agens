@@ -12,7 +12,7 @@ import { API, installationToken } from './github.js';
 import { z } from 'zod';
 import { readOutcome } from './lead-files.js';
 import { commands } from './help.js';
-import { type Action, approvedDeadline, parse, Proposals, storedProposal, trackKey } from './proposal.js';
+import { type Action, approvedDeadline, inTime, letsContinue, parse, Proposals, RUN_MARGIN_S, storedProposal, trackKey } from './proposal.js';
 import { log } from './runtime.js';
 
 type Leads = NonNullable<Config['leads']>;
@@ -55,8 +55,6 @@ const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 const PROBE_MS = 15_000;
 const SEND_MS = MINUTE;
-// How long past its deadline an api run may still be settling before the check calls it stopped.
-const RUN_MARGIN_S = 600;
 // How long an api start may wait for its run to take it: six host dispatches, each five minutes apart.
 export const START_WAIT_MS = 30 * 60_000;
 
@@ -390,11 +388,6 @@ export function steps(run: Fire): string[] {
   }
   return out;
 }
-
-// Whether an api run ended inside its deadline and margin, the same bound the check calls it silent by: a run that
-// outlived it never continues a counted start, even if it later ended well.
-export const inTime = (leads: Leads, run: Fire) =>
-  run.ended_at !== null && run.ended_at - run.fired_at <= (leads.run!.timeout_s + RUN_MARGIN_S) * 1000;
 
 // Takes the track's lease or refuses the start, logging a busy track or a full limit.
 function lease(leads: Leads, fires: Fires, id: string, track: string, now: number,
@@ -794,9 +787,7 @@ function standing(leads: Leads, fires: Fires, track: string, series: Series) {
   const { proposal, runs, done, previous, waits, deadline } = series;
   if (!previous || series.cause || (deadline === undefined ? done.length >= runs : failedTwice(done))) return;
   // A newer manual run cannot confirm a missing host outcome for the approved run.
-  const confirmed = (run: Fire) => run.status === 'failed' ? deadline !== undefined
-    : run.status === 'ended' && !!run.outcome && run.outcome !== 'planned'
-      && (deadline !== undefined || (run.silenced_at === null && inTime(leads, run)));
+  const confirmed = (run: Fire) => letsContinue(leads, run, deadline !== undefined);
   if (!done.every(confirmed)) return;
   const position = { proposal, previous: previous.fire_id, number: done.length + 1, runs, deadline };
   if (waits) {

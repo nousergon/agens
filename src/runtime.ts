@@ -6,7 +6,7 @@ import { failure, FixedError, ModelError } from './errors.js';
 import type { Attempt } from './errors.js';
 import { admit, canvasLink, escape } from './events.js';
 import type { Event } from './events.js';
-import { proposable, proposalDir, trackKey } from './proposal.js';
+import { proposable, proposalDir, Proposals, trackKey } from './proposal.js';
 import type { CallSite, Router, Turn } from './router.js';
 import type { Post, Result, State } from './state.js';
 
@@ -466,6 +466,21 @@ export function todoNote(config: Config, state: State): string {
   return links.length ? `[Program note, not the person's words. Links to the steps on the to-do list:\n${links.join('\n')}]\n\n` : '';
 }
 
+// How many lead threads one note may name.
+const MAX_THREADS = 10;
+
+// The thread of each lead that an approved start keeps going, so that an update can link it.
+function leadThreads(config: Config): string {
+  if (!config.leads?.tracks.length) return '';
+  const proposals = new Proposals(config.state_path);
+  try {
+    const threads = proposals.linked(config.leads, Date.now(), MAX_THREADS).map(({ track, link }) => `${track} <${link}>`);
+    return threads.length ? `\nThreads of the leads: ${threads.join(', ')}` : '';
+  } finally {
+    proposals.close();
+  }
+}
+
 // Where this work's sandbox may write proposals, and what intake admits. Only when the sandbox can
 // write there and some kind is admitted.
 export function proposalNote(config: Config, eventId: string): string {
@@ -477,5 +492,5 @@ export function proposalNote(config: Config, eventId: string): string {
   return `[Program note, not the person's words. An action may run without a tap under unattended rules. To propose one, write it as `
     + `one JSON object, {"kind": ..., ...}, in its own .json file in ${proposalDir(config, eventId)} (create the folder). `
     + `Kinds: ${kinds.join(', ')}. Repositories: ${approvals.repos.join(', ')}.`
-    + (tracks.length ? ` Tracks a lead_start may name: ${tracks.join(', ')}.` : '') + ']\n\n';
+    + (tracks.length ? ` Tracks a lead_start may name: ${tracks.join(', ')}.` : '') + leadThreads(config) + ']\n\n';
 }

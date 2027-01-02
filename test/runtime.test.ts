@@ -10,7 +10,9 @@ import { installationToken } from '../src/github.js';
 import { Health } from '../src/health.js';
 import { FixedError } from '../src/errors.js';
 import { Catalog } from '../src/catalog.js';
-import { log, NOTICES, Runtime } from '../src/runtime.js';
+import { Fires } from '../src/lead.js';
+import { Proposals } from '../src/proposal.js';
+import { log, NOTICES, proposalNote, Runtime } from '../src/runtime.js';
 import { threadHistory } from '../src/slack.js';
 import { State } from '../src/state.js';
 
@@ -701,5 +703,91 @@ describe('channel thread replies', () => {
     } finally {
       warn.mockRestore();
     }
+  });
+});
+
+describe('the threads of the leads in the note', () => {
+  let store: Proposals;
+  let fires: Fires;
+  const now = Date.now();
+  const until = new Date(now + 3 * 86_400_000).toISOString().slice(0, 10);
+  const line = () => /\nThreads of the leads: (.*)\]\n\n$/.exec(proposalNote(config, 'Ev'))?.[1];
+  const link = (number: number) => `example/queue#${number} <https://slack.example/${number}>`;
+
+  beforeEach(() => {
+    config.bash = { workdir: folder, max_steps: 1 } as Config['bash'];
+    config.approvals = { approvers: ['UREADER'], repos: ['example/queue'], outbox_path: join(folder, 'outbox'),
+      expire_minutes: 60, github_api_url: 'https://api.github.example' };
+    config.leads = { tracks: [{ runner: 'api', repo: 'example/queue', number: 1 }], authors: ['lead-bot'], silent_minutes: 60,
+      max_live: 20, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
+        out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
+    store = new Proposals(config.state_path);
+    fires = new Fires(config.state_path);
+    vi.spyOn(log, 'info').mockImplementation(() => log);
+  });
+  afterEach(() => {
+    fires.close();
+    store.close();
+    vi.restoreAllMocks();
+  });
+
+  function approved(number: number, fields: object = {}, at = now) {
+    const { id } = store.add(`Ev-${number}-${at}`, JSON.stringify({ kind: 'lead_start', repo: 'example/queue', number, ...fields }),
+      { channel: 'C', thread: '' }, at, at + 60_000)!;
+    store.setCard(id, String(number));
+    store.setLink(id, `https://slack.example/${number}`);
+    store.decide(id, 'approved', 'UREADER', at);
+    return id;
+  }
+  // Takes the start as the lead check does; a routine's fire does not name the start.
+  function begin(id: string, number: number, { dated = false, routine = false } = {}) {
+    const cap = dated ? { runs: 1, deadline: Date.parse(until) + 86_400_000, daily: 40 } : undefined;
+    expect(fires.begin(`f${number}`, `example/queue#${number}`, now, 20, routine ? null : id, cap, (db) => store.claim(id, db, now))).toBe('ok');
+    fires.move(`f${number}`, ['delivery_unknown'], 'running');
+    store.finish(id, 'done', null, null);
+  }
+  const end = (number: number, outcome?: string, at = now + 1) => {
+    fires.move(`f${number}`, ['running'], 'ended', { ended_at: at });
+    if (outcome) fires.setOutcome(`f${number}`, outcome);
+  };
+
+  it('an ended lead is linked, or a running one is not', () => {
+    expect(line()).toBeUndefined();
+    begin(approved(1), 1);
+    begin(approved(2), 2);
+    begin(approved(3), 3, { routine: true });
+    expect(line()).toBe([3, 2, 1].map(link).join(', '));
+    end(1, 'applied');
+    end(3);
+    expect(line()).toBe(link(2));
+    // The host has not said yet what came of the run.
+    end(2);
+    expect(line()).toBe(link(2));
+    fires.setOutcome('f2', 'applied');
+    expect(line()).toBeUndefined();
+  });
+
+  it('a lead between two runs loses its link, or keeps it once no run can follow', () => {
+    const dated = approved(4, { until });
+    begin(dated, 4, { dated: true });
+    begin(approved(5, { runs: 2 }), 5);
+    begin(approved(6, { runs: 2 }), 6);
+    begin(approved(7, { runs: 2 }), 7);
+    end(4, 'applied');
+    end(5, 'applied');
+    end(6, 'planned');
+    end(7, 'applied', now + 3_300_001);
+    expect(line()).toBe([5, 4].map(link).join(', '));
+    fires.endSeries(dated, 'settled');
+    // A newer start of the same track takes over from the counted one.
+    store.finish(approved(5, {}, now + 1), 'failed', null, 'lead_running');
+    expect(line()).toBe(link(5));
+    store.finish(approved(5, {}, now + 2), 'done', null, null);
+    expect(line()).toBeUndefined();
+  });
+
+  it('more than ten threads are named, or an older one before a newer', () => {
+    for (let number = 1; number <= 11; number++) approved(number, {}, now + number);
+    expect(line()).toBe([11, 10, 9, 8, 7, 6, 5, 4, 3, 2].map(link).join(', '));
   });
 });
