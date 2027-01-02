@@ -12,7 +12,7 @@ import { API, installationToken } from './github.js';
 import { z } from 'zod';
 import { readOutcome } from './lead-files.js';
 import { commands } from './help.js';
-import { type Action, approvedDeadline, inTime, letsContinue, parse, Proposals, RUN_MARGIN_S, storedProposal, trackKey } from './proposal.js';
+import { type Action, approvedDeadline, parse, Proposals, type Row, storedProposal, trackKey } from './proposal.js';
 import { log } from './runtime.js';
 
 type Leads = NonNullable<Config['leads']>;
@@ -55,6 +55,8 @@ const MINUTE = 60_000;
 const DAY = 24 * 60 * MINUTE;
 const PROBE_MS = 15_000;
 const SEND_MS = MINUTE;
+// How long past its deadline an api run may still be settling before the check calls it stopped.
+const RUN_MARGIN_S = 600;
 // How long an api start may wait for its run to take it: six host dispatches, each five minutes apart.
 export const START_WAIT_MS = 30 * 60_000;
 
@@ -145,7 +147,7 @@ export class Fires {
     if (ended) log.info(ended);
   }
 
-  private endCause(proposal: string, deadline: number, now: number) {
+  endCause(proposal: string, deadline: number, now: number) {
     const done = this.ofProposal(proposal);
     if (failedTwice(done)) return 'two_failures';
     if (done.at(-1)?.outcome === 'planned') return 'planned';
@@ -388,6 +390,11 @@ export function steps(run: Fire): string[] {
   }
   return out;
 }
+
+// Whether an api run ended inside its deadline and margin, the same bound the check calls it silent by: a run that
+// outlived it never continues a counted start, even if it later ended well.
+export const inTime = (leads: Leads, run: Fire) =>
+  run.ended_at !== null && run.ended_at - run.fired_at <= (leads.run!.timeout_s + RUN_MARGIN_S) * 1000;
 
 // Takes the track's lease or refuses the start, logging a busy track or a full limit.
 function lease(leads: Leads, fires: Fires, id: string, track: string, now: number,
@@ -782,12 +789,15 @@ function needs(leads: Leads, track: string, series: Series, open: number) {
 }
 
 // A model wait retries the same run. A dated start watches for new reasons after one failure too.
-function standing(leads: Leads, fires: Fires, track: string, series: Series) {
+// `pending` tells which run without an outcome may still count as confirmed.
+function standing(leads: Leads, fires: Fires, track: string, series: Series, pending: (run: Fire) => boolean = () => false) {
   if (!series) return;
   const { proposal, runs, done, previous, waits, deadline } = series;
   if (!previous || series.cause || (deadline === undefined ? done.length >= runs : failedTwice(done))) return;
   // A newer manual run cannot confirm a missing host outcome for the approved run.
-  const confirmed = (run: Fire) => letsContinue(leads, run, deadline !== undefined);
+  const confirmed = (run: Fire) => run.status === 'failed' ? deadline !== undefined
+    : run.status === 'ended' && (run.outcome ? run.outcome !== 'planned' : pending(run))
+      && (deadline !== undefined || (run.silenced_at === null && inTime(leads, run)));
   if (!done.every(confirmed)) return;
   const position = { proposal, previous: previous.fire_id, number: done.length + 1, runs, deadline };
   if (waits) {
@@ -798,6 +808,54 @@ function standing(leads: Leads, fires: Fires, track: string, series: Series) {
   const last = fires.lastEnded(track, deadline !== undefined);
   if (!last || last.ended_at === null || !confirmed(last)) return;
   return { ...position, last, retryAt: undefined };
+}
+
+// The given lead starts that wait, run or may run again, at most `max`. One whose state is unreadable is left out.
+export function ongoing(leads: Leads, path: string, proposals: Proposals, rows: Row[], now: number, max = Infinity): Row[] {
+  const out: Row[] = [];
+  const fires = new Fires(path);
+  try {
+    const live = fires.live();
+    const latest = new Map<string, Series>();
+    for (const row of rows) {
+      if (out.length >= max) break;
+      try {
+        if (goesOn(leads, fires, proposals, row, live, latest, now)) out.push(row);
+      } catch (error) {
+        log.warn({ event: 'lead_start_unread', proposal: row.id, ...failure(error) });
+      }
+    }
+  } finally {
+    fires.close();
+  }
+  return out;
+}
+
+function goesOn(leads: Leads, fires: Fires, proposals: Proposals, row: Row, live: Fire[], latest: Map<string, Series>,
+                now: number): boolean {
+  if (row.status === 'pending') return now < row.expires_at;
+  const action = parse(row.content);
+  if (action.kind !== 'lead_start') return false;
+  const track = trackKey(action);
+  const target = leads.tracks.find((listed) => trackKey(listed) === track);
+  if (row.status === 'approved') return !!target && !startRefusal(target, row, action, now);
+  const deadline = approvedDeadline(action);
+  // A routine's fire does not name its start, but the claim and the fire carry the same time.
+  const run = live.find((each) => each.proposal === row.id
+    || (each.proposal === null && each.track === track && each.fired_at === row.lead_checked_at));
+  // No run can take a dated start's fire after its last day.
+  if (run) return run.run_claimed_at != null || deadline === undefined || now < deadline;
+  if (target?.runner !== 'api') return false;
+  if (!latest.has(track)) latest.set(track, latestSeries(fires, proposals, track));
+  const series = latest.get(track);
+  if (series?.proposal !== row.id || series.cause) return false;
+  if (deadline !== undefined && fires.endCause(row.id, deadline, now)) return false;
+  // The host still has to report what came of the run.
+  const awaiting = fires.awaitingOutcome([track]);
+  const awaits = (ended: Fire) => awaiting.some((each) => each.fire_id === ended.fire_id)
+    && now - (ended.ended_at ?? ended.fired_at) <= OUTCOME_WAIT_MS;
+  const last = series.done.at(-1);
+  return (!!last && awaits(last)) || !!standing(leads, fires, track, series, awaits);
 }
 
 const itemName = z.string().refine((item) => {
@@ -1147,6 +1205,15 @@ export function openItems(token: () => Promise<string>): OpenItems {
   };
 }
 
+// Why an approved start of a listed track can no longer begin.
+function startRefusal(target: Track, row: Row, action: Action, now: number): string | undefined {
+  if (row.decided_at === null) throw new FixedError('lead_state_outdated');
+  const deadline = approvedDeadline(action);
+  if (deadline !== undefined && target.runner !== 'api') return 'track_not_listed';
+  if (deadline !== undefined && now >= deadline) return 'lead_expired';
+  return row.lead_checked_at != null && now - row.decided_at >= DAY ? 'lead_limit' : undefined;
+}
+
 // Only the check that claims the start and takes the lease may probe or send.
 export async function start(leads: Leads, fires: Fires, proposals: Proposals,
                             runner: (track: RoutineTrack) => { routine: Routine; reach: Reach }, now = Date.now()):
@@ -1166,23 +1233,18 @@ export async function start(leads: Leads, fires: Fires, proposals: Proposals,
       refuse('track_not_listed');
       continue;
     }
-    if (row.decided_at === null) throw new FixedError('lead_state_outdated');
+    const refusal = startRefusal(target, row, action, now);
+    if (refusal) {
+      refuse(refusal);
+      continue;
+    }
     const deadline = approvedDeadline(action);
-    if (deadline !== undefined && (target.runner !== 'api' || now >= deadline)) {
-      refuse(target.runner !== 'api' ? 'track_not_listed' : 'lead_expired');
-      continue;
-    }
-    const expired = now - row.decided_at >= DAY;
-    if (expired && row.lead_checked_at != null) {
-      refuse('lead_limit');
-      continue;
-    }
     const id = randomBytes(8).toString('hex');
     const cap = deadline === undefined ? undefined : { runs: 1, deadline, daily: leads.max_runs_per_day };
     const begun = fires.begin(id, track, now, leads.max_live, target.runner === 'api' ? row.id : null,
       cap, (db) => proposals.claim(row.id, db, now));
     if (begun === 'limit' || begun === 'lead_daily_limit') {
-      if (expired) refuse('lead_limit');
+      if (now - row.decided_at! >= DAY) refuse('lead_limit');
       else proposals.waitForLead(row.id, now);
       continue;
     }

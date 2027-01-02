@@ -258,7 +258,7 @@ it('a card whose post failed is posted after a restart, with no new event, and a
   store.close();
   store = new Proposals(config.state_path);
   const slack = slackClient();
-  const stop = keepCards(store, slack.client, 5);
+  const stop = keepCards(config, store, slack.client, 5);
   await vi.waitFor(() => expect(pending().card_ts).toBe('200.000001'));
   stop();
   expect(slack.postMessage).toHaveBeenCalledWith(expect.objectContaining({ channel: 'CWORK', thread_ts: '100.000001' }));
@@ -275,7 +275,7 @@ it('a card is posted on the interval once Slack recovers, and a card missing pas
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
   await collect(config, store, slack.client, event, Date.now() - 11 * 60_000);
   expect(error).not.toHaveBeenCalled();
-  const stop = keepCards(store, slack.client, 5, 20);
+  const stop = keepCards(config, store, slack.client, 5, 20);
   await vi.waitFor(() => expect(error).toHaveBeenCalledWith(expect.objectContaining({ event: 'card_missing',
     reason: 'card_not_posted', proposal: pending().id, age_seconds: expect.any(Number) })));
   slack.postMessage.mockImplementation(async () => ({ ts: '300.000001' }));
@@ -767,12 +767,31 @@ describe('one card for the leads of several tracks', () => {
     expect(slack.getPermalink.mock.calls).toEqual(Array(3).fill([{ channel: 'CWORK', message_ts: '200.000001' }]));
     expect(slack.postMessage).toHaveBeenCalledTimes(2);
     expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'card_link_failed', proposal: rows()[0]!.id }));
-    // A card from before the column has no address and is not asked for.
+  });
+
+  it('a start from before the column is asked for once its card is posted', async () => {
+    propose({ 'a.json': { kind: 'lead_start', repo: 'example/queue', number: 7 } });
+    const slack = slackClient();
+    slack.postMessage.mockRejectedValueOnce(new Error('down'));
+    await collect(config, store, slack.client, event, now);
     const db = new DatabaseSync(config.state_path);
     db.exec('UPDATE proposals SET permalink = NULL');
     db.close();
     await collect(config, store, slack.client, event, now);
-    expect(slack.getPermalink).toHaveBeenCalledTimes(3);
+    expect(rows()).toMatchObject([{ card_ts: '200.000001', permalink: null }]);
+    expect(slack.getPermalink).not.toHaveBeenCalled();
+  });
+
+  it('an ended start is asked for without end', async () => {
+    propose({ 'a.json': { kind: 'lead_start', repo: 'example/queue', number: 7 } });
+    const slack = slackClient();
+    slack.getPermalink.mockRejectedValue(new Error('down'));
+    await collect(config, store, slack.client, event, now);
+    store.decide(rows()[0]!.id, 'approved', 'UAPPROVER', now);
+    store.waitForLead(rows()[0]!.id, now);
+    await collect(config, store, slack.client, event, now + 86_399_999);
+    await collect(config, store, slack.client, event, now + 86_400_000);
+    expect(slack.getPermalink).toHaveBeenCalledTimes(2);
   });
 
   it('a long card cuts a track line between two sections', async () => {

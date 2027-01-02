@@ -718,7 +718,7 @@ describe('the threads of the leads in the note', () => {
     config.bash = { workdir: folder, max_steps: 1 } as Config['bash'];
     config.approvals = { approvers: ['UREADER'], repos: ['example/queue'], outbox_path: join(folder, 'outbox'),
       expire_minutes: 60, github_api_url: 'https://api.github.example' };
-    config.leads = { tracks: [{ runner: 'api', repo: 'example/queue', number: 1 }], authors: ['lead-bot'], silent_minutes: 60,
+    config.leads = { tracks: Array.from({ length: 11 }, (_, i) => ({ runner: 'api' as const, repo: 'example/queue', number: i + 1 })), authors: ['lead-bot'], silent_minutes: 60,
       max_live: 20, max_runs_per_day: 40, run: { brief_path: 'b', brief_sha256: '0'.repeat(64), timeout_s: 2700,
         out_path: folder, workdir: join(folder, 'work'), max_steps: 50 } };
     store = new Proposals(config.state_path);
@@ -784,6 +784,60 @@ describe('the threads of the leads in the note', () => {
     expect(line()).toBe(link(5));
     store.finish(approved(5, {}, now + 2), 'done', null, null);
     expect(line()).toBeUndefined();
+  });
+
+  it('a start that can no longer begin is linked until the lead check refuses it', () => {
+    const day = 86_400_000;
+    const waiting = approved(1, {}, now - day - 1);
+    expect(line()).toBe(link(1));
+    store.waitForLead(waiting, now);
+    approved(2, { until: new Date(now - day).toISOString().slice(0, 10) });
+    approved(12);
+    expect(line()).toBeUndefined();
+  });
+
+  it('a start no run can follow is linked until the lead check records its end', () => {
+    for (const number of [1, 2, 3]) begin(approved(number, { until }), number, { dated: true });
+    for (const number of [4, 5]) begin(approved(number, { runs: 2 }), number);
+    // A failed run without an end time, and a dated start settled before the host reported.
+    fires.move('f4', ['running'], 'failed', { error: 'lead_reply_invalid' });
+    end(1);
+    expect(line()).toBe([5, 3, 2, 1].map(link).join(', '));
+    expect(fires.settleSeries(fires.get('f1')!, now)).toBe(true);
+    // Two failures in a row, with a wait for the model between them.
+    const again = (fire: string, number: number, proposal: string | null, status: 'waiting' | 'failed' | 'ended', at: number) => {
+      expect(fires.begin(fire, `example/queue#${number}`, now + 2, 20, proposal)).toBe('ok');
+      fires.move(fire, ['delivery_unknown'], status, { ended_at: at });
+    };
+    const dated = fires.get('f2')!.proposal;
+    fires.move('f2', ['running'], 'failed', { ended_at: now + 1 });
+    again('wait', 2, dated, 'waiting', now + 3);
+    expect(line()).toBe([5, 3, 2].map(link).join(', '));
+    again('second', 2, dated, 'failed', now + 4);
+    expect(line()).toBe([5, 3].map(link).join(', '));
+    // A later manual run ends a counted start only once it is known to have run too long.
+    end(5, 'applied');
+    again('manual', 5, null, 'ended', now + 3);
+    expect(line()).toBe([5, 3].map(link).join(', '));
+    fires.setOutcome('manual', 'applied');
+    again('overdue', 5, null, 'ended', now + 3_300_003);
+    fires.setOutcome('overdue', 'applied');
+    expect(line()).toBe(link(3));
+  });
+
+  it('a replaced start stays linked beside its replacement, or a broken row hides the other threads', () => {
+    begin(approved(1, { until }), 1, { dated: true });
+    end(1);
+    const next = approved(1, { until }, now + 1);
+    store.setLink(next, 'https://slack.example/next');
+    expect(fires.begin('next', 'example/queue#1', now + 1, 20, next, { runs: 1, deadline: Date.parse(until) + 86_400_000, daily: 40 },
+      (db) => store.claim(next, db, now + 1))).toBe('ok');
+    store.finish(next, 'done', null, null);
+    // Done without a series row.
+    store.finish(approved(2, { until }, now + 2), 'done', null, null);
+    const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+    expect(line()).toBe('example/queue#1 <https://slack.example/next>');
+    expect(warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'lead_start_unread', error: 'lead_state_outdated' }));
   });
 
   it('more than ten threads are named, or an older one before a newer', () => {

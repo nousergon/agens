@@ -392,7 +392,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
       await boundary('slack_start_failed', async () => { await app.init(); await app.start(); });
       log.info({ event: 'socket_mode_started' });
       // Cards whose post failed are posted at start and on an interval, with or without new events.
-      if (proposals) keepCards(proposals, app.client);
+      if (proposals) keepCards(config, proposals, app.client);
       keepNotices(config, app.client);
       if (config.todo) {
         // todoPass skips the tick if the previous pass is still running.

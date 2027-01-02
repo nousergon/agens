@@ -3,6 +3,7 @@ import { rmSync } from 'node:fs';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { escape, slackPost } from './events.js';
+import { ongoing } from './lead.js';
 import { NO_CARD, parse, proposalDir, readProposals, trackKey, UNATTENDED } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
@@ -175,7 +176,7 @@ export async function collect(config: Config, store: Proposals, client: PosterCl
       store.releaseIntake(event.event_id, takenAt);
     }
   }
-  await reconcile(store, client, now);
+  await reconcile(config, store, client, now);
 }
 
 async function intake(config: Config, store: Proposals, client: CardClient,
@@ -216,7 +217,7 @@ const CARD_LATE = 10 * 60_000;
 
 // Posts every stored card still missing, then asks for each missing address of a lead start's card. Returns false when
 // any post failed. A missing address is asked for on the next pass, and never slows the posting of cards.
-async function reconcile(store: Proposals, client: PosterClient, now: number): Promise<boolean> {
+async function reconcile(config: Config, store: Proposals, client: PosterClient, now: number): Promise<boolean> {
   let ok = true;
   for (const row of store.uncarded(now)) {
     const claimedAt = Date.now();
@@ -237,7 +238,8 @@ async function reconcile(store: Proposals, client: PosterClient, now: number): P
       store.releaseCard(row.id, claimedAt);
     }
   }
-  for (const row of store.unlinked(now)) {
+  const unlinked = config.leads ? store.startCards(false) : [];
+  for (const row of unlinked.length ? ongoing(config.leads!, config.state_path, store, unlinked, now) : []) {
     try {
       const { permalink } = await client.chat.getPermalink({ channel: row.channel, message_ts: row.card_ts! });
       if (!permalink) throw new FixedError('slack_send_failed');
@@ -252,12 +254,13 @@ async function reconcile(store: Proposals, client: PosterClient, now: number): P
 // Reconciles cards at start and then on an interval, independent of conversation traffic, so a
 // card whose post failed is posted once Slack recovers. A failed pass doubles the wait up to the
 // ceiling. Returns a function that stops the loop.
-export function keepCards(store: Proposals, client: PosterClient, every = 60_000, ceiling = 15 * 60_000): () => void {
+export function keepCards(config: Config, store: Proposals, client: PosterClient, every = 60_000,
+                          ceiling = 15 * 60_000): () => void {
   let delay = every;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const tick = async () => {
-    const ok = await reconcile(store, client, Date.now()).catch(() => false);
+    const ok = await reconcile(config, store, client, Date.now()).catch(() => false);
     delay = ok ? every : Math.min(delay * 2, ceiling);
     if (!stopped) timer = setTimeout(() => void tick(), delay).unref();
   };

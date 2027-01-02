@@ -6,7 +6,6 @@ import { z } from 'zod';
 import { comment, createIssue, editIssue, milestone } from './lead-files.js';
 import { repoName, unitName } from './config.js';
 import type { Config } from './config.js';
-import type { Fire } from './lead.js';
 
 const parentParts = z.tuple([repoName, z.string().regex(/^[1-9]\d*$/).refine((n) => Number.isSafeInteger(Number(n)))]);
 const parent = z.string().refine((value) => parentParts.safeParse(value.split('#')).success).optional();
@@ -181,19 +180,6 @@ export const UNATTENDED = 'unattended';
 export const NO_CARD = '';
 // Longer than any lead unit run (its unit's start timeout is 6 minutes), so a claim this old is no longer in flight.
 const IN_FLIGHT_MS = 15 * 60_000;
-// How long past its deadline an api run may still be settling before the check calls it stopped.
-export const RUN_MARGIN_S = 600;
-
-// Whether an api run ended inside its deadline and margin, the same bound the check calls it silent by: a run that
-// outlived it never continues a counted start, even if it later ended well.
-export const inTime = (leads: NonNullable<Config['leads']>, run: Fire) =>
-  run.ended_at !== null && run.ended_at - run.fired_at <= (leads.run!.timeout_s + RUN_MARGIN_S) * 1000;
-
-// Whether a start may go on after this run. Without `leads.run` the run's length is not checked.
-export const letsContinue = (leads: Config['leads'], run: Fire, dated: boolean) => run.status === 'failed' ? dated
-  : run.status === 'ended' && !!run.outcome && run.outcome !== 'planned'
-    && (dated || (run.silenced_at === null && (!leads?.run || inTime(leads, run))));
-
 // What `shown` holds after a late notice.
 const LATE = 'approved:late';
 // How far back an expired card is still updated: cards that expired before `shown` recorded them are shown once.
@@ -226,7 +212,7 @@ export class Proposals {
       ) STRICT;
     `);
     // The last shown lead outcome, and the lease shared by serving and one-shot card posters.
-    // `permalink`: the address of a lead start's card, empty until Slack gives it. Null on a card from before the column.
+    // `permalink`: the address of a lead start's card, empty until Slack gives it. Null on a start from before the column.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
     for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT'],
       ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER'], ['permalink', 'TEXT']]) {
@@ -262,11 +248,12 @@ export class Proposals {
     const id = sha256(`${eventId}\n${hash}`).slice(0, 32);
     // Insert and decide together, before a failed or overlapping intake can leave a listed action pending.
     const inserted = this.db.prepare(`INSERT OR IGNORE INTO proposals (id, kind, repo, content, sha256, channel, thread,
-      created_at, expires_at, status, decided_by, decided_at)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
+      created_at, expires_at, permalink, status, decided_by, decided_at)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
         CASE WHEN unattended THEN ? END, CASE WHEN unattended THEN ? END
       FROM (SELECT COUNT(*) < ? AND ? > ? AS unattended FROM proposals WHERE decided_by = ? AND decided_at > ?)`)
-      .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, now, expiresAt, UNATTENDED, now,
+      .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, now, expiresAt,
+        action.kind === 'lead_start' ? '' : null, UNATTENDED, now,
         unattendedLimit ?? 0, expiresAt, now, UNATTENDED, now - 3_600_000);
     return inserted.changes === 1 ? this.get(id) : undefined;
   }
@@ -297,58 +284,18 @@ export class Proposals {
   }
 
   setCard(id: string, ts: string): void {
-    this.db.prepare(`UPDATE proposals SET card_ts = ?, card_posting_at = NULL,
-      permalink = CASE WHEN kind = 'lead_start' THEN '' END WHERE id = ?`).run(ts, id);
+    this.db.prepare('UPDATE proposals SET card_ts = ?, card_posting_at = NULL WHERE id = ?').run(ts, id);
   }
 
   setLink(id: string, link: string): void {
     this.db.prepare('UPDATE proposals SET permalink = ? WHERE id = ?').run(link, id);
   }
 
-  // Lead starts that have not ended and whose card still lacks its address.
-  unlinked(now: number): Row[] {
-    return (this.db.prepare(`SELECT * FROM proposals WHERE permalink = ''
-      AND status IN ('pending', 'approved', 'delivery_unknown', 'done')`).all() as Row[])
-      .filter((row) => row.status === 'pending' || this.goesOn(row, now));
-  }
-
-  // The newest approved lead starts that have not ended and whose card has an address.
-  linked(leads: Config['leads'], now: number, max: number): { track: string; link: string }[] {
-    const out: { track: string; link: string }[] = [];
-    for (const row of this.db.prepare(`SELECT * FROM proposals WHERE permalink != ''
-      AND status IN ('approved', 'delivery_unknown', 'done') ORDER BY decided_at DESC, rowid DESC`).all() as Row[]) {
-      if (out.length === max) break;
-      const action = parse(row.content);
-      if (action.kind === 'lead_start' && this.goesOn(row, now, leads)) out.push({ track: trackKey(action), link: row.permalink! });
-    }
-    return out;
-  }
-
-  // Whether an approved lead start waits, runs or may run again. Its status is `done` once its first run has begun,
-  // so its runs tell. Without `leads`, a counted run that outlived its deadline is not recognized as the last one.
-  private goesOn(row: Row, now: number, leads?: Config['leads']): boolean {
-    if (row.status === 'approved') return true;
-    const action = parse(row.content);
-    if (action.kind !== 'lead_start') return false;
-    const track = trackKey(action);
-    // A routine's fire does not name its proposal, but the claim and the fire carry the same time.
-    const runs = this.db.prepare(`SELECT * FROM lead_fires WHERE status != 'refused'
-      AND (proposal = ? OR (proposal IS NULL AND track = ? AND fired_at = ?)) ORDER BY fired_at, rowid`)
-      .all(row.id, track, row.lead_checked_at ?? null) as Fire[];
-    if (runs.some((run) => run.ended_at === null)) return true;
-    const last = runs.at(-1);
-    if (!last?.proposal) return false;
-    // The host still has to report what came of the last run.
-    if (last.status === 'ended' && last.outcome === null && last.error !== 'lead_settled' && last.error !== 'lead_expired') return true;
-    // Only the track's latest start continues.
-    if (this.latestStart(track)?.id !== row.id) return false;
-    const deadline = approvedDeadline(action);
-    if (deadline !== undefined) {
-      return now < deadline && !!this.db.prepare('SELECT 1 FROM lead_series WHERE proposal = ? AND cause IS NULL').get(row.id);
-    }
-    // A run that waits for its model is retried under the same number.
-    const done = runs.filter((run) => run.status !== 'waiting');
-    return done.length < (action.runs ?? 1) && done.every((run) => letsContinue(leads, run, false));
+  // Lead starts, the newest first, whose posted card has its address or still lacks it.
+  startCards(linked: boolean): Row[] {
+    return this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND card_ts IS NOT NULL
+      AND (permalink != '') = ? AND status IN ('pending', 'approved', 'delivery_unknown', 'done')
+      ORDER BY decided_at DESC, rowid DESC`).all(Number(linked)) as Row[];
   }
 
   // One-shot: only a pending, unexpired proposal can be decided, so a second click changes nothing.
@@ -364,8 +311,8 @@ export class Proposals {
         const content = canonical(start);
         const hash = sha256(content);
         this.db.prepare(`INSERT INTO proposals (id, kind, repo, content, sha256, channel, thread,
-          created_at, expires_at, status, decided_by, decided_at)
-          SELECT ?, ?, ?, ?, ?, channel, '', decided_at, expires_at, 'approved', decided_by, decided_at FROM proposals WHERE id = ?`)
+          created_at, expires_at, permalink, status, decided_by, decided_at)
+          SELECT ?, ?, ?, ?, ?, channel, '', decided_at, expires_at, '', 'approved', decided_by, decided_at FROM proposals WHERE id = ?`)
           .run(sha256(`${id}\n${hash}`).slice(0, 32), start.kind, start.repo, content, hash, id);
       }
       this.db.exec('COMMIT');

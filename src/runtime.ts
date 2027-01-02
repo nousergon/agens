@@ -6,7 +6,8 @@ import { failure, FixedError, ModelError } from './errors.js';
 import type { Attempt } from './errors.js';
 import { admit, canvasLink, escape } from './events.js';
 import type { Event } from './events.js';
-import { proposable, proposalDir, Proposals, trackKey } from './proposal.js';
+import { ongoing } from './lead.js';
+import { parse, proposable, proposalDir, Proposals, trackKey } from './proposal.js';
 import type { CallSite, Router, Turn } from './router.js';
 import type { Post, Result, State } from './state.js';
 
@@ -471,13 +472,22 @@ const MAX_THREADS = 10;
 
 // The thread of each lead that an approved start keeps going, so that an update can link it.
 function leadThreads(config: Config): string {
-  if (!config.leads?.tracks.length) return '';
-  const proposals = new Proposals(config.state_path);
+  if (!config.leads) return '';
+  let proposals: Proposals | undefined;
   try {
-    const threads = proposals.linked(config.leads, Date.now(), MAX_THREADS).map(({ track, link }) => `${track} <${link}>`);
+    proposals = new Proposals(config.state_path);
+    const starts = proposals.startCards(true).filter((row) => row.status !== 'pending');
+    const threads = ongoing(config.leads, config.state_path, proposals, starts, Date.now(), MAX_THREADS).flatMap((row) => {
+      const action = parse(row.content);
+      return action.kind === 'lead_start' ? [`${trackKey(action)} <${row.permalink}>`] : [];
+    });
     return threads.length ? `\nThreads of the leads: ${threads.join(', ')}` : '';
+  } catch (error) {
+    // An answer does not depend on these links.
+    log.warn({ event: 'lead_threads_unread', ...failure(error) });
+    return '';
   } finally {
-    proposals.close();
+    proposals?.close();
   }
 }
 
