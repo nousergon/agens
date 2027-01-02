@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -7,7 +8,7 @@ import { loadRole, pinnedFile, refuseReadableWriteToken, repoName } from './conf
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import { comment, createIssue, editIssue } from './lead-files.js';
-import { Fires, runReasons, trackRepos, type Track } from './lead.js';
+import { Fires, runReasons, trackRepos, type Fire, type Track } from './lead.js';
 import { trackKey } from './proposal.js';
 import { router } from './router.js';
 import type { Router } from './router.js';
@@ -97,6 +98,11 @@ function leaves(issues: readonly z.core.$ZodIssue[], base: PropertyKey[]): strin
   });
 }
 
+function leadTrace(fire: Fire, config: Config) {
+  const traceId = createHash('sha256').update('agens-lead:' + fire.fire_id).digest('hex').slice(0, 32);
+  return start(traceId, `trace-${fire.fire_id}.jsonl.gz`, { 'agens.fire': fire.fire_id, 'agens.track': fire.track }, config);
+}
+
 function writeTrace(trace: Trace, folder: string, fire: string, status: string, error?: string) {
   try {
     trace.write(folder, status, error);
@@ -112,7 +118,7 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
   const fires = new Fires(config.state_path);
   try {
     if (!fires.claimRun(fireId, Date.now())) throw new FixedError('lead_run_held');
-    const trace = start(fires.get(fireId)!, config);
+    const trace = leadTrace(fires.get(fireId)!, config);
     let state: State | undefined;
     let toolbox: Toolbox | undefined;
     try {
@@ -156,7 +162,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const fire = fires.get(fireId);
   const target = fire && leads.tracks.find((listed) => trackKey(listed) === fire.track);
   if (!fire || fire.status !== 'running' || target?.runner !== 'api') throw new FixedError('unknown_fire');
-  const trace = recorder ?? start(fire, config);
+  const trace = recorder ?? leadTrace(fire, config);
   const signal = AbortSignal.timeout(settings.timeout_s * 1000);
   // The reply is kept, not sent: the host applies the plan only after the checks below pass.
   const saved = state.leadModel(fire.track);

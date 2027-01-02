@@ -7,14 +7,20 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import { start } from '../src/trace.js';
 
+const traceId = '0123456789abcdef'.repeat(2);
 function carried(toolCallId: string, value = 'ok'): ToolModelMessage {
   return { role: 'tool', content: [{ type: 'tool-result', toolCallId, toolName: 'read', output: { type: 'text', value } }] };
 }
 
+it.each(['', '0'.repeat(32), traceId.slice(1), traceId + '0', traceId.toUpperCase(), 'g'.repeat(32)])(
+  'refuses invalid trace id %# before issuing a traceparent', (invalid) => {
+    expect(() => start(invalid, 'example.jsonl.gz', {})).toThrow(TypeError);
+  });
+
 it('a refused follow-up keeps only texts from the answered call, even with a reused id', async () => {
   const folder = mkdtempSync(join(tmpdir(), 'agens-trace-'));
   onTestFinished(() => rmSync(folder, { recursive: true }));
-  const trace = start({ fire_id: 'example', track: 'test' });
+  const trace = start(traceId, 'trace-example.jsonl.gz', {});
   const tools = trace.tools({ read: tool({ inputSchema: z.object({ value: z.string() }),
     execute: async ({ value }) => 'result-' + value }) });
   const call = (value: string, messages: ToolModelMessage[]) => tools.read!.execute!({ value },
@@ -40,7 +46,7 @@ it('a throwing tool records only its class and a large result is cut on a UTF-8 
   const folder = mkdtempSync(join(tmpdir(), 'agens-trace-'));
   onTestFinished(() => { rmSync(folder, { recursive: true }); vi.unstubAllEnvs(); });
   vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'example-"signin');
-  const trace = start({ fire_id: 'example', track: 'test' });
+  const trace = start(traceId, 'trace-example.jsonl.gz', {});
   const inputSchema = z.object({ value: z.string() });
   const result = 'example-"signin' + '€'.repeat(100_000);
   const failure = new TypeError('private message');
@@ -75,8 +81,8 @@ it('a random key that nothing names is not stored, and the facts about the run s
   const long = 'a_long_name-without_any_digit';
   const text = `${key} ${grouped}\n${commit}/${long} é`;
   const masked = `Zk3vQ9*** b4Gh7K***\nc0ffee***/${long} é`;
-  const fire = 'example-fire-2027-01-02-0001';
-  const trace = start({ fire_id: fire, track: 'test' });
+  const run = 'example-run-2027-01-02-0001';
+  const trace = start(traceId, 'custom.jsonl.gz', { 'agens.run': run });
   trace.model = 'example-model-4-5-20270102';
   const result = { [key]: text, [key + '8']: 'second', [long]: masked };
   const tools = trace.tools({ [key]: tool({ inputSchema: z.object({ value: z.string() }), execute: async () => result }) });
@@ -84,13 +90,15 @@ it('a random key that nothing names is not stored, and the facts about the run s
     .resolves.toBe(result);
   trace.chat(Date.now(), [{ role: 'user', content: text }, carried('call')], text);
   trace.write(folder, 'ended');
-  const [root, call, chat] = gunzipSync(readFileSync(join(folder, `trace-${fire}.jsonl.gz`))).toString().trim().split('\n')
+  const [root, call, chat] = gunzipSync(readFileSync(join(folder, 'custom.jsonl.gz'))).toString().trim().split('\n')
     .map((line) => {
       const span = JSON.parse(line).scopeSpans[0].spans[0];
       return { ...span, ...Object.fromEntries(span.attributes.map((a: { key: string; value: object }) =>
         [a.key, Object.values(a.value)[0]])) };
     });
-  expect(root).toMatchObject({ 'agens.fire': fire, 'gen_ai.request.model': trace.model });
+  expect(root).toMatchObject({ traceId, 'agens.run': run, 'gen_ai.request.model': trace.model });
+  expect(root).not.toHaveProperty(['agens.fire']);
+  expect(root).not.toHaveProperty(['agens.track']);
   expect(trace.traceparent).toBe(`00-${root.traceId}-${root.spanId}-01`);
   expect(call['gen_ai.tool.name']).toBe('Zk3vQ9***');
   expect(JSON.parse(call['gen_ai.tool.call.arguments'])).toEqual({ value: masked });
