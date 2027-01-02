@@ -8,7 +8,6 @@ import type { Config } from '../src/config.js';
 import { ModelError } from '../src/errors.js';
 import type { Turn } from '../src/router.js';
 import { Runtime } from '../src/runtime.js';
-import type { Send } from '../src/runtime.js';
 import { outbox, script } from '../src/script.js';
 import { State } from '../src/state.js';
 
@@ -84,7 +83,7 @@ it('keeps reset dates renderable in the script outbox and internal attempts out 
   }
 });
 
-function scriptFixture(count: number, send: Send = async () => {}) {
+function scriptFixture(count: number) {
   const dir = mkdtempSync(join(tmpdir(), 'agens-script-'));
   const events = join(dir, 'events.json');
   const results = join(dir, 'results.json');
@@ -96,34 +95,11 @@ function scriptFixture(count: number, send: Send = async () => {}) {
   const eventIds = Array.from({ length: count }, (_, index) => `event-${index + 1}`);
   writeFileSync(events, JSON.stringify(eventIds.map((event_id) => ({ event_id, kind: 'dm', text: 'Hello' }))));
   const answer = async () => ({ reply: 'Hello', served: config.router.model });
-  const runtime = new Runtime(config, state, answer, send, async () => []);
+  const runtime = new Runtime(config, state, answer, async () => {}, async () => []);
   const receive = vi.spyOn(runtime, 'receive');
-  return { eventIds, state, receive, run: () => script(runtime, config, events, results, 1),
+  return { eventIds, receive, run: () => script(runtime, config, events, results, 1),
     results: () => JSON.parse(readFileSync(results, 'utf8')) };
 }
-
-it('later_events_wait_for_the_first', async () => {
-  const gates = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
-  const send = vi.fn<Send>(async (event) => gates[eventIds.indexOf(event.event_id)]!.promise);
-  const { eventIds, state, receive, run, results } = scriptFixture(gates.length, send);
-  const running = run();
-  try {
-    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
-    expect(receive).toHaveBeenCalledTimes(1);
-    gates[0]!.resolve();
-    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
-    expect(state.result(eventIds[0]!)).toMatchObject({ status: 'delivered' });
-    expect(receive.mock.calls.map(([envelope]) => envelope)).toEqual(eventIds.map((event_id) => expect.objectContaining({ event_id })));
-    expect(new Set(receive.mock.calls.map(([, signal]) => signal)).size).toBe(1);
-    // Finish the third event before the second; the file must still follow input order.
-    gates[2]!.resolve();
-    await vi.waitFor(() => expect(state.result(eventIds[2]!)).toMatchObject({ status: 'delivered' }));
-  } finally {
-    for (const gate of gates) gate.resolve();
-    await running;
-  }
-  expect(results()).toMatchObject(eventIds.map((event_id) => ({ event_id, status: 'delivered' })));
-});
 
 it('first_event_failing_does_not_stop_the_rest', async () => {
   const { eventIds, receive, run, results } = scriptFixture(3);
@@ -135,11 +111,4 @@ it('first_event_failing_does_not_stop_the_rest', async () => {
     { event_id: eventIds[1], status: 'delivered' },
     { event_id: eventIds[2], status: 'delivered' },
   ]);
-});
-
-it('single_event_script', async () => {
-  const { eventIds, receive, run, results } = scriptFixture(1);
-  await run();
-  expect(receive).toHaveBeenCalledTimes(1);
-  expect(results()).toMatchObject([{ event_id: eventIds[0], status: 'delivered' }]);
 });

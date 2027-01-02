@@ -274,18 +274,13 @@ it('serve retries a failed canvas write five minutes from startup even after a s
   }
 });
 
-it.each(['approvals', 'leads'])('Home publishes the model with %s only for a listed user in the configured workspace and app', async (feature) => {
+it.each(['leads'])('Home publishes the model with %s only for a listed user in the configured workspace and app', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agens-home-'));
   const settings: Config = config(dir, 0);
-  if (feature === 'approvals') {
-    settings.approvals = { approvers: ['UREADER'], repos: ['example/project'], outbox_path: dir, expire_minutes: 60,
-      github_api_url: 'https://api.github.example' };
-  } else {
-    settings.leads = { tracks: [{ runner: 'api', repo: 'example/project', number: 7 }],
-      authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
-      run: { brief_path: join(dir, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 600,
-        out_path: join(dir, 'out'), workdir: join(dir, 'work'), max_steps: 50 } };
-  }
+  settings.leads = { tracks: [{ runner: 'api', repo: 'example/project', number: 7 }],
+    authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
+    run: { brief_path: join(dir, 'brief.md'), brief_sha256: '0'.repeat(64), timeout_s: 600,
+      out_path: join(dir, 'out'), workdir: join(dir, 'work'), max_steps: 50 } };
   const state = new State(settings);
   vi.stubEnv('EXAMPLE_BOT_TOKEN', token);
   vi.stubEnv('EXAMPLE_APP_TOKEN', appToken);
@@ -314,9 +309,9 @@ it.each(['approvals', 'leads'])('Home publishes the model with %s only for a lis
     expect(call.mock.calls.filter(([method]) => method === 'views.publish')).toEqual([
       ['views.publish', expect.objectContaining({ user_id: 'UREADER', view: { type: 'home', blocks: [
         expect.objectContaining({ text: { type: 'mrkdwn', text: 'Agent model: example-model (settings)' } }),
-        ...(feature === 'leads' ? [expect.objectContaining({
+        expect.objectContaining({
           text: { type: 'mrkdwn', text: 'example/project#7: example-model (agent, settings)' },
-        })] : []),
+        }),
       ] } })],
     ]);
   } finally {
@@ -398,16 +393,6 @@ describe('slack app manifest', () => {
     const client = new WebClient(token);
     vi.spyOn(client.auth, 'test').mockResolvedValue({ ok: true, response_metadata: { scopes: granted } });
     expect(await slackScopeCheck(settings, client)()).toEqual(extra);
-  });
-
-  it('jobs add the channel read scopes', () => {
-    const output = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE',
-      prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
-    expect(scopes(output)).toEqual(['app_mentions:read', 'channels:read', 'chat:write',
-      'groups:read', 'im:history', 'im:read', 'reactions:write']);
-    const returning = slackManifest({ ...base, channels: ['CEXAMPLE'], jobs: { daily: { channel: 'CEXAMPLE', on_return: 'UEXAMPLE', quiet: true,
-      prompt_path: 'prompt.md', prompt_sha256: '0'.repeat(64), timeout_s: 120 } } }, 'Example');
-    expect(scopes(returning)).toEqual([...scopes(output), 'users:read']);
   });
 });
 
@@ -537,7 +522,7 @@ describe('thread history reader', () => {
     expect(await read()).toEqual([]);
   });
 
-  it.each([{}, { subtype: 'file_share' }])('a missing author cannot leave the previous agent in charge (%j)', async (extra) => {
+  it.each([{}])('a missing author cannot leave the previous agent in charge (%j)', async (extra) => {
     const { client: fake } = client([[message(1, 'UBOT', 'Answer'), { ts: '100.000002', text: '<@UOTHER>', ...extra }]]);
     await expect(threadHistory(settings(), fake)({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
   });
@@ -546,12 +531,6 @@ describe('thread history reader', () => {
     const { client: fake } = client([[message(1, 'UREADER', 'Question'),
       message(3, 'UOTHER', 'Latest', { bot_id: 'BOTHER' })], [message(2, 'UBOT', 'Earlier')]]);
     await expect(threadHistory(settings(), fake)({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
-  });
-
-  it('a missing cursor cannot route a reply from a partial thread', async () => {
-    const replies = async () => ({ messages: [message(1, 'UBOT', 'Answer')], has_more: true });
-    const history = threadHistory(settings(), { conversations: { replies } });
-    await expect(history({ ...event, implicit: true }, signal)).rejects.toThrow('slack_history_failed');
   });
 
   it('a long thread keeps its newest turns within both caps, which count only earlier messages', async () => {

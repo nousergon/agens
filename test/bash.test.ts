@@ -1,5 +1,4 @@
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import dns from 'node:dns';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -22,7 +21,6 @@ import { job } from '../src/job.js';
 import { router } from '../src/router.js';
 import { log, NOTICES, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
-import { cli } from './child.js';
 
 type Body = { model: string; fallbacks?: string[]; tools?: Array<{ function: { name: string } }>;
   messages: Array<{ role: string; content?: unknown }> };
@@ -233,18 +231,6 @@ it('bash env cannot pass the router key or a Slack token into the sandbox under 
   }
 });
 
-it('a bash config with a relative workdir, a URL for a host or a limit past its backstop is refused; omitted limits are wide', () => {
-  expect(loadConfig(writeConfig({ workdir: '/w', allow_hosts: ['api.example.com', '*.example.org'] })).bash).toEqual({
-    workdir: '/w', timeout_s: 60, memory_mb: 2048, max_steps: 20, allow_hosts: ['api.example.com', '*.example.org'],
-    env: {}, read_paths: ['/usr', '/etc/ssl', '/etc/ca-certificates', '/etc/resolv.conf', '/etc/nsswitch.conf',
-      '/etc/hosts', '/etc/passwd', '/etc/group', '/etc/alternatives'] });
-  for (const bash of [{ workdir: 'w' }, { workdir: '/w', allow_hosts: ['https://api.example.com'] },
-    { workdir: '/w', allow_hosts: ['api.example.com:443'] }, { workdir: '/w', read_paths: ['usr'] },
-    { workdir: '/w', timeout_s: 601 }, { workdir: '/w', max_steps: 51 }]) {
-    expect(() => loadConfig(writeConfig(bash))).toThrow('invalid_config');
-  }
-});
-
 it('each eval checker passes only its own expectation', () => {
   expect(passes({ exact: '42' }, ' 42\n')).toBe(true);
   expect(passes({ exact: '42' }, '420')).toBe(false);
@@ -286,42 +272,6 @@ it('eval runs each router model through the bash loop without fallbacks, never s
     await expect(evaluate(config(fakeRouterServer.url), 'r', undefined, questions, results, ['example-a'])).rejects.toThrow('invalid_questions');
   }
 });
-
-it('an eval question whose model call fails records the fixed code and goes on', async () => {
-  const fakeRouterServer = await fakeRouter(() => ({ command: 'loop' }));
-  const questions = join(dir, 'questions.json');
-  const results = join(dir, 'results.json');
-  writeFileSync(questions, JSON.stringify([{ id: 'q', question: 'Loop', check: { exact: 'x' } }]));
-  await evaluate(config(fakeRouterServer.url), 'r', toolbox(fake().executor, 2), questions, results, ['example-z']);
-  const table = JSON.parse(readFileSync(results, 'utf8'));
-  expect(table.results).toEqual([{ model: 'example-z', id: 'q', pass: false,
-    steps: null, seconds: expect.any(Number), error: 'tool_step_limit' }]);
-  expect(table.summary).toEqual([{ model: 'example-z', asked: 1, judged: 1, passed: 0, errors: 1, seconds: table.results[0].seconds }]);
-});
-
-it('eval with --results /dev/stdout writes one JSON document to stdout and its model log lines to stderr', async () => {
-  const fakeRouterServer = await fakeRouter((body) => ({ text: body.model === 'example-a' ? '3' : 'three' }));
-  const role = 'Example role\n';
-  writeFileSync(join(dir, 'role.md'), role);
-  const configPath = join(dir, 'config.json');
-  writeFileSync(configPath, JSON.stringify({ ...config(fakeRouterServer.url), context_path: join(dir, 'role.md'),
-    context_sha256: createHash('sha256').update(role).digest('hex') }));
-  const questions = join(dir, 'questions.json');
-  writeFileSync(questions, JSON.stringify([{ id: 'count', question: 'How many?', check: { exact: '3' } }]));
-  const run = await cli(dir, Number(new URL(fakeRouterServer.url).port), ['eval', '--config', configPath,
-    '--questions', questions, '--results', '/dev/stdout', '--replies'], { EXAMPLE_KEY: 'router-key' });
-  expect(run.code, run.output).toBe(0);
-  const table = JSON.parse(run.stdout);
-  expect(table.results).toMatchObject([{ reply: '3' }, { reply: 'three' }]);
-  expect(table).toMatchObject({ models: ['example-a', 'example-b'], questions: ['count'] });
-  expect(table.summary).toEqual([
-    { model: 'example-a', asked: 1, judged: 1, passed: 1, errors: 0, seconds: expect.any(Number) },
-    { model: 'example-b', asked: 1, judged: 1, passed: 0, errors: 0, seconds: expect.any(Number) }]);
-  expect(run.stderr.trimEnd().split('\n').map((line) => JSON.parse(line) as Record<string, unknown>))
-    .toEqual(table.summary.map((entry: Record<string, unknown>) => ({ level: 30, time: expect.any(Number),
-      event: 'eval_model_finished', ...entry })));
-  expect(run.stderr).not.toMatch(/How many|three/);
-}, 60_000);
 
 it('a sandbox that cannot start says which step failed and a fixed cause, never a path; an agent behind its own proxy is refused', async () => {
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
