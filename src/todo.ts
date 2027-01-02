@@ -6,7 +6,7 @@ import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
 import { canvasLink, escape as plain } from './events.js';
 import { log } from './runtime.js';
-import { todoItem } from './state.js';
+import { stepTick, todoItem } from './state.js';
 import type { Question, State, Tick, TodoStep } from './state.js';
 import { box, fitting, look, note, unticked } from './ticks.js';
 
@@ -35,7 +35,7 @@ const file = z.object({ generated_utc: z.iso.datetime({ offset: true }), rows: z
 const minute = 60_000;
 export const todoInterval = 5 * minute;
 const groups = ['Do', 'Merge', 'Run'] as const;
-/** A step that is still on the list this long after the agent was asked about its tick isn't done, and gets a new, empty checkbox. */
+/** A step that is still on the list this long after the agent was asked about its tick isn't done, and gets new, empty checkboxes. */
 const checkTime = 30 * minute;
 /** Slack cuts a message at 40,000 characters. */
 const callLength = 39_000;
@@ -79,7 +79,7 @@ function parts(row: Row) {
   return { first: first!, rest: rest! };
 }
 
-/** All merges that commands can do are one step: one checkbox, with the commands right below it. */
+/** All merges that commands can do are one step: one pair of checkboxes, with the commands right below it. */
 function together({ merge }: Todo, open: Row[]) {
   // The shared command gets no owner, so it takes only the pull requests of the owner that it is for.
   const shared = new Map(merge && open.flatMap((row) => {
@@ -93,7 +93,7 @@ function together({ merge }: Todo, open: Row[]) {
 
 const repair = ({ back }: Row) => back ? `Repaired: ${escape(back)}` : '';
 
-/** The whole page below its title. `draw` gives the checkbox of a step from everything that the page tells its reader to do for it. */
+/** The whole page below its title. `draw` gives the checkboxes of a step from everything that the page tells its reader to do for it. */
 function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) => string, draw: (words: string) => string) {
   const { tell } = todo;
   const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
@@ -200,7 +200,10 @@ async function sync(config: Config, state: State, client: Client, { generated, r
     look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), ticks);
   }
   state.saveTicks(name, ticks);
-  const over = ({ ticked }: Tick) => ticked > 1 && generated >= ticked + checkTime;
+  const over = (tick: Tick) => {
+    const asked = stepTick(tick);
+    return asked > 1 && generated >= asked + checkTime;
+  };
   for (const tick of ticks.filter(over)) state.retireTick(tick.number);
   const pages = new Map([...rows].map(([page, row]) => [row, page]));
   const shown = new Set<number>();
