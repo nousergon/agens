@@ -537,7 +537,7 @@ it('a request or a job answers without the address of a step', async () => {
     + `- widgets#13 (${ask.url}): https://slack.com/docs/TEXAMPLE/FCANVAS?focus_section_id=temp:C:1-0]\n\n`;
   await new Runtime(config, state, model, async () => {}, async () => []).receive({ team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: 'E1',
     event: { type: 'app_mention', user: 'UREADER', channel: 'CEXAMPLE', ts: '1.0', text: '<@UBOT> What now?' } }, AbortSignal.timeout(5000));
-  await job(config, state, model, { members: async () => ['UBOT', 'UREADER'], post: async () => '1.0' },
+  await job(config, state, model, { members: async () => ['UBOT', 'UREADER'], post: async () => '1.0', away: async () => false },
     { name: 'look', runId: '1', channel: 'CEXAMPLE', prompt: 'Look.', timeout_s: 5 }, AbortSignal.timeout(5000));
   expect(model.mock.calls.map(([turns]) => turns.at(-1)!.content)).toEqual([`${note}What now?`, `${note}Look.`]);
 });

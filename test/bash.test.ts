@@ -165,7 +165,7 @@ it('a model that keeps calling bash stops at max_steps with tool_step_limit and 
   const settings = config(fakeRouterServer.url);
   const post = vi.fn(async () => '100.000001');
   const ran = await job(settings, state!, router(settings, 'Example role', undefined, undefined, toolbox(fake().executor, 2)),
-    { members: async () => ['UBOT', 'UREADER'], post }, { name: 'weekly', runId: 'r1', channel: 'CREPORT', prompt: 'Report', timeout_s: 120 },
+    { members: async () => ['UBOT', 'UREADER'], post, away: async () => false }, { name: 'weekly', runId: 'r1', channel: 'CREPORT', prompt: 'Report', timeout_s: 120 },
     new AbortController().signal);
   expect(ran).toMatchObject({ status: 'failed', error: 'tool_step_limit' });
   expect(post).not.toHaveBeenCalled();

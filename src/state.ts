@@ -21,6 +21,13 @@ export type Result = {
 
 export type Post = { channel: string; thread: string };
 
+// What a job has to say to a person once they are back: one for each job, from the run that began last. `readers` is where it may go and who may be
+// there, as it was for that run.
+export type HeldPost = { job: string; text: string; at: number; readers: string };
+
+// The last look that Slack answered, since when the person is away, and when they were last back after an absence.
+export type Presence = { read_at: number; away_since: number | null; back_at: number };
+
 type Orphan = Post & { event_id: string; ts: string | null; answered: number | null; held_at: number; status: string | null };
 
 export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
@@ -71,6 +78,9 @@ export class State {
         CREATE TABLE IF NOT EXISTS job_posts (
           event_id TEXT PRIMARY KEY REFERENCES events(event_id), channel TEXT NOT NULL, thread TEXT NOT NULL
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS held_posts (job TEXT PRIMARY KEY, text TEXT NOT NULL, at INTEGER NOT NULL,
+          readers TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS presence (user TEXT PRIMARY KEY, read_at INTEGER NOT NULL, away_since INTEGER, back_at INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS pending (
           event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
         ) STRICT;
@@ -252,6 +262,29 @@ export class State {
   finishNotice(id: string, now: number, sent: boolean): void {
     this.db.prepare(`UPDATE model_waits SET claimed_at = NULL, notice = CASE WHEN ? THEN NULL ELSE notice END
       WHERE event_id = ? AND claimed_at = ?`).run(Number(sent), id, now);
+  }
+
+  heldPosts(): HeldPost[] {
+    return this.db.prepare('SELECT job, text, at, readers FROM held_posts ORDER BY at').all() as HeldPost[];
+  }
+
+  // A run that began before the one whose post is here changes nothing. So does a post that comes back after a failed send.
+  holdPost({ job, text, at, readers }: HeldPost): void {
+    this.db.prepare(`INSERT INTO held_posts (job, text, at, readers) VALUES (?, ?, ?, ?)
+      ON CONFLICT(job) DO UPDATE SET text = excluded.text, at = excluded.at, readers = excluded.readers WHERE excluded.at > at`).run(job, text, at, readers);
+  }
+
+  // Takes the post out, so that only one process can send it. False when it is gone or the job has written anew.
+  takeHeld({ job, at }: HeldPost): boolean {
+    return this.db.prepare('DELETE FROM held_posts WHERE job = ? AND at = ?').run(job, at).changes === 1;
+  }
+
+  presence(user: string): Presence | undefined {
+    return this.db.prepare('SELECT read_at, away_since, back_at FROM presence WHERE user = ?').get(user) as Presence | undefined;
+  }
+
+  savePresence(user: string, { read_at, away_since, back_at }: Presence): void {
+    this.db.prepare('INSERT OR REPLACE INTO presence (user, read_at, away_since, back_at) VALUES (?, ?, ?, ?)').run(user, read_at, away_since, back_at);
   }
 
   jobPost(eventId: string): Post | undefined {
