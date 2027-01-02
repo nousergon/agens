@@ -100,6 +100,8 @@ export class State {
         CREATE TABLE IF NOT EXISTS todo_ticks (number INTEGER PRIMARY KEY AUTOINCREMENT, list TEXT NOT NULL, words TEXT NOT NULL,
           ticked INTEGER NOT NULL DEFAULT 0, UNIQUE (list, words)) STRICT;
         CREATE TABLE IF NOT EXISTS todo_questions (number INTEGER PRIMARY KEY, list TEXT NOT NULL, words TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_agents (page TEXT PRIMARY KEY, handed_in INTEGER,
+          pending INTEGER REFERENCES todo_questions(number) ON DELETE CASCADE) STRICT;
         CREATE TABLE IF NOT EXISTS todo_thread (channel TEXT PRIMARY KEY, ts TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
@@ -121,6 +123,22 @@ export class State {
         for (const table of ['todo_ticks', 'todo_questions']) {
           if (!this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = 'handed'").get(table)) {
             this.db.exec(`ALTER TABLE ${table} ADD COLUMN handed INTEGER NOT NULL DEFAULT 0`);
+          }
+        }
+        if (!this.db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'todo_tick_pages'").get()) {
+          this.db.exec(`CREATE TABLE todo_tick_pages (number INTEGER REFERENCES todo_ticks(number) ON DELETE CASCADE,
+            page TEXT NOT NULL, PRIMARY KEY (number, page)) STRICT`);
+          // Older checkboxes quote the item and page, or the shared heading of all their merges, on the first line.
+          const { channel, canvas } = config.todo;
+          const steps = this.todoSteps(canvas);
+          for (const tick of this.ticks()) {
+            if (tick.list !== `${channel}/${canvas}`) continue;
+            const first = tick.words.split('\n', 1)[0];
+            const pages = steps.filter(({ item, page, heading }) => first === `${item}, ${page}` || first === heading).map(({ page }) => page);
+            this.tickPages(tick.number, pages);
+            if (tick.handed > 1) {
+              for (const page of pages) this.db.prepare('INSERT OR IGNORE INTO todo_agents (page) VALUES (?)').run(page);
+            }
           }
         }
         this.db.exec('COMMIT');
@@ -167,21 +185,48 @@ export class State {
       ?? this.db.prepare('INSERT INTO todo_ticks (list, words) VALUES (?, ?) RETURNING *').get(list, words)) as Tick;
   }
 
+  /** A shared merge checkbox hands over every change that stood under it. */
+  tickPages(number: number, pages: readonly string[]): void {
+    const insert = this.db.prepare('INSERT OR IGNORE INTO todo_tick_pages VALUES (?, ?)');
+    for (const page of pages) insert.run(number, page);
+  }
+
   /** Stores what the page shows. The question about a tick is its own from here on, so that the checkbox can go with its step. */
-  saveTicks(list: string, ticks: readonly Tick[]): void {
+  saveTicks(list: string, ticks: readonly Tick[], generated: number, agents: ReadonlyMap<string, string | null>): void {
     this.together(() => {
       this.db.prepare('DELETE FROM todo_questions WHERE list <> ?').run(list);
+      const queue = this.db.prepare('INSERT OR REPLACE INTO todo_questions (number, list, words, handed) VALUES (?, ?, ?, ?)');
+      // Rereading the file in which a checkbox was handed over is not a break between failures.
+      const failed = [...agents].flatMap(([page, words]) => words === null ? [] : [page]);
+      this.db.prepare(`DELETE FROM todo_agents WHERE page NOT IN (SELECT value FROM json_each(?))
+        AND (handed_in IS NOT ? OR page NOT IN (SELECT value FROM json_each(?)))`)
+        .run(JSON.stringify(failed), generated, JSON.stringify([...agents.keys()]));
+      const remember = this.db.prepare('INSERT OR IGNORE INTO todo_agents (page, handed_in, pending) VALUES (?, ?, ?)');
       for (const tick of ticks) {
+        const here = tick.list.split('\n')[0] === list;
         const active = stepTick(tick);
         // A new Done tick under an already asked hand-over is covered by that same question.
         const ticked = tick.ticked === 1 ? active : tick.ticked;
         this.db.prepare('UPDATE todo_ticks SET ticked = ?, handed = ? WHERE number = ?').run(ticked, tick.handed, tick.number);
-        if (active === 1 && tick.list.split('\n')[0] === list) {
-          this.db.prepare('INSERT OR REPLACE INTO todo_questions (number, list, words, handed) VALUES (?, ?, ?, ?)')
-            .run(tick.number, list, tick.words, tick.handed);
+        if (active === 1 && here) {
+          queue.run(tick.number, list, tick.words, tick.handed);
         } else {
           this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(tick.number);
         }
+        if (tick.handed === 1 && here) {
+          for (const { page } of this.db.prepare('SELECT page FROM todo_tick_pages WHERE number = ?').all(tick.number)) {
+            if (typeof page === 'string' && agents.has(page)) remember.run(page, agents.get(page) === null ? generated : null, tick.number);
+          }
+        }
+      }
+      const covered = this.db.prepare('SELECT 1 FROM todo_agents WHERE page = ?');
+      for (const [page, words] of agents) {
+        if (words === null || covered.get(page)) continue;
+        // Take a unique step number, but leave no checkbox on the list.
+        const { number } = this.numberStep('agent', words);
+        this.dropTick(number);
+        queue.run(number, list, words, 1);
+        remember.run(page, null, number);
       }
     });
   }
@@ -203,6 +248,8 @@ export class State {
   askQuestions(questions: readonly Question[], ask: { channel: string; thread: string; user: string; note: string; now: number }): void {
     this.together(() => {
       for (const { number } of questions) {
+        // Keep the page once asked. Discarding a waiting question otherwise releases it for another attempt.
+        this.db.prepare('UPDATE todo_agents SET pending = NULL WHERE pending = ?').run(number);
         this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(number);
         // A hand-over answers both ticks when the reader checked both boxes.
         this.db.prepare(`UPDATE todo_ticks SET ticked = CASE WHEN ticked = 1 THEN ? ELSE ticked END,

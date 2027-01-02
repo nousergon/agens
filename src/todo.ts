@@ -94,7 +94,7 @@ function together({ merge }: Todo, open: Row[]) {
 const repair = ({ back }: Row) => back ? `Repaired: ${escape(back)}` : '';
 
 /** The whole page below its title. `draw` gives the checkboxes of a step from everything that the page tells its reader to do for it. */
-function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) => string, draw: (words: string) => string) {
+function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) => string, draw: (words: string, steps: Row[]) => string) {
   const { tell } = todo;
   const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
   const [day, clock] = [format({ weekday: 'short', month: 'short', day: 'numeric' }), format({ hour: 'numeric', minute: '2-digit' })];
@@ -117,7 +117,7 @@ function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) 
         return [`- [${escape(first)}](${row.url})`, escape(rest), repair(row)].filter(Boolean).join(' ');
       });
       const how = ['Paste this into Terminal:', fence(merges.commands), ...merges.note ? [merges.note] : []];
-      blocks.push(`### ${merges.heading}`, ...[draw([merges.heading, ...how, ...changes].join('\n')), ...how, ...changes].filter(Boolean));
+      blocks.push(`### ${merges.heading}`, ...[draw([merges.heading, ...how, ...changes].join('\n'), merges.rows), ...how, ...changes].filter(Boolean));
     }
     for (const row of open.filter((row) => group(row) === name && !merges.rows.includes(row))) {
       const { first, rest } = parts(row);
@@ -126,7 +126,7 @@ function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) 
         : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
           : row.link ? `[Open the page for it](${row.link}).` : '';
       const text = [repair(row), escape(rest), how, name === 'Run' ? fence([row.command!]) : ''].filter(Boolean);
-      blocks.push(`### ${heading}`, ...[draw([`${row.item}, ${page(row)}`, heading, ...text].join('\n')), ...text].filter(Boolean));
+      blocks.push(`### ${heading}`, ...[draw([`${row.item}, ${page(row)}`, heading, ...text].join('\n'), [row]), ...text].filter(Boolean));
     }
   }
   if (!open.length) blocks.push(empty);
@@ -199,7 +199,11 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   if (ticks.length) {
     look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), ticks);
   }
-  state.saveTicks(name, ticks);
+  const agents = new Map<string, string | null>();
+  for (const [page, row] of rows) {
+    agents.set(page, row.agent ? `${row.item}, ${page}\n${group(row)}: ${row.say}` : null);
+  }
+  state.saveTicks(name, ticks, generated, agents);
   const over = (tick: Tick) => {
     const asked = stepTick(tick);
     return asked > 1 && generated >= asked + checkTime;
@@ -207,9 +211,12 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   for (const tick of ticks.filter(over)) state.retireTick(tick.number);
   const pages = new Map([...rows].map(([page, row]) => [row, page]));
   const shown = new Set<number>();
-  const body = list(config.todo!, rows, now, (row) => pages.get(row)!, (words) => {
+  const body = list(config.todo!, rows, now, (row) => pages.get(row)!, (words, steps) => {
     const drawn = box(state, name, words);
-    if (drawn) shown.add(drawn.number);
+    if (drawn) {
+      shown.add(drawn.number);
+      state.tickPages(drawn.number, steps.map((step) => pages.get(step)!));
+    }
     return drawn?.line ?? '';
   });
   // There is one list, so this goes for the checkboxes of an earlier canvas or channel too. It comes before the write, whose answer can get lost.
