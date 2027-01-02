@@ -9,6 +9,7 @@ import type { Router } from '../src/router.js';
 import { log, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
 import { todoPass } from '../src/todo.js';
+import { unticked } from '../src/ticks.js';
 
 // Like Slack: the whole canvas is replaced in one step.
 class Canvas {
@@ -448,6 +449,27 @@ it('a tick on all merges is lost as soon as the first has landed, stays for one 
   await pass(36);
   expect(slack.markdown).toMatch(/### Merge 1 change\n\n- \[ \]/);
   expect(asked(36)).toEqual([]);
+  // One lands and the command of another changes: that isn't what was ticked.
+  write(three, 37);
+  await pass(37);
+  slack.tick('Merge 3 changes');
+  write([three[1], { ...three[2], command: 'merge 3 --now' }], 38);
+  await pass(38);
+  expect(slack.markdown).toMatch(/### Merge 2 changes\n\n- \[ \]/);
+  write(three.slice(2), 39);
+  await pass(39);
+  // Slack can't replace the page on which one of two has landed, and the reader takes the tick off there.
+  write(three.slice(1), 39.1);
+  await pass(39.1);
+  slack.tick('Merge 2 changes');
+  await pass(39.2);
+  slack.locked = 'edit';
+  write(three.slice(2), 39.3);
+  await pass(39.3);
+  slack.locked = '';
+  slack.markdown = unticked(slack.markdown);
+  await pass(39.4);
+  expect(slack.markdown).toMatch(/### Merge 1 change\n\n- \[ \]/);
   // Another change makes it another step.
   slack.tick('Merge 1 change');
   write([three[2], { ...merge, command: 'merge 12' }], 40);

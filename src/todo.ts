@@ -13,8 +13,8 @@ import { box, fitting, look, note, unticked } from './ticks.js';
 const row = z.object({
   kind: z.enum(['merge', 'ask']), item: todoItem, url: z.string(),
   // The one sentence that the reader gets. Without it the item's title stands there, so that nothing that waits is hidden.
-  say: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullable(),
-  title: z.string().trim().min(1).optional(),
+  say: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullish(),
+  title: z.string().trim().min(1).nullish(),
   command: z.string().min(1).refine((s) => !/[\r\n]/.test(s) && !s.includes('```')).nullable(),
   // What stands still until its reader did it. Without it the item can wait, and nobody is called for it.
   holds: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullish(),
@@ -84,11 +84,13 @@ function together({ merge }: Todo, open: Row[]) {
   }));
   const rows = open.filter((row) => row.kind === 'merge' && (shared.has(row) || row.command));
   return { rows, heading: `Merge ${rows.length} change${rows.length === 1 ? '' : 's'}`, note: shared.size ? merge!.note : undefined,
+    // What the command says for one change alone, so that the others can go without changing it.
+    alone: (row: Row) => shared.has(row) ? `${merge!.command} ${shared.get(row)}` : row.command!,
     commands: [...shared.size ? [[merge!.command, ...shared.values()].join(' ')] : [], ...rows.flatMap((row) => shared.has(row) ? [] : row.command!)] };
 }
 
 /** The whole page below its title. `draw` gives the checkbox of a step from everything that the page tells its reader to do for it. */
-function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) => string, draw: (words: string, parts?: string[]) => string) {
+function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) => string, draw: (words: string, shrinks?: boolean) => string) {
   const { tell } = todo;
   const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
   const [day, clock] = [format({ weekday: 'short', month: 'short', day: 'numeric' }), format({ hour: 'numeric', minute: '2-digit' })];
@@ -111,7 +113,8 @@ function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) 
         return `- [${escape(first)}](${row.url})${rest && ` ${escape(rest)}`}`;
       });
       const how = ['Paste this into Terminal:', fence(merges.commands), ...merges.note ? [merges.note] : []];
-      blocks.push(`### ${merges.heading}`, ...[draw([merges.heading, ...how, ...changes].join('\n'), changes), ...how, ...changes].filter(Boolean));
+      const words = [merges.heading, ...merges.note ? [merges.note] : [], ...merges.rows.map((row, at) => `${changes[at]} (command: ${merges.alone(row)})`)];
+      blocks.push(`### ${merges.heading}`, ...[draw(words.join('\n'), true), ...how, ...changes].filter(Boolean));
     }
     for (const row of open.filter((row) => group(row) === name && !merges.rows.includes(row))) {
       const { first, rest } = parts(row);
@@ -196,8 +199,8 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   for (const tick of ticks.filter(over)) state.retireTick(tick.number);
   const pages = new Map([...rows].map(([page, row]) => [row, page]));
   const shown = new Set<number>();
-  const body = list(config.todo!, rows, now, (row) => pages.get(row)!, (words, changes) => {
-    const drawn = box(state, name, words, changes && { changes, now });
+  const body = list(config.todo!, rows, now, (row) => pages.get(row)!, (words, shrinks) => {
+    const drawn = box(state, name, words, shrinks);
     if (drawn) shown.add(drawn.number);
     return drawn?.line ?? '';
   });

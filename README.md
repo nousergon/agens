@@ -148,7 +148,7 @@ An item leaves the canvas when it leaves the file, so the program that writes th
 **A checkbox** lets the reader mark a step under Now as done, and is never an approval. Its step number stands for everything that the page tells
 its reader to do for the step, and is never used again: another command or note makes it a new step with an empty checkbox. Each pass reads the
 checkboxes before it writes, so a tick stays when the page is rewritten, as long as its step is on the list. When some
-changes of a ticked step have landed, what is left of it keeps the tick, and nobody asks again. Another
+changes of a ticked step have landed, what is left of it is still that step, with its number and tick, as long as no command or note changed. Another
 `todo.canvas` or `todo.channel` starts all checkboxes anew. A tick that is set in the second in
 which the page is rewritten can be lost; its checkbox is empty then.
 

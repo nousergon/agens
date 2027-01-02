@@ -17,19 +17,13 @@ const room = 16_000;
 const size = ({ words }: Pick<Question, 'words'>) => Buffer.byteLength(words) + 20;
 
 /** The checkbox of the step that says these words on this list, and its number. A step that no follow-up can quote whole has none. */
-export function box(state: State, list: string, words: string, parts?: { changes: string[]; now: number }) {
+export function box(state: State, list: string, words: string, shrinks = false) {
   if (size({ words }) > room) return;
-  const step = state.numberStep(list, words);
-  // A step of several changes gets shorter as they land after its tick. What is left of it was ticked too, and its question is asked already.
-  const whole = !step.ticked && parts && state.ticks().find((tick) => {
-    const before = tick.words.split('\n').filter((line) => line.startsWith('- '));
-    return tick.list === list && tick.ticked && before.length > parts.changes.length && parts.changes.every((change) => before.includes(change));
-  });
-  if (whole) {
-    step.ticked = whole.ticked === 1 ? parts.now : whole.ticked;
-    state.saveTicks(list, [step]);
-  }
-  const { number, ticked } = step;
+  // A step of several changes gets shorter as they land after its tick. What is left of it stays that step, with its number, tick and question.
+  // Every line below the heading has to stand in it unchanged.
+  const whole = shrinks && state.ticks().find((tick) => tick.ticked && tick.list === list
+    && words.split('\n').slice(1).every((line) => tick.words.split('\n').slice(1).includes(line)));
+  const { number, ticked } = whole || state.numberStep(list, words);
   return { number, line: `- [${ticked ? 'x' : ' '}] Done (step ${number})` };
 }
 
