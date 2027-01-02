@@ -11,5 +11,6 @@ The shared Gitleaks scan in CI looks for common shapes in the lines that a pull 
 ## Conventions
 
 - Use a branch and pull request. Review the exact head and require green checks before merging.
+- A review goes by [these 14 checks](https://github.com/nousergon/nousergon-lib/blob/main/src/nousergon_lib/review-rubric.md). Go through them before you open a pull request.
 - Keep each module's responsibility in ARCHITECTURE.md and use generic configuration for instance behavior.
 - Run `npm run typecheck`, `npm run lint` and `npm test`.
