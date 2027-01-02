@@ -2,6 +2,9 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { mock } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { ErrorCode } from '@slack/web-api';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { loadRole } from '../src/config.js';
 import { admit } from '../src/events.js';
@@ -600,7 +603,7 @@ describe('channel thread replies', () => {
     const answer = model();
     const send = vi.fn();
     const replies = vi.fn(async () => {
-      if (!messages) throw new Error('private');
+      if (!messages) throw Object.assign(new Error('private'), { data: { error: 'missing_scope' } });
       return { messages };
     });
     const history = threadHistory(config, { conversations: { replies } });
@@ -688,17 +691,72 @@ describe('channel thread replies', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it('unread_thread_guesses', async () => {
-    const { runtime, answer, send } = setup(null);
+  it('a rate limit delays the reaction until the second read confirms the thread', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    try {
+      const { runtime, send, react, replies } = setup([question, bot('UBOT', '121.0')]);
+      replies.mockRejectedValueOnce(Object.assign(new Error('private'), { code: ErrorCode.RateLimitedError }));
+      const pending = runtime.receive({ ...envelope, event }, signal);
+      await setImmediate();
+      mock.timers.tick(1_999);
+      await setImmediate();
+      expect(replies).toHaveBeenCalledTimes(1);
+      expect(react).not.toHaveBeenCalled();
+      expect(state.result(envelope.event_id)).toBeUndefined();
+      mock.timers.tick(1);
+      expect(await pending).toMatchObject({ status: 'delivered' });
+      expect(replies).toHaveBeenCalledTimes(2);
+      expect(react.mock.invocationCallOrder[0]).toBeGreaterThan(replies.mock.invocationCallOrder[1]!);
+      expect(react).toHaveBeenCalledWith('add', event.channel, event.ts);
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ thread: event.thread_ts }), 'Hello back.');
+    } finally {
+      mock.timers.reset();
+    }
+  });
+
+  it('a stop interrupts the wait without another read or a notice', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const { runtime, replies, send, react } = setup(null);
     const warn = vi.spyOn(log, 'warn');
     try {
-      expect(await runtime.receive({ ...envelope, event }, signal)).toBeUndefined();
-      expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'thread_unread', event_id: envelope.event_id });
+      const pending = runtime.receive({ ...envelope, event }, signal);
+      await setImmediate();
+      await runtime.stop();
+      expect(await pending).toBeUndefined();
+      expect(replies).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ event: 'thread_unread', tries: 1 }));
+      expect(react).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+      mock.timers.reset();
+    }
+  });
+
+  it('four failed reads log one safe diagnosis and leave the thread unclaimed', async () => {
+    mock.timers.enable({ apis: ['setTimeout'] });
+    const { runtime, answer, send, replies, react } = setup(null);
+    const warn = vi.spyOn(log, 'warn');
+    try {
+      const pending = runtime.receive({ ...envelope, event }, signal);
+      for (const [index, wait] of [2_000, 10_000, 30_000].entries()) {
+        await setImmediate();
+        mock.timers.tick(wait - 1);
+        await setImmediate();
+        expect(replies).toHaveBeenCalledTimes(index + 1);
+        mock.timers.tick(1);
+      }
+      expect(await pending).toBeUndefined();
+      expect(replies).toHaveBeenCalledTimes(4);
+      expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'thread_unread', event_id: envelope.event_id, tries: 4,
+        error: 'slack_history_failed', name: 'Error', platform: 'missing_scope' });
+      expect(react).not.toHaveBeenCalled();
       expect(send).not.toHaveBeenCalled();
       expect(answer).not.toHaveBeenCalled();
       expect(state.result(envelope.event_id)).toBeUndefined();
       expect(state.orphans()).toEqual([]);
     } finally {
+      mock.timers.reset();
       warn.mockRestore();
     }
   });
