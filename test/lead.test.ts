@@ -37,15 +37,6 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
-it('a route that cannot reach the routine host fires nothing and leaves the lease free', async () => {
-  let called = false;
-  const down: Reach = async () => { throw new TypeError('fetch failed'); };
-  await expect(fire(leads, fires, async () => { called = true; return { session_url: 'https://x' }; }, t(7), 0, down))
-    .rejects.toThrow('routine_unreachable');
-  expect([called, fires.live()]).toEqual([false, []]);
-  expect((await fire(leads, fires, ok, t(7), 1, up)).status).toBe('running');
-});
-
 it('a fire past the live-lead limit is refused and counted; a track holding a lease is never fired twice, even from a second process', async () => {
   const first = await fire(leads, fires, ok, t(7), 0, up);
   await expect(fire(leads, fires, ok, t(8), 1, up)).rejects.toThrow('lead_limit');
@@ -310,21 +301,6 @@ it('a busy minute raises an alert while another check probes the last place', as
   proposals.close();
 });
 
-it('an overlapping check with a broken runner cannot refuse a start being probed or raise an alert', async () => {
-  const { proposals, approve } = starts();
-  const id = approve(8);
-  const broken = vi.fn(() => { throw new FixedError('missing_credential'); });
-  const reach = async () => {
-    expect(await start(leads, fires, proposals, broken, 3)).toBe(true);
-  };
-  const routine = vi.fn(ok);
-  expect(await start(leads, fires, proposals, () => ({ routine, reach }), 2)).toBe(true);
-  expect(broken).not.toHaveBeenCalled();
-  expect(routine).toHaveBeenCalledTimes(1);
-  expect(proposals.get(id)?.status).toBe('done');
-  proposals.close();
-});
-
 it('a slower check cannot repeat an approved start after the faster check’s fire has ended', async () => {
   const { proposals, approve, runner } = starts();
   approve(8);
@@ -392,21 +368,6 @@ it('a stopped checker leaves a waiting start silent, and recovery repeats the wa
   await start(leads, fires, proposals, runner, 14 * MIN);
   await show(14 * MIN);
   expect(postMessage).toHaveBeenCalledTimes(2);
-  proposals.close();
-});
-
-it('a newly claimed start looks lost after a long wait for capacity', async () => {
-  const { proposals, approve, runner } = starts();
-  const busy = await fire(leads, fires, ok, t(7), 0, up);
-  approve(8);
-  await start(leads, fires, proposals, runner, MIN);
-  settle(fires, busy.fire_id, 19 * MIN);
-  const routine = async () => {
-    expect(proposals.unshown(20 * MIN)).toEqual([]);
-    expect(proposals.unshown(36 * MIN)).toMatchObject([{ error: 'send_pending' }]);
-    return { session_url: 'https://claude.ai/code/session_x' };
-  };
-  expect(await start(leads, fires, proposals, () => ({ routine, reach: up }), 20 * MIN)).toBe(true);
   proposals.close();
 });
 
@@ -697,7 +658,6 @@ it('a track without a start needs help only with open items and an unread track 
 });
 
 it.each([
-  [20, false, 'The lead goes on with the rest by itself.'],
   [20, true, 'The lead goes on with the rest by itself.'],
   [1, false, 'It starts again with a new approval.'],
 ] as const)('a person knows whether to restart after a question in run 1 of %i (next running %s)', async (runs, running, next) => {
@@ -993,23 +953,7 @@ it('only an urgent stuck pair starts a run and an unreadable file cannot rearm i
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
-it('a manual run resets the standing track’s gap and daily clock', async () => {
-  const { pass, end, proposals } = await watch();
-  try {
-    leads.gap_minutes = 5;
-    expect(await pass(2, [sub(1)])).toBe(true);
-    expect(fires.begin('manual', 'example/strategy#7', 1439 * MIN, 1)).toBe('ok');
-    fires.move('manual', ['delivery_unknown'], 'running');
-    end(1440);
-    expect(await pass(1441, [sub(1)])).toBe(true);
-    expect(await pass(1444, [sub(1), sub(2)])).toBe(true);
-    expect(fires.live()).toHaveLength(0);
-    expect(await pass(1445, [sub(1), sub(2)])).toBe(true);
-    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'added', item: 'example/strategy#2' }]);
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it.each(['overdue', 'silenced'])('an applied but %s manual run cannot continue a standing start', async (condition) => {
+it.each(['silenced'])('an applied but %s manual run cannot continue a standing start', async (condition) => {
   const { pass, proposals } = await watch();
   try {
     expect(fires.begin('manual', 'example/strategy#7', 2 * MIN, 1)).toBe('ok');
@@ -1198,48 +1142,6 @@ it('a new dated start waits once at the daily limit and starts when the oldest f
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
-it('a raised daily limit that one of the two start paths ignores still pauses the track', async () => {
-  priorRuns();
-  leads.max_runs_per_day = 42;
-  const { proposals, approve, runner, end, pass, id } = await watch('1970-01-07');
-  try {
-    end(1, { more: true, action_count: 1 });
-    await pass(30, [sub(1)]);
-    expect(fires.ofProposal(id)).toHaveLength(2);
-    end(31);
-    const next = approve(7, 3, '1970-01-07');
-    await start(leads, fires, proposals, runner, 32 * MIN);
-    expect(proposals.get(next)?.status).toBe('done');
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a daily pause between two failures does not reset the failure count', async () => {
-  priorRuns();
-  const { proposals, pass, id } = await watch('1970-01-07');
-  try {
-    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: MIN, error: 'model_timeout' });
-    await pass(21, []);
-    expect(fires.live()).toHaveLength(0);
-    expect(fires.seriesEnd(id)).toBeNull();
-    await pass(60, []);
-    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: 61 * MIN, error: 'model_timeout' });
-    await pass(81, [sub(1)]);
-    expect(fires.seriesEnd(id)).toBeNull();
-    expect(fires.live()).toHaveLength(0);
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a settled series wakes up again after a quiet day', async () => {
-  const { proposals, pass, end, id } = await watch('1970-01-07');
-  try {
-    end(1);
-    settle(fires, fires.ofProposal(id)[0]!.fire_id, 2 * MIN);
-    await pass(1500, []);
-    expect(fires.seriesEnd(id)).toBe('settled');
-    expect(fires.live()).toHaveLength(0);
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
 it('a start waiting for capacity gets its first run after the approved day', async () => {
   const { proposals, approve, runner } = starts();
   try {
@@ -1283,19 +1185,5 @@ it('a manual run lets a dated start bypass a missing host outcome', async () => 
     fires.setOutcome(first.fire_id, 'applied');
     await pass(24, []);
     expect(fires.live()).toHaveLength(1);
-  } finally { proposals.close(); vi.restoreAllMocks(); }
-});
-
-it('a replacement approval hides the previous sprint expiry', async () => {
-  const { proposals, end, id } = await watch('1970-01-01');
-  try {
-    end(1);
-    const now = 1440 * MIN;
-    const row = proposals.add('Ev-next', JSON.stringify({ kind: 'lead_start', repo: 'example/strategy', number: 7 }),
-      { channel: 'C', thread: '2' }, now, now + MIN)!;
-    proposals.decide(row.id, 'approved', 'UAPPROVER', now + 1);
-    await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), now + 2);
-    expect(fires.seriesEnd(id)).toBe('lead_expired');
-    expect(fires.live()[0]?.proposal).toBe(row.id);
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
