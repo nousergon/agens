@@ -12,8 +12,9 @@ import { box, fitting, look, note, unticked } from './ticks.js';
 
 const row = z.object({
   kind: z.enum(['merge', 'ask']), item: todoItem, url: z.string(),
-  // The one sentence that the reader gets. Without it the item isn't shown.
-  say: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullable(),
+  // The one sentence that the reader gets. Without it the item's title stands there, so that nothing that waits is hidden.
+  say: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullish(),
+  title: z.string().trim().min(1).nullish(),
   command: z.string().min(1).refine((s) => !/[\r\n]/.test(s) && !s.includes('```')).nullable(),
   // What stands still until its reader did it. Without it the item can wait, and nobody is called for it.
   holds: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullish(),
@@ -25,12 +26,11 @@ const row = z.object({
   done: z.iso.datetime({ offset: true }).nullish(),
 });
 type Row = z.infer<typeof row> & { say: string };
+type Todo = NonNullable<Config['todo']>;
 const file = z.object({ generated_utc: z.iso.datetime({ offset: true }), rows: z.array(row) });
 const minute = 60_000;
 export const todoInterval = 5 * minute;
 const groups = ['Do', 'Merge', 'Run'] as const;
-const paste = 'Paste this into Terminal to merge all of them:';
-const pasteSome = 'Paste this into Terminal to merge those that have a command:';
 /** A step that is still on the list this long after the agent was asked about its tick isn't done, and gets a new, empty checkbox. */
 const checkTime = 30 * minute;
 /** Slack cuts a message at 40,000 characters. */
@@ -54,12 +54,11 @@ function read(path: string, now: number) {
   for (const entry of data.rows) {
     const url = secure(entry.url);
     const link = entry.link === null ? null : secure(entry.link);
-    if (entry.say === null) continue;
     // Its page without the spot on it. A short item name isn't enough, because two owners may use the same one.
     const { origin, pathname } = new URL(url);
     const key = origin + pathname;
     if (rows.has(key)) throw new TypeError();
-    rows.set(key, { ...entry, say: entry.say, url, link });
+    rows.set(key, { ...entry, say: entry.say ?? (entry.title ?? entry.item).replace(/\s+/g, ' ').slice(0, 300), url, link });
   }
   return { generated, rows };
 }
@@ -73,11 +72,24 @@ const escape = (text: string) => text.replace(/[\\`*_{}[\]<>#|~&$]/g, '\\$&');
 /** The first sentence is a step's heading, and the others stand below it. */
 function parts(row: Row) {
   const [, first, rest] = /^(.+?[.?!])\s+(\p{Lu}.*)$/u.exec(row.say) ?? [undefined, row.say, ''];
-  return { heading: `${group(row)}: ${first}`, rest: rest! };
+  return { first: first!, rest: rest! };
+}
+
+/** All merges that commands can do are one step: one checkbox, with the commands right below it. */
+function together({ merge }: Todo, open: Row[]) {
+  // The shared command gets no owner, so it takes only the pull requests of the owner that it is for.
+  const shared = new Map(merge && open.flatMap((row) => {
+    const [, owner, repository, number] = /^https:\/\/github\.com\/([^/]+)\/([\w.-]+)\/pull\/(\d+)(?:[?#]|$)/.exec(row.url) ?? [];
+    return row.kind === 'merge' && owner?.toLowerCase() === merge.owner.toLowerCase() ? [[row, `${repository}/${number}`]] : [];
+  }));
+  const rows = open.filter((row) => row.kind === 'merge' && (shared.has(row) || row.command));
+  return { rows, heading: `Merge ${rows.length} change${rows.length === 1 ? '' : 's'}`, note: shared.size ? merge!.note : undefined,
+    commands: [...shared.size ? [[merge!.command, ...shared.values()].join(' ')] : [], ...rows.flatMap((row) => shared.has(row) ? [] : row.command!)] };
 }
 
 /** The whole page below its title. `draw` gives the checkbox of a step from everything that the page tells its reader to do for it. */
-function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Row>, now: number, draw: (row: Row, words: string) => string) {
+function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) => string, draw: (words: string) => string) {
+  const { tell } = todo;
   const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
   const [day, clock] = [format({ weekday: 'short', month: 'short', day: 'numeric' }), format({ hour: 'numeric', minute: '2-digit' })];
   /** A start at midnight stands for the whole day. */
@@ -90,30 +102,26 @@ function list({ tell, merge }: NonNullable<Config['todo']>, rows: Map<string, Ro
   };
   const inSection = (name: ReturnType<typeof section>) => [...rows.values()].filter((row) => section(row, now) === name);
   const open = inSection('now');
-  // The shared command gets no owner, so it takes only the pull requests of the owner that it is for.
-  const shared = new Map(merge && open.flatMap((row) => {
-    const [, owner, repository, number] = /^https:\/\/github\.com\/([^/]+)\/([\w.-]+)\/pull\/(\d+)(?:[?#]|$)/.exec(row.url) ?? [];
-    return row.kind === 'merge' && owner?.toLowerCase() === merge.owner.toLowerCase() ? [[row, `${repository}/${number}`]] : [];
-  }));
+  const merges = together(todo, open);
   const blocks = ['## Now'];
   for (const name of groups) {
-    const members = open.filter((row) => group(row) === name);
-    for (const row of members) {
-      const { heading, rest } = parts(row);
-      const how = name === 'Merge' ? shared.has(row) || row.command ? `The command below merges [this change](${row.url}).` : `Press Merge on [the page of the change](${row.url}).`
+    if (name === 'Merge' && merges.rows.length) {
+      const changes = merges.rows.map((row) => {
+        const { first, rest } = parts(row);
+        return `- [${escape(first)}](${row.url})${rest && ` ${escape(rest)}`}`;
+      });
+      const how = ['Paste this into Terminal:', fence(merges.commands), ...merges.note ? [merges.note] : []];
+      blocks.push(`### ${merges.heading}`, ...[draw([merges.heading, ...how, ...changes].join('\n')), ...how, ...changes].filter(Boolean));
+    }
+    for (const row of open.filter((row) => group(row) === name && !merges.rows.includes(row))) {
+      const { first, rest } = parts(row);
+      const heading = escape(`${name}: ${first}`);
+      const how = name === 'Merge' ? `Press Merge on [the page of the change](${row.url}).`
         : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
           : row.link ? `[Open the page for it](${row.link}).` : '';
       const text = [escape(rest), how, name === 'Run' ? fence([row.command!]) : ''].filter(Boolean);
-      const below = name !== 'Merge' ? [] : merge && shared.has(row) ? [fence([`${merge.command} ${shared.get(row)}`]), merge.note]
-        : row.command ? [fence([row.command])] : [];
-      blocks.push(`### ${escape(heading)}`, ...[draw(row, [escape(heading), ...text, ...below].join('\n')), ...text].filter(Boolean));
+      blocks.push(`### ${heading}`, ...[draw([`${row.item}, ${page(row)}`, heading, ...text].join('\n')), ...text].filter(Boolean));
     }
-    if (name !== 'Merge') continue;
-    const others = members.filter((row) => !shared.has(row)).flatMap(({ command }) => command ?? []);
-    const commands = [...merge && shared.size ? [[merge.command, ...shared.values()].join(' ')] : [], ...others];
-    const all = shared.size + others.length === members.length;
-    if (commands.length) blocks.push(all ? paste : pasteSome, fence(commands));
-    if (merge && shared.size) blocks.push(merge.note);
   }
   if (!open.length) blocks.push(empty);
   const later = inSection('later').sort((a, b) => Date.parse(a.starts!) - Date.parse(b.starts!));
@@ -134,17 +142,20 @@ async function call(client: Client, method: string, args: Record<string, unknown
 
 /**
  * Finds each heading's ID, for links to the step. A step without one has no link, and the next pass looks again. Slack finds a heading by a part
- * of it, so one that stands in another step's heading too is never looked up: what is found could be the other step.
+ * of it, so one that stands in another step's heading too is never looked up: what is found could be the other step. The changes of the one
+ * step for all merges share its heading, `merges`.
  */
-async function locate(client: Client, canvas: string, steps: TodoStep[]) {
+async function locate(client: Client, canvas: string, steps: TodoStep[], merges: string) {
   let failed: unknown;
-  for (const step of steps.filter((one) => one.section === null &&
-    !steps.some((other) => other !== one && other.heading.toLowerCase().includes(one.heading.toLowerCase())))) {
+  const headings = [steps.filter(({ heading }) => heading === merges), ...steps.filter(({ heading }) => heading !== merges).map((step) => [step])];
+  for (const [step, ...more] of headings) {
+    if (!step || step.section !== null || headings.some(([other]) =>
+      other && other !== step && other.heading.toLowerCase().includes(step.heading.toLowerCase()))) continue;
     try {
       const { sections } = await call(client, 'canvases.sections.lookup', { canvas_id: canvas,
         criteria: { section_types: ['h3'], contains_text: step.heading } });
       const [found, ...others] = z.array(z.object({ id: z.string().regex(/^[\w:.-]+$/) })).parse(sections);
-      if (found && !others.length) step.section = found.id;
+      if (found && !others.length) for (const one of [step, ...more]) one.section = found.id;
     } catch (error) {
       failed = error;
     }
@@ -185,15 +196,17 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   for (const tick of ticks.filter(over)) state.retireTick(tick.number);
   const pages = new Map([...rows].map(([page, row]) => [row, page]));
   const shown = new Set<number>();
-  const body = list(config.todo!, rows, now, (row, words) => {
-    const drawn = box(state, name, `${row.item}, ${pages.get(row)}\n${words}`);
+  const body = list(config.todo!, rows, now, (row) => pages.get(row)!, (words) => {
+    const drawn = box(state, name, words);
     if (drawn) shown.add(drawn.number);
     return drawn?.line ?? '';
   });
   // There is one list, so this goes for the checkboxes of an earlier canvas or channel too. It comes before the write, whose answer can get lost.
   const gone = ticks.filter(({ number }) => !shown.has(number));
   for (const { number } of gone) state.retireTick(number);
-  let steps: TodoStep[] = [...open].map(([page, row]) => ({ page, item: row.item, heading: parts(row).heading, section: null }));
+  const merges = together(config.todo!, [...open.values()]);
+  let steps: TodoStep[] = [...open].map(([page, row]) => ({ page, item: row.item, section: null,
+    heading: merges.rows.includes(row) ? merges.heading : `${group(row)}: ${parts(row).first}` }));
   // The title is part of what is remembered, so that a new one reaches the canvas. So is which step is whose,
   // as two can read alike. A tick isn't, as the page has it already.
   const page = [title, JSON.stringify(steps), unticked(body)].join('\n');
@@ -212,7 +225,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
       log.warn({ event: 'todo_title_failed', ...failure(new FixedError('todo_pass_failed', error)) });
     }
   } else steps = state.todoSteps(canvas);
-  await locate(client, canvas, steps);
+  await locate(client, canvas, steps, merges.heading);
   state.saveTodoSteps(page, steps);
   // A step that can't be begun yet holds up nothing until its time comes, and one that is done never does.
   const holding = new Map([...open].flatMap(([page, row]) => row.holds ? [[`${page}#holds`, { page, row, holds: row.holds }]] : []));
@@ -235,7 +248,7 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   for (const [key, { page, row, holds }] of pending) {
     // A step that has no address on the canvas is reached through its own page.
     const spot = steps.find((step) => step.page === page)?.section;
-    const line = `\n• <${spot ? canvasLink(config.workspace, canvas, spot) : plain(row.url)}|${plain(parts(row).heading)}> ${plain(holds)}`;
+    const line = `\n• <${spot ? canvasLink(config.workspace, canvas, spot) : plain(row.url)}|${plain(`${group(row)}: ${parts(row).first}`)}> ${plain(holds)}`;
     if (named.length && text.length + line.length > callLength) break;
     text += line;
     named.push(key);

@@ -173,7 +173,7 @@ type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknow
 export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
   card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
-  lead_checked_at?: number | null; permalink?: string | null; unit_state: string | null; url: string | null; error: string | null; shown: string | null;
+  lead_checked_at?: number | null; unit_state: string | null; url: string | null; error: string | null; shown: string | null;
 };
 export const UNATTENDED = 'unattended';
 // The card_ts of a write that no post in Slack shows. Its outcome is in the log.
@@ -212,10 +212,9 @@ export class Proposals {
       ) STRICT;
     `);
     // The last shown lead outcome, and the lease shared by serving and one-shot card posters.
-    // `permalink`: the address of a lead start's card, empty until Slack gives it. Null on a start from before the column.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
     for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT'],
-      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER'], ['permalink', 'TEXT']]) {
+      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
@@ -248,12 +247,11 @@ export class Proposals {
     const id = sha256(`${eventId}\n${hash}`).slice(0, 32);
     // Insert and decide together, before a failed or overlapping intake can leave a listed action pending.
     const inserted = this.db.prepare(`INSERT OR IGNORE INTO proposals (id, kind, repo, content, sha256, channel, thread,
-      created_at, expires_at, permalink, status, decided_by, decided_at)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
+      created_at, expires_at, status, decided_by, decided_at)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
         CASE WHEN unattended THEN ? END, CASE WHEN unattended THEN ? END
       FROM (SELECT COUNT(*) < ? AND ? > ? AS unattended FROM proposals WHERE decided_by = ? AND decided_at > ?)`)
-      .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, now, expiresAt,
-        action.kind === 'lead_start' ? '' : null, UNATTENDED, now,
+      .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, now, expiresAt, UNATTENDED, now,
         unattendedLimit ?? 0, expiresAt, now, UNATTENDED, now - 3_600_000);
     return inserted.changes === 1 ? this.get(id) : undefined;
   }
@@ -287,17 +285,6 @@ export class Proposals {
     this.db.prepare('UPDATE proposals SET card_ts = ?, card_posting_at = NULL WHERE id = ?').run(ts, id);
   }
 
-  setLink(id: string, link: string): void {
-    this.db.prepare('UPDATE proposals SET permalink = ? WHERE id = ?').run(link, id);
-  }
-
-  // Lead starts, the newest first, whose posted card has its address or still lacks it.
-  startCards(linked: boolean): Row[] {
-    return this.db.prepare(`SELECT * FROM proposals WHERE kind = 'lead_start' AND card_ts IS NOT NULL
-      AND (permalink != '') = ? AND status IN ('pending', 'approved', 'delivery_unknown', 'done')
-      ORDER BY decided_at DESC, rowid DESC`).all(Number(linked)) as Row[];
-  }
-
   // One-shot: only a pending, unexpired proposal can be decided, so a second click changes nothing.
   // Approved `lead_starts` are done at once: the same transaction stores an approved start per track. Each has no
   // card and no thread yet, so its card is posted in the channel.
@@ -311,8 +298,8 @@ export class Proposals {
         const content = canonical(start);
         const hash = sha256(content);
         this.db.prepare(`INSERT INTO proposals (id, kind, repo, content, sha256, channel, thread,
-          created_at, expires_at, permalink, status, decided_by, decided_at)
-          SELECT ?, ?, ?, ?, ?, channel, '', decided_at, expires_at, '', 'approved', decided_by, decided_at FROM proposals WHERE id = ?`)
+          created_at, expires_at, status, decided_by, decided_at)
+          SELECT ?, ?, ?, ?, ?, channel, '', decided_at, expires_at, 'approved', decided_by, decided_at FROM proposals WHERE id = ?`)
           .run(sha256(`${id}\n${hash}`).slice(0, 32), start.kind, start.repo, content, hash, id);
       }
       this.db.exec('COMMIT');

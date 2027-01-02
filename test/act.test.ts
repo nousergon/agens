@@ -26,8 +26,7 @@ const comment = { kind: 'github_pr_comment', repo: 'example/queue', number: 7, b
 const update = vi.fn(async () => ({ ok: true }));
 const gh = (post: GitHub['post'], type: 'issue' | 'pull_request' | 'missing' = 'pull_request'): GitHub =>
   ({ post, target: async () => type });
-const getPermalink = async () => ({ permalink: 'https://slack.example/card' });
-const slack = { chat: { postMessage: vi.fn(async () => ({ ts: '200.000001' })), update, getPermalink } };
+const slack = { chat: { postMessage: vi.fn(async () => ({ ts: '200.000001' })), update } };
 
 beforeEach(() => {
   folder = mkdtempSync(join(tmpdir(), 'agens-act-'));
@@ -866,7 +865,7 @@ it('one tap starts three leads, each followed below its own card, and a track al
   vi.spyOn(log, 'info').mockImplementation(() => log);
   let ts = 0;
   const posts = vi.fn(async (args: { channel: string; thread_ts?: string; text: string }) => ({ ts: `${args.channel}.${++ts}` }));
-  const client = { chat: { postMessage: posts, update, getPermalink } };
+  const client = { chat: { postMessage: posts, update } };
   const dir = proposalDir(config, 'Ev-many');
   mkdirSync(dir, { recursive: true });
   const now = Date.now();

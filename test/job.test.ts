@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { showAll } from '../src/act.js';
 import { collect } from '../src/approve.js';
-import type { PosterClient } from '../src/approve.js';
+import type { CardClient } from '../src/approve.js';
 import { forJob, loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { ModelError } from '../src/errors.js';
@@ -41,8 +41,8 @@ function client(members: string[] | Error = ['UBOT', 'UREADER']) {
     if (members instanceof Error) throw members;
     return { members, response_metadata: { next_cursor: '' } };
   });
-  const postMessage = vi.fn<PosterClient['chat']['postMessage']>(async (args) => ({ ts: args.thread_ts ? cardTs : thread }));
-  const web = { conversations: { members: membersCall }, chat: { postMessage, update: vi.fn(), getPermalink: vi.fn() } } satisfies JobClient & PosterClient;
+  const postMessage = vi.fn<CardClient['chat']['postMessage']>(async (args) => ({ ts: args.thread_ts ? cardTs : thread }));
+  const web = { conversations: { members: membersCall }, chat: { postMessage, update: vi.fn() } } satisfies JobClient & CardClient;
   return { membersCall, postMessage, web, slack: jobSlack(web) };
 }
 const model = () => vi.fn(async () => ({ reply, served: 'example-served' }));
@@ -140,7 +140,7 @@ it('a quiet job with nothing to say stays out of the channel and still hands on 
     const [row] = store.approved('act');
     expect(store.claim(row!.id)).toBe(true);
     store.finish(row!.id, 'done', 'https://example.com/7', null);
-    const slack = { chat: { postMessage, update: vi.fn(), getPermalink: vi.fn() } };
+    const slack = { chat: { postMessage, update: vi.fn() } };
     expect(await showAll(config, store, slack)).toBe(true);
     await collect(config, store, slack, { event_id: eventId, channel: 'CREPORT', thread: '' });
     expect(postMessage).not.toHaveBeenCalled();

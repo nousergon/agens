@@ -468,8 +468,7 @@ it.skipIf(!isolation)('each call gets the GitHub App\'s token under its target n
   vi.stubEnv('EXAMPLE_APP_ID', '123');
   vi.stubEnv('EXAMPLE_APP_KEY', 'unused');
   const token = vi.fn(async () => 'ghs_example');
-  vi.doMock('../src/github.js', async (actual) => ({ ...await actual<typeof import('../src/github.js')>(),
-    installationToken: () => token }));
+  vi.doMock('../src/github.js', () => ({ installationToken: () => token }));
   onTestFinished(() => { vi.doUnmock('../src/github.js'); vi.resetModules(); });
   vi.resetModules();
   const { sandbox: fresh } = await import('../src/bash.js');
