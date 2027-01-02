@@ -13,6 +13,7 @@ import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { installationToken } from './github.js';
 import { log } from './runtime.js';
+import { hide } from './trace.js';
 import { noteTool } from './wiki.js';
 import { reportTool } from './report.js';
 
@@ -158,8 +159,7 @@ const refusal = (line: string) => {
 // sandbox's HTTPS_PROXY is the runtime's proxy in this process, its only way out: it admits only allow_hosts on
 // port 443, dials them directly, and refuses a name that resolves to loopback, link-local, this host or a private
 // range. Each refusal is logged under the event whose call made it.
-export async function sandbox(config: Config, settings: Settings, configPath: string,
-                              hide?: (value: string) => void): Promise<Executor> {
+export async function sandbox(config: Config, settings: Settings, configPath: string): Promise<Executor> {
   mkdirSync(settings.workdir, { recursive: true, mode: 0o700 });
   const workdir = realpathSync(settings.workdir);
   // The seccomp helper runs inside the namespace, so its directory must stay readable there.
@@ -168,7 +168,7 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   const run = async (command: string, signal: AbortSignal, event_id?: string, record = true,
     minted: Record<string, string> = {}): Promise<Run> => {
     const credentials = { ...Object.fromEntries(Object.entries(settings.env).map(([name, from]) => [name, secret(from)])), ...minted };
-    if (hide) Object.values(credentials).forEach(hide);
+    Object.values(credentials).forEach(hide);
     const env = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: workdir, LANG: 'C.UTF-8', ...credentials };
     const script = `ulimit -v ${settings.memory_mb * 1024} || exit 125\n${command}`;
     // The runtime records each refused connection under this call's key.
@@ -261,10 +261,10 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   return { run: call, close: () => SandboxManager.reset() };
 }
 
-export async function connect(config: Config, configPath: string, hide?: (value: string) => void): Promise<Toolbox | undefined> {
+export async function connect(config: Config, configPath: string): Promise<Toolbox | undefined> {
   if (!config.bash) return undefined;
   const held = () => Object.values(config.bash!.env).map((from) => secret(from));
-  return toolbox(await sandbox(config, config.bash, configPath, hide), config.bash.max_steps, {
+  return toolbox(await sandbox(config, config.bash, configPath), config.bash.max_steps, {
     ...config.wiki ? noteTool(config.wiki, held) : {},
     ...config.reports ? reportTool(config, held) : {},
   });

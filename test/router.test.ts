@@ -1,6 +1,7 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { APICallError, RetryError, tool } from 'ai';
 import { z } from 'zod';
@@ -712,4 +713,92 @@ it('responses_model_sent_to_chat_completions: a responses-mode model runs its to
   expect(bodies[1]?.input).toEqual(expect.arrayContaining([
     expect.objectContaining({ type: 'reasoning', encrypted_content: 'sealed' }),
     expect.objectContaining({ type: 'function_call_output', call_id: 'call-1' })]));
+});
+
+// Runs one reply whose second request gets `status`. Its one tool call has the argument "x" and the result "done".
+async function traced(status: number, model = 'example-first') {
+  const traces_path = join(dir, 'traces');
+  const config = { ...loadConfig(configFile(model)), traces_path };
+  const headers: (string | null)[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    headers.push(new Headers(init.headers).get('traceparent'));
+    if (headers.length === 1) return toolCall(model);
+    if (status !== 200) return Response.json({ error: { message: 'private refusal' } }, { status });
+    return Response.json({ model, choices: [{ message: { content: 'Hi test-key' } }] });
+  });
+  vi.spyOn(log, 'warn').mockImplementation(() => {});
+  vi.spyOn(log, 'error').mockImplementation(() => {});
+  const [turns, signal] = hello();
+  const reply = await router(config, 'Role', undefined, undefined, countingToolbox(5).toolbox)(
+    turns, signal, ['reply', '1.000'], 'EvTrace').catch((error: unknown) => error);
+  const read = () => {
+    const [name, ...others] = readdirSync(traces_path);
+    expect(others).toEqual([]);
+    const text = gunzipSync(readFileSync(join(traces_path, name!))).toString();
+    const lines = text.trim().split('\n').map((line) => JSON.parse(line));
+    const spans = lines.map((line) => ({ ...line.scopeSpans[0].spans[0], ...Object.fromEntries(
+      line.scopeSpans[0].spans[0].attributes.map((one: { key: string; value: object }) => [one.key, Object.values(one.value)[0]])) }));
+    return { name, text, lines, spans };
+  };
+  return { reply, headers, read };
+}
+
+it('a reply leaves no trace, or one whose spans and requests do not share an id', async () => {
+  mkdirSync(join(dir, 'traces'));
+  const { reply, headers, read } = await traced(200);
+  expect(reply).toMatchObject({ reply: 'Hi test-key' });
+  const { name, text, lines, spans } = read();
+  const [root, ...children] = spans;
+  expect(name).toBe(`trace-${root.traceId}.jsonl.gz`);
+  expect(root.traceId).toMatch(/^[0-9a-f]{32}$/);
+  expect(lines[0].schemaUrl).toMatch(/^https:\/\/opentelemetry\.io\/schemas\/1\.\d+\.0$/);
+  expect(root).toMatchObject({ name: 'invoke_agent', 'agens.part': 'reply', 'agens.task': '1.000', 'agens.event': 'EvTrace',
+    'agens.status': 'ended', 'gen_ai.request.model': 'example-first' });
+  expect(children.map((span) => span.name).sort()).toEqual(['chat', 'chat', 'execute_tool']);
+  for (const span of children) expect(span).toMatchObject({ traceId: root.traceId, parentSpanId: root.spanId });
+  expect(headers).toEqual(Array(2).fill(`00-${root.traceId}-${root.spanId}-01`));
+  expect(children.find((span) => span.name === 'execute_tool')).toMatchObject({ 'gen_ai.tool.name': 'bash',
+    'gen_ai.tool.call.arguments': '{"command":"x"}', 'gen_ai.tool.call.result': 'done' });
+  expect(text).toContain('Hi ***');
+  expect(text).not.toContain('test-key');
+});
+
+it('the trace of a failed reply keeps a tool result that the router never scanned', async () => {
+  mkdirSync(join(dir, 'traces'));
+  const { reply, read } = await traced(401);
+  expect(reply).toBeInstanceOf(ModelError);
+  const { text, spans } = read();
+  expect(spans[0]).toMatchObject({ 'agens.status': 'failed', 'error.type': 'model_setup' });
+  expect(text).toContain('Hello');
+  expect(text).not.toMatch(/done|call\.result|private refusal/);
+});
+
+it('a request that the secret scan refused leaves its text, or that of the run before it, in the trace', async () => {
+  mkdirSync(join(dir, 'traces'));
+  const { read } = await traced(400);
+  const { text, spans } = read();
+  expect(spans.map((span) => span.name)).toEqual(['invoke_agent', 'execute_tool', 'chat']);
+  expect(spans[0]).toMatchObject({ 'error.type': 'model_invalid', 'gen_ai.request.model': 'example-first' });
+  expect(spans[1]).toMatchObject({ 'gen_ai.tool.name': 'bash' });
+  expect(text).not.toMatch(/Hello|Role|command|done|messages|arguments|private refusal/);
+});
+
+it('a trace that cannot be written changes the answer or logs more than the event', async () => {
+  const { reply } = await traced(200);
+  expect(reply).toMatchObject({ reply: 'Hi test-key' });
+  expect(log.warn).toHaveBeenCalledExactlyOnceWith({ event: 'trace_unwritten', event_id: 'EvTrace' });
+});
+
+it('the sandbox can read the traces', () => {
+  const path = configFile('example-first');
+  const base = JSON.parse(readFileSync(path, 'utf8'));
+  const load = (traces_path: string, read_paths?: string[]) => {
+    writeFileSync(path, JSON.stringify({ ...base, traces_path, bash: { workdir: join(dir, 'work'), read_paths } }));
+    return loadConfig(path).traces_path;
+  };
+  expect(load(join(dir, 'traces'))).toBe(join(dir, 'traces'));
+  expect(() => load(join(dir, 'work', 'traces'))).toThrow('invalid_config');
+  expect(() => load(join(dir, 'shared', 'traces'), [join(dir, 'shared')])).toThrow('invalid_config');
+  expect(() => load('traces')).toThrow('invalid_config');
 });

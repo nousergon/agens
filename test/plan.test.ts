@@ -129,7 +129,7 @@ it('plan_signin_from_file: the sign-in comes from the mounted file, in the envir
   const file = join(folder, 'signin');
   writeFileSync(file, 'file-signin\n');
   vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN_FILE', file);
-  const trace = start({ fire_id: 'signin', track: 'test' });
+  const trace = start({ traceId: '0'.repeat(32), file: 'signin', about: {} });
   await expect(planReply({ ...base, key: 'sk-' + base.key, trace, signal: AbortSignal.timeout(5000),
     turns: [{ role: 'user', content: 'Echo invented and file-signin' }] }))
     .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
@@ -271,7 +271,7 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
   agent('tools');
   const make = (result: string) => tool({ inputSchema: z.object({ value: z.string() }),
     execute: async ({ value }) => result + ' ' + value });
-  const trace = start({ fire_id: 'example', track: 'sample' });
+  const trace = start({ traceId: '0'.repeat(32), file: 'example', about: {} });
   const tools = trace.tools({ bash: make('ran'), report: make('saved') });
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools, trace }))
     .resolves.toEqual({ reply: 'Hi back ran bash saved report', served: 'sample', steps: 3 });
@@ -280,6 +280,7 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
   const spans = lines.map((line) => JSON.parse(line).scopeSpans[0].spans[0]);
   expect(spans.map((span) => span.name)).toEqual(['invoke_agent', 'execute_tool', 'execute_tool', 'chat']);
   expect(spans[0].attributes).toContainEqual({ key: 'agens.router_trace', value: { boolValue: false } });
+  for (const line of lines.slice(1, 3)) expect(line).toMatch(/tool\.call\.result.*(ran|saved)/);
   expect(lines[3]).toContain(base.system);
   expect(lines[3]).toContain('Hi back ran bash saved report');
   expect(lines[3]).not.toMatch(/gen_ai.usage|Let me check/);
@@ -337,7 +338,7 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
       : [{ id: base.model, mode: 'claude-plan' }, { id: 'example-api', mode: 'chat' }] });
   });
   const inventory = catalog(config, true);
-  const trace = start({ fire_id: 'plan', track: 'test' }, config);
+  const trace = start({ traceId: '0'.repeat(32), file: 'plan', about: {} }, config);
   await expect(router(config, base.system, undefined, undefined, undefined, undefined, inventory)(
     base.turns, AbortSignal.timeout(5000), ['reply', 'a\n☃' + 'x'.repeat(90)], 'event', 'UREADER', undefined, trace))
     .resolves.toMatchObject({ reply: 'Hi back', served: base.model });
@@ -348,6 +349,7 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
   expect(text).not.toContain('gen_ai.usage');
   expect(attempts).toEqual([]);
   const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
+  expect(env.TRACEPARENT).toBe(trace.traceparent);
   expect(env.KREPIS_CALL_SITE).toBe('reply a__' + 'x'.repeat(71));
   expect(inventory.kind(base.model)).toBe('plan');
 });

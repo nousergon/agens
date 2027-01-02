@@ -7,11 +7,13 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import { start } from '../src/trace.js';
 
+const traceId = '0'.repeat(32);
+
 it('a throwing tool records only its class and a large result is cut on a UTF-8 boundary after redaction', async () => {
   const folder = mkdtempSync(join(tmpdir(), 'agens-trace-'));
   onTestFinished(() => { rmSync(folder, { recursive: true }); vi.unstubAllEnvs(); });
   vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', 'example-"signin');
-  const trace = start({ fire_id: 'example', track: 'test' });
+  const trace = start({ traceId, file: 'example', about: {} });
   const inputSchema = z.object({ value: z.string() });
   const result = 'example-"signin' + '€'.repeat(100_000);
   const failure = new TypeError('private message');
@@ -23,6 +25,7 @@ it('a throwing tool records only its class and a large result is cut on a UTF-8 
     { toolCallId: name, messages: [], context: undefined });
   await expect(call('fail')).rejects.toBe(failure);
   await expect(call('read')).resolves.toBe(result);
+  trace.sent()();
   trace.write(folder, 'ended');
   const text = gunzipSync(readFileSync(join(folder, 'trace-example.jsonl.gz'))).toString();
   expect(text).not.toMatch(/private message|signin|�/);
@@ -46,12 +49,13 @@ it('a random key that nothing names is not stored, and the facts about the run s
   const text = `${key} ${grouped}\n${commit}/${long} é`;
   const masked = `Zk3vQ9*** b4Gh7K***\nc0ffee***/${long} é`;
   const fire = 'example-fire-2027-01-02-0001';
-  const trace = start({ fire_id: fire, track: 'test' });
+  const trace = start({ traceId, file: fire, about: { 'agens.fire': fire } });
   trace.model = 'example-model-4-5-20270102';
   const result = { [key]: text, [key + '8']: 'second', [long]: masked };
   const tools = trace.tools({ [key]: tool({ inputSchema: z.object({ value: z.string() }), execute: async () => result }) });
   await expect(tools[key]!.execute!({ value: text }, { toolCallId: 'call', messages: [], context: undefined }))
     .resolves.toBe(result);
+  trace.sent()();
   trace.chat(Date.now(), [{ role: 'user', content: text }], text);
   trace.write(folder, 'ended');
   const [root, call, chat] = gunzipSync(readFileSync(join(folder, `trace-${fire}.jsonl.gz`))).toString().trim().split('\n')
