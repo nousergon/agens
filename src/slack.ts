@@ -407,7 +407,8 @@ export function slack(config: Config, state: State, catalog: Catalog,
       // Cards whose post failed are posted at start and on an interval, with or without new events.
       if (proposals) keepCards(proposals, app.client);
       keepNotices(config, app.client);
-      if (config.jobs) keepHeld(config, state, jobSlack(app.client));
+      // Without jobs too, as an earlier config may have left a post behind.
+      keepHeld(config, state, jobSlack(app.client));
       if (config.todo) {
         // todoPass skips the tick if the previous pass is still running.
         const tick = () => void todoPass(config, state, app.client);

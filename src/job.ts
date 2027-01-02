@@ -135,5 +135,5 @@ export async function sendHeld(config: Config, state: State, slack: JobSlack): P
 
 // Runs in the serving process. The next look starts a minute after the last one ended, so two never overlap.
 export function keepHeld(config: Config, state: State, slack: JobSlack): void {
-  void sendHeld(config, state, slack).finally(() => setTimeout(() => keepHeld(config, state, slack), 60_000).unref());
+  void sendHeld(config, state, slack).catch((error: unknown) => log.error({ event: 'held_pass_failed', ...failure(error) })).finally(() => setTimeout(() => keepHeld(config, state, slack), 60_000).unref());
 }

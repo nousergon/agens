@@ -12,7 +12,7 @@ import type { CardClient } from '../src/approve.js';
 import { forJob, loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { ModelError } from '../src/errors.js';
-import { job, loadJob, sendHeld } from '../src/job.js';
+import { job, keepHeld, loadJob, sendHeld } from '../src/job.js';
 import type { JobSpec } from '../src/job.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Router } from '../src/router.js';
@@ -341,6 +341,17 @@ describe('a job that waits for its reader', () => {
     await look(207, 'active');
     expect(posted().slice(2)).toEqual(['Newer.']);
     expect(state.heldPosts()).toEqual([]);
+  });
+
+  it('a database that fails once stops the serving process or the looks that follow', async () => {
+    vi.useFakeTimers();
+    const error = vi.spyOn(log, 'error').mockReturnValue(undefined);
+    const posts = vi.spyOn(state, 'heldPosts').mockImplementationOnce(() => { throw new Error('locked'); });
+    keepHeld(config, state, client().slack);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(error).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ event: 'held_pass_failed' }));
+    expect(posts).toHaveBeenCalledTimes(2);
+    vi.clearAllTimers();
   });
 
   it('a post waits for ever because Slack does not say who is there, or reaches a channel that somebody joined meanwhile', async () => {
