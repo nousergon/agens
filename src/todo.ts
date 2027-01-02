@@ -10,14 +10,14 @@ import { todoItem } from './state.js';
 import type { Question, State, Tick, TodoStep } from './state.js';
 import { box, fitting, look, note, unticked } from './ticks.js';
 
-const line = z.string().max(300).refine((s) => !/[\r\n]/.test(s));
-const sentence = z.string().trim().min(1).pipe(line).nullish();
+const short = z.string().max(300);
+const sentence = z.string().trim().min(1).pipe(short.regex(/^[^\r\n]+$/)).nullish();
 const row = z.object({
   kind: z.enum(['merge', 'ask']), item: todoItem, url: z.string(),
   // The one sentence that the reader gets. Without it the item's title stands there, so that nothing that waits is hidden.
   say: sentence,
   agent: z.boolean().optional(),
-  back: line.pipe(z.string().trim().min(1)).nullish(),
+  back: short.regex(/^[^\r\n\v\f\u0085\u2028\u2029]+$/).pipe(z.string().trim().min(1)).nullish(),
   title: z.string().trim().min(1).nullish(),
   command: z.string().min(1).refine((s) => !/[\r\n]/.test(s) && !s.includes('```')).nullable(),
   // What stands still until its reader did it. Without it the item can wait, and nobody is called for it.
@@ -35,7 +35,7 @@ const file = z.object({ generated_utc: z.iso.datetime({ offset: true }), rows: z
 const minute = 60_000;
 export const todoInterval = 5 * minute;
 const groups = ['Do', 'Merge', 'Run'] as const;
-/** A step that is still on the list this long after the agent was asked about its tick isn't done, and gets new, empty checkboxes. */
+/** A step that is still on the list this long after the agent was asked about its tick isn't done, and gets a new, empty checkbox. */
 const checkTime = 30 * minute;
 /** Slack cuts a message at 40,000 characters. */
 const callLength = 39_000;
@@ -68,7 +68,7 @@ function read(path: string, now: number) {
 }
 
 const group = ({ kind, command }: Row) => kind === 'merge' ? 'Merge' : command ? 'Run' : 'Do';
-const section = ({ done, starts, agent }: Row, now: number) => agent ? 'agent' : done ? 'done' : starts && Date.parse(starts) > now ? 'later' : 'now';
+const section = ({ done, agent, starts }: Row, now: number) => done ? 'done' : agent ? 'agent' : starts && Date.parse(starts) > now ? 'later' : 'now';
 const fence = (commands: string[]) => '```\n' + commands.join('\n') + '\n```';
 
 const escape = (text: string) => text.replace(/[\\`*_{}[\]<>#|~&$]/g, '\\$&');
@@ -79,7 +79,7 @@ function parts(row: Row) {
   return { first: first!, rest: rest! };
 }
 
-/** All merges that commands can do are one step: one pair of checkboxes, with the commands right below it. */
+/** All merges that commands can do are one step: one checkbox, with the commands right below it. */
 function together({ merge }: Todo, open: Row[]) {
   // The shared command gets no owner, so it takes only the pull requests of the owner that it is for.
   const shared = new Map(merge && open.flatMap((row) => {
@@ -93,19 +93,8 @@ function together({ merge }: Todo, open: Row[]) {
 
 const repair = ({ back }: Row) => back ? `Repaired: ${escape(back)}` : '';
 
-function single(row: Row, page: string) {
-  const name = group(row);
-  const { first, rest } = parts(row);
-  const heading = escape(`${name}: ${first}`);
-  const how = name === 'Merge' ? `Press Merge on [the page of the change](${row.url}).`
-    : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
-      : row.link ? `[Open the page for it](${row.link}).` : '';
-  const text = [repair(row), escape(rest), how, name === 'Run' ? fence([row.command!]) : ''].filter(Boolean);
-  return { heading, text, words: [`${row.item}, ${page}`, heading, ...text].join('\n') };
-}
-
-/** The whole page below its title. `draw` gives the checkboxes of a step from everything that the page tells its reader to do for it. */
-function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) => string, draw: (words: string, pages: string[]) => string) {
+/** The whole page below its title. `draw` gives the checkbox of a step from everything that the page tells its reader to do for it. */
+function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) => string, draw: (words: string) => string) {
   const { tell } = todo;
   const format = (options: Intl.DateTimeFormatOptions) => new Intl.DateTimeFormat('en-US', { timeZone: tell.timezone, ...options });
   const [day, clock] = [format({ weekday: 'short', month: 'short', day: 'numeric' }), format({ hour: 'numeric', minute: '2-digit' })];
@@ -128,11 +117,16 @@ function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) 
         return [`- [${escape(first)}](${row.url})`, escape(rest), repair(row)].filter(Boolean).join(' ');
       });
       const how = ['Paste this into Terminal:', fence(merges.commands), ...merges.note ? [merges.note] : []];
-      blocks.push(`### ${merges.heading}`, ...[draw([merges.heading, ...how, ...changes].join('\n'), merges.rows.map(page)), ...how, ...changes].filter(Boolean));
+      blocks.push(`### ${merges.heading}`, ...[draw([merges.heading, ...how, ...changes].join('\n')), ...how, ...changes].filter(Boolean));
     }
     for (const row of open.filter((row) => group(row) === name && !merges.rows.includes(row))) {
-      const { heading, words, text } = single(row, page(row));
-      blocks.push(`### ${heading}`, ...[draw(words, [page(row)]), ...text].filter(Boolean));
+      const { first, rest } = parts(row);
+      const heading = escape(`${name}: ${first}`);
+      const how = name === 'Merge' ? `Press Merge on [the page of the change](${row.url}).`
+        : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
+          : row.link ? `[Open the page for it](${row.link}).` : '';
+      const text = [repair(row), escape(rest), how, name === 'Run' ? fence([row.command!]) : ''].filter(Boolean);
+      blocks.push(`### ${heading}`, ...[draw([`${row.item}, ${page(row)}`, heading, ...text].join('\n')), ...text].filter(Boolean));
     }
   }
   if (!open.length) blocks.push(empty);
@@ -205,14 +199,13 @@ async function sync(config: Config, state: State, client: Client, { generated, r
   if (ticks.length) {
     look(z.string().parse((await call(client, 'canvases.getContent', { canvas_id: canvas })).content), ticks);
   }
-  const agents = new Map([...rows].flatMap(([page, row]) => row.agent ? [[page, single(row, page).words]] : []));
-  state.saveTicks(name, ticks, agents);
-  const over = ({ ticked, hand }: Tick) => (hand || ticked) > 1 && generated >= (hand || ticked) + checkTime;
+  state.saveTicks(name, ticks);
+  const over = ({ ticked }: Tick) => ticked > 1 && generated >= ticked + checkTime;
   for (const tick of ticks.filter(over)) state.retireTick(tick.number);
   const pages = new Map([...rows].map(([page, row]) => [row, page]));
   const shown = new Set<number>();
-  const body = list(config.todo!, rows, now, (row) => pages.get(row)!, (words, members) => {
-    const drawn = box(state, name, words, members);
+  const body = list(config.todo!, rows, now, (row) => pages.get(row)!, (words) => {
+    const drawn = box(state, name, words);
     if (drawn) shown.add(drawn.number);
     return drawn?.line ?? '';
   });
