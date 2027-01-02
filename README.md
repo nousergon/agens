@@ -159,6 +159,10 @@ which the page is rewritten can be lost; that box is empty then.
 
 Agens asks the model once per new tick in a thread it opens in the channel at most once a day.
 **Hand to the agent** asks the agent to find out why the step failed, have it repaired and say in one sentence who will repair it.
+When the file first reports `agent: true` for a page, Agens asks the same question in that thread unless the checkbox already handed it over.
+Rewording the step or restarting Agens does not repeat the question. A file without the page or with `agent` false or absent lets the next true
+ask again. Skipped files change nothing.
+
 If both boxes are ticked, only the hand-over counts. For **Done**, the agent closes the issue of a step that a
 record shows as done, or says what is missing. To close one, `approvals.unattended` needs `github_issue_edit`. What to do when no record can show
 it is up to the agent's instructions. Anyone who can edit the canvas can set a tick. A step that is still in a file written 30 minutes after the
