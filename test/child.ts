@@ -14,6 +14,10 @@ https.request = (options, callback) => http.request({ ...options, protocol: 'htt
   hostname: '127.0.0.1', port: Number(process.env.EXAMPLE_SLACK_PORT), agent: false }, callback);
 `;
 
+// Never called: it shows Vitest that a test using this file depends on all that the CLI imports. Without it, Stryker leaves
+// that test out when it changes a module which the test reaches only through the child process.
+void (() => import('../src/cli.js'));
+
 export async function cli(dir: string, port: number, args: string[], env: Record<string, string>) {
   writeFileSync(join(dir, 'hooks.mjs'), hooks);
   const stryker = (globalThis as { __stryker__?: { activeMutant?: string } }).__stryker__;
