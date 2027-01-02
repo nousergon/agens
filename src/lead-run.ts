@@ -41,7 +41,8 @@ export const plan = z.strictObject({
 // is one beside the track, and a row that names no issue waits for a person.
 function awaited(rows: z.infer<typeof plan>['rows'], track: Track): string[] | undefined {
   const [owner] = track.repo.split('/');
-  return rows && [...new Set(rows.filter((row) => row.state === 'waits').flatMap(({ on = '' }) =>
+  // No rows at all tell nothing about what the run waits for.
+  return !rows?.length ? undefined : [...new Set(rows.filter((row) => row.state === 'waits').flatMap(({ on = '' }) =>
     [...on.matchAll(/(?<![\w./-])(?:(?:([A-Za-z0-9-]+)\/)?([\w.-]+))?#([1-9]\d*)\b/g)].map(([, by = owner, repo, number]) =>
       trackKey({ repo: repo ? `${by}/${repo}` : track.repo, number: Number(number) }).toLowerCase())))];
 }

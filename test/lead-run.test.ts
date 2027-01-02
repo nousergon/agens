@@ -213,8 +213,8 @@ it('a run forgets which issues its waiting rows name, or takes a person for one'
   const waits = ['#13', 'app#7', 'Brian', 'Other/App#9 and #13, then v2#x', ''].map((on) => ({ item: 'x', state: 'waits', on }));
   const others = [{ item: 'x', state: 'waits' }, { item: 'x', state: 'person', on: '#14' }];
   expect(JSON.parse((await of([...waits, ...others]))!)).toEqual(['example/strategy#13', 'example/app#7', 'other/app#9']);
-  expect(await of([])).toBe('[]');
-  expect(await of(undefined)).toBeNull();
+  expect(await of(others)).toBe('[]');
+  for (const none of [[], undefined]) expect(await of(none)).toBeNull();
 });
 
 const multi = { ...track, repo: 'example/plan', repos: ['example/app'] };
