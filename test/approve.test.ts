@@ -51,7 +51,7 @@ function slackClient() {
   let ts = 0;
   const postMessage = vi.fn<(args: { text: string; blocks?: unknown[] }) => Promise<{ ts: string }>>(
     async () => ({ ts: `200.00000${++ts}` }));
-  const update = vi.fn<(args: { ts: string; blocks: unknown[] }) => Promise<unknown>>(async () => ({ ok: true }));
+  const update = vi.fn<(args: { ts: string; blocks?: unknown[] }) => Promise<unknown>>(async () => ({ ok: true }));
   return { postMessage, update, client: { chat: { postMessage, update } } };
 }
 
@@ -443,7 +443,7 @@ describe('host writes', () => {
     await showAll(config, store, slack.client);
     await showAll(config, store, slack.client);
     expect(slack.update).toHaveBeenCalledTimes(2);
-    expect(shown(slack.update.mock.calls[1]![0].blocks)).toContain('Failed: unit_not_allowed');
+    expect(shown(slack.update.mock.calls[1]![0].blocks!)).toContain('Failed: unit_not_allowed');
   });
 
   it('removing the host configuration cannot strand a unit outcome already queued', async () => {
@@ -457,7 +457,7 @@ describe('host writes', () => {
     result(row, { outcome: 'done', state: 'finished' });
     await keepShowing(config, slack.client)();
     expect(store.get(row.id)).toMatchObject({ status: 'done', unit_state: 'finished' });
-    expect(shown(slack.update.mock.calls[0]![0].blocks)).toContain('finished');
+    expect(shown(slack.update.mock.calls[0]![0].blocks!)).toContain('finished');
   });
 
   it.each(['unit_failed', 'unit_unread', 'unit_not_allowed'])('the card says done while the job failed (%s)', async (reason) => {
@@ -469,7 +469,7 @@ describe('host writes', () => {
     result(row, { outcome: 'failed', reason });
     expect(await act(config, store, undefined, slack.client)).toBe(false);
     expect(store.get(row.id)).toMatchObject({ status: 'failed', error: reason });
-    expect(shown(slack.update.mock.calls[0]![0].blocks)).toContain(`Failed: ${reason}`);
+    expect(shown(slack.update.mock.calls[0]![0].blocks!)).toContain(`Failed: ${reason}`);
   });
 
   it('close_is_dropped_on_the_way', async () => {

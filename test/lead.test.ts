@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { showAll } from '../src/act.js';
+import type { CardClient } from '../src/approve.js';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
@@ -271,9 +272,10 @@ function starts() {
   };
   const runner = vi.fn(() => ({ routine: ok, reach: up }));
   const postMessage = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
+  const update = vi.fn<CardClient['chat']['update']>(async () => {});
   const show = (now: number) => showAll({ leads } as Config, proposals,
-    { chat: { postMessage, update: async () => {} } }, now, fires);
-  return { proposals, approve, runner, postMessage, show };
+    { chat: { postMessage, update } }, now, fires);
+  return { proposals, approve, runner, postMessage, update, show };
 }
 
 it('an approved start is lost because two leads are busy', async () => {
@@ -551,7 +553,7 @@ async function watch(runs: number | string = 10, stopped = 'done', finishFirst =
   leads.builders = ['Builder[bot]'];
   leads.run = { out_path: folder, workdir: join(folder, 'work'), timeout_s: 600, brief_path: 'brief',
     brief_sha256: '0'.repeat(64), max_steps: 50 };
-  const { proposals, show, postMessage, approve, runner } = starts();
+  const { proposals, show, postMessage, update, approve, runner } = starts();
   const duration = typeof runs === 'string' ? { until: runs } : { runs };
   const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, ...duration }),
     { channel: 'C', thread: '1' }, 0, 60_000)!;
@@ -573,7 +575,7 @@ async function watch(runs: number | string = 10, stopped = 'done', finishFirst =
     for (const response of changes) fetch.mockResolvedValueOnce(response);
     return check(leads, fires, comments(token), openItems(token), minute * MIN, proposals);
   };
-  return { pass, end, fetch, info, warn, proposals, show, postMessage, approve, runner, id: row.id, track };
+  return { pass, end, fetch, info, warn, proposals, show, postMessage, update, approve, runner, id: row.id, track };
 }
 
 it('waiting preserves all ten runs and backs off from settlement to four hours, resetting after success', async () => {
@@ -1087,8 +1089,33 @@ it('a time-out on Monday stops the track for the week', async () => {
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
+it('the person who started a lead for days is notified of every run', async () => {
+  const { proposals, pass, show, postMessage, update, end } = await watch('1970-01-07', 'Wrote <one> issue.');
+  const claim = (minute: number) => fires.claimRun(fires.live()[0]!.fire_id, minute * MIN);
+  try {
+    claim(0);
+    await show(1);
+    end(1);
+    await show(2 * MIN);
+    await pass(21, [sub(1)]);
+    await pass(41, [sub(1), sub(2)]);
+    claim(41);
+    await show(42 * MIN);
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls.filter(([line]) => line.ts !== 'card').map(([line]) => line.text)).toEqual(
+      ['Wrote &lt;one&gt; issue.', expect.stringContaining('is at work')]);
+    // Somebody deleted the line: the next pass writes a new one and loses no step.
+    end(43);
+    update.mockRejectedValueOnce(Object.assign(new Error(), { data: { error: 'message_not_found' } }));
+    expect(await show(44 * MIN)).toBe(false);
+    expect(await show(45 * MIN)).toBe(true);
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Wrote &lt;one&gt; issue.' }));
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
 it('a broken lead stops for good, runs without a pause, or nobody hears of it', async () => {
-  const { proposals, pass, info, show, postMessage, end, id } = await watch('1970-01-07');
+  const { proposals, pass, info, show, update, end, id } = await watch('1970-01-07');
   const tracks = () => (info.mock.calls.map(([line]) => line as { event: string; tracks?: { needs: unknown[] }[] })
     .filter((line) => line.event === 'lead_tracks').at(-1)!.tracks![0]!.needs);
   const fail = (minute: number, error = 'model_timeout') =>
@@ -1101,7 +1128,7 @@ it('a broken lead stops for good, runs without a pause, or nobody hears of it', 
     await pass(52, []);
     fail(53, 'lead_reply_invalid');
     await show(53 * MIN);
-    expect(postMessage.mock.calls.at(-1)![0].text).toContain(
+    expect(update.mock.calls.at(-1)![0].text).toContain(
       `That is failure 2 in a row. It tries again by itself, at the earliest at <!date^${113 * 60}^`);
     // Not even a new reason shortens the pause, and the lead's need is listed meanwhile.
     await pass(112, [sub(1)]);
@@ -1129,7 +1156,7 @@ it('a broken lead stops for good, runs without a pause, or nobody hears of it', 
     await pass(337, []);
     fail(10_075);
     await show(10_076 * MIN);
-    expect(postMessage.mock.calls.at(-1)![0].text).toContain('That is failure 3 in a row. The approval ends before the next try');
+    expect(update.mock.calls.at(-1)![0].text).toContain('That is failure 3 in a row. The approval ends before the next try');
     expect([2, 3, 6, 7, 40].map((failed) => failurePause(failed) / (60 * MIN))).toEqual([1, 2, 16, 24, 24]);
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
