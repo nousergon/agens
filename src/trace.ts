@@ -1,10 +1,9 @@
 import type { ToolSet } from 'ai';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { closeSync, linkSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { secret, type Config } from './config.js';
-import type { Fire } from './lead.js';
 
 const id = () => randomBytes(8).toString('hex');
 const nanos = (ms: number) => String(BigInt(ms) * 1_000_000n);
@@ -75,8 +74,9 @@ function attributes(name: string, fields: Fields, secrets: string[]) {
 }
 
 // Keep the original values until all sandbox credentials (including renewed ones) are known.
-export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
-  const traceId = createHash('sha256').update('agens-lead:' + fire.fire_id).digest('hex').slice(0, 32);
+export function start(traceId: string, filename: string, rootFields: Fields, config?: Config) {
+  // W3C Trace Context reserves the all-zero trace id.
+  if (typeof traceId !== 'string' || !/^[0-9a-f]{32}$/.test(traceId) || traceId === '0'.repeat(32)) throw new TypeError();
   const root = id();
   const started = Date.now();
   const spans: Span[] = [];
@@ -154,16 +154,16 @@ export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
           scopeSpans: [{ scope: { name: 'agens' }, spans: [span] }] });
       }
       const run = line({ name: 'invoke_agent', started, ended: Date.now(), fields: {
-        'agens.fire': fire.fire_id, 'agens.track': fire.track, 'gen_ai.request.model': this.model,
+        ...rootFields, 'gen_ai.request.model': this.model,
         'agens.status': status, 'error.type': error, 'agens.router_trace': this.routerTrace,
       } }, true);
       const data = gzipSync([run, ...spans.map((span) => line(span, false))].join('\n') + '\n');
       const temp = join(folder, '.' + root + '.tmp');
-      // Atomic publication like rename, with no replacement if the host already has this fire's trace.
+      // Atomic publication like rename, with no replacement if the file already exists.
       const fd = openSync(temp, 'wx', 0o600);
       try {
         try { writeFileSync(fd, data); } finally { closeSync(fd); }
-        linkSync(temp, join(folder, `trace-${fire.fire_id}.jsonl.gz`));
+        linkSync(temp, join(folder, filename));
       } finally {
         rmSync(temp, { force: true });
       }

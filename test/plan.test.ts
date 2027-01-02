@@ -19,6 +19,7 @@ vi.mock('node:child_process', async (actual) => {
   return { ...real, spawn: (...args: Parameters<typeof real.spawn>) => spawned.child?.() ?? real.spawn(...args) };
 });
 
+const traceId = '0123456789abcdef'.repeat(2);
 let folder: string;
 const base = { callSite: 'reply 1.000', model: 'sample', baseUrl: 'http://127.0.0.1:7123/v1', key: 'invented', system: 'Answer plainly.',
   turns: [{ role: 'user', content: 'Hi' }] as const };
@@ -129,7 +130,7 @@ it('plan_signin_from_file: the sign-in comes from the mounted file, in the envir
   const file = join(folder, 'signin');
   writeFileSync(file, 'file-signin\n');
   vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN_FILE', file);
-  const trace = start({ fire_id: 'signin', track: 'test' });
+  const trace = start(traceId, 'trace-signin.jsonl.gz', {});
   await expect(planReply({ ...base, key: 'sk-' + base.key, trace, signal: AbortSignal.timeout(5000),
     turns: [{ role: 'user', content: 'Echo invented and file-signin' }] }))
     .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
@@ -270,7 +271,7 @@ it('trailing_slash_doubled_path: every router URL has one slash before its path'
 
 it.each(['reply', 'wrong-model'] as const)('a plan keeps tool texts only after a validated reply (%s)', async (scenario) => {
   agent(scenario);
-  const trace = start({ fire_id: 'example', track: 'sample' });
+  const trace = start(traceId, 'trace-example.jsonl.gz', {});
   const tools = trace.tools({ read: tool({ inputSchema: z.object({ value: z.string() }),
     execute: async ({ value }) => 'result-' + value }) });
   // The connector can reuse an MCP request id. The plan outcome applies to both calls.
@@ -299,7 +300,7 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
   agent('tools');
   const make = (result: string) => tool({ inputSchema: z.object({ value: z.string() }),
     execute: async ({ value }) => result + ' ' + value });
-  const trace = start({ fire_id: 'example', track: 'sample' });
+  const trace = start(traceId, 'trace-example.jsonl.gz', {});
   const tools = trace.tools({ bash: make('ran'), report: make('saved') });
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools, trace }))
     .resolves.toEqual({ reply: 'Hi back ran bash saved report', served: 'sample', steps: 3 });
@@ -316,7 +317,7 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
 it('sends session/cancel before the child sees EOF', async () => {
   const calls = agent('cancel');
   const abort = new AbortController();
-  const trace = start({ fire_id: 'cancel', track: 'test' });
+  const trace = start(traceId, 'trace-cancel.jsonl.gz', {});
   const pending = planReply({ ...base, trace, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]) });
   const failed = expect(pending).rejects.toThrow('test deadline');
   await expect.poll(calls).toContain('session/prompt');
@@ -367,7 +368,7 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
       : [{ id: base.model, mode: 'claude-plan' }, { id: 'example-api', mode: 'chat' }] });
   });
   const inventory = catalog(config, true);
-  const trace = start({ fire_id: 'plan', track: 'test' }, config);
+  const trace = start(traceId, 'trace-plan.jsonl.gz', {}, config);
   await expect(router(config, base.system, undefined, undefined, undefined, undefined, inventory)(
     base.turns, AbortSignal.timeout(5000), ['reply', 'a\n☃' + 'x'.repeat(90)], 'event', 'UREADER', undefined, trace))
     .resolves.toMatchObject({ reply: 'Hi back', served: base.model });
