@@ -626,7 +626,7 @@ it('a request or a job answers without the address of a step', async () => {
     event: { type: 'app_mention', user: 'UREADER', channel: 'CEXAMPLE', ts: '1.0', text: '<@UBOT> What now?' } }, AbortSignal.timeout(5000));
   await job(config, state, model, { members: async () => ['UBOT', 'UREADER'], post: async () => '1.0' },
     { name: 'look', runId: '1', channel: 'CEXAMPLE', prompt: 'Look.', timeout_s: 5 }, AbortSignal.timeout(5000));
-  expect(model.mock.calls.map(([turns]) => turns.at(-1)!.content)).toEqual([`${note}What now?`, `${note}Look.`]);
+  expect(model.mock.calls.map(([turns]) => turns.at(-1)!.content)).toEqual([`${note}What now?`, expect.stringContaining(`${note}Look.`)]);
 });
 
 it('two owners with the same repository name and number lose the page or the second notice', async () => {

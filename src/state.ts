@@ -21,6 +21,12 @@ export type Result = {
 
 export type Post = { channel: string; thread: string };
 
+// A Slack ts is seconds and microseconds as decimal text; floating point cannot order it exactly.
+export function instant(ts: string | undefined): bigint | undefined {
+  const match = /^(\d+)\.(\d{1,6})$/.exec(ts ?? '');
+  return match ? BigInt(match[1]!) * 1_000_000n + BigInt(match[2]!.padEnd(6, '0')) : undefined;
+}
+
 type Orphan = Post & { event_id: string; ts: string | null; answered: number | null; held_at: number; status: string | null };
 
 export type Reminder = { id: number; event_id: string; channel: string; thread: string; user: string; note: string;
@@ -279,6 +285,18 @@ export class State {
   // Ends the user's absence and says when it began. Only one caller gets it.
   back(user: string): number | undefined {
     return (this.db.prepare('DELETE FROM absences WHERE user = ? RETURNING since').get(user) as { since: number } | undefined)?.since;
+  }
+
+  lastJobPost(name: string, channel: string, eventId: string): string | undefined {
+    const posts = this.db.prepare(`SELECT thread FROM job_posts JOIN events USING (event_id)
+      WHERE kind = 'job' AND status = 'delivered' AND channel = ? AND instr(event_id, ?) = 1 AND event_id != ?`);
+    let latest: bigint | undefined;
+    for (const { thread } of posts.iterate(channel, `job:${name}:`, eventId)) {
+      const at = typeof thread === 'string' ? instant(thread) : undefined;
+      // Date's upper bound in microseconds. Discard invalid rows before choosing the latest.
+      if (at !== undefined && at <= 8_640_000_000_000_000_000n && (latest === undefined || at > latest)) latest = at;
+    }
+    return latest === undefined ? undefined : new Date(Number(latest / 1000n)).toISOString();
   }
 
   jobPost(eventId: string): Post | undefined {

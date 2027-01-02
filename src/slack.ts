@@ -15,7 +15,7 @@ import type { History, Offer, React, Runtime, Send } from './runtime.js';
 import { Proposals } from './proposal.js';
 import type { JobSlack } from './job.js';
 import { todoInterval, todoPass } from './todo.js';
-import { State } from './state.js';
+import { instant, State } from './state.js';
 import type { Turn } from './router.js';
 
 export { homeView };
@@ -114,12 +114,6 @@ export type RepliesClient = {
 };
 
 const pageLimit = 5;
-
-// A Slack ts is seconds and microseconds as decimal text; floating point cannot order it exactly.
-function instant(ts: string | undefined): bigint | undefined {
-  const match = /^(\d+)\.(\d{1,6})$/.exec(ts ?? '');
-  return match ? BigInt(match[1]!) * 1_000_000n + BigInt(match[2]!.padEnd(6, '0')) : undefined;
-}
 
 // Slack escapes only these three in message text. &amp; decodes last, so '&amp;lt;' stays '&lt;'.
 const decode = (text: string) => text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&');
