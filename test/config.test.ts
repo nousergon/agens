@@ -82,6 +82,13 @@ it('names a wrong value and a missing field, and the fields of a rule across fie
   const config = { ...base(), jobs: { daily: { ...job(), channel: 'COTHER' } } };
   expect(failed(config)).toStrictEqual({ error: 'invalid_config', fields: ['jobs.daily.channel'] });
 
+  for (const wrong of [{ on_return: 'UNOBODY', quiet: true }, { on_return: base().users[0]! }]) {
+    expect(failed({ ...base(), bash: { workdir: '/w' }, jobs: { daily: { ...job(), ...wrong } } })).toStrictEqual({ error: 'invalid_config', fields: ['jobs.daily.on_return'] });
+  }
+  // Without a sandbox its scheduled runs could keep nothing.
+  expect(failed({ ...base(), jobs: { daily: { ...job(), on_return: base().users[0]!, quiet: true } } }))
+    .toStrictEqual({ error: 'invalid_config', fields: ['jobs.daily.on_return'] });
+
   const both = { ...base(), router: { ...base().router, model: ' ' },
     jobs: { daily: { ...job(), channel: 'COTHER' } } };
   expect(failed(both)).toStrictEqual({

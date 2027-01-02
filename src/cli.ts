@@ -12,7 +12,7 @@ import { publishCommand } from './expert.js';
 import { installationToken } from './github.js';
 import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
-import { job, loadJob } from './job.js';
+import { job, loadJob, returnRun, watchReturns } from './job.js';
 import { catalog } from './catalog.js';
 import { withLeadModels } from './tools/lead-model.js';
 import { withReminders } from './remind.js';
@@ -20,7 +20,7 @@ import { Proposals } from './proposal.js';
 import { pickFor, router } from './router.js';
 import { log, Runtime } from './runtime.js';
 import { outbox, script } from './script.js';
-import { jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
+import { isAway, jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
 import { leadList } from './lead-list.js';
@@ -110,7 +110,7 @@ async function main() {
     }
     return;
   }
-  const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id'])) : undefined;
+  const spec = command === 'job' ? loadJob(config, required(values.job), required(values['run-id']), values.returned === true) : undefined;
   const state = new State(config);
   const toolbox = await connect(config, configPath).catch((error: unknown) => { state.close(); throw error; });
   try {
@@ -170,6 +170,9 @@ async function main() {
       });
       followUp();
       setInterval(followUp, 60_000).unref();
+      const start = returnRun([...process.execArgv, process.argv[1]!], configPath);
+      const look = () => void watchReturns(config, state, isAway(webClient(config, 10_000)), start).then(() => setTimeout(look, 60_000).unref());
+      look();
       return;
     } else {
       // Script events are never threaded; there is no earlier thread to read.

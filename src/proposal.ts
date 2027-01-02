@@ -239,19 +239,21 @@ export class Proposals {
   }
 
   // The id is derived from the event and the content, so a file read twice is stored once.
-  add(eventId: string, content: string, where: { channel: string; thread: string }, now: number, expiresAt: number,
+  // A `silent` one never gets a card, not even when the hourly limit leaves it pending, where it then expires.
+  add(eventId: string, content: string, where: { channel: string; thread: string; silent?: boolean }, now: number, expiresAt: number,
       unattendedLimit?: number):
     Row | undefined {
     const action = parse(content);
     const hash = sha256(content);
     const id = sha256(`${eventId}\n${hash}`).slice(0, 32);
     // Insert and decide together, before a failed or overlapping intake can leave a listed action pending.
-    const inserted = this.db.prepare(`INSERT OR IGNORE INTO proposals (id, kind, repo, content, sha256, channel, thread,
+    const inserted = this.db.prepare(`INSERT OR IGNORE INTO proposals (id, kind, repo, content, sha256, channel, thread, card_ts,
       created_at, expires_at, status, decided_by, decided_at)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
         CASE WHEN unattended THEN ? END, CASE WHEN unattended THEN ? END
       FROM (SELECT COUNT(*) < ? AND ? > ? AS unattended FROM proposals WHERE decided_by = ? AND decided_at > ?)`)
-      .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, now, expiresAt, UNATTENDED, now,
+      .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, where.silent ? NO_CARD : null, now, expiresAt,
+        UNATTENDED, now,
         unattendedLimit ?? 0, expiresAt, now, UNATTENDED, now - 3_600_000);
     return inserted.changes === 1 ? this.get(id) : undefined;
   }

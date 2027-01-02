@@ -27,7 +27,8 @@ export type Send = (event: Event, reply: string, dated?: boolean) => Promise<voi
 // False is a definite refusal. An unknown result still needs cleanup if Slack received the add.
 export type React = (method: 'add' | 'remove', channel: string, timestamp: string) => Promise<boolean | undefined>;
 // Offers the work's proposal files as Approve cards in its Slack thread.
-export type Offer = (event: Post & { event_id: string }) => Promise<void>;
+// `silent`: nothing of this intake may reach Slack.
+export type Offer = (event: Post & { event_id: string; silent?: boolean }) => Promise<void>;
 // The thread's earlier turns, oldest first, starting with a user turn. Null declines an implicit reply.
 export type History = (event: Event, signal: AbortSignal) => Promise<Turn[] | null>;
 
@@ -46,6 +47,8 @@ export type Work = {
   model?: string;
   // A person is waiting on this reply: send a notice if the model cannot answer.
   notify?: boolean;
+  // Nobody may hear of this work, also not that its model is out.
+  silent?: boolean;
   requester?: string;
   // Tells the person at once, before any model call, that the request arrived and is being worked on.
   acknowledge?: () => Promise<void>;
@@ -216,7 +219,7 @@ export async function run(state: State, answer: Router, work: Work, signal: Abor
         const model = error.attempt?.model ?? work.model;
         if (model && error.waiting && (kind === 'job' || kind === 'lead')) {
           const why = modelFailure({ model, error: error.message, requests: 0, resetsAt: error.resetsAt }, true);
-          wait = { model, notice: `The ${kind} ${task} waits: ${why}` };
+          if (!work.silent) wait = { model, notice: `The ${kind} ${task} waits: ${why}` };
           return finish('waiting', error.message);
         }
         await tell('model', error.attempt);

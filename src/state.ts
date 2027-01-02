@@ -68,6 +68,7 @@ export class State {
           event_id TEXT PRIMARY KEY, model TEXT NOT NULL, error TEXT NOT NULL, notice TEXT,
           claimed_at INTEGER, UNIQUE(model, error)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS absences (user TEXT PRIMARY KEY, since INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS job_posts (
           event_id TEXT PRIMARY KEY REFERENCES events(event_id), channel TEXT NOT NULL, thread TEXT NOT NULL
         ) STRICT;
@@ -252,6 +253,16 @@ export class State {
   finishNotice(id: string, now: number, sent: boolean): void {
     this.db.prepare(`UPDATE model_waits SET claimed_at = NULL, notice = CASE WHEN ? THEN NULL ELSE notice END
       WHERE event_id = ? AND claimed_at = ?`).run(Number(sent), id, now);
+  }
+
+  // An absence begins with the first look that finds the user away.
+  away(user: string, now: number): void {
+    this.db.prepare('INSERT OR IGNORE INTO absences (user, since) VALUES (?, ?)').run(user, now);
+  }
+
+  // Ends the user's absence and says when it began. Only one caller gets it.
+  back(user: string): number | undefined {
+    return (this.db.prepare('DELETE FROM absences WHERE user = ? RETURNING since').get(user) as { since: number } | undefined)?.since;
   }
 
   jobPost(eventId: string): Post | undefined {
