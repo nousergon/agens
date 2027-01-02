@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { accessSync, constants, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { FixedError } from './errors.js';
 import type { Code } from './errors.js';
@@ -23,12 +23,13 @@ const endpoint = z.url({ protocol: /^https?$/ }).refine((value) => {
 // A hostname the sandbox's proxy may reach, optionally a `*.` wildcard: no scheme, port or path.
 const host = z.string().regex(/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/);
 const absolute = z.string().regex(/^\//);
-// The real path, or the resolved one while it does not exist yet, so a symlink cannot hide nesting.
+// The real path. Of one that does not exist yet, the folders that do are resolved, so a symlink cannot hide nesting.
 function real(path: string): string {
   try {
     return realpathSync(path);
   } catch {
-    return resolve(path);
+    const whole = resolve(path);
+    return dirname(whole) === whole ? whole : join(real(dirname(whole)), basename(whole));
   }
 }
 function outsidePath(path: string, root: string): boolean {
@@ -394,7 +395,8 @@ const configSchema = <T extends z.ZodString | z.ZodOptional<z.ZodString>>(
     fail(ctx, [['leads', 'run', 'workdir'], ['leads', 'run', 'out_path'], ['bash', 'workdir']]);
   }
 }, whenInvalid)
-// A trace holds what every person wrote and every tool returned, so no sandbox may read the folder.
+// A trace holds what every person wrote and every tool returned, so no sandbox may read the folder. The wiki's clone
+// is no place for it either: a sync deletes untracked files there, and consolidation commits and pushes them.
 .superRefine((config, ctx) => {
   if (!isRecord(config) || typeof config.traces_path !== 'string' || !config.traces_path.startsWith('/')) return;
   const traces = config.traces_path;
@@ -405,6 +407,8 @@ const configSchema = <T extends z.ZodString | z.ZodOptional<z.ZodString>>(
   if (inside(bash?.workdir)) fail(ctx, [['traces_path'], ['bash', 'workdir']]);
   if (Array.isArray(bash?.read_paths) && bash.read_paths.some(inside)) fail(ctx, [['traces_path'], ['bash', 'read_paths']]);
   if (inside(run?.workdir)) fail(ctx, [['traces_path'], ['leads', 'run', 'workdir']]);
+  const wiki = isRecord(config.wiki) ? config.wiki : undefined;
+  if (typeof wiki?.repo_path === 'string' && !apart(traces, wiki.repo_path)) fail(ctx, [['traces_path'], ['wiki', 'repo_path']]);
 }, whenInvalid)
 // The sandbox writes only its workdir, so keeping the two apart means no command can change any teammate's note.
 .superRefine((config, ctx) => {

@@ -36,7 +36,7 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
-function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update' | 'draft' | 'no-ids') {
+function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update' | 'draft' | 'no-ids' | 'refused') {
   const path = join(folder, 'krepis-agent');
   const evidence = join(folder, 'record.json');
   writeFileSync(path, `#!${process.execPath}
@@ -74,6 +74,11 @@ createInterface({ input: process.stdin }).on('close', () => writeFileSync(record
     }
     let text = 'Hi back';
     const update = (body) => send({ method: 'session/update', params: { sessionId: 'session', update: body } });
+    if (scenario === 'refused') {
+      update({ sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'bash' });
+      send({ id, error: { code: -32602, message: 'Refused' } });
+      return;
+    }
     if (scenario === 'late-update') {
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checking. ' } });
       update({ sessionUpdate: 'tool_call', toolCallId: 'call-1', title: 'bash' });
@@ -258,6 +263,16 @@ it('trailing_slash_doubled_path: every router URL has one slash before its path'
   });
   await router(config, 'Role')(base.turns, AbortSignal.timeout(5000), ['reply', '1.000']);
   expect(urls).toEqual(['https://router.example/v1/models', 'https://router.example/v1/chat/completions']);
+});
+
+it('a plan request that is refused while the call is stopped leaves its text in the trace', async () => {
+  agent('refused');
+  const trace = start({ traceId: '0'.repeat(32), file: 'refused', about: {} });
+  const stop = new AbortController();
+  let requests = 0;
+  await expect(planReply({ ...base, signal: stop.signal, trace, requested: () => { if (++requests === 2) stop.abort(); } }))
+    .rejects.toThrow('aborted');
+  expect(trace.withheld).toBe(true);
 });
 
 it('refuses work a different model claims to have done', async () => {

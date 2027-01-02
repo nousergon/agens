@@ -141,6 +141,7 @@ it('merges each inbox with one model call into one pushed commit, keeps provenan
       { id: 'gen/a1', fact: 'Deploys run at 10:00 UTC [see](x.md).', source: 'deploy log', date: '2026-12-22' },
       { id: 'gen/a2', fact: 'Brian owns the wiki.', source: 'Brian in a DM', date: '2026-12-23' },
       { id: 'gen/a3', fact: 'Not placed.', source: 'deploy log', date: '2026-12-22' }] });
+  expect(answer.mock.calls[0]).toContain('wiki:gen:run-1');
   // The second inbox sees the first inbox's edits.
   expect(JSON.parse(answer.mock.calls[1]![0][0]!.content).pages.map((p: { name: string }) => p.name)).toEqual(['deploys', 'people']);
   expect(remote('deploys.md')).toBe(page('deploys', 'How deploys run.', `# Deploys\n- [conflict] ${owner.slice(2)}\n` +

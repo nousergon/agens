@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -716,7 +716,7 @@ it('responses_model_sent_to_chat_completions: a responses-mode model runs its to
 });
 
 // Runs one reply whose second request gets `status`. Its one tool call has the argument "x" and the result "done".
-async function traced(status: number, model = 'example-first') {
+async function traced(status: number, model = 'example-first', stop?: AbortController) {
   const traces_path = join(dir, 'traces');
   const config = { ...loadConfig(configFile(model)), traces_path };
   const headers: (string | null)[] = [];
@@ -724,6 +724,7 @@ async function traced(status: number, model = 'example-first') {
     if (url.endsWith('/models')) return Response.json({ data: [] });
     headers.push(new Headers(init.headers).get('traceparent'));
     if (headers.length === 1) return toolCall(model);
+    stop?.abort();
     if (status !== 200) return Response.json({ error: { message: 'private refusal' } }, { status });
     return Response.json({ model, choices: [{ message: { content: 'Hi test-key' } }] });
   });
@@ -731,7 +732,7 @@ async function traced(status: number, model = 'example-first') {
   vi.spyOn(log, 'error').mockImplementation(() => {});
   const [turns, signal] = hello();
   const reply = await router(config, 'Role', undefined, undefined, countingToolbox(5).toolbox)(
-    turns, signal, ['reply', '1.000'], 'EvTrace').catch((error: unknown) => error);
+    turns, stop?.signal ?? signal, ['reply', '1.000'], 'EvTrace').catch((error: unknown) => error);
   const read = () => {
     const [name, ...others] = readdirSync(traces_path);
     expect(others).toEqual([]);
@@ -774,12 +775,13 @@ it('the trace of a failed reply keeps a tool result that the router never scanne
   expect(text).not.toMatch(/done|call\.result|private refusal/);
 });
 
-it('a request that the secret scan refused leaves its text, or that of the run before it, in the trace', async () => {
+it.each([undefined, new AbortController()])(
+  'a request that the secret scan refused leaves its text, or that of the run before it, in the trace', async (stop) => {
   mkdirSync(join(dir, 'traces'));
-  const { read } = await traced(400);
+  const { read } = await traced(400, 'example-first', stop);
   const { text, spans } = read();
   expect(spans.map((span) => span.name)).toEqual(['invoke_agent', 'execute_tool', 'chat']);
-  expect(spans[0]).toMatchObject({ 'error.type': 'model_invalid', 'gen_ai.request.model': 'example-first' });
+  expect(spans[0]).toMatchObject({ 'error.type': stop ? 'stopped' : 'model_invalid', 'gen_ai.request.model': 'example-first' });
   expect(spans[1]).toMatchObject({ 'gen_ai.tool.name': 'bash' });
   expect(text).not.toMatch(/Hello|Role|command|done|messages|arguments|private refusal/);
 });
@@ -790,15 +792,22 @@ it('a trace that cannot be written changes the answer or logs more than the even
   expect(log.warn).toHaveBeenCalledExactlyOnceWith({ event: 'trace_unwritten', event_id: 'EvTrace' });
 });
 
-it('the sandbox can read the traces', () => {
+it('the sandbox can read the traces, or the wiki deletes or publishes them', () => {
   const path = configFile('example-first');
   const base = JSON.parse(readFileSync(path, 'utf8'));
-  const load = (traces_path: string, read_paths?: string[]) => {
-    writeFileSync(path, JSON.stringify({ ...base, traces_path, bash: { workdir: join(dir, 'work'), read_paths } }));
+  const load = (traces_path: string, read_paths?: string[], more?: object) => {
+    const wiki = more && { inbox_path: join(dir, 'inbox'), prompt_path: path, prompt_sha256: '0'.repeat(64), author: 'gen',
+      secret_scan_config: path, ...more };
+    writeFileSync(path, JSON.stringify({ ...base, traces_path, wiki, bash: { workdir: join(dir, 'work'), read_paths } }));
     return loadConfig(path).traces_path;
   };
   expect(load(join(dir, 'traces'))).toBe(join(dir, 'traces'));
   expect(() => load(join(dir, 'work', 'traces'))).toThrow('invalid_config');
   expect(() => load(join(dir, 'shared', 'traces'), [join(dir, 'shared')])).toThrow('invalid_config');
   expect(() => load('traces')).toThrow('invalid_config');
+  // Neither folder exists, and one is named through a link to the folder that both are in.
+  symlinkSync(dir, join(dir, 'alias'));
+  expect(() => load(join(dir, 'alias', 'work', 'traces'))).toThrow('invalid_config');
+  expect(() => load(join(dir, 'traces'), [], { repo_path: join(dir, 'wiki') })).not.toThrow();
+  expect(() => load(join(dir, 'wiki', 'traces'), [], { repo_path: join(dir, 'wiki') })).toThrow('invalid_config');
 });

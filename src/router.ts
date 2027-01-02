@@ -154,10 +154,11 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       inventory.setup(model, true);
       return { reply, selected: model, served: result.response.modelId, headers: routerHeaders(result.response.headers), steps: result.steps.length };
     } catch (error) {
-      signal.throwIfAborted();
       const failed = classify(error);
-      // The scan's refusal is a 400 that names no reason, so each request refused as invalid may be one.
+      // The scan's refusal is a 400 that names no reason, so each request refused as invalid may be one. This comes
+      // before the look at the signal: a call that is stopped after its refusal still was refused.
       if (trace && failed === 'model_invalid') trace.withheld = true;
+      signal.throwIfAborted();
       if (failed === 'model_setup') {
         inventory.setup(model, false);
         log.error({ event: 'model_setup_failed', event_id, model });

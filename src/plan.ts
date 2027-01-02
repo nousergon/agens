@@ -217,9 +217,12 @@ export async function planReply(options: {
     }
     return { reply, served: authors.data[0].model, steps: toolRuns + 1 };
   } catch (error) {
+    const failed = error instanceof RequestError && classify(error);
+    // Stopping closes the connection, so a refusal that comes at that moment is never seen.
+    if (trace && (signal.aborted || failed === 'model_invalid')) trace.withheld = true;
     signal.throwIfAborted();
     if (error instanceof FixedError) throw error;
-    if (error instanceof RequestError) throw new ModelError(classify(error), error);
+    if (failed) throw new ModelError(failed, error);
     throw new ModelError(sessionId ? 'model_down' : 'model_setup', error);
   } finally {
     signal.removeEventListener('abort', cancel);
