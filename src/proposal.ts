@@ -112,19 +112,22 @@ export type Intake = { content: string; action: Action }
 // A track's key, as `leads.tracks` lists it and the lead table records it.
 export const trackKey = (track: { repo: string; number: number }) => `${track.repo}#${track.number}`;
 
+function proposalNames(dir: string): string[] {
+  try {
+    return readdirSync(dir).filter((name) => name.endsWith('.json'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
 // Reads every *.json file in the directory; the caller removes each one only once it is stored or
 // refused. Only a regular file is read: a link or a device could point the card at text the model
 // was never given.
 // A lead start is admitted only for a track in `tracks`.
 export function readProposals(dir: string, config: Config, now = Date.now()):
   { path: string; intake: Intake }[] {
-  let names: string[];
-  try {
-    names = readdirSync(dir).filter((name) => name.endsWith('.json')).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
+  const names = proposalNames(dir).sort();
   return names.map((name) => ({ path: join(dir, name), intake: readOne(join(dir, name), config, now) }));
 }
 
@@ -190,6 +193,8 @@ export function storedProposal(db: DatabaseSync, id: string): Row | undefined {
   return db.prepare('SELECT * FROM proposals WHERE id = ?').get(id) as Row | undefined;
 }
 
+type ProposalEvent = { event_id: string; channel: string; thread: string };
+
 // Proposals share the state database. Content is frozen by a trigger once stored, so what a card
 // showed is what an approval binds to and what the executor sends.
 export class Proposals {
@@ -204,6 +209,9 @@ export class Proposals {
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, repo TEXT NOT NULL, content TEXT NOT NULL, sha256 TEXT NOT NULL,
         channel TEXT NOT NULL, thread TEXT NOT NULL, card_ts TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, status TEXT NOT NULL,
         decided_by TEXT, decided_at INTEGER, url TEXT, error TEXT
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS proposal_events (
+        event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, noted_at INTEGER NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS proposal_intakes (
         event_id TEXT PRIMARY KEY, taken_at INTEGER NOT NULL
@@ -227,6 +235,26 @@ export class Proposals {
     }
     this.db.exec(`CREATE TRIGGER IF NOT EXISTS proposals_frozen BEFORE UPDATE OF id, kind, repo, content, sha256
       ON proposals BEGIN SELECT RAISE(ABORT, 'proposal_frozen'); END;`);
+  }
+
+  noteEvent(event: ProposalEvent, now = Date.now()): void {
+    this.db.prepare('INSERT OR IGNORE INTO proposal_events VALUES (?, ?, ?, ?)')
+      .run(event.event_id, event.channel, event.thread, now);
+  }
+
+  pendingEvents(): (ProposalEvent & { expires_at: number })[] {
+    return this.db.prepare('SELECT event_id, channel, thread, noted_at + ? AS expires_at FROM proposal_events')
+      .all(DAY) as (ProposalEvent & { expires_at: number })[];
+  }
+
+  forgetEvent(eventId: string): boolean {
+    return this.db.prepare('DELETE FROM proposal_events WHERE event_id = ?').run(eventId).changes === 1;
+  }
+
+  finishEvent(eventId: string, dir: string): boolean {
+    if (proposalNames(dir).length) return false;
+    this.forgetEvent(eventId);
+    return true;
   }
 
   // Serialize reading and removing one event's files, including refusal replies, across processes.

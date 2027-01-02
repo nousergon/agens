@@ -6,6 +6,7 @@ import { failure, FixedError, ModelError } from './errors.js';
 import type { Attempt } from './errors.js';
 import { admit, canvasLink, escape } from './events.js';
 import type { Event } from './events.js';
+import type { Proposals } from './proposal.js';
 import { proposable, proposalDir, trackKey } from './proposal.js';
 import type { CallSite, Router, Turn } from './router.js';
 import type { Post, Result, State } from './state.js';
@@ -286,12 +287,16 @@ export class Runtime {
   private readonly stopping = new AbortController();
   private readonly reacting = new Set<string>();
   private recovery: Promise<void> | undefined;
-  private readonly running = new Set<Promise<unknown>>();
+  private readonly running = new Map<Promise<unknown>, string>();
+
+  isRunning(eventId: string): boolean {
+    return [...this.running.values()].includes(eventId);
+  }
 
   // `acknowledge`: a person waits in Slack, so each request is acknowledged at once and held until it is answered.
   // Script mode writes an outbox and passes false.
   constructor(private readonly config: Config, private readonly state: State, private readonly answer: Router,
-              private readonly send: Send, private readonly history: History, private readonly offer?: Offer,
+              private readonly send: Send, private readonly history: History, private readonly offer?: { store: Proposals; collect: Offer },
               private readonly acknowledge = false, private readonly react?: React) {}
 
   // Answers each acknowledged request that has no final message yet and no handler running: one a stopped process
@@ -327,7 +332,7 @@ export class Runtime {
   // Ends every request still running with the restart notice, then returns, so a stop never ends one silently.
   async stop(): Promise<void> {
     this.stopping.abort(SHUTDOWN);
-    await Promise.allSettled([...this.running]);
+    await Promise.allSettled(this.running.keys());
   }
 
   async receive(envelope: unknown, signal: AbortSignal, site?: CallSite): Promise<Outcome | undefined> {
@@ -344,7 +349,7 @@ export class Runtime {
       return;
     }
     const task = this.handle(event, AbortSignal.any([signal, this.stopping.signal]), site ?? ['reply', event.thread]);
-    this.running.add(task);
+    this.running.set(task, event.event_id);
     try {
       return await task;
     } finally {
@@ -388,6 +393,7 @@ export class Runtime {
         return;
       }
     }
+    let collect: Offer | undefined;
     let answered = false;
     let sending = false;
     let reaction: ReturnType<React> | undefined;
@@ -401,7 +407,11 @@ export class Runtime {
       prepare: async (signal) => {
         const turns = earlier ?? (this.config.thread_history && event.threaded ? await this.history(event, signal) : []);
         if (!turns) throw new FixedError('slack_history_failed');
-        return [...turns, proposalTurn(this.config, this.offer, event.event_id,
+        if (this.offer) {
+          this.offer.store.noteEvent(event);
+          collect = this.offer.collect;
+        }
+        return [...turns, proposalTurn(this.config, collect, event.event_id,
           todoNote(this.config, this.state) + event.text)];
       },
       refusal: 'thread_history_failed',
@@ -442,7 +452,7 @@ export class Runtime {
       }
     } else if (answered) this.state.release(event.event_id);
     if (this.stopping.signal.aborted) return result;
-    const offer = this.offer;
+    const offer = collect;
     if (offer) await offerProposals(event.event_id, () => offer(event));
     return result;
   }
@@ -452,8 +462,12 @@ export async function offerProposals(eventId: string, offer: () => Promise<void>
   try {
     await offer();
   } catch (error) {
-    log.error({ event: 'proposal_intake_failed', event_id: eventId, ...failure(error) });
+    logIntakeFailure(eventId, error);
   }
+}
+
+export function logIntakeFailure(eventId: string, error: unknown): void {
+  log.error({ event: 'proposal_intake_failed', event_id: eventId, ...failure(error) });
 }
 
 // Only work with a collector tells the model where to write proposals.

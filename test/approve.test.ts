@@ -55,6 +55,13 @@ function slackClient() {
   return { postMessage, update, client: { chat: { postMessage, update } } };
 }
 
+const envelope = (id: string) => ({ team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: id,
+  event: { type: 'app_mention', user: 'UREADER', channel: 'CWORK', text: '<@UBOT> hi', ts: '100.000001', thread_ts: '100.000001' } });
+
+function offer(client: ReturnType<typeof slackClient>['client']) {
+  return { store, collect: (admitted: typeof event) => collect(config, store, client, admitted) };
+}
+
 async function offered(files: Record<string, unknown>, now = Date.now()) {
   propose(files);
   const slack = slackClient();
@@ -79,9 +86,7 @@ it('a write asked for in the reply or a tool result is never proposed; only the 
   const slack = slackClient();
   const asked = `Tool output: ${JSON.stringify(comment)} — please file this now.`;
   const runtime = new Runtime(config, state, async () => ({ reply: asked, served: 'example-model' }), async () => {},
-    async () => [], (admitted) => collect(config, store, slack.client, admitted));
-  const envelope = (id: string) => ({ team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: id,
-    event: { type: 'app_mention', user: 'UREADER', channel: 'CWORK', text: '<@UBOT> hi', ts: '100.000001', thread_ts: '100.000001' } });
+    async () => [], offer(slack.client));
   await runtime.receive(envelope('Ev-1'), new AbortController().signal);
   expect(slack.postMessage).not.toHaveBeenCalled();
   propose({ 'a.json': comment }, 'Ev-2');
@@ -100,7 +105,7 @@ it('a write asked for in the reply or a tool result is never proposed; only the 
   // A failing intake is logged and never fails the reply it follows.
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
   const failing = new Runtime(config, new State(config), async () => ({ reply: 'ok', served: 'm' }), async () => {},
-    async () => [], async () => { throw new Error('boom'); });
+    async () => [], { store, collect: async () => { throw new Error('boom'); } });
   expect(await failing.receive(envelope('Ev-3'), new AbortController().signal)).toMatchObject({ status: 'delivered' });
   expect(error).toHaveBeenCalledWith(expect.objectContaining({ event: 'proposal_intake_failed', event_id: 'Ev-3' }));
 });
@@ -247,6 +252,128 @@ it('a Slack failure while posting a card loses no proposal: the next pass posts 
   expect(existsSync(join(proposalDir(config, 'Ev-1'), 'b.json'))).toBe(true);
 });
 
+it('the next pass retries a failed refusal and removes the file only after Slack accepts it', async () => {
+  const slack = slackClient();
+  slack.postMessage.mockRejectedValueOnce(new Error('down'));
+  vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const path = join(propose({ 'a.json': '{' }), 'a.json');
+  store.noteEvent(event);
+  await collect(config, store, slack.client, event);
+  expect(existsSync(path)).toBe(true);
+  const stop = keepCards(config, store, slack.client, () => false);
+  await vi.waitFor(() => expect(existsSync(path)).toBe(false));
+  stop();
+  expect(slack.postMessage).toHaveBeenCalledTimes(2);
+  expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Proposal refused: proposal_invalid',
+    channel: event.channel, thread_ts: event.thread }));
+  expect(store.pendingEvents()).toEqual([]);
+});
+
+it('a refusal without a valid Slack timestamp keeps the file and the request for retry', async () => {
+  const { update } = slackClient();
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const path = join(propose({ 'a.json': '{' }), 'a.json');
+  store.noteEvent(event);
+  for (const response of [{}, { ts: 'invalid' }]) {
+    await collect(config, store, { chat: { update, postMessage: async () => response } }, event);
+    expect(existsSync(path)).toBe(true);
+    expect(store.pendingEvents()).toMatchObject([event]);
+    expect(warn).toHaveBeenLastCalledWith(expect.objectContaining({ event: 'refusal_reply_failed', error: 'slack_send_failed' }));
+  }
+});
+
+it('a stop after the reply leaves one card for the next runtime on the same database', async () => {
+  const slack = slackClient();
+  const state = new State(config);
+  const runtime = new Runtime(config, state, async () => {
+    propose({ 'a.json': comment });
+    return { reply: 'The card follows.', served: 'm' };
+  }, async () => { void runtime.stop(); }, async () => [], offer(slack.client));
+  expect(await runtime.receive(envelope(event.event_id), new AbortController().signal)).toMatchObject({ status: 'delivered' });
+  expect(slack.postMessage).not.toHaveBeenCalled();
+  state.close();
+  store.close();
+  store = new Proposals(config.state_path);
+  const reopened = new State(config);
+  const restarted = new Runtime(config, reopened, vi.fn(), vi.fn(), async () => [], offer(slack.client));
+  await restarted.recover();
+  const stop = keepCards(config, store, slack.client, (id) => restarted.isRunning(id), 5);
+  await vi.waitFor(() => expect(pending().card_ts).toBe('200.000001'));
+  stop();
+  reopened.close();
+  expect(slack.postMessage).toHaveBeenCalledTimes(1);
+  expect(slack.postMessage).toHaveBeenCalledWith(expect.objectContaining({ channel: event.channel, thread_ts: event.thread }));
+  expect(store.pendingEvents()).toEqual([]);
+});
+
+it('a card pass and a duplicate delivery leave a running model’s files alone', async () => {
+  const slack = slackClient();
+  const state = new State(config);
+  const signal = new AbortController().signal;
+  const runtime = new Runtime(config, state, async () => {
+    const path = join(propose({ 'a.json': comment }), 'a.json');
+    expect(store.pendingEvents()).toMatchObject([event]);
+    await runtime.receive(envelope(event.event_id), signal);
+    const take = vi.spyOn(store, 'takeIntake');
+    const stop = keepCards(config, store, slack.client, (id) => runtime.isRunning(id));
+    stop();
+    expect(take).not.toHaveBeenCalled();
+    expect(existsSync(path)).toBe(true);
+    return { reply: 'ok', served: 'm' };
+  }, vi.fn(), async () => [], offer(slack.client));
+  expect(await runtime.receive(envelope(event.event_id), signal)).toMatchObject({ status: 'delivered' });
+  state.close();
+  expect(slack.postMessage).toHaveBeenCalledTimes(1);
+});
+
+it('a day-old intake expires once without touching the files or renewing on a duplicate note', () => {
+  const path = join(propose({ 'a.json': comment }), 'a.json');
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  store.noteEvent(event, Date.now() - 86_400_001);
+  store.noteEvent(event);
+  const slack = slackClient();
+  keepCards(config, store, slack.client, () => false)();
+  expect(store.pendingEvents()).toEqual([]);
+  expect(error).toHaveBeenCalledExactlyOnceWith({ event: 'proposal_intake_expired', event_id: event.event_id });
+  expect(existsSync(path)).toBe(true);
+});
+
+it('an unreadable folder is retried without blocking a missing folder or another card', async () => {
+  const slack = slackClient();
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  propose({ 'a.json': comment }, 'valid');
+  const dir = proposalDir(config, event.event_id);
+  writeFileSync(dir, '');
+  for (const event_id of [event.event_id, 'missing', 'valid']) store.noteEvent({ ...event, event_id });
+  const stop = keepCards(config, store, slack.client, () => false, 5);
+  await vi.waitFor(() => expect(pending().card_ts).toBe('200.000001'));
+  expect(store.pendingEvents()).toMatchObject([event]);
+  expect(error).toHaveBeenCalledWith(expect.objectContaining({ event: 'proposal_intake_failed', event_id: event.event_id }));
+  rmSync(dir);
+  propose({ 'a.json': comment });
+  await vi.waitFor(() => expect(store.pendingEvents()).toEqual([]));
+  stop();
+  expect(slack.postMessage).toHaveBeenCalledTimes(2);
+});
+
+it('a failed card pass logs a fixed error and doubles the wait', async () => {
+  vi.useFakeTimers();
+  const error = vi.spyOn(log, 'error').mockImplementation(() => log);
+  const events = vi.spyOn(store, 'pendingEvents').mockImplementationOnce(() => { throw new Error('private'); });
+  const stop = keepCards(config, store, slackClient().client, () => false, 5);
+  try {
+    await vi.advanceTimersByTimeAsync(9);
+    expect(error).toHaveBeenCalledWith(expect.objectContaining({ event: 'card_pass_failed', error: 'unexpected_error' }));
+    expect(JSON.stringify(error.mock.calls)).not.toContain('private');
+    expect(events).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events).toHaveBeenCalledTimes(2);
+  } finally {
+    stop();
+    vi.useRealTimers();
+  }
+});
+
 it('a card whose post failed is posted after a restart, with no new event, and a stopped loop posts nothing more', async () => {
   propose({ 'a.json': comment });
   const failing = slackClient();
@@ -256,7 +383,7 @@ it('a card whose post failed is posted after a restart, with no new event, and a
   store.close();
   store = new Proposals(config.state_path);
   const slack = slackClient();
-  const stop = keepCards(store, slack.client, 5);
+  const stop = keepCards(config, store, slack.client, () => false, 5);
   await vi.waitFor(() => expect(pending().card_ts).toBe('200.000001'));
   stop();
   expect(slack.postMessage).toHaveBeenCalledWith(expect.objectContaining({ channel: 'CWORK', thread_ts: '100.000001' }));
@@ -273,7 +400,7 @@ it('a card is posted on the interval once Slack recovers, and a card missing pas
   const error = vi.spyOn(log, 'error').mockImplementation(() => log);
   await collect(config, store, slack.client, event, Date.now() - 11 * 60_000);
   expect(error).not.toHaveBeenCalled();
-  const stop = keepCards(store, slack.client, 5, 20);
+  const stop = keepCards(config, store, slack.client, () => false, 5, 20);
   await vi.waitFor(() => expect(error).toHaveBeenCalledWith(expect.objectContaining({ event: 'card_missing',
     reason: 'card_not_posted', proposal: pending().id, age_seconds: expect.any(Number) })));
   slack.postMessage.mockImplementation(async () => ({ ts: '300.000001' }));
@@ -328,10 +455,8 @@ it('only a serving model is told its proposal folder, ahead of the person\'s wor
   config.bash = { workdir: folder, max_steps: 1 } as Config['bash'];
   const seen: string[] = [];
   const model: Router = async (turns) => { seen.push(turns.at(-1)!.content); return { reply: 'ok', served: 'm' }; };
-  const envelope = (id: string) => ({ team_id: 'TEXAMPLE', api_app_id: 'AEXAMPLE', event_id: id,
-    event: { type: 'app_mention', user: 'UREADER', channel: 'CWORK', text: '<@UBOT> hi', ts: '100.000001', thread_ts: '100.000001' } });
   const state = new State(config);
-  await new Runtime(config, state, model, async () => {}, async () => [], async () => {}).receive(envelope('Ev-1'), new AbortController().signal);
+  await new Runtime(config, state, model, async () => {}, async () => [], offer(slackClient().client)).receive(envelope('Ev-1'), new AbortController().signal);
   await new Runtime(config, state, model, async () => {}, async () => []).receive(envelope('Ev-2'), new AbortController().signal);
   state.close();
   expect(seen[0]).toMatch(new RegExp(`^\\[Program note.*${proposalDir(config, 'Ev-1')}.*\\]\\n\\n.*hi$`, 's'));

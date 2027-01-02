@@ -5,7 +5,8 @@ import { failure, FixedError } from './errors.js';
 import { escape, slackPost } from './events.js';
 import { NO_CARD, parse, proposalDir, readProposals, trackKey, UNATTENDED } from './proposal.js';
 import type { Action, Proposals, Row } from './proposal.js';
-import { log } from './runtime.js';
+import { log, logIntakeFailure } from './runtime.js';
+import { instant } from './state.js';
 
 // The Web API methods a card needs, so a test can supply them without a network.
 export type CardClient = { chat: {
@@ -159,33 +160,43 @@ export function allowedUnattended(config: Config, action: Action): boolean {
 }
 
 // Turns the work's proposal files into stored proposals, then posts every missing card.
-// A file is removed only after its proposal is stored or its refusal is sent, and a card is posted
-// from the stored row, so a failed Slack call loses nothing: the next pass retries it. Only these
-// files can propose; nothing in a reply or a tool result is read as a proposal.
+// The card pass retries unfinished conversation folders. A job retries its folder on a rerun
+// with the same ID. Only these files can propose; nothing in a reply or a tool result is read as a proposal.
 export async function collect(config: Config, store: Proposals, client: CardClient,
                               event: { event_id: string; channel: string; thread: string; silent?: boolean }, now = Date.now()) {
+  await collectFolder(config, store, client, event, now);
+  await reconcile(store, client, now);
+}
+
+async function collectFolder(config: Config, store: Proposals, client: CardClient,
+                             event: Parameters<typeof collect>[3], now: number): Promise<boolean> {
   const takenAt = Date.now();
   if (store.takeIntake(event.event_id, takenAt)) {
     try {
-      await intake(config, store, client, event, now);
+      return await intake(config, store, client, event, now);
     } finally {
       store.releaseIntake(event.event_id, takenAt);
     }
   }
-  await reconcile(store, client, now);
+  return true;
 }
 
 async function intake(config: Config, store: Proposals, client: CardClient,
                       event: Parameters<typeof collect>[3], now: number) {
   const approvals = config.approvals!;
   const expires = now + approvals.expire_minutes * 60_000;
-  const quiet = !!config.jobs?.[/^job:([^:]+):/.exec(event.event_id)?.[1] ?? '']?.quiet;
-  for (const { path, intake } of readProposals(proposalDir(config, event.event_id), config, now)) {
+  const job = /^job:([^:]+):/.exec(event.event_id)?.[1];
+  const quiet = !!config.jobs?.[job ?? '']?.quiet;
+  const dir = proposalDir(config, event.event_id);
+  for (const { path, intake } of readProposals(dir, config, now)) {
     if ('refused' in intake || !fits(card(draft(intake.content, expires)))) {
       const refused = 'refused' in intake ? intake.refused : 'proposal_too_large_for_card';
       log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
       try {
-        if (!event.silent) await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${refused}`, event.thread));
+        if (!event.silent) {
+          const { ts } = await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${refused}`, event.thread));
+          if (!job && (typeof ts !== 'string' || instant(ts) === undefined)) throw new FixedError('slack_send_failed');
+        }
         rmSync(path, { force: true });
       } catch (error) {
         log.warn({ event: 'refusal_reply_failed', event_id: event.event_id, ...failure(error) });
@@ -206,6 +217,7 @@ async function intake(config: Config, store: Proposals, client: CardClient,
     }
     rmSync(path, { force: true });
   }
+  return !!job || store.finishEvent(event.event_id, dir);
 }
 
 // A stored proposal still without a card after this long is logged as an error on each failed try.
@@ -253,15 +265,36 @@ async function reconcile(store: Proposals, client: CardClient, now: number): Pro
   return ok;
 }
 
+async function cardPass(config: Config, store: Proposals, client: CardClient, running: (id: string) => boolean) {
+  let ok = true;
+  for (const event of store.pendingEvents()) {
+    if (running(event.event_id)) continue;
+    try {
+      const now = Date.now();
+      if (event.expires_at < now) {
+        if (store.forgetEvent(event.event_id)) log.error({ event: 'proposal_intake_expired', event_id: event.event_id });
+      } else if (!await collectFolder(config, store, client, event, now)) ok = false;
+    } catch (error) {
+      ok = false;
+      logIntakeFailure(event.event_id, error);
+    }
+  }
+  return await reconcile(store, client, Date.now()) && ok;
+}
+
 // Reconciles cards at start and then on an interval, independent of conversation traffic, so a
 // card whose post failed is posted once Slack recovers. A failed pass doubles the wait up to the
 // ceiling. Returns a function that stops the loop.
-export function keepCards(store: Proposals, client: CardClient, every = 60_000, ceiling = 15 * 60_000): () => void {
+export function keepCards(config: Config, store: Proposals, client: CardClient, running: (id: string) => boolean,
+                          every = 60_000, ceiling = 15 * 60_000): () => void {
   let delay = every;
   let stopped = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const tick = async () => {
-    const ok = await reconcile(store, client, Date.now()).catch(() => false);
+    const ok = await cardPass(config, store, client, running).catch((error: unknown) => {
+      log.error({ event: 'card_pass_failed', ...failure(error) });
+      return false;
+    });
     delay = ok ? every : Math.min(delay * 2, ceiling);
     if (!stopped) timer = setTimeout(() => void tick(), delay).unref();
   };
