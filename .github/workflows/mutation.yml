@@ -16,7 +16,9 @@ jobs:
   part:
     name: Part ${{ matrix.part }}
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # Stryker runs every test for each change to a value made at load, about 0.6 minutes each. src/config.ts has nearly 360
+    # of them, so its part takes about 4 hours. GitHub ends a job after 6.
+    timeout-minutes: 350
     strategy:
       fail-fast: false
       matrix:
