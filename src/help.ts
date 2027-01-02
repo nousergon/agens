@@ -10,6 +10,8 @@ export const commands = {
     does: 'Run events from a file and write replies to a local outbox.' },
   job: { flags: { config: text, job: text, 'run-id': text, returned: { type: 'boolean' } },
     optional: ['returned'], does: 'Run one configured job and post its reply.' },
+  'job list': { flags: { config: text },
+    does: 'List what the jobs posted, the newest first.' },
   eval: { flags: { config: text, questions: text, results: text, models: text, replies: { type: 'boolean' } },
     optional: ['models', 'replies'], does: 'Ask each question once per model and write a result table.' },
   act: { flags: { config: text },

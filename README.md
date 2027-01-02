@@ -192,6 +192,8 @@ Before the model call the command reads the channel's members and refuses with `
 
 It needs the bot token only, with the scopes from `slack manifest` for posting and for `conversations.members`. Reinstall the app after changing the config, and invite the bot to the channel. Use the same `state_path` as the serving instance, or a separate one; SQLite claims are safe across processes.
 
+`node dist/cli.js job list --config <file>` prints up to 200 job posts, newest first, as JSON lines with the event id, job, run ID, time and text, and a final `job_list` count. `returned` is true for the update to a person who was back. Runs that posted nothing aren't listed. The command reads the database read-only, so it can run beside `serve`.
+
 #### Updates for a return
 
 A job with `on_return` posts only when that user is back. Its scheduled runs do their work and nothing of them reaches Slack: no reply, no notice that the model
