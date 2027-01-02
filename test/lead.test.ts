@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { showAll } from '../src/act.js';
+import type { CardClient } from '../src/approve.js';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
@@ -271,9 +272,10 @@ function starts() {
   };
   const runner = vi.fn(() => ({ routine: ok, reach: up }));
   const postMessage = vi.fn(async (args: { thread_ts?: string; text: string }) => ({ ts: args.text ? '1' : '0' }));
+  const update = vi.fn<CardClient['chat']['update']>(async () => {});
   const show = (now: number) => showAll({ leads } as Config, proposals,
-    { chat: { postMessage, update: async () => {} } }, now, fires);
-  return { proposals, approve, runner, postMessage, show };
+    { chat: { postMessage, update } }, now, fires);
+  return { proposals, approve, runner, postMessage, update, show };
 }
 
 it('an approved start is lost because two leads are busy', async () => {
@@ -551,14 +553,14 @@ async function watch(runs: number | string = 10, stopped = 'done', finishFirst =
   leads.builders = ['Builder[bot]'];
   leads.run = { out_path: folder, workdir: join(folder, 'work'), timeout_s: 600, brief_path: 'brief',
     brief_sha256: '0'.repeat(64), max_steps: 50 };
-  const { proposals, show, postMessage, approve, runner } = starts();
+  const { proposals, show, postMessage, update, approve, runner } = starts();
   const duration = typeof runs === 'string' ? { until: runs } : { runs };
   const row = proposals.add('Ev-watch', JSON.stringify({ kind: 'lead_start', repo: track.repo, number: 7, ...duration }),
     { channel: 'C', thread: '1' }, 0, 60_000)!;
   proposals.setCard(row.id, 'card');
   proposals.decide(row.id, 'approved', 'UAPPROVER', 1);
   await start(leads, fires, proposals, () => ({ routine: ok, reach: up }), 2);
-  const end = (minute: number, details: { more?: boolean; action_count?: number } = {}) => {
+  const end = (minute: number, details: { more?: boolean; action_count?: number; awaits?: string[] } = {}) => {
     const id = fires.live()[0]!.fire_id;
     fires.move(id, ['running'], 'ended', { ended_at: minute * MIN, stopped, ...details });
     fires.setOutcome(id, 'applied');
@@ -573,7 +575,7 @@ async function watch(runs: number | string = 10, stopped = 'done', finishFirst =
     for (const response of changes) fetch.mockResolvedValueOnce(response);
     return check(leads, fires, comments(token), openItems(token), minute * MIN, proposals);
   };
-  return { pass, end, fetch, info, warn, proposals, show, postMessage, approve, runner, id: row.id, track };
+  return { pass, end, fetch, info, warn, proposals, show, postMessage, update, approve, runner, id: row.id, track };
 }
 
 it('waiting preserves all ten runs and backs off from settlement to four hours, resetting after success', async () => {
@@ -843,6 +845,33 @@ it.each([
 const closedItem = (number: number, minute: number) =>
   ({ ...sub(number, minute), state: 'closed', closed_at: time(minute) });
 
+it.each([
+  ['a change that nothing waits for starts a run of its own, or is lost', [closedItem(1, 11), sub(2)], {}, 360, ['closed 1']],
+  ['a change that the last run waits for is gathered too', [closedItem(1, 11), closedItem(3, 15), sub(2)], {}, 21, ['closed 1', 'closed 3']],
+  ['an urgent issue is gathered', [closedItem(1, 11), sub(2), { ...sub(4, 12), created_at: time(12), labels: [{ name: 'p0' }] }], {}, 21, ['closed 1', 'added 4']],
+  ['an added issue without an urgent label hurries', [sub(2), { ...sub(4, 12), created_at: time(12), labels: [{ name: 'P2' }] }], {}, 360, ['added 4']],
+  ['more waits with the rest', [closedItem(1, 11), sub(2)], { more: true, action_count: 1 }, 21, ['closed 1', 'more null']],
+  ['a lead without the setting gathers', [closedItem(1, 11), sub(2)], { gather: false }, 21, ['closed 1']],
+  ['a run without rows gathers', [closedItem(1, 11), sub(2)], { rows: false }, 21, ['closed 1']],
+] as const)('%s', async (_name, items, last, starts, reasons) => {
+  const { pass, end, proposals } = await watch(5, 'done', false);
+  try {
+    const { rows = true, gather = true, ...details } = last as { rows?: boolean; gather?: boolean };
+    if (gather) Object.assign(leads, { gather_minutes: 360, urgent_labels: ['P0'] });
+    end(1, { ...details, ...rows ? { awaits: ['example/strategy#3'] } : {} });
+    // Each check sees a changed item once, and keeps why it matters in the database.
+    const changed = items.filter((item) => item.updated_at !== time(0));
+    expect(await pass(16, [...items], ...changed.map(() => changes(null)))).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+    for (const minute of [starts, starts + 1]) {
+      expect(fires.live()).toHaveLength(0);
+      expect(await pass(minute, [...items])).toBe(true);
+      if (starts === 21 || minute > starts) break;
+    }
+    expect(runReasons(fires.live()[0]!).map(({ reason, item }) => `${reason} ${item && item.split('#')[1]}`)).toEqual(reasons);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
 it('merges before and during a manual run wait for deployment even if no check saw them close', async () => {
   const { pass, end, proposals } = await watch();
   try {
@@ -1060,8 +1089,37 @@ it('a time-out on Monday stops the track for the week', async () => {
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
+it('the person who started a lead for days is notified of every run', async () => {
+  const { proposals, pass, show, postMessage, update, end } = await watch('1970-01-07', 'Wrote <one> issue.');
+  const claim = (minute: number) => fires.claimRun(fires.live()[0]!.fire_id, minute * MIN);
+  try {
+    claim(0);
+    await show(1);
+    end(1);
+    await show(2 * MIN);
+    await pass(21, [sub(1)]);
+    await pass(41, [sub(1), sub(2)]);
+    claim(41);
+    await show(42 * MIN);
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(update.mock.calls.filter(([line]) => line.ts !== 'card').map(([line]) => line.text)).toEqual(
+      ['Wrote &lt;one&gt; issue.', expect.stringContaining('is at work')]);
+    // Somebody deleted the line: the next pass writes a new one and ends with the newest step.
+    end(43);
+    await pass(63, [sub(1), sub(2)]);
+    await pass(83, [sub(1), sub(2), sub(3)]);
+    claim(83);
+    update.mockRejectedValueOnce(Object.assign(new Error(), { data: { error: 'message_not_found' } }));
+    expect(await show(84 * MIN)).toBe(false);
+    expect(await show(85 * MIN)).toBe(true);
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Wrote &lt;one&gt; issue.' }));
+    expect(update.mock.calls.at(-1)![0].text).toContain('is at work: example/strategy#3 was added');
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
 it('a broken lead stops for good, runs without a pause, or nobody hears of it', async () => {
-  const { proposals, pass, info, show, postMessage, end, id } = await watch('1970-01-07');
+  const { proposals, pass, info, show, update, end, id } = await watch('1970-01-07');
   const tracks = () => (info.mock.calls.map(([line]) => line as { event: string; tracks?: { needs: unknown[] }[] })
     .filter((line) => line.event === 'lead_tracks').at(-1)!.tracks![0]!.needs);
   const fail = (minute: number, error = 'model_timeout') =>
@@ -1074,7 +1132,7 @@ it('a broken lead stops for good, runs without a pause, or nobody hears of it', 
     await pass(52, []);
     fail(53, 'lead_reply_invalid');
     await show(53 * MIN);
-    expect(postMessage.mock.calls.at(-1)![0].text).toContain(
+    expect(update.mock.calls.at(-1)![0].text).toContain(
       `That is failure 2 in a row. It tries again by itself, at the earliest at <!date^${113 * 60}^`);
     // Not even a new reason shortens the pause, and the lead's need is listed meanwhile.
     await pass(112, [sub(1)]);
@@ -1102,7 +1160,7 @@ it('a broken lead stops for good, runs without a pause, or nobody hears of it', 
     await pass(337, []);
     fail(10_075);
     await show(10_076 * MIN);
-    expect(postMessage.mock.calls.at(-1)![0].text).toContain('That is failure 3 in a row. The approval ends before the next try');
+    expect(update.mock.calls.at(-1)![0].text).toContain('That is failure 3 in a row. The approval ends before the next try');
     expect([2, 3, 6, 7, 40].map((failed) => failurePause(failed) / (60 * MIN))).toEqual([1, 2, 16, 24, 24]);
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });

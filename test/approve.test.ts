@@ -51,7 +51,7 @@ function slackClient() {
   let ts = 0;
   const postMessage = vi.fn<(args: { text: string; blocks?: unknown[] }) => Promise<{ ts: string }>>(
     async () => ({ ts: `200.00000${++ts}` }));
-  const update = vi.fn<(args: { ts: string; blocks: unknown[] }) => Promise<unknown>>(async () => ({ ok: true }));
+  const update = vi.fn<(args: { ts: string; blocks?: unknown[] }) => Promise<unknown>>(async () => ({ ok: true }));
   return { postMessage, update, client: { chat: { postMessage, update } } };
 }
 
@@ -443,7 +443,7 @@ describe('host writes', () => {
     await showAll(config, store, slack.client);
     await showAll(config, store, slack.client);
     expect(slack.update).toHaveBeenCalledTimes(2);
-    expect(shown(slack.update.mock.calls[1]![0].blocks)).toContain('Failed: unit_not_allowed');
+    expect(shown(slack.update.mock.calls[1]![0].blocks!)).toContain('Failed: unit_not_allowed');
   });
 
   it('removing the host configuration cannot strand a unit outcome already queued', async () => {
@@ -457,7 +457,7 @@ describe('host writes', () => {
     result(row, { outcome: 'done', state: 'finished' });
     await keepShowing(config, slack.client)();
     expect(store.get(row.id)).toMatchObject({ status: 'done', unit_state: 'finished' });
-    expect(shown(slack.update.mock.calls[0]![0].blocks)).toContain('finished');
+    expect(shown(slack.update.mock.calls[0]![0].blocks!)).toContain('finished');
   });
 
   it.each(['unit_failed', 'unit_unread', 'unit_not_allowed'])('the card says done while the job failed (%s)', async (reason) => {
@@ -469,7 +469,7 @@ describe('host writes', () => {
     result(row, { outcome: 'failed', reason });
     expect(await act(config, store, undefined, slack.client)).toBe(false);
     expect(store.get(row.id)).toMatchObject({ status: 'failed', error: reason });
-    expect(shown(slack.update.mock.calls[0]![0].blocks)).toContain(`Failed: ${reason}`);
+    expect(shown(slack.update.mock.calls[0]![0].blocks!)).toContain(`Failed: ${reason}`);
   });
 
   it('close_is_dropped_on_the_way', async () => {
@@ -702,6 +702,86 @@ describe('one card for the leads of several tracks', () => {
       authors: ['lead-bot'], silent_minutes: 60, max_live: 3, max_runs_per_day: 40 };
     vi.spyOn(log, 'warn').mockImplementation(() => log);
   });
+
+  const start = { kind: 'lead_start', ...tracks[0] };
+  const link = (ts: string) => `https://chat.example/archives/${event.channel}/p${ts.replace('.', '')}`;
+
+  it('links each individual lead card once and skips the batch card', async () => {
+    propose({ 'a.json': { ...starts, tracks: tracks.slice(0, 2) } });
+    const getPermalink = vi.fn(async ({ message_ts }: { message_ts: string }) => ({ permalink: link(message_ts) }));
+    const client = { chat: { ...slackClient().client.chat, getPermalink } };
+    await collect(config, store, client, event, now);
+    expect(getPermalink).not.toHaveBeenCalled();
+    decide(config, store, click(pending()), now);
+    await collect(config, store, client, event, now);
+    const timestamps = ['200.000002', '200.000003'];
+    expect(getPermalink.mock.calls).toEqual(timestamps.map((message_ts) => [{ channel: event.channel, message_ts }]));
+    expect(store.approved('lead_start')).toMatchObject(timestamps.map((card_ts) => ({ card_ts, card_permalink: link(card_ts) })));
+  });
+
+  it('a missing timestamp retries the post, but a missing lookup method does not', async () => {
+    propose({ 'a.json': start });
+    const { client, postMessage } = slackClient();
+    const getPermalink = vi.fn();
+    await collect(config, store, { chat: { ...client.chat, postMessage: async () => ({}), getPermalink } }, event, now);
+    expect(pending()).toMatchObject({ card_ts: null, card_permalink: null });
+    expect(log.warn).toHaveBeenCalledWith(expect.objectContaining({ event: 'card_post_failed' }));
+    await collect(config, store, client, event, now);
+    await collect(config, store, { chat: { ...client.chat, getPermalink } }, event, now);
+    expect(pending()).toMatchObject({ card_ts: '200.000001', card_permalink: null });
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(getPermalink).not.toHaveBeenCalled();
+  });
+
+  it('a failed lookup keeps the timestamp and never retries either Slack call', async () => {
+    propose({ 'a.json': start });
+    const postMessage = vi.fn(async () => ({ ts: '100.000001' }));
+    let atLookup: Row | undefined;
+    const getPermalink = vi.fn(async () => {
+      atLookup = pending();
+      throw new Error('outside text');
+    });
+    const client = { chat: { postMessage, getPermalink, update: vi.fn() } };
+    for (let i = 0; i < 3; i++) await collect(config, store, client, event, now);
+    expect(atLookup).toMatchObject({ card_ts: '100.000001', card_permalink: null });
+    expect(pending()).toEqual(atLookup);
+    expect(postMessage).toHaveBeenCalledTimes(1);
+    expect(getPermalink).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(vi.mocked(log.warn).mock.calls)).not.toContain('outside text');
+  });
+
+  it('migration skips old starts even if one still needs its card', async () => {
+    const posted = store.add('posted', JSON.stringify(start), event, now, now + 1000)!;
+    store.setCard(posted.id, '100.000001');
+    store.add('waiting', JSON.stringify(start), event, now, now + 1000);
+    store.close();
+    const db = new DatabaseSync(config.state_path);
+    db.exec('ALTER TABLE proposals DROP COLUMN card_permalink; ALTER TABLE proposals DROP COLUMN lookup_permalink');
+    db.close();
+    store = new Proposals(config.state_path);
+    const getPermalink = vi.fn();
+    await collect(config, store, { chat: { ...slackClient().client.chat, getPermalink } }, event, now);
+    expect(rows()).toMatchObject([{ card_ts: '100.000001', card_permalink: null }, { card_ts: '200.000001', card_permalink: null }]);
+    expect(getPermalink).not.toHaveBeenCalled();
+  });
+
+  it('a late lookup cannot attach the old link to a replacement card', async () => {
+    propose({ 'a.json': start });
+    const getPermalink = async () => {
+      store.setCard(pending().id, '101.000001');
+      return { permalink: link('100.000001') };
+    };
+    await collect(config, store, { chat: { postMessage: async () => ({ ts: '100.000001' }), getPermalink, update: vi.fn() } }, event, now);
+    expect(pending()).toMatchObject({ card_ts: '101.000001', card_permalink: null });
+  });
+
+  it.each(['', 'http://chat.example/card', 'https://', 'https://chat.example/bad link', 'https://user@chat.example/card',
+    'https://chat.example/a\u0000b', 'https://chat.example/%xx', 'https://chat.example/a"b'])(
+    'a bad permalink leaves the posted card unlinked (%s)', async (permalink) => {
+      propose({ 'a.json': start });
+      await collect(config, store, { chat: { ...slackClient().client.chat, getPermalink: async () => ({ permalink }) } }, event, now);
+      expect(pending()).toMatchObject({ card_ts: '200.000001', card_permalink: null });
+    });
 
   it('one bad track among good ones is refused whole, before anything is stored', async () => {
     // The config may list one issue under two spellings.

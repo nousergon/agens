@@ -172,7 +172,8 @@ function readOne(path: string, config: Config, now: number): Intake {
 type Status = 'pending' | 'approved' | 'rejected' | 'expired' | 'delivery_unknown' | 'done' | 'failed';
 export type Row = {
   id: string; kind: Action['kind']; repo: string; content: string; sha256: string; channel: string; thread: string;
-  card_ts: string | null; created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
+  card_ts: string | null; card_permalink: string | null; lookup_permalink: number | null;
+  created_at: number; expires_at: number; status: Status; decided_by: string | null; decided_at: number | null;
   lead_checked_at?: number | null; unit_state: string | null; url: string | null; error: string | null; shown: string | null;
 };
 export const UNATTENDED = 'unattended';
@@ -211,10 +212,11 @@ export class Proposals {
         id TEXT PRIMARY KEY REFERENCES proposals(id), directory TEXT NOT NULL, staged TEXT NOT NULL, posting_at INTEGER
       ) STRICT;
     `);
-    // The last shown lead outcome, and the lease shared by serving and one-shot card posters.
+    // Only new lead starts opt into lookup. Even an old proposal still awaiting its card stays out.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
     for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT'],
-      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER']]) {
+      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER'], ['card_permalink', 'TEXT'], ['lookup_permalink', 'INTEGER'],
+      ['line_ts', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
@@ -248,12 +250,12 @@ export class Proposals {
     const id = sha256(`${eventId}\n${hash}`).slice(0, 32);
     // Insert and decide together, before a failed or overlapping intake can leave a listed action pending.
     const inserted = this.db.prepare(`INSERT OR IGNORE INTO proposals (id, kind, repo, content, sha256, channel, thread, card_ts,
-      created_at, expires_at, status, decided_by, decided_at)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
+      created_at, expires_at, lookup_permalink, status, decided_by, decided_at)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN unattended THEN 'approved' ELSE 'pending' END,
         CASE WHEN unattended THEN ? END, CASE WHEN unattended THEN ? END
       FROM (SELECT COUNT(*) < ? AND ? > ? AS unattended FROM proposals WHERE decided_by = ? AND decided_at > ?)`)
       .run(id, action.kind, 'repo' in action ? action.repo : '', content, hash, where.channel, where.thread, where.silent ? NO_CARD : null, now, expiresAt,
-        UNATTENDED, now,
+        action.kind === 'lead_start' ? 1 : null, UNATTENDED, now,
         unattendedLimit ?? 0, expiresAt, now, UNATTENDED, now - 3_600_000);
     return inserted.changes === 1 ? this.get(id) : undefined;
   }
@@ -284,7 +286,21 @@ export class Proposals {
   }
 
   setCard(id: string, ts: string): void {
-    this.db.prepare('UPDATE proposals SET card_ts = ?, card_posting_at = NULL WHERE id = ?').run(ts, id);
+    this.db.prepare(`UPDATE proposals SET card_ts = ?, card_posting_at = NULL,
+      card_permalink = CASE WHEN card_ts = ? THEN card_permalink END WHERE id = ?`).run(ts, ts, id);
+  }
+
+  setCardPermalink(id: string, ts: string, permalink: string): void {
+    this.db.prepare('UPDATE proposals SET card_permalink = ? WHERE id = ? AND card_ts = ?').run(permalink, id, ts);
+  }
+
+  // The one message in a start's thread that tells of its runs.
+  line(id: string): string | null {
+    return (this.db.prepare('SELECT line_ts FROM proposals WHERE id = ?').get(id) as { line_ts: string | null } | undefined)?.line_ts ?? null;
+  }
+
+  setLine(id: string, ts: string | null): void {
+    this.db.prepare('UPDATE proposals SET line_ts = ? WHERE id = ?').run(ts, id);
   }
 
   // One-shot: only a pending, unexpired proposal can be decided, so a second click changes nothing.
@@ -300,8 +316,8 @@ export class Proposals {
         const content = canonical(start);
         const hash = sha256(content);
         this.db.prepare(`INSERT INTO proposals (id, kind, repo, content, sha256, channel, thread,
-          created_at, expires_at, status, decided_by, decided_at)
-          SELECT ?, ?, ?, ?, ?, channel, '', decided_at, expires_at, 'approved', decided_by, decided_at FROM proposals WHERE id = ?`)
+          created_at, expires_at, lookup_permalink, status, decided_by, decided_at)
+          SELECT ?, ?, ?, ?, ?, channel, '', decided_at, expires_at, 1, 'approved', decided_by, decided_at FROM proposals WHERE id = ?`)
           .run(sha256(`${id}\n${hash}`).slice(0, 32), start.kind, start.repo, content, hash, id);
       }
       this.db.exec('COMMIT');

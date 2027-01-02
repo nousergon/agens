@@ -1,10 +1,9 @@
 import type { ToolSet } from 'ai';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { closeSync, linkSync, openSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { secret, type Config } from './config.js';
-import type { Fire } from './lead.js';
 
 const id = () => randomBytes(8).toString('hex');
 const nanos = (ms: number) => String(BigInt(ms) * 1_000_000n);
@@ -24,16 +23,30 @@ type Fields = Record<string, unknown>;
 type Span = { name: string; started: number; ended: number; fields: Fields };
 export type Trace = ReturnType<typeof start>;
 
+function resultCounts(input: unknown) {
+  const counts = new Map<string, number>();
+  if (!Array.isArray(input)) return counts;
+  for (const message of input) {
+    if (message?.role !== 'tool' || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part?.type !== 'tool-result' || typeof part.toolCallId !== 'string') continue;
+      counts.set(part.toolCallId, (counts.get(part.toolCallId) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
 function attributes(name: string, fields: Fields, secrets: string[]) {
   const redact = (text: string) => secrets.reduce((s, value) => s.replaceAll(value, '***'), text);
   const result: { key: string; value: Fields }[] = [{ key: 'gen_ai.operation.name', value: { stringValue: name } }];
   for (const [key, value] of Object.entries(fields)) {
     if (value === undefined) continue;
+    if (fields['agens.unsent'] && (key === 'gen_ai.tool.call.arguments' || key === 'gen_ai.tool.call.result')) continue;
     // The facts about the run stay readable: a fire, a track or a model can have a long name with a digit.
     const clean = name === 'invoke_agent' || key === 'gen_ai.request.model' ? redact : (text: string) => mask(redact(text));
     if (typeof value === 'number' && key.startsWith('gen_ai.usage.')) {
       result.push({ key, value: { intValue: String(value) } });
-    } else if (key === 'agens.router_trace') {
+    } else if (key === 'agens.router_trace' || key === 'agens.unsent') {
       result.push({ key, value: { boolValue: value } });
     } else {
       // The SDK can include a thrown tool's message in the next step's input.
@@ -61,11 +74,13 @@ function attributes(name: string, fields: Fields, secrets: string[]) {
 }
 
 // Keep the original values until all sandbox credentials (including renewed ones) are known.
-export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
-  const traceId = createHash('sha256').update('agens-lead:' + fire.fire_id).digest('hex').slice(0, 32);
+export function start(traceId: string, filename: string, rootFields: Fields, config?: Config) {
+  // W3C Trace Context reserves the all-zero trace id.
+  if (typeof traceId !== 'string' || !/^[0-9a-f]{32}$/.test(traceId) || traceId === '0'.repeat(32)) throw new TypeError();
   const root = id();
   const started = Date.now();
   const spans: Span[] = [];
+  const calls = new Map<string, Fields[]>();
   const secrets = new Set<string>();
   const hide = (value: string) => { if (value) secrets.add(value); };
   for (const name of ['CLAUDE_CODE_OAUTH_TOKEN', config?.router.key_env, ...Object.values(config?.bash?.env ?? {})]) {
@@ -81,7 +96,8 @@ export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
       const execute = definition.execute;
       wrapped[name] = !execute ? definition : { ...definition, execute: async (input, options) => {
         const started = Date.now();
-        const fields: Fields = { 'gen_ai.tool.name': name, 'gen_ai.tool.call.id': options.toolCallId,
+        const callId = options.toolCallId;
+        const fields: Fields = { 'gen_ai.tool.name': name, 'gen_ai.tool.call.id': callId, 'agens.unsent': true,
           'gen_ai.tool.call.arguments': input };
         try {
           const result = await execute(input, options);
@@ -91,6 +107,13 @@ export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
           fields['error.type'] = error instanceof Error ? error.constructor.name : 'Error';
           throw error;
         } finally {
+          if (typeof callId === 'string' && callId.trim()) {
+            const group = calls.get(callId) ?? [];
+            // Invalid calls can have a result without an execution. Never count a result already in this step's input.
+            const prior = resultCounts(options.messages).get(callId) ?? 0;
+            group[Math.max(group.length, prior)] = fields;
+            calls.set(callId, group);
+          }
           spans.push({ name: 'execute_tool', started, ended: Date.now(), fields });
         }
       } };
@@ -98,12 +121,22 @@ export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
     return wrapped;
   }
 
+  function answered(fields: Fields) {
+    delete fields['agens.unsent'];
+  }
+
   return {
     hide, tools,
     traceparent: `00-${traceId}-${root}-01`,
     model: config?.router.model,
     routerTrace: false,
+    planAnswered() {
+      for (const group of calls.values()) group.forEach(answered);
+    },
     chat(started: number, input: unknown, text: string, usage?: Fields) {
+      for (const [callId, count] of resultCounts(input)) {
+        calls.get(callId)?.slice(0, count).forEach(answered);
+      }
       spans.push({ name: 'chat', started, ended: Date.now(), fields: {
         'gen_ai.request.model': this.model, 'gen_ai.input.messages': input,
         'gen_ai.output.messages': [{ role: 'assistant', content: text }],
@@ -121,16 +154,16 @@ export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
           scopeSpans: [{ scope: { name: 'agens' }, spans: [span] }] });
       }
       const run = line({ name: 'invoke_agent', started, ended: Date.now(), fields: {
-        'agens.fire': fire.fire_id, 'agens.track': fire.track, 'gen_ai.request.model': this.model,
+        ...rootFields, 'gen_ai.request.model': this.model,
         'agens.status': status, 'error.type': error, 'agens.router_trace': this.routerTrace,
       } }, true);
       const data = gzipSync([run, ...spans.map((span) => line(span, false))].join('\n') + '\n');
       const temp = join(folder, '.' + root + '.tmp');
-      // Atomic publication like rename, with no replacement if the host already has this fire's trace.
+      // Atomic publication like rename, with no replacement if the file already exists.
       const fd = openSync(temp, 'wx', 0o600);
       try {
         try { writeFileSync(fd, data); } finally { closeSync(fd); }
-        linkSync(temp, join(folder, `trace-${fire.fire_id}.jsonl.gz`));
+        linkSync(temp, join(folder, filename));
       } finally {
         rmSync(temp, { force: true });
       }

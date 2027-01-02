@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -7,7 +8,7 @@ import { loadRole, pinnedFile, refuseReadableWriteToken, repoName } from './conf
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import { comment, createIssue, editIssue } from './lead-files.js';
-import { Fires, runReasons, trackRepos, type Track } from './lead.js';
+import { Fires, runReasons, trackRepos, type Fire, type Track } from './lead.js';
 import { trackKey } from './proposal.js';
 import { router } from './router.js';
 import type { Router } from './router.js';
@@ -37,10 +38,20 @@ export const plan = z.strictObject({
   actions: z.array(z.union([actions('kind'), actions('action')])).max(20),
   stopped: z.string().min(1).max(500),
 });
+// What the lead's waiting rows name, as `owner/repo#number`. The lead writes `on` as it likes: a name without its owner or repository
+// is one beside the track, and a row that names no issue waits for a person.
+function awaited(rows: z.infer<typeof plan>['rows'], track: Track): string[] | undefined {
+  const [owner] = track.repo.split('/');
+  // No rows at all tell nothing about what the run waits for.
+  return !rows?.length ? undefined : [...new Set(rows.filter((row) => row.state === 'waits').flatMap(({ on = '' }) =>
+    [...on.matchAll(/(?<![\w./-])(?:(?:([A-Za-z0-9-]+)\/)?([\w.-]+))?#([1-9]\d*)\b/g)].map(([, by = owner, repo, number]) =>
+      trackKey({ repo: repo ? `${by}/${repo}` : track.repo, number: Number(number) }).toLowerCase())))];
+}
+
 type LeadResult = Omit<z.infer<typeof plan>, 'more' | 'rows'> & { fire: string; track: string; served: string | null };
 const replyFormat = '\n\n## Reply format\nReply with one JSON object matching this schema. Each action is flat and tagged by `kind`.\n'
   + '`rows`: every open piece of work on the track. `ready`: an open issue or change covers it. `written`: this reply does. '
-  + '`waits` and `person`: `on` names the change or the person. `next`: you could plan it now, and a later run will.\n'
+  + '`waits` and `person`: `on` names the change, as `owner/repo#number`, or the person. `next`: you could plan it now, and a later run will.\n'
   + '`more`: true only if there is work that you could plan now and had no room for.\n'
   + JSON.stringify(z.toJSONSchema(plan));
 
@@ -87,6 +98,11 @@ function leaves(issues: readonly z.core.$ZodIssue[], base: PropertyKey[]): strin
   });
 }
 
+function leadTrace(fire: Fire, config: Config) {
+  const traceId = createHash('sha256').update('agens-lead:' + fire.fire_id).digest('hex').slice(0, 32);
+  return start(traceId, `trace-${fire.fire_id}.jsonl.gz`, { 'agens.fire': fire.fire_id, 'agens.track': fire.track }, config);
+}
+
 function writeTrace(trace: Trace, folder: string, fire: string, status: string, error?: string) {
   try {
     trace.write(folder, status, error);
@@ -102,7 +118,7 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
   const fires = new Fires(config.state_path);
   try {
     if (!fires.claimRun(fireId, Date.now())) throw new FixedError('lead_run_held');
-    const trace = start(fires.get(fireId)!, config);
+    const trace = leadTrace(fires.get(fireId)!, config);
     let state: State | undefined;
     let toolbox: Toolbox | undefined;
     try {
@@ -146,7 +162,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const fire = fires.get(fireId);
   const target = fire && leads.tracks.find((listed) => trackKey(listed) === fire.track);
   if (!fire || fire.status !== 'running' || target?.runner !== 'api') throw new FixedError('unknown_fire');
-  const trace = recorder ?? start(fire, config);
+  const trace = recorder ?? leadTrace(fire, config);
   const signal = AbortSignal.timeout(settings.timeout_s * 1000);
   // The reply is kept, not sent: the host applies the plan only after the checks below pass.
   const saved = state.leadModel(fire.track);
@@ -170,17 +186,20 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const tried = outcome.attempt ? [{ ...outcome.attempt, leadOverride: !!saved }] : [];
   fires.recordModels(fireId, outcome.served, tried);
   let error = outcome.status === 'delivered' ? undefined : outcome.error ?? 'lead_run_failed';
-  let details: { item?: number; stopped: string; action_count: number; more: boolean } | undefined;
+  let details: { item?: number; stopped: string; action_count: number; more: boolean; awaits?: string[] } | undefined;
   const written: string[] = [];
   if (!error) {
     try {
       // A retry after a crash finds the reply stored rather than delivered again.
-      const { rows = [], more = false, ...result } = parseReply(outcome.reply || '', target);
+      const { rows: given, more = false, ...result } = parseReply(outcome.reply || '', target);
+      const rows = given ?? [];
+      const awaits = awaited(given, target);
       const named = Number(/#(\d+)\b/.exec(result.stopped)?.[1]);
       const item = Number.isSafeInteger(named) && named > 0 ? named
         : result.actions.findLast((action) => 'number' in action)?.number;
       log.info({ event: 'lead_rows', fire: fireId, track: fire.track, rows });
-      details = { more: more || rows.some(({ state }) => state === 'next'), stopped: result.stopped, action_count: result.actions.length, ...item ? { item } : {} };
+      details = { more: more || rows.some(({ state }) => state === 'next'), stopped: result.stopped, action_count: result.actions.length,
+        ...item ? { item } : {}, ...awaits ? { awaits } : {} };
       // A fire a person settled, or one that was called stopped, while the model worked gets nothing to apply.
       if (!['running', 'silent'].includes(fires.get(fireId)?.status ?? '')) throw new FixedError('lead_fire_settled');
       const name = `${fireId}.json`;

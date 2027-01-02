@@ -12,6 +12,7 @@ import { codexFolder, secret } from './config.js';
 import type { Config } from './config.js';
 import { FixedError, failure } from './errors.js';
 import { installationToken } from './github.js';
+import { hideCredential, traceFolder } from './router.js';
 import { log } from './runtime.js';
 import { noteTool } from './wiki.js';
 import { reportTool } from './report.js';
@@ -33,7 +34,7 @@ export type Toolbox = { tools(event_id?: string, requester?: string): ToolSet; m
 type ToolFailures = { failed: number; window_s: number; last?: string };
 export const FAILURE_WINDOW_S = 3600;
 
-// Tool output is untrusted text sent to the model and recorded in lead traces. The log line
+// Tool output is untrusted text sent to the model and recorded in private traces. The log line
 // carries the exit code, duration and truncation, never the command or its output.
 export function toolbox(executor: Executor, max_steps: number, extra: ToolSet = {}, clock = () => Date.now()): Toolbox {
   const failed: { at: number; reason: string }[] = [];
@@ -94,7 +95,7 @@ export function capture(stream: Readable) {
 
 // What this process reads that holds credentials, configuration or private state. None is readable in the sandbox,
 // even under a read path: every `*_FILE` credential, the config file, the role, job and wiki prompt files and the
-// directories that hold them, Codex's sign-in folder, the database and the health file. The files are not writable either.
+// directories that hold them, Codex's sign-in folder, traces, the database and the health file. The files are not writable either.
 function runtimeFiles(config: Config, configPath: string) {
   const literal = (paths: (string | undefined)[]) => paths.filter((path) => path !== undefined && path !== '')
     .map((path) => ({ path: resolve(path!), literal: true as const }));
@@ -103,7 +104,8 @@ function runtimeFiles(config: Config, configPath: string) {
   const sources = [configPath, config.context_path, config.policy_context_path,
     ...Object.values(config.jobs ?? {}).map((job) => job.prompt_path), config.wiki?.prompt_path];
   const files = literal([...credentials, ...state, ...sources, config.health_path]);
-  const directories = literal([codexFolder(config.state_path), ...sources.map((path) => path && dirname(resolve(path)))]);
+  const directories = literal([codexFolder(config.state_path), traceFolder(config.state_path),
+    ...sources.map((path) => path && dirname(resolve(path)))]);
   return { files, directories };
 }
 
@@ -168,7 +170,8 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   const run = async (command: string, signal: AbortSignal, event_id?: string, record = true,
     minted: Record<string, string> = {}): Promise<Run> => {
     const credentials = { ...Object.fromEntries(Object.entries(settings.env).map(([name, from]) => [name, secret(from)])), ...minted };
-    if (hide) Object.values(credentials).forEach(hide);
+    const redact = hide ?? hideCredential.getStore();
+    if (redact) Object.values(credentials).forEach(redact);
     const env = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: workdir, LANG: 'C.UTF-8', ...credentials };
     const script = `ulimit -v ${settings.memory_mb * 1024} || exit 125\n${command}`;
     // The runtime records each refused connection under this call's key.

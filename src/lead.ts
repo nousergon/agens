@@ -29,7 +29,7 @@ export type Fire = { fire_id: string; track: string; status: Status; session_url
   ended_at: number | null; error: string | null; error_detail: SandboxDetail | null; proposal: string | null;
   outcome: string | null; posted: string | null; silenced_at: number | null;
   decision: string | null; stopped: string | null; action_count: number | null; run_claimed_at?: number | null;
-  more?: number | null; refused_count?: number; reasons?: string | null; watch?: string | null;
+  more?: number | null; awaits?: string | null; refused_count?: number; reasons?: string | null; watch?: string | null;
   open_items?: number | null; newest_item_at?: string | null; served?: string | null; tried?: string | null };
 export type Comment = { body: string; author: string; at: number; edit?: boolean; bot?: boolean };
 
@@ -99,7 +99,7 @@ export class Fires {
     const columns = this.db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[];
     for (const [name, type] of [['served', 'TEXT'], ['tried', 'TEXT'], ['run_claimed_at', 'REAL'], ['proposal', 'TEXT'], ['outcome', 'TEXT'], ['posted', 'TEXT'],
       ['silenced_at', 'REAL'], ['error_detail', 'TEXT'], ['item', 'INTEGER'], ['decision', 'TEXT'], ['notice', 'TEXT'],
-      ['reasons', 'TEXT'], ['watch', 'TEXT'], ['more', 'INTEGER'], ['refused_count', 'INTEGER NOT NULL DEFAULT 0'],
+      ['reasons', 'TEXT'], ['watch', 'TEXT'], ['more', 'INTEGER'], ['awaits', 'TEXT'], ['refused_count', 'INTEGER NOT NULL DEFAULT 0'],
       ['stopped', 'TEXT'], ['action_count', 'INTEGER'], ['open_items', 'INTEGER'], ['newest_item_at', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
@@ -263,14 +263,15 @@ export class Fires {
   // (a settle that landed while it waited on GitHub). False when the fire had already moved.
   move(fire: string, from: readonly Status[], status: Status,
        fields: { session_url?: string; ended_at?: number; error?: string; error_detail?: SandboxDetail;
-         item?: number; stopped?: string; action_count?: number; more?: boolean } = {}): boolean {
+         item?: number; stopped?: string; action_count?: number; more?: boolean; awaits?: string[] } = {}): boolean {
     const stopped = status === 'ended' ? fields.stopped : undefined;
     const actionCount = status === 'ended' ? fields.action_count : undefined;
     return this.db.prepare(`UPDATE lead_fires SET status = ?, session_url = COALESCE(?, session_url), ended_at = ?,
-      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?, stopped = ?, action_count = ?, more = ?
+      error = ?, error_detail = ?, item = COALESCE(?, item), decision = ?, stopped = ?, action_count = ?, more = ?, awaits = ?
       WHERE fire_id = ? AND status IN (SELECT value FROM json_each(?))`).run(status,
       fields.session_url ?? null, fields.ended_at ?? null, fields.error ?? null, fields.error_detail ?? null,
-      fields.item ?? null, decisionCode(stopped), stopped ?? null, actionCount ?? null, status === 'ended' && fields.more ? 1 : null, fire,
+      fields.item ?? null, decisionCode(stopped), stopped ?? null, actionCount ?? null, status === 'ended' && fields.more ? 1 : null,
+      status === 'ended' && fields.awaits ? JSON.stringify(fields.awaits) : null, fire,
       JSON.stringify(from)).changes === 1;
   }
 
@@ -952,7 +953,15 @@ async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSum
   const empty = !open.size && !!prior?.empty;
   if (!open.size && !empty && !Object.keys(held).length) reasons.push({ reason: 'empty', item: null });
   if (now - since >= DAY) reasons.push({ reason: 'daily', item: null });
-  let ready = reasons.length > 0;
+  // Without a list of what the last run waits for, nothing says which reason is worth a run of its own.
+  const awaits = leads.gather_minutes === undefined || !last.awaits ? null : JSON.parse(last.awaits) as string[];
+  const urgent = new Set(leads.urgent_labels?.map((label) => label.toLowerCase()));
+  const hurried = new Set(summary.items.filter((row) => row.labels?.some(({ name }) => urgent.has(name.toLowerCase())))
+    .map((row) => trackKey({ repo: row.repository_url, number: row.number }).toLowerCase()));
+  const waits = ({ reason, item }: Reason) => awaits !== null && (reason === 'added' ? !hurried.has(item!)
+    : (reason === 'live' || reason === 'closed') && !awaits.includes(item!));
+  let ready = reasons.some((entry) => !waits(entry))
+    || (reasons.length > 0 && now - since >= leads.gather_minutes! * MINUTE);
   // An unreadable file cannot prove that a previously delivered pair disappeared.
   const pairs = new Map<string, z.infer<typeof Stuck>['stuck'][number]>();
   for (const entry of stuck ?? []) {
@@ -1084,6 +1093,7 @@ const repoPrefix = `${API}/repos/`;
 const repository = z.string().startsWith(repoPrefix).transform((url) => url.slice(repoPrefix.length)).pipe(repoName);
 const actor = z.object({ login: z.string().min(1) });
 const issue = z.object({ repository_url: repository, number: z.int().positive(), updated_at: dateTime,
+  labels: z.array(z.object({ name: z.string() })).optional(),
   created_at: dateTime, user: actor, pull_request: z.unknown().optional() });
 const SubIssues = z.array(z.discriminatedUnion('state', [
   issue.extend({ state: z.literal('open') }),
