@@ -143,6 +143,14 @@ it('plan_signin_from_file: the sign-in comes from the mounted file, in the envir
   expect(args).not.toContain('file-signin');
 });
 
+it('a plan without a recorder never inherits the parent process trace', async () => {
+  agent('reply');
+  vi.stubEnv('TRACEPARENT', 'inherited');
+  await planReply({ ...base, signal: AbortSignal.timeout(5000) });
+  const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
+  expect(env.TRACEPARENT).toBeUndefined();
+});
+
 it('codex_without_a_claude_signin: a model starts when the deployment has no Claude sign-in; the connector judges it', async () => {
   agent('reply');
   vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN', '');
@@ -279,7 +287,7 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
   const lines = gunzipSync(readFileSync(join(folder, 'trace-example.jsonl.gz'))).toString().trim().split('\n');
   const spans = lines.map((line) => JSON.parse(line).scopeSpans[0].spans[0]);
   expect(spans.map((span) => span.name)).toEqual(['invoke_agent', 'execute_tool', 'execute_tool', 'chat']);
-  expect(spans[0].attributes).toContainEqual({ key: 'agens.router_trace', value: { boolValue: false } });
+  expect(spans[0].attributes).toContainEqual({ key: 'agens.router_trace', value: { boolValue: true } });
   expect(lines[3]).toContain(base.system);
   expect(lines[3]).toContain('Hi back ran bash saved report');
   expect(lines[3]).not.toMatch(/gen_ai.usage|Let me check/);
@@ -288,11 +296,13 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
 it('sends session/cancel before the child sees EOF', async () => {
   const calls = agent('cancel');
   const abort = new AbortController();
-  const pending = planReply({ ...base, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]) });
+  const trace = start({ fire_id: 'cancel', track: 'test' });
+  const pending = planReply({ ...base, trace, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]) });
   const failed = expect(pending).rejects.toThrow('test deadline');
   await expect.poll(calls).toContain('session/prompt');
   abort.abort(new Error('test deadline'));
   await failed;
+  expect(trace.routerTrace).toBe(true);
   expect(calls()).toEqual(['initialize', 'session/new', 'session/prompt', 'session/cancel']);
 });
 
@@ -349,5 +359,6 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
   expect(attempts).toEqual([]);
   const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
   expect(env.KREPIS_CALL_SITE).toBe('reply a__' + 'x'.repeat(71));
+  expect(env.TRACEPARENT).toBe(trace.traceparent);
   expect(inventory.kind(base.model)).toBe('plan');
 });
