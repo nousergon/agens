@@ -41,8 +41,9 @@ async function privateChannel(config: Config, slack: JobSlack, spec: JobSpec, si
 }
 
 const NOTES = {
+  quiet: '[If there is nothing to post, your whole reply must be the one word NOTHING. An empty reply counts as a failed run.]\n\n',
   scheduled: "[Program note, not the person's words. Nobody gets your reply to this run. Do its work and keep in your notes what the person should hear "
-    + 'when they are back. Then reply NOTHING.]\n\n',
+    + 'when they are back.]\n\n',
   returned: "[Program note, not the person's words. The person is just back after an absence, and this run is for your one update to them. Write it from "
     + 'your notes and from what you find now. Leave out what is settled by now or what they have heard already.]\n\n',
 };
@@ -63,7 +64,8 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     silent,
     prepare: async (signal) => {
       await privateChannel(config, slack, spec, signal);
-      return [proposalTurn(config, offer, event_id, todoNote(config, state) + (spec.on_return ? NOTES[spec.on_return] : '') + spec.prompt)];
+      const notes = todoNote(config, state) + (spec.on_return ? NOTES[spec.on_return] : '') + (spec.quiet ? NOTES.quiet : '');
+      return [proposalTurn(config, offer, event_id, notes + spec.prompt)];
     },
     refusal: 'job_channel_not_private',
     // Without a post there is no thread: a card that waits for a tap then stands in the channel itself.
