@@ -10,14 +10,18 @@ import { todoItem } from './state.js';
 import type { Question, State, Tick, TodoStep } from './state.js';
 import { box, fitting, look, note, unticked } from './ticks.js';
 
+const short = z.string().max(300);
+const sentence = z.string().trim().min(1).pipe(short.regex(/^[^\r\n]+$/)).nullish();
 const row = z.object({
   kind: z.enum(['merge', 'ask']), item: todoItem, url: z.string(),
   // The one sentence that the reader gets. Without it the item's title stands there, so that nothing that waits is hidden.
-  say: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullish(),
+  say: sentence,
+  agent: z.boolean().optional(),
+  back: short.regex(/^[^\r\n\v\f\u0085\u2028\u2029]+$/).pipe(z.string().trim().min(1)).nullish(),
   title: z.string().trim().min(1).nullish(),
   command: z.string().min(1).refine((s) => !/[\r\n]/.test(s) && !s.includes('```')).nullable(),
   // What stands still until its reader did it. Without it the item can wait, and nobody is called for it.
-  holds: z.string().trim().min(1).max(300).refine((s) => !/[\r\n]/.test(s)).nullish(),
+  holds: sentence,
   // Where its reader goes for it: a file to download, or the page with the answer.
   link: z.string().nullable(),
   // When the reader can begin with it. Until then it waits under Scheduled, without its command.
@@ -64,7 +68,7 @@ function read(path: string, now: number) {
 }
 
 const group = ({ kind, command }: Row) => kind === 'merge' ? 'Merge' : command ? 'Run' : 'Do';
-const section = ({ done, starts }: Row, now: number) => done ? 'done' : starts && Date.parse(starts) > now ? 'later' : 'now';
+const section = ({ done, agent, starts }: Row, now: number) => done ? 'done' : agent ? 'agent' : starts && Date.parse(starts) > now ? 'later' : 'now';
 const fence = (commands: string[]) => '```\n' + commands.join('\n') + '\n```';
 
 const escape = (text: string) => text.replace(/[\\`*_{}[\]<>#|~&$]/g, '\\$&');
@@ -87,6 +91,8 @@ function together({ merge }: Todo, open: Row[]) {
     commands: [...shared.size ? [[merge!.command, ...shared.values()].join(' ')] : [], ...rows.flatMap((row) => shared.has(row) ? [] : row.command!)] };
 }
 
+const repair = ({ back }: Row) => back ? `Repaired: ${escape(back)}` : '';
+
 /** The whole page below its title. `draw` gives the checkbox of a step from everything that the page tells its reader to do for it. */
 function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) => string, draw: (words: string) => string) {
   const { tell } = todo;
@@ -108,7 +114,7 @@ function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) 
     if (name === 'Merge' && merges.rows.length) {
       const changes = merges.rows.map((row) => {
         const { first, rest } = parts(row);
-        return `- [${escape(first)}](${row.url})${rest && ` ${escape(rest)}`}`;
+        return [`- [${escape(first)}](${row.url})`, escape(rest), repair(row)].filter(Boolean).join(' ');
       });
       const how = ['Paste this into Terminal:', fence(merges.commands), ...merges.note ? [merges.note] : []];
       blocks.push(`### ${merges.heading}`, ...[draw([merges.heading, ...how, ...changes].join('\n')), ...how, ...changes].filter(Boolean));
@@ -119,11 +125,13 @@ function list(todo: Todo, rows: Map<string, Row>, now: number, page: (row: Row) 
       const how = name === 'Merge' ? `Press Merge on [the page of the change](${row.url}).`
         : name === 'Run' ? `${row.link ? `[Get the file](${row.link}) first, unless you have it. ` : ''}Paste this into Terminal:`
           : row.link ? `[Open the page for it](${row.link}).` : '';
-      const text = [escape(rest), how, name === 'Run' ? fence([row.command!]) : ''].filter(Boolean);
+      const text = [repair(row), escape(rest), how, name === 'Run' ? fence([row.command!]) : ''].filter(Boolean);
       blocks.push(`### ${heading}`, ...[draw([`${row.item}, ${page(row)}`, heading, ...text].join('\n')), ...text].filter(Boolean));
     }
   }
   if (!open.length) blocks.push(empty);
+  const agents = inSection('agent');
+  if (agents.length) blocks.push('## An agent is on it', ...agents.map((row) => line(row)));
   const later = inSection('later').sort((a, b) => Date.parse(a.starts!) - Date.parse(b.starts!));
   if (later.length) blocks.push('## Scheduled', ...later.map((row) => line(row, row.starts)));
   const finished = inSection('done').sort((a, b) => Date.parse(b.done!) - Date.parse(a.done!));
