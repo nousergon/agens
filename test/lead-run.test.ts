@@ -24,6 +24,7 @@ import { log } from '../src/runtime.js';
 import { job } from '../src/job.js';
 import { keepNotices } from '../src/slack.js';
 import { State } from '../src/state.js';
+import { hide } from '../src/trace.js';
 
 let folder: string;
 let config: Config;
@@ -344,8 +345,8 @@ it('a model failure after two calls keeps both tools and links every request to 
   vi.stubEnv('EXAMPLE_KEY', 'invented-key');
   config.bash!.env = { SAMPLE: 'SAMPLE_VALUE' };
   vi.stubEnv('SAMPLE_VALUE', 'sample-secret');
-  vi.spyOn(bash, 'connect').mockImplementation(async (_config, _path, hide) => {
-    hide!('minted-example');
+  vi.spyOn(bash, 'connect').mockImplementation(async () => {
+    hide('minted-example');
     return bash.toolbox({ close: async () => {}, run: async () => ({
       exit: 0, truncated: false, timed_out: false, stdout: 'sample-secret minted-example invented-key', stderr: '',
     }) }, 5);

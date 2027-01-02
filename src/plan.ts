@@ -16,7 +16,7 @@ import { z } from 'zod';
 import { codexFolder, kept, routerBase, secret } from './config.js';
 import { classify, FixedError, ModelError } from './errors.js';
 import type { Turn } from './router.js';
-import type { Trace } from './trace.js';
+import { hide, type Trace } from './trace.js';
 
 // Exported for its test only.
 export async function serveTools(tools: ToolSet, signal: AbortSignal, called: () => void) {
@@ -118,7 +118,7 @@ export async function planReply(options: {
     if (/[\r\n]/.test(key)) throw new FixedError('model_setup');
     // The connector knows which sign-in a model needs, and answers with a setup error when it is missing.
     signin = process.env.CLAUDE_CODE_OAUTH_TOKEN_FILE || process.env.CLAUDE_CODE_OAUTH_TOKEN ? secret('CLAUDE_CODE_OAUTH_TOKEN') : '';
-    trace?.hide(signin);
+    hide(signin);
     if (/[\r\n]/.test(signin)) throw new FixedError('model_setup');
     // Codex renews its own sign-in here. The bash sandbox denies this folder, even under a read path.
     if (kept(statePath)) {
@@ -138,7 +138,8 @@ export async function planReply(options: {
       'exec krepis-agent "$1"',
     ].join('\n'), 'krepis-agent', model], {
       stdio: ['pipe', 'pipe', 'ignore', 'pipe'],
-      env: { ...process.env, CODEX_HOME: codexHome, KREPIS_CALL_SITE: options.callSite },
+      env: { ...process.env, CODEX_HOME: codexHome, KREPIS_CALL_SITE: options.callSite,
+        ...trace && { TRACEPARENT: trace.traceparent } },
     });
     // A start that fails (no shell, no permission) surfaces as a closed transport below, never as an unhandled 'error'.
     child.on('error', () => {});
@@ -153,7 +154,7 @@ export async function planReply(options: {
   }
   settings.on('error', () => settings.destroy());
   const connectorKey = key.replace(/^sk-/, '');
-  trace?.hide(connectorKey);
+  hide(connectorKey);
   settings.end(routerBase(baseUrl).replace(/\/v1$/, '') + '\n' + connectorKey + '\n' + signin + '\n');
   child.stdin.on('error', () => child.stdin!.destroy());
   const closed = once(child, 'close').then(() => undefined, () => undefined);
@@ -174,6 +175,8 @@ export async function planReply(options: {
         }
         if (update.content.type !== 'text') return;
         chunks.push(update.content.text);
+        // Text after a tool call answers the request that carried its result.
+        trace?.sent()();
         inTools = false;
       }
     })
@@ -214,9 +217,12 @@ export async function planReply(options: {
     }
     return { reply, served: authors.data[0].model, steps: toolRuns + 1 };
   } catch (error) {
+    const failed = error instanceof RequestError && classify(error);
+    // Stopping closes the connection, so a refusal that comes at that moment is never seen.
+    if (trace && (signal.aborted || failed === 'model_invalid')) trace.withheld = true;
     signal.throwIfAborted();
     if (error instanceof FixedError) throw error;
-    if (error instanceof RequestError) throw new ModelError(classify(error), error);
+    if (failed) throw new ModelError(failed, error);
     throw new ModelError(sessionId ? 'model_down' : 'model_setup', error);
   } finally {
     signal.removeEventListener('abort', cancel);

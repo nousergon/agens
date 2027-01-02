@@ -2,14 +2,16 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { APICallError, generateText, isStepCount, wrapLanguageModel } from 'ai';
 import type { LanguageModelMiddleware } from 'ai';
+import { randomBytes } from 'node:crypto';
 import { routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
 import { catalog } from './catalog.js';
 import type { Catalog } from './catalog.js';
-import { classify, FixedError, ModelError } from './errors.js';
+import { classify, failure, FixedError, ModelError } from './errors.js';
 import { planReply } from './plan.js';
 import { log } from './runtime.js';
+import { hide, start } from './trace.js';
 import type { Trace } from './trace.js';
 
 type RouterHeaders = Record<string, string>;
@@ -83,7 +85,8 @@ export function router(config: Config, role: string, pick: (listed: readonly str
   const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
   // A model the router lists with mode `responses` takes the Responses API through the same router and key.
   const responses = createOpenAI({ baseURL: routerUrl(config), apiKey: key });
-  return async (turns, signal, site, event_id, requester, selected, trace) => {
+  hide(key);
+  const answer: Router = async (turns, signal, site, event_id, requester, selected, trace) => {
     const label = callSite(site);
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
@@ -93,10 +96,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
     const shared = context();
     const definitions = toolbox?.tools(event_id, requester);
     const tools = definitions && trace ? trace.tools(definitions) : definitions;
-    if (trace) {
-      trace.model = model;
-      trace.hide(key);
-    }
+    if (trace) trace.model = model;
     let requests = 0;
     const requested = () => { requests += 1; };
     signal.throwIfAborted();
@@ -119,6 +119,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       const isLead = site[0] === 'lead';
       let started: number;
       let input: unknown;
+      let carried: () => void;
       const result = await generateText({
         headers: { 'krepis-call-site': label, ...trace && { traceparent: trace.traceparent } },
         model: wrapLanguageModel({ model: languageModel, middleware: checked }),
@@ -136,12 +137,16 @@ export function router(config: Config, role: string, pick: (listed: readonly str
           requested();
           if (trace) {
             trace.routerTrace = true;
+            carried = trace.sent();
             started = Date.now();
             const system = step.instructions;
             input = [typeof system === 'string' ? { role: 'system', content: system } : system, ...step.messages].flat();
           }
         },
-        ...trace && { onStepFinish: (step) => trace.chat(started, input, step.text, step.usage.raw) },
+        ...trace && { onStepFinish: (step) => {
+          carried();
+          trace.chat(started, input, step.text, step.usage.raw);
+        } },
       });
       if (toolbox && result.finishReason === 'tool-calls') throw new FixedError('tool_step_limit');
       const reply = result.text.trim();
@@ -149,8 +154,11 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       inventory.setup(model, true);
       return { reply, selected: model, served: result.response.modelId, headers: routerHeaders(result.response.headers), steps: result.steps.length };
     } catch (error) {
-      signal.throwIfAborted();
       const failed = classify(error);
+      // The scan's refusal is a 400 that names no reason, so each request refused as invalid may be one. This comes
+      // before the look at the signal: a call that is stopped after its refusal still was refused.
+      if (trace && failed === 'model_invalid') trace.withheld = true;
+      signal.throwIfAborted();
       if (failed === 'model_setup') {
         inventory.setup(model, false);
         log.error({ event: 'model_setup_failed', event_id, model });
@@ -158,6 +166,28 @@ export function router(config: Config, role: string, pick: (listed: readonly str
         log.warn({ event: 'model_failed', event_id, model, error: failed });
       }
       throw new ModelError(failed, error, model, requests);
+    }
+  };
+  const folder = config.traces_path;
+  if (!folder) return answer;
+  return async (turns, signal, site, event_id, requester, selected, recorder) => {
+    if (recorder) return answer(turns, signal, site, event_id, requester, selected, recorder);
+    const traceId = randomBytes(16).toString('hex');
+    const [part, task] = site;
+    const trace = start({ traceId, file: traceId,
+      about: { 'agens.part': part, 'agens.task': task, 'agens.event': event_id } }, config);
+    let error: string | undefined;
+    try {
+      return await answer(turns, signal, site, event_id, requester, selected, trace);
+    } catch (failed) {
+      error = signal.aborted ? 'stopped' : failure(failed).error;
+      throw failed;
+    } finally {
+      try {
+        trace.write(folder, error ? 'failed' : 'ended', error);
+      } catch {
+        log.warn({ event: 'trace_unwritten', event_id });
+      }
     }
   };
 }

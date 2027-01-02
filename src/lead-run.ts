@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -7,7 +8,7 @@ import { loadRole, pinnedFile, refuseReadableWriteToken, repoName } from './conf
 import type { Config } from './config.js';
 import { FixedError } from './errors.js';
 import { comment, createIssue, editIssue } from './lead-files.js';
-import { Fires, runReasons, trackRepos, type Track } from './lead.js';
+import { Fires, runReasons, trackRepos, type Fire, type Track } from './lead.js';
 import { trackKey } from './proposal.js';
 import { router } from './router.js';
 import type { Router } from './router.js';
@@ -87,6 +88,12 @@ function leaves(issues: readonly z.core.$ZodIssue[], base: PropertyKey[]): strin
   });
 }
 
+// A lead's trace has the id that its fire gives, and a file named for the fire.
+function startTrace({ fire_id, track }: Pick<Fire, 'fire_id' | 'track'>, config: Config): Trace {
+  const traceId = createHash('sha256').update('agens-lead:' + fire_id).digest('hex').slice(0, 32);
+  return start({ traceId, file: fire_id, about: { 'agens.fire': fire_id, 'agens.track': track } }, config);
+}
+
 function writeTrace(trace: Trace, folder: string, fire: string, status: string, error?: string) {
   try {
     trace.write(folder, status, error);
@@ -102,14 +109,14 @@ export async function leadRunCommand(config: Config, configPath: string, fireId:
   const fires = new Fires(config.state_path);
   try {
     if (!fires.claimRun(fireId, Date.now())) throw new FixedError('lead_run_held');
-    const trace = start(fires.get(fireId)!, config);
+    const trace = startTrace(fires.get(fireId)!, config);
     let state: State | undefined;
     let toolbox: Toolbox | undefined;
     try {
       refuseReadableWriteToken(config);
       const role = loadRole(config);
       state = new State(config);
-      toolbox = await connect(config, configPath, trace.hide);
+      toolbox = await connect(config, configPath);
       if (!toolbox) throw new FixedError('leads_not_configured');
       // The router reads the model list on its first call, inside the run's deadline.
       const written = await leadRun(config, fires, state, router(config, role, undefined, undefined, toolbox), toolbox, fireId, trace);
@@ -146,7 +153,7 @@ export async function leadRun(config: Config, fires: Fires, state: State, answer
   const fire = fires.get(fireId);
   const target = fire && leads.tracks.find((listed) => trackKey(listed) === fire.track);
   if (!fire || fire.status !== 'running' || target?.runner !== 'api') throw new FixedError('unknown_fire');
-  const trace = recorder ?? start(fire, config);
+  const trace = recorder ?? startTrace(fire, config);
   const signal = AbortSignal.timeout(settings.timeout_s * 1000);
   // The reply is kept, not sent: the host applies the plan only after the checks below pass.
   const saved = state.leadModel(fire.track);
