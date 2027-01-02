@@ -212,6 +212,7 @@ export async function planReply(options: {
     if (authors.data[0].model !== model) {
       throw new ModelError('model_setup');
     }
+    trace?.planAnswered();
     return { reply, served: authors.data[0].model, steps: toolRuns + 1 };
   } catch (error) {
     signal.throwIfAborted();

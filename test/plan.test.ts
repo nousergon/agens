@@ -260,9 +260,29 @@ it('trailing_slash_doubled_path: every router URL has one slash before its path'
   expect(urls).toEqual(['https://router.example/v1/models', 'https://router.example/v1/chat/completions']);
 });
 
-it('refuses work a different model claims to have done', async () => {
-  agent('wrong-model');
-  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
+it.each(['reply', 'wrong-model'] as const)('a plan keeps tool texts only after a validated reply (%s)', async (scenario) => {
+  agent(scenario);
+  const trace = start({ fire_id: 'example', track: 'sample' });
+  const tools = trace.tools({ read: tool({ inputSchema: z.object({ value: z.string() }),
+    execute: async ({ value }) => 'result-' + value }) });
+  // The connector can reuse an MCP request id. The plan outcome applies to both calls.
+  for (const value of ['first', 'second']) {
+    await tools.read!.execute!({ value }, { toolCallId: '7', messages: [], context: undefined });
+  }
+  const pending = planReply({ ...base, trace, signal: AbortSignal.timeout(5000) });
+  if (scenario === 'wrong-model') await expect(pending).rejects.toThrow('model_setup');
+  else await expect(pending).resolves.toMatchObject({ reply: 'Hi back' });
+  trace.write(folder, scenario === 'reply' ? 'ended' : 'failed');
+  const text = gunzipSync(readFileSync(join(folder, 'trace-example.jsonl.gz'))).toString();
+  if (scenario === 'wrong-model') {
+    expect(text).not.toMatch(/gen_ai.tool.call.(arguments|result)|first|second/);
+    expect(text.match(/agens.unsent/g)).toHaveLength(2);
+  } else {
+    expect(text).toContain('result-first');
+    expect(text).toContain('result-second');
+    expect(text.match(/gen_ai.tool.call.arguments/g)).toHaveLength(2);
+    expect(text).not.toContain('agens.unsent');
+  }
 });
 
 // Progress text before a tool call was prepended to the reply (a lead's JSON then failed), and the step count was the
