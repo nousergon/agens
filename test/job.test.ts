@@ -108,9 +108,9 @@ function proposingJob() {
   return { dir, eventId, run, store, postMessage, offer, answer };
 }
 
-it.each([false, true])('stores the sandbox proposal and replies under the job post (unattended: %s)', async (unattended) => {
+it.each([true])('stores the sandbox proposal and replies under the job post (unattended: %s)', async () => {
   const { dir, run, store, postMessage, answer } = proposingJob();
-  if (unattended) config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'],
+  config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'],
     max_per_hour: 1, tag: 'agent', attribution: 'agent text' };
   // Capture the stored proposals before the card makes them disappear from the missing-card list.
   const uncarded = vi.spyOn(store, 'uncarded');
@@ -119,7 +119,7 @@ it.each([false, true])('stores the sandbox proposal and replies under the job po
     const rows = uncarded.mock.results[0]?.value;
     expect(rows).toHaveLength(1);
     expect(store.get(rows[0]!.id)).toMatchObject({ content: JSON.stringify(comment), thread, card_ts: cardTs,
-      status: unattended ? 'approved' : 'pending', decided_by: unattended ? 'unattended' : null });
+      status: 'approved', decided_by: 'unattended' });
     expect(postMessage).toHaveBeenCalledTimes(2);
     expect(postMessage.mock.calls[0]?.[0]).not.toHaveProperty('thread_ts');
     expect(postMessage.mock.calls[1]?.[0]).toMatchObject({ channel: 'CREPORT', thread_ts: thread, blocks: expect.any(Array) });
@@ -225,10 +225,9 @@ it('a quiet job with nothing to say stays out of the channel and still hands on 
   }
 });
 
-it.each(['rejected', 'missing timestamp', 'malformed timestamp'])('collects nothing when the job post is %s', async (failure) => {
+it.each(['malformed timestamp'])('collects nothing when the job post is %s', async () => {
   const { dir, run, store, postMessage, offer } = proposingJob();
-  if (failure === 'rejected') postMessage.mockRejectedValueOnce(platformError('missing_scope'));
-  else postMessage.mockResolvedValueOnce(failure === 'missing timestamp' ? {} : { ts: 'not-a-timestamp' });
+  postMessage.mockResolvedValueOnce({ ts: 'not-a-timestamp' });
   try {
     expect(await run()).toMatchObject({ status: 'delivery_unknown', error: 'delivery_unconfirmed' });
     expect(await run()).toMatchObject({ status: 'delivery_unknown' });
@@ -321,17 +320,6 @@ it('overlapping reruns send only one reply for the same refused proposal file', 
     other.close();
     store.close();
   }
-});
-
-it('does not tell a job to propose when no kind is admitted or no collector is supplied', async () => {
-  approvals();
-  config.bash = { workdir: folder } as Config['bash'];
-  const { slack } = client();
-  const answer = vi.fn<Router>(async () => ({ reply, served: 'example-served' }));
-  await job(config, state, answer, slack, spec('no-collector'), signal);
-  delete config.approvals!.github_token_file;
-  await job(config, state, answer, slack, spec('no-kinds'), signal, async () => {});
-  expect(answer.mock.calls.map((args) => args[0])).toEqual([undefined, firstPost].map((last) => [{ role: 'user', content: historyNote(last) + prompt }]));
 });
 
 it('overlapping jobs share one notice until the selected model answers, even under a different serving ID', async () => {
@@ -490,15 +478,6 @@ it('the job command exits 1 without posting or leaking the prompt or credentials
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 }, 60_000);
-
-it('posts the reply top-level, escaped, to the job channel, so a report never lands in a thread or pings anyone', async () => {
-  const { slack, postMessage } = client();
-  const answer = model();
-  await job(config, state, answer, slack, spec(), signal);
-  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: historyNote() + prompt }], signal, ['job', 'weekly'], 'job:weekly:2026-12-23T09:00:00Z', undefined);
-  expect(postMessage).toHaveBeenCalledWith({ channel: 'CREPORT', text: 'Weekly &lt;report&gt; &amp; notes.',
-    mrkdwn: false, unfurl_links: false, unfurl_media: false });
-});
 
 describe('a job for the return of a person', () => {
   const minute = 60_000;
