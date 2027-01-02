@@ -9,7 +9,7 @@ import { showAll } from '../src/act.js';
 import { loadConfig, refuseReadableWriteToken } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { FixedError } from '../src/errors.js';
-import { check, comments, fire, Fires, lead, notices, openItems, queue, routine, runReasons, settle, start } from '../src/lead.js';
+import { check, comments, failurePause, fire, Fires, lead, notices, openItems, queue, routine, runReasons, settle, start } from '../src/lead.js';
 import type { Comment, OpenItems, Reach, Routine, Track } from '../src/lead.js';
 import { Proposals } from '../src/proposal.js';
 import { log } from '../src/runtime.js';
@@ -1044,29 +1044,45 @@ it('a time-out on Monday stops the track for the week', async () => {
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
-it('a broken lead runs for ever', async () => {
-  const { proposals, pass, info, show, postMessage, id } = await watch('1970-01-07');
+it('a broken lead stops for good, runs without a pause, or nobody hears of it', async () => {
+  const { proposals, pass, info, show, postMessage, end, id } = await watch('1970-01-07');
+  const tracks = () => (info.mock.calls.map(([line]) => line as { event: string; tracks?: { needs: unknown[] }[] })
+    .filter((line) => line.event === 'lead_tracks').at(-1)!.tracks![0]!.needs);
+  const fail = (minute: number, error = 'model_timeout') =>
+    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: minute * MIN, error });
   try {
-    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: MIN, error: 'model_timeout' });
+    fail(1);
     await pass(21, []);
+    const reasons = runReasons(fires.live()[0]!);
     fires.move(fires.live()[0]!.fire_id, ['running'], 'waiting', { ended_at: 22 * MIN, error: 'model_limit' });
-    await pass(51, []);
-    expect(fires.live()).toHaveLength(0);
     await pass(52, []);
-    fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: 53 * MIN, error: 'lead_reply_invalid' });
-    await pass(73, [sub(1)]);
-    await pass(1500, []);
+    fail(53, 'lead_reply_invalid');
+    await show(53 * MIN);
+    expect(postMessage.mock.calls.at(-1)![0].text).toContain('That is failure 2 in a row. It tries again by itself in an hour.');
+    // Not even a new reason shortens the pause, and the lead's need is listed meanwhile.
+    await pass(112, [sub(1)]);
     expect(fires.live()).toHaveLength(0);
-    expect(info.mock.calls.filter(([line]) => (line as { event: string }).event === 'lead_series_ended'))
-      .toEqual([[{ event: 'lead_series_ended', proposal: id, cause: 'two_failures' }]]);
-    await show(1500 * MIN);
-    await show(1501 * MIN);
-    expect(postMessage.mock.calls.map(([line]) => line.text).filter((line) => line.includes('two failures')))
-      .toEqual([expect.stringContaining('model_timeout, lead_reply_invalid')]);
+    expect(tracks()).toEqual([expect.objectContaining({ kind: 'failed', what: 'lead_reply_invalid' })]);
+    await pass(113, [sub(1)]);
+    expect(runReasons(fires.live()[0]!)).toEqual(reasons);
+    fail(114);
+    await pass(233, [sub(1)]);
+    expect(fires.live()).toHaveLength(0);
+    await pass(234, [sub(1)]);
+    expect(fires.live()).toHaveLength(1);
+    // A good run ends the pauses.
+    end(235);
+    await pass(255, [sub(1), sub(2)]);
+    fail(256);
+    await pass(276, [sub(1), sub(2), sub(3)]);
+    expect(fires.live()).toHaveLength(1);
+    expect(fires.seriesEnd(id)).toBeNull();
     const post = vi.fn(async () => {});
+    fail(277);
     await notices(leads, fires, post);
     await notices(leads, fires, post);
     expect(post).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('failed twice'));
+    expect([2, 3, 6, 7, 40].map((failed) => failurePause(failed) / (60 * MIN))).toEqual([1, 2, 16, 24, 24]);
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
@@ -1187,7 +1203,7 @@ it('a daily pause between two failures does not reset the failure count', async 
     await pass(60, []);
     fires.move(fires.live()[0]!.fire_id, ['running'], 'failed', { ended_at: 61 * MIN, error: 'model_timeout' });
     await pass(81, [sub(1)]);
-    expect(fires.seriesEnd(id)).toBe('two_failures');
+    expect(fires.seriesEnd(id)).toBeNull();
     expect(fires.live()).toHaveLength(0);
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });

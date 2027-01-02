@@ -7,7 +7,7 @@ import { plainPost } from './events.js';
 import { approvedDeadline, NO_CARD, parse, permissionRefusal, Proposals, UNATTENDED } from './proposal.js';
 import type { GitHubAction, Row } from './proposal.js';
 import { publishWrite, targetType, writeOutcome } from './lead-files.js';
-import { Fires, inTime, runReasons, START_WAIT_MS, steps } from './lead.js';
+import { failurePause, failures, Fires, inTime, runReasons, START_WAIT_MS, steps } from './lead.js';
 import type { Fire } from './lead.js';
 import { log, modelNotice } from './runtime.js';
 import { webClient } from './slack.js';
@@ -353,14 +353,14 @@ function runLine(row: Row, run: Fire, step: string, fires: Fires, now: number, l
     case 'late': return `${which} has not begun 10 minutes after it was queued: the host has not taken it. `
       + `It fails by itself ${START_WAIT_MS / 60_000} minutes after queueing if no run takes it.`;
     case 'failed': {
-      const previous = series[n - 2];
+      const failed = failures(series.slice(0, n));
       let next = 'No further run starts until a new approval.';
-      if (dated && previous?.status === 'failed') {
-        next = `The series ended after two failures in a row (${previous.error ?? 'unknown'}, ${run.error ?? 'unknown'}).`;
-      } else if (dated && n < series.length) {
+      if (dated && n < series.length) {
         next = 'The approval continued after this failure.';
       } else if (dated && now < deadline && !fires.seriesEnd(row.id, deadline)) {
-        next = 'The lead will wait for the next reason to run.';
+        const hours = failurePause(failed) / 3_600_000;
+        next = failed < 2 ? 'The lead will wait for the next reason to run.'
+          : `That is failure ${failed} in a row. It tries again by itself ${hours === 1 ? 'in an hour' : `in ${hours} hours`}.`;
       }
       const attempt = lastAttempt(run.tried);
       if (attempt && attempt.error === run.error) {
