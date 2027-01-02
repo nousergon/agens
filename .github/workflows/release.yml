@@ -111,5 +111,5 @@ jobs:
   notify-failure:
     needs: release
     if: ${{ failure() || cancelled() }}
-    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@242fc621cb28b1f310ea67ae8c3db78f1b6479a8
+    uses: nousergon/nousergon-lib/.github/workflows/notify-ci-failure.yml@ce00d30a879272ad383ede282ab022abf766fdd0
     secrets: inherit
