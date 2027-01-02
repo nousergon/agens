@@ -111,7 +111,7 @@ Make a canvas for the list, which the bot can edit as a member of its channel, a
 last part of its link. Agens replaces everything on it. Set `todo.channel` to the listed channel for the notices, `todo.title` to the title of the canvas and `todo.items_path` to a JSON file supplied by the host.
 Set `todo.tell.users` to a nonempty list of listed users, `timezone` to a time zone such as `UTC`,
 `from_hour` and `to_hour` to the start and exclusive end of a local window (for example 9 and 17),
-and `every_minutes` to the minimum interval between mentions. Reinstall the app with
+and `every_minutes` to the minimum interval between mentions. A mention names only new steps whose `holds` says what stands still until they are done. Reinstall the app with
 `canvases:read` and `canvases:write`.
 
 `serve` reads the file at start and every five minutes, skipping a start if the previous pass is still running. Supply a fresh
@@ -122,7 +122,7 @@ and `every_minutes` to the minimum interval between mentions. Reinstall the app 
   "generated_utc": "2026-03-02T08:00:00Z",
   "rows": [
     {"kind": "ask", "item": "widgets#12", "say": "Approve the release, so that the fix goes out today.",
-     "url": "https://github.com/example/widgets/issues/12", "command": null, "link": null}
+     "url": "https://github.com/example/widgets/issues/12", "command": null, "link": null, "holds": "The release waits for it."}
   ]
 }
 ```
@@ -130,7 +130,7 @@ and `every_minutes` to the minimum interval between mentions. Reinstall the app 
 Missing or malformed files leave the canvas alone. Agens also skips future timestamps, files older than
 an hour and snapshots older than the latest accepted one. An address that isn't HTTPS, or
 can't be used, makes the file malformed.
-`say` is the sentence that the reader gets; an item whose `say` is null is left out.
+`say` is the sentence that the reader gets; an item whose `say` is null is left out. The optional `holds` is one sentence, and an item without it can wait.
 
 The canvas is for its reader only. It has up to three sections:
 
@@ -140,7 +140,7 @@ The canvas is for its reader only. It has up to three sections:
   merge has none. With `todo.merge` the pull requests of its `owner` share its `command`, which each follows as
   `repository/number`, and its `note` stands below.
 - **Scheduled:** items whose optional `starts` is still to come, by that time and without their command. A start at midnight shows only the day.
-  At that time the item moves to Now and is announced.
+  At that time the item moves to Now.
 - **Recently completed:** items with the optional `done`, newest first. The program that writes the file decides how long they stay.
 
 An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
@@ -164,8 +164,9 @@ Notes that somebody writes there go with the next change, as its last line says;
 Agens makes no canvas and looks for none, so it changes only the one that is named here. A release before 2027 found its
 own: name that one to keep it.
 
-Only the new-item notice mentions the configured users. Agens records the batch before sending,
-so a failed send can lose a notice. An item that returns within a week isn't announced again.
+Only the notice of steps that hold up work mentions the configured users. It links each step, or its `url` while the step has no address on the canvas, and adds its `holds`. Steps that no longer fit into one message come with the next. Every other new step just
+appears on the canvas. Agens records a notice after Slack confirmed it and tries again in the next pass until then, so one whose
+answer got lost comes twice. A step that returns within a week isn't announced again.
 
 The SQLite table `todo_pass` records the latest `status` and `at` (epoch milliseconds) per channel.
 A pass starts as `running` and ends as `finished`, `failed` or `skipped`.
