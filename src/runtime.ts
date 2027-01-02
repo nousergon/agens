@@ -1,3 +1,4 @@
+import timers from 'node:timers/promises';
 import pino from 'pino';
 import { cites, uncited } from './cite.js';
 import type { Config } from './config.js';
@@ -375,12 +376,24 @@ export class Runtime {
     // Decide before claiming or promising a reply. Reuse the same snapshot for the model.
     let earlier: Turn[] | null = null;
     if (event.implicit) {
+      const waits = [2_000, 10_000, 30_000];
+      let tries = 0;
       try {
+        for (;;) {
+          signal.throwIfAborted();
+          tries++;
+          try {
+            earlier = await this.history(event, signal);
+            break;
+          } catch (error) {
+            const wait = waits[tries - 1];
+            if (signal.aborted || wait === undefined) throw error;
+            await timers.setTimeout(wait, undefined, { signal });
+          }
+        }
         signal.throwIfAborted();
-        earlier = await this.history(event, signal);
-        signal.throwIfAborted();
-      } catch {
-        log.warn({ event: 'thread_unread', event_id: event.event_id });
+      } catch (error) {
+        log.warn({ event: 'thread_unread', event_id: event.event_id, tries, ...failure(error) });
         return;
       }
       if (!earlier) {
