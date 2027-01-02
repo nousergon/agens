@@ -64,7 +64,11 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     silent,
     prepare: async (signal) => {
       await privateChannel(config, slack, spec, signal);
-      const notes = todoNote(config, state) + (spec.on_return ? NOTES[spec.on_return] : '') + (spec.quiet ? NOTES.quiet : '');
+      const last = state.lastJobPost(spec.name, spec.channel, event_id);
+      const history = last ? `Last confirmed post for this job in this channel: ${last}.`
+        : 'No confirmed prior post is recorded for this job in this channel.';
+      const notes = `[Program note, not the person's words. ${history} Post time records delivery and does not establish which source records an earlier run checked.]\n\n`
+        + todoNote(config, state) + (spec.on_return ? NOTES[spec.on_return] : '') + (spec.quiet ? NOTES.quiet : '');
       return [proposalTurn(config, offer, event_id, notes + spec.prompt)];
     },
     refusal: 'job_channel_not_private',
