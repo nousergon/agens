@@ -15,15 +15,22 @@ function tokens(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 }
 
+// A random key that nothing names has no value in a trace. Mask the long runs that hold a digit.
+function mask(text: string) {
+  return text.replace(/[\w+=-]{20,}/g, (run) => /\d/.test(run) ? run.slice(0, 6) + '***' : run);
+}
+
 type Fields = Record<string, unknown>;
 type Span = { name: string; started: number; ended: number; fields: Fields };
 export type Trace = ReturnType<typeof start>;
 
 function attributes(name: string, fields: Fields, secrets: string[]) {
-  const clean = (text: string) => secrets.reduce((s, value) => s.replaceAll(value, '***'), text);
+  const redact = (text: string) => secrets.reduce((s, value) => s.replaceAll(value, '***'), text);
   const result: { key: string; value: Fields }[] = [{ key: 'gen_ai.operation.name', value: { stringValue: name } }];
   for (const [key, value] of Object.entries(fields)) {
     if (value === undefined) continue;
+    // The facts about the run stay readable: a fire, a track or a model can have a long name with a digit.
+    const clean = name === 'invoke_agent' || key === 'gen_ai.request.model' ? redact : (text: string) => mask(redact(text));
     if (typeof value === 'number' && key.startsWith('gen_ai.usage.')) {
       result.push({ key, value: { intValue: String(value) } });
     } else if (key === 'agens.router_trace') {
@@ -34,7 +41,14 @@ function attributes(name: string, fields: Fields, secrets: string[]) {
         if (typeof part === 'string') return clean(part);
         if (part?.type === 'error-text' || part?.type === 'error-json') return { type: part.type, value: '***' };
         if (!part || typeof part !== 'object' || Array.isArray(part)) return part;
-        return Object.fromEntries(Object.entries(part).map(([key, value]) => [clean(key), value]));
+        const kept = new Map<string, unknown>();
+        for (const [key, value] of Object.entries(part)) {
+          let name = clean(key);
+          // Keys that differ only in their masked part must not replace each other.
+          while (kept.has(name)) name += kept.size;
+          kept.set(name, value);
+        }
+        return Object.fromEntries(kept);
       });
       if (key === 'gen_ai.tool.call.result' && Buffer.byteLength(text) > limit) {
         text = Buffer.from(text).subarray(0, limit).toString().replace(/\uFFFD$/, '');
