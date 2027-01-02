@@ -359,7 +359,7 @@ async function merge(wiki: Wiki, state: State, answer: Router, box: Inbox, runId
   if (earlier) state.save({ ...earlier, status: 'failed', error: 'wiki_not_pushed' });
   let changes: ReturnType<typeof plan> | undefined;
   const result = await run(state, async (turns, signal, site) => {
-    const reply = await answer(turns, signal, site);
+    const reply = await answer(turns, signal, site, id);
     changes = plan(reply.reply, box.author, notes, pages, fields);
     return reply;
   }, {
