@@ -5,6 +5,8 @@ import Ajv from 'ajv';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { checkConfig, forJob, loadConfig } from '../src/config.js';
 import { failure } from '../src/errors.js';
+import { readProposals } from '../src/proposal.js';
+import { proposalNote } from '../src/runtime.js';
 import { cli } from './child.js';
 
 let folder: string;
@@ -54,6 +56,13 @@ it('checks each key separately, names an unknown key by its place and an unsafe 
   const line = failed(unsafe);
   expect(line).toStrictEqual({ error: 'invalid_config', fields: ['bash.other'] });
   expect(JSON.stringify(line)).not.toContain('sk-secret-value');
+});
+
+it('an old settings file is refused with the name router.models', () => {
+  const { model, ...router } = base().router;
+  expect(failed({ ...base(), router: { ...router, models: [model] } })).toMatchObject({
+    error: 'invalid_config', fields: expect.arrayContaining(['router.models']),
+  });
 });
 
 it('names a wrong value and a missing field, and the fields of a rule across fields', () => {
@@ -141,12 +150,27 @@ it('standing leads default to a twenty minute gap and reject malformed watch set
     leads: { tracks: [track], authors: ['example'], ...settings } });
   writeFileSync(path, JSON.stringify(config({})));
   expect(loadConfig(path).leads).toMatchObject({ gap_minutes: 20, builders: [] });
-  const settings = { gap_minutes: 5, builders: ['example[bot]'], stuck_path: join(folder, 'stuck.json') };
+  const settings = { gap_minutes: 5, gather_minutes: 360, urgent_labels: ['P0'], builders: ['example[bot]'], stuck_path: join(folder, 'stuck.json') };
   writeFileSync(path, JSON.stringify(config(settings)));
   expect(loadConfig(path).leads).toMatchObject(settings);
-  for (const bad of [{ gap_minutes: -1 }, { builders: ['bad login'] }, { stuck_path: 'relative' }]) {
+  for (const bad of [{ gap_minutes: -1 }, { gather_minutes: 0 }, { gather_minutes: 1441 }, { urgent_labels: [''] }, { builders: ['bad login'] }, { stuck_path: 'relative' }]) {
     expect(failed(config(bad))).toMatchObject({ error: 'invalid_config' });
   }
+});
+
+it('an agent without leads offers a start', () => {
+  const repo = 'example/queue';
+  const github_app = { app_id_env: 'APP_ID', private_key_env: 'APP_KEY', owner: 'example', permissions: { issues: 'read' } };
+  writeFileSync(path, JSON.stringify({ ...base(), bash: { workdir: folder, github_app },
+    approvals: { approvers: ['UREADER'], repos: [repo], outbox_path: folder, expire_minutes: 60 },
+    leads: { tracks: [], authors: ['example'], run: { brief_path: 'brief', brief_sha256: '0'.repeat(64),
+      out_path: '/out', workdir: '/lead' } } }));
+  const config = loadConfig(path);
+  const note = proposalNote(config, 'Ev');
+  expect(note).toContain('github_issue_create');
+  expect(note).not.toContain('lead_start');
+  writeFileSync(path, JSON.stringify({ kind: 'lead_start', repo, number: 1 }));
+  expect(readProposals(folder, config)).toEqual([{ path, intake: { refused: 'track_not_listed' } }]);
 });
 
 it('names the issues permission required by leads', () => {
@@ -171,6 +195,24 @@ it('names the App private key field when the agent or a job reads it', () => {
 });
 
 const check = () => cli(folder, 0, ['config', 'check', '--config', path], {});
+
+it('checks the job step limit before deployment without requiring prompt or context pins', async () => {
+  const settings = { ...base(), context_path: undefined, context_sha256: undefined, bash: { workdir: '/work' },
+    jobs: { daily: { channel: 'CEXAMPLE', bash: { max_steps: 80 } } } };
+  writeFileSync(path, JSON.stringify(settings));
+  expect(await check()).toMatchObject({ code: 1, stderr: '',
+    stdout: '{"event":"config_checked","ok":false,"error":"invalid_config","fields":["jobs.daily.bash.max_steps"]}\n' });
+  settings.jobs.daily.bash.max_steps = 50;
+  writeFileSync(path, JSON.stringify(settings));
+  expect(await check()).toMatchObject({ code: 0, stderr: '', stdout: '{"event":"config_checked","ok":true}\n' });
+}, 60_000);
+
+it('serve still requires the context hash', async () => {
+  writeFileSync(path, JSON.stringify({ ...base(), context_sha256: undefined }));
+  const run = await cli(folder, 0, ['serve', '--config', path], {});
+  expect(run.code).toBe(1);
+  expect(JSON.parse(run.stdout)).toMatchObject({ error: 'invalid_config', fields: ['context_sha256'] });
+}, 60_000);
 
 it('reports unreadable and malformed settings without echoing the file or parser error', async () => {
   const refused = { code: 1, stderr: '',
@@ -209,6 +251,11 @@ it('prints the schema without a config file and rejects unknown bash keys', asyn
   expect(validate({ ...base(), bash: { workdir: '/w', workdirs: '/x' } })).toBe(false);
 }, 60_000);
 
+it('rejects flags on config schema', async () => {
+  const run = await cli(folder, 0, ['config', 'schema', '--config', path], {});
+  expect(run.code).toBe(1);
+}, 60_000);
+
 it('refuses reminders without bash, because the model would have no tool loop to use them in', () => {
   expect(failed({ ...base(), reminders: {} })).toStrictEqual({ error: 'invalid_config', fields: ['bash', 'reminders'] });
 });
@@ -222,6 +269,14 @@ it('unattended issue kinds cannot authorize a lead start or arbitrary PR comment
   Object.assign(old.approvals.unattended, { inboxes: [] });
   expect(failed(old)).toStrictEqual({ error: 'invalid_config', fields: ['approvals.unattended.inboxes'] });
   for (const kind of ['lead_start', 'github_pr_comment']) expect(failed(settings(kind)).error).toBe('invalid_config');
+});
+
+it('a restart runs without a tap', () => {
+  const approvals = { approvers: ['UREADER'], repos: ['example/queue'], outbox_path: folder, expire_minutes: 60 };
+  writeFileSync(path, JSON.stringify({ ...base(), approvals }));
+  expect(loadConfig(path).approvals?.units).toEqual([]);
+  expect(failed({ ...base(), approvals: { ...approvals, unattended: { enabled: true, kinds: ['unit_start'] } } })
+    .error).toBe('invalid_config');
 });
 
 it('a unit start would have no host to take it', () => {
