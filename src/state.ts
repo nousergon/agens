@@ -42,11 +42,11 @@ type TodoState = z.infer<typeof todoState>;
 // One step under Now with its heading's ID in Slack, which ends when the page is rewritten.
 const todoStep = z.strictObject({ page: z.string(), item: z.string(), heading: z.string(), section: z.string().nullable() });
 export type TodoStep = z.infer<typeof todoStep>;
-// The checkbox of a step on one list. Its number stands there for exactly these words and is never used again. `ticked` is 0 without a tick, 1 with
+// The boxes of a step on one list. Its number stands there for exactly these words and is never used again. Each of `ticked` and `hand` is 0 without a tick, 1 with
 // one whose question waits, and from then on the time of the question.
-export type Tick = { number: number; list: string; words: string; ticked: number };
+export type Tick = { number: number; list: string; words: string; ticked: number; hand: number; handed: number; pages: string };
 /** What the agent is still to be asked about a tick: the step as it stood on the page. */
-export type Question = { number: number; words: string };
+export type Question = { number: number; words: string; hand: number };
 
 export class State {
   private readonly db: DatabaseSync;
@@ -98,6 +98,7 @@ export class State {
         CREATE TABLE IF NOT EXISTS todo_ticks (number INTEGER PRIMARY KEY AUTOINCREMENT, list TEXT NOT NULL, words TEXT NOT NULL,
           ticked INTEGER NOT NULL DEFAULT 0, UNIQUE (list, words)) STRICT;
         CREATE TABLE IF NOT EXISTS todo_questions (number INTEGER PRIMARY KEY, list TEXT NOT NULL, words TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS todo_agents (page TEXT PRIMARY KEY, list TEXT NOT NULL, number INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS todo_thread (channel TEXT PRIMARY KEY, ts TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
       `);
       const identity = JSON.stringify([config.workspace, config.app]);
@@ -115,7 +116,17 @@ export class State {
         this.saveTodo({ canvas: '', told: {}, ...kept, text: '', generated: Math.max(last, kept?.generated ?? 0) });
         this.db.exec('DROP TABLE todo');
       }
-      if (config.todo) this.db.exec('COMMIT');
+      if (config.todo) {
+        if (!this.db.prepare("SELECT 1 FROM pragma_table_info('todo_ticks') WHERE name = 'hand'").get()) {
+          this.db.exec(`
+            ALTER TABLE todo_ticks ADD COLUMN hand INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE todo_ticks ADD COLUMN handed INTEGER NOT NULL DEFAULT 0;
+            ALTER TABLE todo_ticks ADD COLUMN pages TEXT NOT NULL DEFAULT '[]';
+            ALTER TABLE todo_questions ADD COLUMN hand INTEGER NOT NULL DEFAULT 0;
+          `);
+        }
+        this.db.exec('COMMIT');
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -152,22 +163,51 @@ export class State {
   }
 
   /** Gives a step its number. A tick says that these words were followed, so other words are another step. */
-  numberStep(list: string, words: string): Tick {
+  numberStep(list: string, words: string, pages: string[] = []): Tick {
     // An insert that meets the step itself would use up a number each time.
-    return (this.db.prepare('SELECT * FROM todo_ticks WHERE list = ? AND words = ?').get(list, words)
-      ?? this.db.prepare('INSERT INTO todo_ticks (list, words) VALUES (?, ?) RETURNING *').get(list, words)) as Tick;
+    const members = JSON.stringify(pages);
+    const tick = (this.db.prepare('SELECT * FROM todo_ticks WHERE list = ? AND words = ?').get(list, words)
+      ?? this.db.prepare('INSERT INTO todo_ticks (list, words, pages) VALUES (?, ?, ?) RETURNING *').get(list, words, members)) as Tick;
+    // A step carried over from the previous release has no pages yet.
+    if (members !== tick.pages) {
+      this.db.prepare('UPDATE todo_ticks SET pages = ? WHERE number = ?').run(members, tick.number);
+      tick.pages = members;
+    }
+    return tick;
   }
 
   /** Stores what the page shows. The question about a tick is its own from here on, so that the checkbox can go with its step. */
-  saveTicks(list: string, ticks: readonly Tick[]): void {
+  saveTicks(list: string, ticks: readonly Tick[], agents = new Map<string, string>()): void {
     this.together(() => {
       this.db.prepare('DELETE FROM todo_questions WHERE list <> ?').run(list);
-      for (const tick of ticks) {
-        this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(tick.ticked, tick.number);
-        if (tick.ticked === 0) this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(tick.number);
-        if (tick.ticked === 1 && tick.list.split('\n')[0] === list) {
-          this.db.prepare('INSERT OR IGNORE INTO todo_questions VALUES (?, ?, ?)').run(tick.number, list, tick.words);
+      this.db.prepare('DELETE FROM todo_agents WHERE list <> ? OR page NOT IN (SELECT value FROM json_each(?))')
+        .run(list, JSON.stringify([...agents.keys()]));
+      const requests = new Map<string, number>();
+      const queue = this.db.prepare('INSERT OR REPLACE INTO todo_questions (number, list, words, hand) VALUES (?, ?, ?, ?)');
+      for (const { number, list: source, words, ticked, hand, handed, pages } of ticks) {
+        if (source.split('\n')[0] !== list) continue;
+        this.db.prepare('UPDATE todo_ticks SET ticked = ?, hand = ? WHERE number = ?').run(ticked, hand, number);
+        // Taking a tick back cannot recall a question that was already asked.
+        // A retired step can still be read after a lost write reply, but its question belongs to the old step.
+        if (source === list && (hand || handed)) {
+          for (const page of JSON.parse(pages) as string[]) requests.set(page, number);
         }
+        // A failure reported by the file stands even if an old copy of the page loses its tick.
+        if (agents.size && this.db.prepare('SELECT 1 FROM todo_agents WHERE number = ?').get(number)) continue;
+        if ((hand || ticked) === 1) queue.run(number, list, words, hand);
+        else this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(number);
+      }
+      // Remember the transition and queue its question together, before the canvas write can lose its reply.
+      for (const [page, words] of agents) {
+        if (this.db.prepare('SELECT 1 FROM todo_agents WHERE page = ?').get(page)) continue;
+        let number = requests.get(page);
+        if (number === undefined) {
+          // Keep the number of a matching step. A reported failure supersedes a pending Done for it.
+          number = this.numberStep(list, words, [page]).number;
+          this.dropTick(number);
+          queue.run(number, list, words, 1);
+        }
+        this.db.prepare('INSERT INTO todo_agents VALUES (?, ?, ?)').run(page, list, number);
       }
     });
   }
@@ -182,15 +222,17 @@ export class State {
   }
 
   questions(): Question[] {
-    return this.db.prepare('SELECT number, words FROM todo_questions ORDER BY number').all() as Question[];
+    return this.db.prepare('SELECT number, words, hand FROM todo_questions ORDER BY number').all() as Question[];
   }
 
   /** Turns these questions into one follow-up. */
   askQuestions(questions: readonly Question[], ask: { channel: string; thread: string; user: string; note: string; now: number }): void {
     this.together(() => {
-      for (const { number } of questions) {
+      for (const { number, hand } of questions) {
         this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(number);
-        this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(ask.now, number);
+        this.db.prepare(`UPDATE todo_ticks SET ticked = CASE WHEN ticked = 1 THEN ? ELSE ticked END,
+          hand = CASE WHEN hand = 1 THEN ? ELSE hand END, handed = max(handed, ?) WHERE number = ?`)
+          .run(ask.now, ask.now, hand, number);
       }
       this.db.prepare('INSERT INTO reminders (channel, thread, user, note, set_at, due_at) VALUES (?, ?, ?, ?, ?, ?)')
         .run(ask.channel, ask.thread, ask.user, ask.note, ask.now, ask.now);

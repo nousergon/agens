@@ -110,12 +110,14 @@ it('the reader gets an untitled page, a step that does not say what to do, or a 
 ${askStep}
 
 - [ ] Done (step 1)
+- [ ] Hand to the agent (step 1)
 
 [Open the page for it](https://example.org/prices).
 
 ### Merge 1 change
 
 - [ ] Done (step 2)
+- [ ] Hand to the agent (step 2)
 
 Paste this into Terminal:
 
@@ -128,6 +130,7 @@ merge 12
 ### Run: The old key stops.
 
 - [ ] Done (step 3)
+- [ ] Hand to the agent (step 3)
 
 Takes 2 minutes, e.g. \\[now\\].
 
@@ -139,7 +142,7 @@ bash ~/keys.sh
   expect(named()).toEqual([3]);
   write([ask]);
   await pass();
-  expect(slack.markdown).toBe(`## Now\n\n${askStep}\n\n- [ ] Done (step 4)${footer}`);
+  expect(slack.markdown).toBe(`## Now\n\n${askStep}\n\n- [ ] Done (step 4)\n- [ ] Hand to the agent (step 4)${footer}`);
   write([]);
   await pass();
   expect(slack.markdown).toBe(`## Now\n\nNothing to do right now.${footer}`);
@@ -415,7 +418,7 @@ it('the reader pastes a command per merge, ticks each of them, or takes one with
   // The shared command can't say whose widgets/12 it means.
   write([pull('example', 12), { ...pull('other', 12), say: 'The [old] key stops. It can\'t be undone.' }]);
   await pass();
-  expect(slack.markdown).toMatch(new RegExp('## Now\\n\\n### Merge 2 changes\\n\\n- \\[ \\] Done \\(step \\d+\\)\\n\\nPaste this into Terminal:\\n\\n```\\n'
+  expect(slack.markdown).toMatch(new RegExp('## Now\\n\\n### Merge 2 changes\\n\\n- \\[ \\] Done \\(step \\d+\\)\\n- \\[ \\] Hand to the agent \\(step \\d+\\)\\n\\nPaste this into Terminal:\\n\\n```\\n'
     + 'bash yes.sh widgets/12\\nmerge other 12\\n```\\n\\nType all.*\\n\\n- \\[A wrong price stops the order.\\]\\(.*example/widgets/pull/12\\)\\n'
     + "- \\[The .*old.* key stops.\\]\\(.*other/widgets/pull/12\\) It can't be undone.\\n"));
   expect(state.todoSteps('FCANVAS').map(({ section }) => section)).toEqual(['temp:C:2-0', 'temp:C:2-0']);
@@ -546,7 +549,7 @@ it('two owners with the same repository name and number lose the page or the sec
   const other = { ...ask, url: 'https://github.com/other/widgets/issues/13' };
   write([ask, other]);
   await pass();
-  expect(slack.markdown).toBe(`## Now\n\n${askStep}\n\n- [ ] Done (step 1)\n\n${askStep}\n\n- [ ] Done (step 2)${footer}`);
+  expect(slack.markdown).toBe(`## Now\n\n${askStep}\n\n- [ ] Done (step 1)\n- [ ] Hand to the agent (step 1)\n\n${askStep}\n\n- [ ] Done (step 2)\n- [ ] Hand to the agent (step 2)${footer}`);
   write([ask], 30);
   await pass(30);
   write([ask, { ...other, url: 'https://github.com/third/widgets/issues/13' }], 60);
@@ -729,3 +732,185 @@ it('refuses partial stored notification state instead of sending a second mentio
   expect(passStatus()).toBe('failed');
 });
 
+
+const key = { ...ask, say: 'Make the new key.', command: 'make key' };
+const back = 'The script used the wrong sign-in.';
+
+it('a hand-over is taken for Done, asked twice, or left on a step after half an hour', async () => {
+  write([ask, { ...merge, command: 'merge 12' }, { ...key, url: 'https://example.org/other' }]);
+  await pass();
+  write([key], 5);
+  await pass(5);
+  expect(slack.markdown).toContain('### Run: Make the new key.\n\n- [ ] Done (step 4)\n- [ ] Hand to the agent (step 4)');
+  slack.markdown = slack.markdown.replace('[ ] Hand', '[x] Hand');
+  await pass(10);
+  const notes = asked(10);
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toContain(`Step 4: widgets#13, ${key.url}\nRun: Make the new key.`);
+  expect(notes[0]).toContain('make key');
+  expect(notes[0]).toContain('never an approval');
+  expect(notes[0]).toContain('have it repaired');
+  state.close();
+  state = new State(config);
+  await pass(15);
+  slack.markdown += '\n- [ ] Hand to the agent (step 4)';
+  write([key, merge], 20);
+  await pass(20);
+  expect(slack.markdown).toContain('[x] Hand to the agent (step 4)');
+  expect(asked(20)).toEqual([]);
+  write([key], 40);
+  await pass(40);
+  expect(slack.markdown).toContain('- [ ] Done (step 6)\n- [ ] Hand to the agent (step 6)');
+  expect(asked(40)).toEqual([]);
+});
+
+it('both boxes ask to close the issue, or the file asks again after a lost write reply', async () => {
+  write([key]);
+  await pass();
+  slack.markdown = slack.markdown.replaceAll('[ ]', '[x]');
+  await pass(5);
+  const notes = asked(5);
+  expect(notes).toEqual([expect.stringContaining('who repairs it')]);
+  expect(notes[0]).not.toContain('Close the issue');
+  slack.markdown = slack.markdown.replaceAll('[x]', '[ ]');
+  await pass(7);
+  slack.locked = 'reply';
+  write([{ ...key, agent: true }], 10);
+  await pass(10);
+  state.close();
+  state = new State(config);
+  slack.locked = '';
+  await pass(15);
+  expect(asked(15)).toEqual([]);
+  write([{ ...key, back }], 20);
+  await pass(20);
+  expect(slack.markdown).toContain(`- [ ] Done (step 2)\n- [ ] Hand to the agent (step 2)\n\nRepaired: ${back}`);
+  write([key], 25);
+  await pass(25);
+  expect(slack.markdown).toContain('Done (step 3)');
+});
+
+it('a reported failure is lost on restart, calls the reader, or hides a later failure of the same item', async () => {
+  write([{ ...key, agent: true }]);
+  slack.locked = 'reply';
+  await pass();
+  expect(slack.markdown).toBe(`## Now\n\nNothing to do right now.\n\n## An agent is on it\n\n- **Run:** Make the new key.${footer}`);
+  state.close();
+  state = new State(config);
+  slack.locked = '';
+  await pass(5);
+  expect(asked(5)).toEqual([expect.stringContaining('make key')]);
+  expect(state.todoSteps('FCANVAS')).toEqual([]);
+  write([{ ...key, agent: true, say: 'Try again.' }], 10);
+  await pass(10);
+  expect(asked(10)).toEqual([]);
+  expect(named()).toEqual([0]);
+  write([{ ...key, agent: false, back }], 15);
+  await pass(15);
+  expect(named()).toEqual([0, 1]);
+  write([{ ...key, agent: true }], 20);
+  await pass(20);
+  expect(asked(20)).toEqual([expect.stringContaining('who repairs it')]);
+  await pass(25);
+  expect(asked(25)).toEqual([]);
+});
+
+it('a merge handed over with the others stays in the command or asks twice', async () => {
+  config.todo!.merge = { owner: 'example', command: 'merge', note: 'Check first.' };
+  const one = { ...merge, url: 'https://github.com/example/widgets/pull/12' };
+  const two = { ...merge, item: 'widgets#14', url: 'https://github.com/example/widgets/pull/14' };
+  write([one, two]);
+  await pass();
+  slack.markdown = slack.markdown.replace('[ ] Hand', '[x] Hand');
+  write([one, { ...two, agent: true }], 5);
+  await pass(5);
+  expect(slack.markdown).toContain('### Merge 1 change\n');
+  expect(slack.markdown).toContain('merge widgets/12\n');
+  expect(state.todoSteps('FCANVAS').map(({ page }) => page)).toEqual([one.url]);
+  const notes = asked(5);
+  expect(notes).toEqual([expect.stringContaining('merge widgets/12 widgets/14')]);
+  expect(notes[0]!.match(/Step \d+:/g)).toHaveLength(1);
+});
+
+it('an upgrade forgets either an answered tick or a question whose step left the list', async () => {
+  state.close();
+  const db = new DatabaseSync(config.state_path);
+  db.exec(`
+    ALTER TABLE todo_ticks DROP COLUMN hand;
+    ALTER TABLE todo_ticks DROP COLUMN handed;
+    ALTER TABLE todo_ticks DROP COLUMN pages;
+    ALTER TABLE todo_questions DROP COLUMN hand;
+    DROP TABLE todo_agents;
+    INSERT INTO todo_ticks VALUES (4, 'CEXAMPLE/FCANVAS', 'Old step', ${start});
+    INSERT INTO todo_questions VALUES (3, 'CEXAMPLE/FCANVAS', 'Earlier step');
+  `);
+  db.close();
+  state = new State(config);
+  expect(state.ticks()).toMatchObject([{ number: 4, ticked: start, hand: 0 }]);
+  write([]);
+  await pass();
+  expect(asked(0)).toEqual([expect.stringContaining('Step 3: Earlier step')]);
+});
+
+it('a failed step is also sent for closure while its Done question waits', async () => {
+  write([key]);
+  await pass();
+  slack.tick('Run: ');
+  slack.locked = 'post';
+  await pass(5);
+  write([{ ...key, agent: true }], 10);
+  slack.locked = '';
+  await pass(10);
+  const notes = asked(10);
+  expect(notes).toEqual([expect.stringContaining('Step 1: widgets#13')]);
+  expect(notes[0]).toContain('who repairs it');
+  expect(notes[0]).not.toContain('Close the issue');
+});
+
+it('a malformed repair or owner replaces the last good page', async () => {
+  write([key]);
+  await pass();
+  const original = slack.markdown;
+  for (const change of [{ back: 'broken\nline' }, { back: 'x'.repeat(301) }, { agent: 'true' }]) {
+    write([{ ...key, ...change }], 5);
+    await pass(5);
+    expect(passStatus()).toBe('skipped');
+    expect(slack.markdown).toBe(original);
+  }
+});
+
+it('a retired hand-over hides a new failure after the reply for the repaired page was lost', async () => {
+  write([key]);
+  await pass();
+  slack.markdown = slack.markdown.replace('[ ] Hand', '[x] Hand');
+  await pass(5);
+  expect(asked(5)).toHaveLength(1);
+  slack.locked = 'reply';
+  write([{ ...key, back }], 10);
+  await pass(10);
+  slack.locked = '';
+  write([{ ...key, back, agent: true }], 15);
+  await pass(15);
+  expect(asked(15)).toEqual([expect.stringContaining(`Repaired: ${back}`)]);
+});
+
+it('a repair moves to another pull request but keeps the old merge tick', async () => {
+  const one = { ...merge, command: 'merge 12' };
+  const two = { ...merge, item: 'widgets#14', url: 'https://example.org/widgets/14', command: 'merge 14' };
+  write([{ ...one, back }, two]);
+  await pass();
+  slack.tick('Merge 2 changes');
+  write([one, { ...two, back }], 5);
+  await pass(5);
+  expect(slack.markdown).toContain('- [ ] Done (step 2)');
+  expect(slack.markdown).toContain(`(${two.url}) Repaired: ${back}`);
+});
+
+it('a note after a checkbox or a split label counts as a hand-over', async () => {
+  write([key]);
+  await pass();
+  slack.markdown = slack.markdown.replace('- [ ] Hand to the agent (step 1)',
+    '- [x] Hand to the agent (step 1) later\n- [x]\nHand to the agent (step 1)');
+  await pass(5);
+  expect(asked(5)).toEqual([]);
+});
