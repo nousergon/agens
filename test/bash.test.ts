@@ -155,6 +155,17 @@ it('a call the tool could not run counts as a tool failure for an hour; a failed
   expect(tools.failures()).toEqual({ failed: 0, window_s: FAILURE_WINDOW_S });
 });
 
+it('a call that ran without the GitHub token still answers the model, and counts as a token failure', async () => {
+  const info = vi.spyOn(log, 'info').mockImplementation(() => log);
+  const tools = toolbox(fake(() => ({ stdout: 'ok', github_token: 'unavailable' })).executor, 5);
+  const result = await tools.tools('example-event').bash!.execute!({ command: 'echo ok' },
+    { toolCallId: 'x', messages: [], context: {} });
+  expect(result).toMatchObject({ exit: 0, stdout: 'ok', github_token: 'unavailable' });
+  expect(tools.failures()).toEqual({ failed: 1, window_s: FAILURE_WINDOW_S, last: 'github_token_failed' });
+  expect(info.mock.calls.map(([line]) => line)).toContainEqual(expect.objectContaining({ event: 'tool_call',
+    outcome: 'ok', github_token: 'unavailable' }));
+});
+
 it('a model that keeps calling bash stops at max_steps with tool_step_limit and tells the person, without retrying', async () => {
   const fakeRouterServer = await fakeRouter(() => ({ command: 'again' }));
   const { result, send } = await reply(config(fakeRouterServer.url), fake().executor, 3);
@@ -479,6 +490,24 @@ it.skipIf(!isolation)('each call gets the GitHub App\'s token under its target n
     expect(token).not.toHaveBeenCalled();
     expect((await executor.run('printf %s "$GH_TOKEN"', new AbortController().signal)).stdout).toBe('ghs_example');
     expect(token).toHaveBeenCalledTimes(1);
+  } finally {
+    await executor.close();
+  }
+}, 30_000);
+
+it.skipIf(!isolation)('a token GitHub will not give does not stop a call that needs none: it runs without one', async () => {
+  vi.stubEnv('EXAMPLE_APP_ID', '123');
+  vi.stubEnv('EXAMPLE_APP_KEY', 'unused');
+  vi.doMock('../src/github.js', () => ({ installationToken: () => async () => { throw new FixedError('github_token_failed'); } }));
+  onTestFinished(() => { vi.doUnmock('../src/github.js'); vi.resetModules(); });
+  vi.resetModules();
+  const { sandbox: fresh } = await import('../src/bash.js');
+  const executor = await fresh(config('https://router.example/v1'), settings(join(dir, 'work'), { github_app: {
+    app_id_env: 'EXAMPLE_APP_ID', private_key_env: 'EXAMPLE_APP_KEY', owner: 'example-org', permissions: { contents: 'read' },
+    target: 'GH_TOKEN' } }), join(dir, 'config.json'));
+  try {
+    expect(await executor.run('printf %s "${GH_TOKEN-none}"', new AbortController().signal))
+      .toMatchObject({ exit: 0, stdout: 'none', github_token: 'unavailable' });
   } finally {
     await executor.close();
   }

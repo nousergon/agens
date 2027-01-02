@@ -22,7 +22,9 @@ type Settings = NonNullable<Config['bash']>;
 const OUTPUT_CAP = 16 * 1024;
 
 // A run killed by its timeout or by the event's deadline has no exit code.
-export type Run = { exit: number | null; stdout: string; stderr: string; truncated: boolean; timed_out: boolean };
+// `github_token: 'unavailable'` marks a call that ran without the App's token because minting it failed.
+export type Run = { exit: number | null; stdout: string; stderr: string; truncated: boolean; timed_out: boolean;
+  github_token?: 'unavailable' };
 export type Executor = { run(command: string, signal: AbortSignal, event_id?: string): Promise<Run>; close(): Promise<void> };
 export type Toolbox = { tools(event_id?: string, requester?: string): ToolSet; max_steps: number; close(): Promise<void>;
   failures(now?: number): ToolFailures;
@@ -62,7 +64,13 @@ export function toolbox(executor: Executor, max_steps: number, extra: ToolSet = 
             tool: 'bash', exit: run.exit, ms: Math.round(performance.now() - started), truncated: run.truncated, outcome });
           try {
             const run = await executor.run(command, abortSignal ?? new AbortController().signal, event_id);
-            log.info(line(run, run.timed_out ? 'timeout' : run.exit === 0 ? 'ok' : 'failed'));
+            log.info({ ...line(run, run.timed_out ? 'timeout' : run.exit === 0 ? 'ok' : 'failed'),
+              ...run.github_token && { github_token: run.github_token } });
+            // The command ran, but GitHub would not give a token: that still counts as a tool failure.
+            if (run.github_token) {
+              const at = clock();
+              recent(at).push({ at, reason: 'github_token_failed' });
+            }
             return run;
           } catch (error) {
             log.info({ ...line({ exit: null, truncated: false }, 'error'), ...failure(error) });
@@ -198,8 +206,19 @@ export async function sandbox(config: Config, settings: Settings, configPath: st
   // A model's call gets the App's token; the start probes run without one, so a missing App never blocks the start.
   const app = settings.github_app;
   const token = app && installationToken(app);
-  const call = async (command: string, signal: AbortSignal, event_id?: string) =>
-    run(command, signal, event_id, true, app && token ? { [app.target]: await token() } : {});
+  // A token that cannot be minted (GitHub unreachable, or the App refused) does not stop the call: the command runs
+  // without it, so work that needs no GitHub goes on, and a command that needs it fails on its own as unauthenticated.
+  const call = async (command: string, signal: AbortSignal, event_id?: string): Promise<Run> => {
+    if (!app || !token) return run(command, signal, event_id, true, {});
+    let minted: string;
+    try {
+      minted = await token();
+    } catch (error) {
+      log.info({ event: 'github_token_failed', event_id, ...failure(error) });
+      return { ...await run(command, signal, event_id, true, {}), github_token: 'unavailable' };
+    }
+    return run(command, signal, event_id, true, { [app.target]: minted });
+  };
   let step: SandboxStep = 'dependencies';
   let exit: number | null | undefined;
   let reason: SandboxReason = 'other';
