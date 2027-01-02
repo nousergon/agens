@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -13,7 +13,7 @@ import type { CardClient } from '../src/approve.js';
 import { forJob, loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { ModelError } from '../src/errors.js';
-import { job, loadJob, watchReturns } from '../src/job.js';
+import { job, loadJob, returnRun, watchReturns } from '../src/job.js';
 import type { JobSpec } from '../src/job.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Router } from '../src/router.js';
@@ -390,7 +390,7 @@ it('a timer rerun with the same run id posts once, and the job command exits 1 w
       router: { ...config.router, base_url: `http://127.0.0.1:${port}/v1` },
       slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' } }));
     const run = (id: string) => cli(folder, port, ['job', '--config', join(folder, 'config.json'), '--job', 'weekly',
-      '--run-id', id], { EXAMPLE_KEY: 'synthetic-router-key', EXAMPLE_BOT_TOKEN: 'synthetic-bot-token' });
+      '--run-id', id, '--returned'], { EXAMPLE_KEY: 'synthetic-router-key', EXAMPLE_BOT_TOKEN: 'synthetic-bot-token' });
     const failed = await run('first');
     expect(failed.code).toBe(1);
     expect(failed.output).toContain('"error":"model_setup"');
@@ -481,6 +481,49 @@ describe('a job for the return of a person', () => {
     expect(postMessage).toHaveBeenCalledOnce();
     expect(JSON.stringify(answer.mock.calls[0])).toContain('Nobody gets your reply');
     expect(JSON.stringify(answer.mock.calls[1])).toContain('just back');
+  });
+
+  it.each(['a wait', 'cards'])('a scheduled run reaches the channel with %s while nobody is there', async (what) => {
+    const { dir, run, store, postMessage, answer } = proposingJob();
+    Object.assign(config.jobs!.weekly!, { quiet: true, on_return: 'UREADER' });
+    config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], max_per_hour: 1, tag: 'agent', attribution: 'agent text' };
+    answer.mockImplementation(async () => {
+      if (what === 'a wait') throw new ModelError('model_down', undefined, config.router.model);
+      propose(dir);
+      writeFileSync(join(dir, 'over.json'), JSON.stringify({ ...comment, number: 8 }));
+      writeFileSync(join(dir, 'tap.json'), JSON.stringify({ ...comment, kind: 'github_pr_comment' }));
+      writeFileSync(join(dir, 'wrong.json'), '{}');
+      return { reply, served: 'example-served' };
+    });
+    try {
+      expect(await run()).toMatchObject({ status: what === 'a wait' ? 'waiting' : 'delivered' });
+      expect(state.pendingNotices()).toEqual([]);
+      expect(store.uncarded(Date.now())).toEqual([]);
+      expect(store.approved('act')).toHaveLength(what === 'a wait' ? 0 : 1);
+      expect(postMessage).not.toHaveBeenCalled();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('a return starts another command than the one for its job, or a failed run passes for a good one', async () => {
+    const program = join(folder, 'program.mjs');
+    const seen = join(folder, 'seen.json');
+    writeFileSync(program, `import { writeFileSync } from 'node:fs';
+      writeFileSync(${JSON.stringify(seen)}, JSON.stringify(process.argv.slice(2))); process.exit(process.argv.includes('bad') ? 1 : 0);`);
+    const run = returnRun([program], 'config.json');
+    await run('weekly', 'return-1');
+    expect(JSON.parse(readFileSync(seen, 'utf8'))).toEqual(['job', '--config', 'config.json', '--job', 'weekly', '--run-id', 'return-1', '--returned']);
+    await expect(run('bad', 'return-1')).rejects.toThrow('job_failed');
+  });
+
+  it('a long run keeps another job or another person waiting', async () => {
+    config.users = ['UREADER', 'UOTHER'];
+    config.jobs!.other = { ...config.jobs!.weekly!, on_return: 'UOTHER' };
+    start.mockImplementation(() => new Promise(() => {}));
+    await look(0, 'away');
+    await look(30, 'active');
+    expect(start.mock.calls.map(([name]) => name)).toEqual(['weekly', 'other']);
   });
 });
 

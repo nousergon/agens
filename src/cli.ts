@@ -1,5 +1,3 @@
-import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import process from 'node:process';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -14,7 +12,7 @@ import { publishCommand } from './expert.js';
 import { installationToken } from './github.js';
 import { Health } from './health.js';
 import { commands, helpText, known } from './help.js';
-import { job, loadJob, watchReturns } from './job.js';
+import { job, loadJob, returnRun, watchReturns } from './job.js';
 import { catalog } from './catalog.js';
 import { withLeadModels } from './tools/lead-model.js';
 import { withReminders } from './remind.js';
@@ -172,14 +170,7 @@ async function main() {
       });
       followUp();
       setInterval(followUp, 60_000).unref();
-      // The run is the one-shot command that the operator's scheduler starts too, with its own claim, deadline and sandbox.
-      const start = async (name: string, runId: string) => {
-        const run = spawn(process.execPath, [...process.execArgv, process.argv[1]!, 'job', '--config', configPath, '--job', name, '--run-id', runId,
-          '--returned'], { stdio: ['ignore', 'inherit', 'inherit'] });
-        // Its own log lines name the cause of a failure.
-        const [code] = await once(run, 'exit') as [number | null];
-        if (code !== 0) throw new FixedError('job_failed');
-      };
+      const start = returnRun([...process.execArgv, process.argv[1]!], configPath);
       const look = () => void watchReturns(config, state, isAway(webClient(config, 10_000)), start).then(() => setTimeout(look, 60_000).unref());
       look();
       return;

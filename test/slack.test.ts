@@ -32,9 +32,8 @@ afterEach(() => {
 });
 
 // 'reset' resets every connection. 'drop' connects Socket Mode, drops the connection, then refuses the token.
-async function endpoint(mode: 'reset' | 'drop' | 'return'): Promise<{ port: number; close: () => Promise<void> }> {
+async function endpoint(mode: 'reset' | 'drop'): Promise<{ port: number; close: () => Promise<void> }> {
   let opened = false;
-  let link: Duplex | undefined;
   let port = 0;
   const server: Server = createServer((request: IncomingMessage, response: ServerResponse) => {
     request.resume();
@@ -49,9 +48,6 @@ async function endpoint(mode: 'reset' | 'drop' | 'return'): Promise<{ port: numb
       opened = true;
       return json({ ok: true, url: `ws://127.0.0.1:${port}/link` });
     }
-    if (mode === 'return' && request.url === '/api/users.getPresence') return json({ ok: true, presence: 'active' });
-    // Serving ends once the run that it started has asked who is in the channel.
-    if (mode === 'return' && request.url === '/api/conversations.members') setTimeout(() => link?.destroy(), 2000);
     return json({ ok: false, error: 'invalid_auth' });
   });
   server.on('upgrade', (request: IncomingMessage, socket: Duplex) => {
@@ -59,10 +55,7 @@ async function endpoint(mode: 'reset' | 'drop' | 'return'): Promise<{ port: numb
       .digest('base64');
     socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
     const hello = Buffer.from(JSON.stringify({ type: 'hello', num_connections: 1 }));
-    const frame = Buffer.concat([Buffer.from([0x81, hello.length]), hello]);
-    link = socket;
-    if (mode === 'return') socket.write(frame);
-    else socket.end(frame);
+    socket.end(Buffer.concat([Buffer.from([0x81, hello.length]), hello]));
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   port = (server.address() as { port: number }).port;
@@ -127,9 +120,9 @@ it('serve posts a decision once across restarts, skips a repeat, then posts agai
   }
 });
 
-async function serve(mode: 'reset' | 'drop' | 'return', dir: string, more: Partial<Config> = {}) {
+async function serve(mode: 'reset' | 'drop', dir: string) {
   const { port, close } = await endpoint(mode);
-  writeFileSync(join(dir, 'config.json'), JSON.stringify({ ...config(dir, port), ...more }));
+  writeFileSync(join(dir, 'config.json'), JSON.stringify(config(dir, port)));
   try {
     // A non-default rejection mode must not bypass the fatal handler.
     return await cli(dir, port, ['serve', '--config', join(dir, 'config.json')], {
@@ -212,23 +205,6 @@ it('a failed Slack call surfaces only a fixed code and its diagnosis', async () 
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
-it('a return starts no run of its job', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'agens-return-'));
-  try {
-    writeFileSync(join(dir, 'prompt.md'), 'Write the update.');
-    const settings: Partial<Config> = { channels: ['CREPORT'], state_path: join(dir, 'state.db'), jobs: { update: { channel: 'CREPORT', quiet: true,
-      on_return: 'UREADER', prompt_path: join(dir, 'prompt.md'), prompt_sha256: createHash('sha256').update('Write the update.').digest('hex'), timeout_s: 60 } } };
-    const state = new State({ ...config(dir, 0), ...settings });
-    state.away('UREADER', 0);
-    state.close();
-    const { output } = await serve('return', dir, settings);
-    expect(output).toMatch(/"event":"job_finished","job":"update","run_id":"return-[^"]+","status":"failed".+"error":"slack_members_failed"/);
-    expect(output).toMatch(/"event":"return_failed","error":"job_failed"/);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-}, 60_000);
 
 it('slack failures at start or after connecting never log a credential', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agens-slack-'));

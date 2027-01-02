@@ -1,3 +1,6 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import process from 'node:process';
 import { pinnedFile } from './config.js';
 import type { Config } from './config.js';
 import { failure, FixedError } from './errors.js';
@@ -48,6 +51,8 @@ const NOTES = {
 export async function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
                           signal: AbortSignal, offer?: Offer): Promise<Result> {
   const event_id = `job:${spec.name}:${spec.runId}`;
+  // Nothing of a scheduled run for a return reaches Slack: no reply, no notice, no card.
+  const silent = spec.on_return === 'scheduled';
   const result = await run(state, answer, {
     site: ['job', spec.name],
     model: config.router.model,
@@ -55,6 +60,7 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     fields: { job: spec.name, run_id: spec.runId },
     started: 'job_started',
     finished: 'job_finished',
+    silent,
     prepare: async (signal) => {
       await privateChannel(config, slack, spec, signal);
       return [proposalTurn(config, offer, event_id, todoNote(config, state) + (spec.on_return ? NOTES[spec.on_return] : '') + spec.prompt)];
@@ -62,24 +68,33 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     refusal: 'job_channel_not_private',
     // Without a post there is no thread: a card that waits for a tap then stands in the channel itself.
     deliver: async (reply) => ({ channel: spec.channel,
-      thread: spec.on_return === 'scheduled' || (spec.quiet && reply.trim() === 'NOTHING') ? '' : await slack.post(spec.channel, reply) }),
+      thread: silent || (spec.quiet && reply.trim() === 'NOTHING') ? '' : await slack.post(spec.channel, reply) }),
   }, signal);
   const channel = config.channels[0];
-  if (result.status === 'waiting' && channel) await modelNotices(state, (text) => slack.post(channel, text, true));
+  if (result.status === 'waiting' && channel && !silent) await modelNotices(state, (text) => slack.post(channel, text, true));
   if (offer && result.status === 'delivered') {
     await offerProposals(event_id, async () => {
       const post = state.jobPost(event_id);
       // Older delivered jobs did not record a thread or have a collector.
-      if (post) await offer({ event_id, ...post });
+      if (post) await offer({ event_id, ...post, silent });
     });
   }
   return result;
 }
 
+// Starts the run for a return: the one-shot command that the operator's scheduler starts too, with its own claim, deadline and sandbox. `program` is this
+// one, as Node's arguments. The run's own log lines name the cause of a failure.
+export const returnRun = (program: string[], configPath: string) => async (name: string, runId: string): Promise<void> => {
+  const run = spawn(process.execPath, [...program, 'job', '--config', configPath, '--job', name, '--run-id', runId, '--returned'],
+    { stdio: ['ignore', 'inherit', 'inherit'] });
+  const [code] = await once(run, 'exit') as [number | null];
+  if (code !== 0) throw new FixedError('job_failed');
+};
+
 // A shorter break is no absence: the person still knows what they read before it.
 const ABSENCE = 30 * 60_000;
 
-// Looks who is there, and starts the jobs of everybody who is back after an absence. `start` ends with the run.
+// Looks who is there, and starts the jobs of everybody who is back after an absence. `start` ends with the run, which nothing here waits for.
 export async function watchReturns(config: Config, state: State, isAway: (user: string) => Promise<boolean>,
                                    start: (job: string, runId: string) => Promise<void>): Promise<void> {
   const jobs = Object.entries(config.jobs ?? {});
@@ -95,7 +110,7 @@ export async function watchReturns(config: Config, state: State, isAway: (user: 
       const since = state.back(user);
       if (since === undefined || now - since < ABSENCE) continue;
       for (const [name, { on_return }] of jobs) {
-        if (on_return === user) await start(name, `return-${new Date(now).toISOString()}`).catch(logged);
+        if (on_return === user) void start(name, `return-${new Date(now).toISOString()}`).catch(logged);
       }
     } catch (error) {
       logged(error);
