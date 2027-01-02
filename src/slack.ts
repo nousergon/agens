@@ -236,7 +236,9 @@ export function jobSlack(client: JobClient): JobSlack {
     post: (channel, reply, dated) => confirmedPost(client, channel, reply, dated),
     async away(user) {
       try {
-        return (await client.users.getPresence({ user })).presence === 'away';
+        const { presence } = await client.users.getPresence({ user });
+        if (presence !== 'active' && presence !== 'away') throw new TypeError();
+        return presence === 'away';
       } catch (error) {
         log.warn({ event: 'presence_unread', ...failure(error) });
         return undefined;

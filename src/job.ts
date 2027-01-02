@@ -4,7 +4,7 @@ import { failure, FixedError } from './errors.js';
 import type { Router } from './router.js';
 import { log, modelNotices, offerProposals, proposalTurn, run, todoNote } from './runtime.js';
 import type { Offer } from './runtime.js';
-import type { HeldPost, Result, State } from './state.js';
+import type { HeldPost, Presence, Result, State } from './state.js';
 
 // The two Web API reads and writes a job makes, so a test can supply them without a network.
 export type JobSlack = {
@@ -48,7 +48,6 @@ const waitingNote = ({ text }: HeldPost, quiet?: boolean) =>
 export async function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
                           signal: AbortSignal, offer?: Offer): Promise<Result> {
   const event_id = `job:${spec.name}:${spec.runId}`;
-  let held: HeldPost | undefined;
   const result = await run(state, answer, {
     site: ['job', spec.name],
     model: config.router.model,
@@ -58,7 +57,7 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     finished: 'job_finished',
     prepare: async (signal) => {
       await privateChannel(config, slack, spec, signal);
-      held = state.heldPosts().find((post) => post.channel === spec.channel);
+      const held = spec.waits_for && state.heldPosts().find((post) => post.job === spec.name);
       return [proposalTurn(config, offer, event_id, todoNote(config, state) + (held ? waitingNote(held, spec.quiet) : '') + spec.prompt)];
     },
     refusal: 'job_channel_not_private',
@@ -67,7 +66,7 @@ export async function job(config: Config, state: State, answer: Router, slack: J
       const { name, channel, waits_for } = spec;
       if (spec.quiet && reply.trim() === 'NOTHING') return { channel, thread: '' };
       if (waits_for) {
-        state.holdPost({ channel, job: name, text: reply, at: Date.now() }, held?.at);
+        state.holdPost({ job: name, text: reply, at: Date.now() });
         log.info({ event: 'post_held', job: name, run_id: spec.runId });
         return { channel, thread: '' };
       }
@@ -91,24 +90,42 @@ const ABSENCE = 30 * 60_000;
 // Slack that fails now and then changes nothing. After an hour without one good look the posts go out, so none waits for ever.
 const BLIND = 60 * 60_000;
 
-// Posts what waits for a person who has come back. A job that no longer waits, or is gone from the config, keeps nothing back.
-export async function sendHeld(config: Config, state: State, slack: JobSlack, now = Date.now()): Promise<void> {
-  const waiting = Object.entries(config.jobs ?? {}).flatMap(([name, job]) => job.waits_for ? [{ name, user: job.waits_for }] : []);
-  for (const user of new Set(waiting.map((job) => job.user))) {
+// What a look at the person changes. Undefined is a look that Slack didn't answer.
+function seen(before: Presence, away: boolean | undefined, now: number): Presence {
+  const { read_at, away_since, back_at } = before;
+  if (away === undefined) return now - read_at >= BLIND ? { ...before, back_at: now } : before;
+  if (away) return { read_at: now, away_since: away_since ?? now, back_at };
+  return { read_at: now, away_since: null, back_at: away_since !== null && now - away_since >= ABSENCE ? now : back_at };
+}
+
+// Posts what each job wrote before its reader was last back. A failed send is tried again at the next look, until the job writes anew.
+export async function sendHeld(config: Config, state: State, slack: JobSlack): Promise<void> {
+  const jobs = new Map(Object.entries(config.jobs ?? {}));
+  const back = new Map<string, number>();
+  for (const user of new Set([...jobs.values()].flatMap(({ waits_for }) => waits_for ?? []))) {
     const away = await slack.away(user);
-    const { read_at, away_since } = state.seePresence(user, away, now);
-    const back = away === false && away_since !== null && now - away_since >= ABSENCE;
-    if (!back && !(away === undefined && now - read_at >= BLIND)) continue;
-    for (const job of waiting) if (job.user === user) state.releaseHeld(job.name);
+    const now = Date.now();
+    const presence = seen(state.presence(user) ?? { read_at: now, away_since: null, back_at: 0 }, away, now);
+    state.savePresence(user, presence);
+    back.set(user, presence.back_at);
   }
-  for (const { channel, job: name, text, at, due } of state.heldPosts()) {
-    const job = config.jobs?.[name];
-    if (job?.waits_for && !due) continue;
+  for (const { job: name, at } of state.heldPosts()) {
+    const job = jobs.get(name);
+    if (!job) {
+      state.dropHeld(name, at);
+      log.warn({ event: 'held_dropped', job: name });
+      continue;
+    }
+    // A job that no longer waits keeps nothing back.
+    if (job.waits_for && at > back.get(job.waits_for)!) continue;
     try {
       // Who is in the channel may have changed since the job looked.
-      await privateChannel(config, slack, { channel, teammates: job?.teammates ?? [] }, AbortSignal.timeout(30_000));
-      await slack.post(channel, text);
-      state.dropHeld(channel, at);
+      await privateChannel(config, slack, { channel: job.channel, teammates: job.teammates ?? [] }, AbortSignal.timeout(30_000));
+      // The job may have written anew during that look. Its new post waits for the next return.
+      const post = state.heldPosts().find((one) => one.job === name && one.at === at);
+      if (!post) continue;
+      await slack.post(job.channel, post.text);
+      state.dropHeld(name, at);
       log.info({ event: 'held_sent', job: name });
     } catch (error) {
       log.warn({ event: 'held_unsent', job: name, ...failure(error) });

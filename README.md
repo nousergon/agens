@@ -196,8 +196,8 @@ It needs the bot token only, with the scopes from `slack manifest` for posting a
 
 A job with `waits_for` runs as always, but its post waits in the state database until that user comes back, so the job must use the serving instance's
 `state_path`. `serve` asks Slack once a minute who is there, and posts when the user is active again after at least 30 minutes away. So an update meets them
-when they return and never while they work. There is one waiting post for each channel: the next job there gets its text in a program note and writes one that
-replaces it. With `quiet` the reply `NOTHING` leaves it as it is. A kill at the wrong moment can send it twice, never not at all. When Slack can't tell for an
+when they return and never while they work. Each job has one waiting post: its next run gets the text in a program note and writes one that
+replaces it. With `quiet` the reply `NOTHING` leaves it as it is. The post goes to the channel that the job has then, and is dropped if the job is gone from the config. A kill at the wrong moment can send it twice, never not at all. When Slack can't tell for an
 hour, the post goes out, and the log says `presence_unread` for each failed look. Slack calls a user away after some minutes without activity, or when they
 set it themselves. It needs the scope `users:read`.
 

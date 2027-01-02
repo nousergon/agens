@@ -21,8 +21,11 @@ export type Result = {
 
 export type Post = { channel: string; thread: string };
 
-// What a channel's jobs have to say to a person once they are back. There is one for each channel.
-export type HeldPost = { channel: string; job: string; text: string; at: number };
+// What a job has to say to a person once they are back. There is one for each job, the newest.
+export type HeldPost = { job: string; text: string; at: number };
+
+// The last look that Slack answered, since when the person is away, and when they were last back after an absence.
+export type Presence = { read_at: number; away_since: number | null; back_at: number };
 
 type Orphan = Post & { event_id: string; ts: string | null; answered: number | null; held_at: number; status: string | null };
 
@@ -74,9 +77,8 @@ export class State {
         CREATE TABLE IF NOT EXISTS job_posts (
           event_id TEXT PRIMARY KEY REFERENCES events(event_id), channel TEXT NOT NULL, thread TEXT NOT NULL
         ) STRICT;
-        CREATE TABLE IF NOT EXISTS held_posts (channel TEXT PRIMARY KEY, job TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL,
-          due INTEGER NOT NULL DEFAULT 0) STRICT;
-        CREATE TABLE IF NOT EXISTS presence (user TEXT PRIMARY KEY, read_at INTEGER NOT NULL, away_since INTEGER) STRICT;
+        CREATE TABLE IF NOT EXISTS held_posts (job TEXT PRIMARY KEY, text TEXT NOT NULL, at INTEGER NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS presence (user TEXT PRIMARY KEY, read_at INTEGER NOT NULL, away_since INTEGER, back_at INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS pending (
           event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
         ) STRICT;
@@ -260,33 +262,24 @@ export class State {
       WHERE event_id = ? AND claimed_at = ?`).run(Number(sent), id, now);
   }
 
-  heldPosts(): (HeldPost & { due: number })[] {
-    return this.db.prepare('SELECT * FROM held_posts ORDER BY at').all() as (HeldPost & { due: number })[];
+  heldPosts(): HeldPost[] {
+    return this.db.prepare('SELECT job, text, at FROM held_posts ORDER BY at').all() as HeldPost[];
   }
 
-  // `seen` is the waiting post that this one takes in. Another one that came since then stays ahead of it.
-  holdPost({ channel, job, text, at }: HeldPost, seen: number | undefined): void {
-    this.db.prepare(`INSERT INTO held_posts (channel, job, text, at) VALUES (?, ?, ?, ?) ON CONFLICT(channel) DO UPDATE SET job = excluded.job,
-      at = excluded.at, text = CASE WHEN at = ? THEN excluded.text ELSE text || char(10, 10) || excluded.text END`)
-      .run(channel, job, text, at, seen ?? null);
+  holdPost({ job, text, at }: HeldPost): void {
+    this.db.prepare('INSERT OR REPLACE INTO held_posts (job, text, at) VALUES (?, ?, ?)').run(job, text, at);
   }
 
-  // It stays due until it is sent, so a failed send is tried again although the person is no longer coming back.
-  releaseHeld(job: string): void {
-    this.db.prepare('UPDATE held_posts SET due = 1 WHERE job = ?').run(job);
+  dropHeld(job: string, at: number): void {
+    this.db.prepare('DELETE FROM held_posts WHERE job = ? AND at = ?').run(job, at);
   }
 
-  // What the looks before this one said. `away` undefined is a look that failed and changes nothing.
-  seePresence(user: string, away: boolean | undefined, now: number): { read_at: number; away_since: number | null } {
-    const before = this.db.prepare('SELECT read_at, away_since FROM presence WHERE user = ?').get(user) as
-      { read_at: number; away_since: number | null } | undefined ?? { read_at: now, away_since: null };
-    const after = away === undefined ? before : { read_at: now, away_since: away ? before.away_since ?? now : null };
-    this.db.prepare('INSERT OR REPLACE INTO presence (user, read_at, away_since) VALUES (?, ?, ?)').run(user, after.read_at, after.away_since);
-    return before;
+  presence(user: string): Presence | undefined {
+    return this.db.prepare('SELECT read_at, away_since, back_at FROM presence WHERE user = ?').get(user) as Presence | undefined;
   }
 
-  dropHeld(channel: string, at: number): void {
-    this.db.prepare('DELETE FROM held_posts WHERE channel = ? AND at = ?').run(channel, at);
+  savePresence(user: string, { read_at, away_since, back_at }: Presence): void {
+    this.db.prepare('INSERT OR REPLACE INTO presence (user, read_at, away_since, back_at) VALUES (?, ?, ?, ?)').run(user, read_at, away_since, back_at);
   }
 
   jobPost(eventId: string): Post | undefined {

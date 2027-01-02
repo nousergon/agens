@@ -280,67 +280,89 @@ it('overlapping jobs share one notice until the selected model answers, even und
   }
 });
 
-it('a person gets a post for each run, one while they work, an old one, none at all, or the same one twice', async () => {
-  const { slack, postMessage, getPresence } = client();
-  config.jobs!.weekly!.waits_for = 'UREADER';
-  config.jobs!.weekly!.quiet = true;
-  const asked: string[] = [];
-  const say = (id: string, text: string, during = () => {}) => job(config, state, async ([turn]) => {
-    asked.push(turn!.content);
-    during();
-    return { reply: text, served: 'example-served' };
-  }, slack, spec(id), signal);
-  const posted = () => postMessage.mock.calls.map(([args]) => args.text);
-  const look = (minute: number, presence: string) => {
-    getPresence.mockResolvedValue({ presence });
-    return sendHeld(config, state, slack, minute * 60_000);
-  };
+describe('a job that waits for its reader', () => {
+  const minute = 60_000;
+  const at = (minutes: number) => vi.setSystemTime(minutes * minute);
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['Date'] }); });
+  afterEach(() => { vi.useRealTimers(); });
 
-  await look(0, 'active');
-  await say('1', 'One thing.');
-  await look(1, 'active');
-  await look(2, 'away');
-  await look(31, 'active');  // A break of 29 minutes is no absence.
-  await look(40, 'away');
-  expect(await say('2', 'One thing and another.')).toMatchObject({ status: 'delivered' });
-  await say('3', 'NOTHING');
-  await look(69, 'away');
-  expect(posted()).toEqual([]);
-  expect(asked[0]).toBe(prompt);
-  expect(asked[1]).toContain('\n\nOne thing.\n\n');
-  expect(asked[2]).toContain('\n\nOne thing and another.\n\n');
-  // Another job of the channel has put its own post there while this one was thinking.
-  await say('4', 'All of it.', () => state.holdPost({ channel: 'CREPORT', job: 'weekly', text: 'From the other job.', at: 1 }, state.heldPosts()[0]!.at));
+  it('a person gets a post for each run, one while they work, an old one, none at all, or the same one twice', async () => {
+    const { slack, postMessage, getPresence, membersCall } = client();
+    config.jobs!.weekly!.waits_for = 'UREADER';
+    config.jobs!.weekly!.quiet = true;
+    const asked: string[] = [];
+    const say = (id: string, text: string) => job(config, state, async ([turn]) => {
+      asked.push(turn!.content);
+      return { reply: text, served: 'example-served' };
+    }, slack, spec(id), signal);
+    const posted = () => postMessage.mock.calls.map(([args]) => args.text);
+    const look = (minutes: number, presence: string) => {
+      at(minutes);
+      getPresence.mockResolvedValue({ presence });
+      return sendHeld(config, state, slack);
+    };
 
-  postMessage.mockRejectedValueOnce(platformError('ratelimited'));
-  await look(70, 'active');
-  await look(71, 'active');
-  await say('5', 'While they work.');
-  await look(72, 'active');
-  expect(posted()).toEqual(Array(2).fill('From the other job.\n\nAll of it.'));
+    await look(100, 'active');
+    await say('1', 'One thing.');
+    await look(101, 'active');
+    await look(102, 'away');
+    await look(131, 'active');  // A break of 29 minutes is no absence.
+    await look(140, 'away');
+    expect(await say('2', 'One thing and another.')).toMatchObject({ status: 'delivered' });
+    await say('3', 'NOTHING');
+    await look(169, 'away');
+    expect(posted()).toEqual([]);
+    expect(asked[0]).toBe(prompt);
+    expect(asked[1]).toContain('\n\nOne thing.\n\n');
+    expect(asked[2]).toContain('\n\nOne thing and another.\n\n');
 
-  // The setting is gone: nothing is kept back.
-  delete config.jobs!.weekly!.waits_for;
-  await look(73, 'active');
-  expect(posted().slice(2)).toEqual(['While they work.']);
-});
+    postMessage.mockRejectedValueOnce(platformError('ratelimited'));
+    await look(170, 'active');
+    await look(171, 'active');
+    await look(172, 'active');
+    expect(posted()).toEqual(Array(2).fill('One thing and another.'));
+    await say('4', 'While they work.');
+    await look(173, 'active');
+    // It writes anew while the program looks who is in the channel: only the new post is right, and it waits for the next return.
+    await look(174, 'away');
+    at(204);
+    membersCall.mockImplementationOnce(async () => {
+      at(205);
+      state.holdPost({ job: 'weekly', text: 'Newer.', at: Date.now() });
+      return { members: ['UBOT', 'UREADER'], response_metadata: { next_cursor: '' } };
+    });
+    await look(204, 'active');
+    await look(206, 'active');
+    expect(posted()).toHaveLength(2);
 
-it('a post waits for ever because Slack does not say who is there, or reaches a channel that somebody joined meanwhile', async () => {
-  const warn = vi.spyOn(log, 'warn');
-  const { slack, postMessage, getPresence, membersCall } = client();
-  config.jobs!.weekly!.waits_for = 'UREADER';
-  await job(config, state, model(), slack, spec(), signal);
-  await sendHeld(config, state, slack, 0);
-  getPresence.mockRejectedValue(platformError('missing_scope'));
-  await sendHeld(config, state, slack, 59 * 60_000);
-  membersCall.mockResolvedValueOnce({ members: ['UBOT', 'UREADER', 'USTRANGER'], response_metadata: { next_cursor: '' } });
-  await sendHeld(config, state, slack, 60 * 60_000);
-  expect(postMessage).not.toHaveBeenCalled();
-  const unread = expect.objectContaining({ event: 'presence_unread', platform: 'missing_scope' });
-  expect(warn.mock.calls.map(([line]) => line)).toEqual([unread, unread,
-    expect.objectContaining({ event: 'held_unsent', error: 'job_channel_not_private' })]);
-  await sendHeld(config, state, slack, 61 * 60_000);
-  expect(postMessage).toHaveBeenCalledOnce();
+    // The setting is gone: nothing is kept back. So is a job: nobody knows who may read its post.
+    delete config.jobs!.weekly!.waits_for;
+    state.holdPost({ job: 'gone', text: 'Private.', at: 0 });
+    await look(207, 'active');
+    expect(posted().slice(2)).toEqual(['Newer.']);
+    expect(state.heldPosts()).toEqual([]);
+  });
+
+  it('a post waits for ever because Slack does not say who is there, or reaches a channel that somebody joined meanwhile', async () => {
+    const warn = vi.spyOn(log, 'warn');
+    const { slack, postMessage, getPresence, membersCall } = client();
+    config.jobs!.weekly!.waits_for = 'UREADER';
+    at(100);
+    await job(config, state, model(), slack, spec(), signal);
+    await sendHeld(config, state, slack);
+    getPresence.mockRejectedValueOnce(platformError('missing_scope')).mockResolvedValue({});
+    at(159);
+    await sendHeld(config, state, slack);
+    membersCall.mockResolvedValueOnce({ members: ['UBOT', 'UREADER', 'USTRANGER'], response_metadata: { next_cursor: '' } });
+    at(160);
+    await sendHeld(config, state, slack);
+    expect(postMessage).not.toHaveBeenCalled();
+    expect(warn.mock.calls.map(([line]) => line)).toEqual([expect.objectContaining({ event: 'presence_unread', platform: 'missing_scope' }),
+      expect.objectContaining({ event: 'presence_unread' }), expect.objectContaining({ event: 'held_unsent', error: 'job_channel_not_private' })]);
+    at(161);
+    await sendHeld(config, state, slack);
+    expect(postMessage).toHaveBeenCalledOnce();
+  });
 });
 
 it('a rejected wait notice survives for serve and a different reason gets its own notice', async () => {
