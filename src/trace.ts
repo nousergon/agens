@@ -24,16 +24,30 @@ type Fields = Record<string, unknown>;
 type Span = { name: string; started: number; ended: number; fields: Fields };
 export type Trace = ReturnType<typeof start>;
 
+function resultCounts(input: unknown) {
+  const counts = new Map<string, number>();
+  if (!Array.isArray(input)) return counts;
+  for (const message of input) {
+    if (message?.role !== 'tool' || !Array.isArray(message.content)) continue;
+    for (const part of message.content) {
+      if (part?.type !== 'tool-result' || typeof part.toolCallId !== 'string') continue;
+      counts.set(part.toolCallId, (counts.get(part.toolCallId) ?? 0) + 1);
+    }
+  }
+  return counts;
+}
+
 function attributes(name: string, fields: Fields, secrets: string[]) {
   const redact = (text: string) => secrets.reduce((s, value) => s.replaceAll(value, '***'), text);
   const result: { key: string; value: Fields }[] = [{ key: 'gen_ai.operation.name', value: { stringValue: name } }];
   for (const [key, value] of Object.entries(fields)) {
     if (value === undefined) continue;
+    if (fields['agens.unsent'] && (key === 'gen_ai.tool.call.arguments' || key === 'gen_ai.tool.call.result')) continue;
     // The facts about the run stay readable: a fire, a track or a model can have a long name with a digit.
     const clean = name === 'invoke_agent' || key === 'gen_ai.request.model' ? redact : (text: string) => mask(redact(text));
     if (typeof value === 'number' && key.startsWith('gen_ai.usage.')) {
       result.push({ key, value: { intValue: String(value) } });
-    } else if (key === 'agens.router_trace') {
+    } else if (key === 'agens.router_trace' || key === 'agens.unsent') {
       result.push({ key, value: { boolValue: value } });
     } else {
       // The SDK can include a thrown tool's message in the next step's input.
@@ -66,6 +80,7 @@ export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
   const root = id();
   const started = Date.now();
   const spans: Span[] = [];
+  const calls = new Map<string, Fields[]>();
   const secrets = new Set<string>();
   const hide = (value: string) => { if (value) secrets.add(value); };
   for (const name of ['CLAUDE_CODE_OAUTH_TOKEN', config?.router.key_env, ...Object.values(config?.bash?.env ?? {})]) {
@@ -81,7 +96,8 @@ export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
       const execute = definition.execute;
       wrapped[name] = !execute ? definition : { ...definition, execute: async (input, options) => {
         const started = Date.now();
-        const fields: Fields = { 'gen_ai.tool.name': name, 'gen_ai.tool.call.id': options.toolCallId,
+        const callId = options.toolCallId;
+        const fields: Fields = { 'gen_ai.tool.name': name, 'gen_ai.tool.call.id': callId, 'agens.unsent': true,
           'gen_ai.tool.call.arguments': input };
         try {
           const result = await execute(input, options);
@@ -91,6 +107,13 @@ export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
           fields['error.type'] = error instanceof Error ? error.constructor.name : 'Error';
           throw error;
         } finally {
+          if (typeof callId === 'string' && callId.trim()) {
+            const group = calls.get(callId) ?? [];
+            // Invalid calls can have a result without an execution. Never count a result already in this step's input.
+            const prior = resultCounts(options.messages).get(callId) ?? 0;
+            group[Math.max(group.length, prior)] = fields;
+            calls.set(callId, group);
+          }
           spans.push({ name: 'execute_tool', started, ended: Date.now(), fields });
         }
       } };
@@ -98,12 +121,22 @@ export function start(fire: Pick<Fire, 'fire_id' | 'track'>, config?: Config) {
     return wrapped;
   }
 
+  function answered(fields: Fields) {
+    delete fields['agens.unsent'];
+  }
+
   return {
     hide, tools,
     traceparent: `00-${traceId}-${root}-01`,
     model: config?.router.model,
     routerTrace: false,
+    planAnswered() {
+      for (const group of calls.values()) group.forEach(answered);
+    },
     chat(started: number, input: unknown, text: string, usage?: Fields) {
+      for (const [callId, count] of resultCounts(input)) {
+        calls.get(callId)?.slice(0, count).forEach(answered);
+      }
       spans.push({ name: 'chat', started, ended: Date.now(), fields: {
         'gen_ai.request.model': this.model, 'gen_ai.input.messages': input,
         'gen_ai.output.messages': [{ role: 'assistant', content: text }],
