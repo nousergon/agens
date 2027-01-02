@@ -24,6 +24,7 @@ import { State } from '../src/state.js';
 import { cli } from './child.js';
 
 const prompt = 'Summarise the private weekly numbers.';
+const quietNote = '[If there is nothing to post, your whole reply must be the one word NOTHING. An empty reply counts as a failed run.]\n\n';
 const reply = 'Weekly <report> & notes.';
 const signal = new AbortController().signal;
 const thread = '100.000001';
@@ -124,6 +125,14 @@ it.each([false, true])('stores the sandbox proposal and replies under the job po
   } finally {
     store.close();
   }
+});
+
+it.each([true, false])('only quiet jobs get the instruction for ending without a post (quiet=%s)', async (quiet) => {
+  const answer = model();
+  const task = 'Look at the queue.';
+  await job(config, state, answer, client().slack, { ...spec(), quiet, prompt: task }, signal);
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: quiet ? quietNote + task : task }],
+    signal, ['job', 'weekly'], expect.any(String), undefined);
 });
 
 it('a quiet job with nothing to say stays out of the channel and still hands on its unattended write', async () => {
@@ -474,13 +483,15 @@ describe('a job for the return of a person', () => {
 
   it('a scheduled run posts while nobody is there, or the run for the return posts nothing', async () => {
     const { slack, postMessage } = client();
-    const answer = model();
+    const answer = vi.fn<Router>(async () => ({ reply, served: 'example-served' }));
     expect(await job(config, state, answer, slack, spec(), signal)).toMatchObject({ status: 'delivered' });
     expect(postMessage).not.toHaveBeenCalled();
     await job(config, state, answer, slack, loadJob(config, 'weekly', 'return-1', true), signal);
     expect(postMessage).toHaveBeenCalledOnce();
-    expect(JSON.stringify(answer.mock.calls[0])).toContain('Nobody gets your reply');
-    expect(JSON.stringify(answer.mock.calls[1])).toContain('just back');
+    const [scheduled, returned] = answer.mock.calls.map(([turns]) => turns[0]!.content);
+    expect(scheduled).not.toContain('Then reply NOTHING');
+    expect(scheduled!.split(quietNote)).toEqual([expect.stringContaining('Nobody gets your reply'), prompt]);
+    expect(returned!.split(quietNote)).toEqual([expect.stringContaining('just back'), prompt]);
   });
 
   it.each(['a wait', 'cards'])('a scheduled run reaches the channel with %s while nobody is there', async (what) => {
