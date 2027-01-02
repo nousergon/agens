@@ -162,7 +162,7 @@ export function allowedUnattended(config: Config, action: Action): boolean {
 // from the stored row, so a failed Slack call loses nothing: the next pass retries it. Only these
 // files can propose; nothing in a reply or a tool result is read as a proposal.
 export async function collect(config: Config, store: Proposals, client: CardClient,
-                              event: { event_id: string; channel: string; thread: string }, now = Date.now()) {
+                              event: { event_id: string; channel: string; thread: string; silent?: boolean }, now = Date.now()) {
   const takenAt = Date.now();
   if (store.takeIntake(event.event_id, takenAt)) {
     try {
@@ -184,7 +184,7 @@ async function intake(config: Config, store: Proposals, client: CardClient,
       const refused = 'refused' in intake ? intake.refused : 'proposal_too_large_for_card';
       log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: refused });
       try {
-        await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${refused}`, event.thread));
+        if (!event.silent) await client.chat.postMessage(slackPost(event.channel, `Proposal refused: ${refused}`, event.thread));
         rmSync(path, { force: true });
       } catch (error) {
         log.warn({ event: 'refusal_reply_failed', event_id: event.event_id, ...failure(error) });
@@ -192,8 +192,8 @@ async function intake(config: Config, store: Proposals, client: CardClient,
       continue;
     }
     const limit = allowedUnattended(config, intake.action) ? approvals.unattended!.max_per_hour : undefined;
-    // A quiet job never asks a person to approve a text on GitHub.
-    if (quiet && limit === undefined && intake.action.kind.startsWith('github_')) {
+    // A quiet job never asks a person to approve a text on GitHub, and a silent run asks them nothing.
+    if (limit === undefined && (event.silent || (quiet && intake.action.kind.startsWith('github_')))) {
       log.warn({ event: 'proposal_refused', event_id: event.event_id, reason: 'tap_in_quiet_job' });
       rmSync(path, { force: true });
       continue;

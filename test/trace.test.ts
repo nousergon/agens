@@ -35,3 +35,37 @@ it('a throwing tool records only its class and a large result is cut on a UTF-8 
   expect(kept.startsWith('***€')).toBe(true);
   expect(Buffer.byteLength(kept)).toBe(256 * 1024 - 1);
 });
+
+it('a random key that nothing names is not stored, and the facts about the run stay whole', async () => {
+  const folder = mkdtempSync(join(tmpdir(), 'agens-trace-'));
+  onTestFinished(() => rmSync(folder, { recursive: true }));
+  const key = 'Zk3vQ9'.padEnd(32, 'x7Rt');
+  const grouped = 'b4Gh7K2m-' + 'p8Wd3Xs6-'.repeat(2) + 'n5Yc9Lf2';
+  const commit = 'c0ffee'.padEnd(40, '1a2b');
+  const long = 'a_long_name-without_any_digit';
+  const text = `${key} ${grouped}\n${commit}/${long} é`;
+  const masked = `Zk3vQ9*** b4Gh7K***\nc0ffee***/${long} é`;
+  const fire = 'example-fire-2027-01-02-0001';
+  const trace = start({ fire_id: fire, track: 'test' });
+  trace.model = 'example-model-4-5-20270102';
+  const result = { [key]: text, [key + '8']: 'second', [long]: masked };
+  const tools = trace.tools({ [key]: tool({ inputSchema: z.object({ value: z.string() }), execute: async () => result }) });
+  await expect(tools[key]!.execute!({ value: text }, { toolCallId: 'call', messages: [], context: undefined }))
+    .resolves.toBe(result);
+  trace.chat(Date.now(), [{ role: 'user', content: text }], text);
+  trace.write(folder, 'ended');
+  const [root, call, chat] = gunzipSync(readFileSync(join(folder, `trace-${fire}.jsonl.gz`))).toString().trim().split('\n')
+    .map((line) => {
+      const span = JSON.parse(line).scopeSpans[0].spans[0];
+      return { ...span, ...Object.fromEntries(span.attributes.map((a: { key: string; value: object }) =>
+        [a.key, Object.values(a.value)[0]])) };
+    });
+  expect(root).toMatchObject({ 'agens.fire': fire, 'gen_ai.request.model': trace.model });
+  expect(trace.traceparent).toBe(`00-${root.traceId}-${root.spanId}-01`);
+  expect(call['gen_ai.tool.name']).toBe('Zk3vQ9***');
+  expect(JSON.parse(call['gen_ai.tool.call.arguments'])).toEqual({ value: masked });
+  expect(JSON.parse(call['gen_ai.tool.call.result'])).toEqual({ 'Zk3vQ9***': masked, 'Zk3vQ9***1': 'second', [long]: masked });
+  expect(chat['gen_ai.request.model']).toBe(trace.model);
+  expect(JSON.parse(chat['gen_ai.input.messages'])).toEqual([{ role: 'user', content: masked }]);
+  expect(JSON.parse(chat['gen_ai.output.messages'])).toEqual([{ role: 'assistant', content: masked }]);
+});

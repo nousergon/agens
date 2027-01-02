@@ -30,6 +30,7 @@ function botScopes(config: Config): string[] {
   if (config.thread_history) scopes.push('channels:history', 'groups:history');
   if (config.todo) scopes.push('canvases:read', 'canvases:write');
   if (config.jobs) scopes.push('channels:read', 'groups:read');
+  if (Object.values(config.jobs ?? {}).some((job) => job.on_return)) scopes.push('users:read');
   return scopes.sort();
 }
 
@@ -211,6 +212,14 @@ export type JobClient = {
   conversations: { members: (args: { channel: string; limit: number; cursor?: string }) => Promise<MembersPage> };
   chat: { postMessage: (args: ReturnType<typeof slackPost>) => Promise<{ ts?: string }> };
 };
+
+// Slack calls a user away after some minutes without activity, or when they set it themselves.
+export const isAway = (client: { users: { getPresence: (args: { user: string }) => Promise<{ presence?: string }> } }) => (user: string) =>
+  boundary('slack_presence_failed', async () => {
+    const { presence } = await client.users.getPresence({ user });
+    if (presence !== 'active' && presence !== 'away') throw new TypeError();
+    return presence === 'away';
+  });
 
 // A channel with more members than these pages is refused as unreadable.
 const memberPages = 10;

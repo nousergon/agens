@@ -1,28 +1,30 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { RequestError } from '@agentclientprotocol/sdk';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Mock } from 'vitest';
 import { showAll } from '../src/act.js';
 import { collect } from '../src/approve.js';
 import type { CardClient } from '../src/approve.js';
 import { forJob, loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { ModelError } from '../src/errors.js';
-import { job, loadJob } from '../src/job.js';
+import { job, loadJob, returnRun, watchReturns } from '../src/job.js';
 import type { JobSpec } from '../src/job.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Router } from '../src/router.js';
 import { log } from '../src/runtime.js';
-import { jobSlack, keepNotices } from '../src/slack.js';
+import { isAway, jobSlack, keepNotices } from '../src/slack.js';
 import type { JobClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
 
 const prompt = 'Summarise the private weekly numbers.';
+const quietNote = '[If there is nothing to post, your whole reply must be the one word NOTHING. An empty reply counts as a failed run.]\n\n';
 const reply = 'Weekly <report> & notes.';
 const signal = new AbortController().signal;
 const thread = '100.000001';
@@ -123,6 +125,14 @@ it.each([false, true])('stores the sandbox proposal and replies under the job po
   } finally {
     store.close();
   }
+});
+
+it.each([true, false])('only quiet jobs get the instruction for ending without a post (quiet=%s)', async (quiet) => {
+  const answer = model();
+  const task = 'Look at the queue.';
+  await job(config, state, answer, client().slack, { ...spec(), quiet, prompt: task }, signal);
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: quiet ? quietNote + task : task }],
+    signal, ['job', 'weekly'], expect.any(String), undefined);
 });
 
 it('a quiet job with nothing to say stays out of the channel and still hands on its unattended write', async () => {
@@ -389,7 +399,7 @@ it('a timer rerun with the same run id posts once, and the job command exits 1 w
       router: { ...config.router, base_url: `http://127.0.0.1:${port}/v1` },
       slack: { bot_token_env: 'EXAMPLE_BOT_TOKEN', app_token_env: 'EXAMPLE_APP_TOKEN' } }));
     const run = (id: string) => cli(folder, port, ['job', '--config', join(folder, 'config.json'), '--job', 'weekly',
-      '--run-id', id], { EXAMPLE_KEY: 'synthetic-router-key', EXAMPLE_BOT_TOKEN: 'synthetic-bot-token' });
+      '--run-id', id, '--returned'], { EXAMPLE_KEY: 'synthetic-router-key', EXAMPLE_BOT_TOKEN: 'synthetic-bot-token' });
     const failed = await run('first');
     expect(failed.code).toBe(1);
     expect(failed.output).toContain('"error":"model_setup"');
@@ -420,6 +430,112 @@ it('posts the reply top-level, escaped, to the job channel, so a report never la
   expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, ['job', 'weekly'], 'job:weekly:2026-12-23T09:00:00Z', undefined);
   expect(postMessage).toHaveBeenCalledWith({ channel: 'CREPORT', text: 'Weekly &lt;report&gt; &amp; notes.',
     mrkdwn: false, unfurl_links: false, unfurl_media: false });
+});
+
+describe('a job for the return of a person', () => {
+  const minute = 60_000;
+  let getPresence: Mock<() => Promise<{ presence?: string }>>;
+  let start: Mock<(name: string, runId: string) => Promise<void>>;
+  const look = (minutes: number, presence: string) => {
+    vi.setSystemTime(minutes * minute);
+    getPresence.mockResolvedValue({ presence });
+    return watchReturns(config, state, isAway({ users: { getPresence } }), start);
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    Object.assign(config.jobs!.weekly!, { quiet: true, on_return: 'UREADER' });
+    getPresence = vi.fn();
+    start = vi.fn(async () => {});
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('an update meets a person while they work, after a short break, twice, or not at all', async () => {
+    await look(0, 'active');
+    await look(1, 'away');
+    await look(30, 'active');
+    expect(start).not.toHaveBeenCalled();
+    await look(40, 'away');
+    await look(60, 'away');
+    // Two serving processes see the same return.
+    await Promise.all([look(70, 'active'), look(70, 'active')]);
+    await look(71, 'active');
+    expect(start.mock.calls).toEqual([['weekly', 'return-1970-01-01T01:10:00.000Z']]);
+  });
+
+  it('a failed look or a failed run ends an absence early, the looks that follow or the run of another job', async () => {
+    const error = vi.spyOn(log, 'error').mockReturnValue(undefined);
+    await look(0, 'away');
+    getPresence.mockRejectedValueOnce(platformError('missing_scope'));
+    await look(20, 'active');
+    await look(25, 'unheard-of');
+    config.jobs!.daily = config.jobs!.weekly!;
+    start.mockRejectedValueOnce(new Error('down'));
+    await look(30, 'active');
+    expect(start.mock.calls.map(([name]) => name)).toEqual(['weekly', 'daily']);
+    expect(error.mock.calls.map(([line]) => line)).toEqual([
+      expect.objectContaining({ event: 'return_failed', error: 'slack_presence_failed', platform: 'missing_scope' }),
+      expect.objectContaining({ event: 'return_failed', error: 'slack_presence_failed' }), expect.objectContaining({ event: 'return_failed' })]);
+    await look(31, 'away');
+    await look(61, 'active');
+    expect(start).toHaveBeenCalledTimes(4);
+  });
+
+  it('a scheduled run posts while nobody is there, or the run for the return posts nothing', async () => {
+    const { slack, postMessage } = client();
+    const answer = vi.fn<Router>(async () => ({ reply, served: 'example-served' }));
+    expect(await job(config, state, answer, slack, spec(), signal)).toMatchObject({ status: 'delivered' });
+    expect(postMessage).not.toHaveBeenCalled();
+    await job(config, state, answer, slack, loadJob(config, 'weekly', 'return-1', true), signal);
+    expect(postMessage).toHaveBeenCalledOnce();
+    const [scheduled, returned] = answer.mock.calls.map(([turns]) => turns[0]!.content);
+    expect(scheduled).not.toContain('Then reply NOTHING');
+    expect(scheduled!.split(quietNote)).toEqual([expect.stringContaining('Nobody gets your reply'), prompt]);
+    expect(returned!.split(quietNote)).toEqual([expect.stringContaining('just back'), prompt]);
+  });
+
+  it.each(['a wait', 'cards'])('a scheduled run reaches the channel with %s while nobody is there', async (what) => {
+    const { dir, run, store, postMessage, answer } = proposingJob();
+    Object.assign(config.jobs!.weekly!, { quiet: true, on_return: 'UREADER' });
+    config.approvals!.unattended = { enabled: true, kinds: ['github_issue_comment'], max_per_hour: 1, tag: 'agent', attribution: 'agent text' };
+    answer.mockImplementation(async () => {
+      if (what === 'a wait') throw new ModelError('model_down', undefined, config.router.model);
+      propose(dir);
+      writeFileSync(join(dir, 'over.json'), JSON.stringify({ ...comment, number: 8 }));
+      writeFileSync(join(dir, 'tap.json'), JSON.stringify({ ...comment, kind: 'github_pr_comment' }));
+      writeFileSync(join(dir, 'wrong.json'), '{}');
+      return { reply, served: 'example-served' };
+    });
+    try {
+      expect(await run()).toMatchObject({ status: what === 'a wait' ? 'waiting' : 'delivered' });
+      expect(state.pendingNotices()).toEqual([]);
+      expect(store.uncarded(Date.now())).toEqual([]);
+      expect(store.approved('act')).toHaveLength(what === 'a wait' ? 0 : 1);
+      expect(postMessage).not.toHaveBeenCalled();
+    } finally {
+      store.close();
+    }
+  });
+
+  it('a return starts another command than the one for its job, or a failed run passes for a good one', async () => {
+    const program = join(folder, 'program.mjs');
+    const seen = join(folder, 'seen.json');
+    writeFileSync(program, `import { writeFileSync } from 'node:fs';
+      writeFileSync(${JSON.stringify(seen)}, JSON.stringify(process.argv.slice(2))); process.exit(process.argv.includes('bad') ? 1 : 0);`);
+    const run = returnRun([program], 'config.json');
+    await run('weekly', 'return-1');
+    expect(JSON.parse(readFileSync(seen, 'utf8'))).toEqual(['job', '--config', 'config.json', '--job', 'weekly', '--run-id', 'return-1', '--returned']);
+    await expect(run('bad', 'return-1')).rejects.toThrow('job_failed');
+  });
+
+  it('a long run keeps another job or another person waiting', async () => {
+    config.users = ['UREADER', 'UOTHER'];
+    config.jobs!.other = { ...config.jobs!.weekly!, on_return: 'UOTHER' };
+    start.mockImplementation(() => new Promise(() => {}));
+    await look(0, 'away');
+    await look(30, 'active');
+    expect(start.mock.calls.map(([name]) => name)).toEqual(['weekly', 'other']);
+  });
 });
 
 describe('privacy gate', () => {

@@ -48,7 +48,11 @@ export const runReasons = (run: Fire): Reason[] => JSON.parse(run.reasons ?? '[]
 export type OpenItems = (track: Track, signal: AbortSignal) => Promise<number | ItemSummary>;
 export type Reach = (signal: AbortSignal) => Promise<void>;
 
-const failedTwice = (done: Fire[]) => done.at(-1)?.status === 'failed' && done.at(-2)?.status === 'failed';
+// How many of the last runs failed, without a good one between them.
+export const failures = (done: Fire[]) => done.length - 1 - done.findLastIndex((run) => run.status !== 'failed');
+// From the second failure in a row a dated start pauses before its next try, twice as long each time and at most a day. So it goes on by itself once
+// the cause is gone, and a lead that keeps failing costs a handful of short runs.
+export const failurePause = (failed: number) => Math.min(60 * MINUTE * 2 ** (failed - 2), DAY);
 
 const LIVE = `('delivery_unknown', 'running', 'silent')`;
 const MINUTE = 60_000;
@@ -149,7 +153,6 @@ export class Fires {
 
   private endCause(proposal: string, deadline: number, now: number) {
     const done = this.ofProposal(proposal);
-    if (failedTwice(done)) return 'two_failures';
     if (done.at(-1)?.outcome === 'planned') return 'planned';
     if (now >= deadline) return 'lead_expired';
   }
@@ -679,7 +682,7 @@ export async function check(leads: Leads, fires: Fires, comments: Comments, open
     const waiting = !!next && !live;
     tracks.push({ track, live, waiting, reasons: items ? reasons : null,
       ...target.runner === 'api' ? {
-        needs: !items ? null : live || waiting ? [] : needs(leads, track, series, items.open_items),
+        needs: !items ? null : live || (waiting && failures(series!.done) < 2) ? [] : needs(leads, track, series, items.open_items),
       } : {},
       open_items: items?.open_items ?? null, newest_item_at: items?.newest_item_at ?? null });
   }
@@ -788,11 +791,11 @@ function needs(leads: Leads, track: string, series: Series, open: number) {
   return rows;
 }
 
-// A model wait retries the same run. A dated start watches for new reasons after one failure too.
+// A model wait and a second failure in a row retry the same run. A dated start watches for new reasons after one failure.
 function standing(leads: Leads, fires: Fires, track: string, series: Series) {
   if (!series) return;
   const { proposal, runs, done, previous, waits, deadline } = series;
-  if (!previous || series.cause || (deadline === undefined ? done.length >= runs : failedTwice(done))) return;
+  if (!previous || series.cause || (deadline === undefined && done.length >= runs)) return;
   // A newer manual run cannot confirm a missing host outcome for the approved run.
   const confirmed = (run: Fire) => run.status === 'failed' ? deadline !== undefined
     : run.status === 'ended' && !!run.outcome && run.outcome !== 'planned'
@@ -803,6 +806,11 @@ function standing(leads: Leads, fires: Fires, track: string, series: Series) {
     if (previous.ended_at === null) throw new FixedError('lead_state_outdated');
     const delay = 30 * MINUTE * 2 ** Math.min(waits - 1, 3);
     return { ...position, last: previous, retryAt: previous.ended_at + delay };
+  }
+  const failed = failures(done);
+  if (failed >= 2) {
+    if (previous.ended_at === null) throw new FixedError('lead_state_outdated');
+    return { ...position, last: previous, retryAt: previous.ended_at + failurePause(failed) };
   }
   const last = fires.lastEnded(track, deadline !== undefined);
   if (!last || last.ended_at === null || !confirmed(last)) return;
