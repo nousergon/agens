@@ -2,15 +2,19 @@ import { createOpenAI } from '@ai-sdk/openai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { APICallError, generateText, isStepCount, wrapLanguageModel } from 'ai';
 import type { LanguageModelMiddleware } from 'ai';
-import { routerUrl, secret } from './config.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomBytes } from 'node:crypto';
+import { statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { kept, routerUrl, secret } from './config.js';
 import type { Config } from './config.js';
 import type { Toolbox } from './bash.js';
 import { catalog } from './catalog.js';
 import type { Catalog } from './catalog.js';
-import { classify, FixedError, ModelError } from './errors.js';
+import { classify, failure, FixedError, ModelError } from './errors.js';
 import { planReply } from './plan.js';
 import { log } from './runtime.js';
-import type { Trace } from './trace.js';
+import { start, type Trace } from './trace.js';
 
 type RouterHeaders = Record<string, string>;
 
@@ -75,6 +79,46 @@ const checked: LanguageModelMiddleware = {
   },
 };
 
+export const traceFolder = (statePath?: string) => kept(statePath) ? join(dirname(statePath), 'traces') : undefined;
+
+// Concurrent calls share the sandbox, but each recorder needs the credentials minted during its own tools.
+export const hideCredential = new AsyncLocalStorage<Trace['hide']>();
+
+function recorded(config: Config, answer: Router): Router {
+  const folder = traceFolder(config.state_path);
+  if (!folder) return answer;
+  return async (turns, signal, site, event_id, requester, selected, trace) => {
+    const call = (recorder?: Trace) => answer(turns, signal, site, event_id, requester, selected, recorder);
+    if (trace) return call(trace);
+    const warn = () => log.warn({ event: 'trace_unwritten', event_id });
+    let recorder: Trace;
+    try {
+      const entry = statSync(folder, { throwIfNoEntry: false });
+      if (!entry) return call();
+      if (!entry.isDirectory()) {
+        warn();
+        return call();
+      }
+      const id = randomBytes(16).toString('hex');
+      recorder = start(id, `trace-${id}.jsonl.gz`, {
+        'agens.part': site[0], 'agens.task': site[1], 'agens.event_id': event_id,
+      }, config);
+    } catch {
+      warn();
+      return call();
+    }
+    let code: string | undefined;
+    try {
+      return await hideCredential.run(recorder.hide, call, recorder);
+    } catch (error) {
+      code = failure(error).error;
+      throw error;
+    } finally {
+      try { recorder.write(folder, code ? 'failed' : 'ended', code); } catch { warn(); }
+    }
+  };
+}
+
 // Model selection is local. Both transports attempt one model and report the same failures.
 export function router(config: Config, role: string, pick: (listed: readonly string[] | null) => string | null = () => null,
                        pickable: () => readonly string[] | null = () => null, toolbox?: Toolbox,
@@ -83,7 +127,7 @@ export function router(config: Config, role: string, pick: (listed: readonly str
   const provider = createOpenAICompatible({ name: 'router', baseURL: routerUrl(config), apiKey: key });
   // A model the router lists with mode `responses` takes the Responses API through the same router and key.
   const responses = createOpenAI({ baseURL: routerUrl(config), apiKey: key });
-  return async (turns, signal, site, event_id, requester, selected, trace) => {
+  return recorded(config, async (turns, signal, site, event_id, requester, selected, trace) => {
     const label = callSite(site);
     // Configured API models do not wait on the list: a failed read leaves every model unclassified, and an
     // unclassified model runs on the API for anyone a plan may serve and is refused to anyone else.
@@ -159,5 +203,5 @@ export function router(config: Config, role: string, pick: (listed: readonly str
       }
       throw new ModelError(failed, error, model, requests);
     }
-  };
+  });
 }

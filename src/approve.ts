@@ -7,10 +7,11 @@ import { NO_CARD, parse, proposalDir, readProposals, trackKey, UNATTENDED } from
 import type { Action, Proposals, Row } from './proposal.js';
 import { log } from './runtime.js';
 
-// The two Web API methods a card needs, so a test can supply them without a network.
+// The Web API methods a card needs, so a test can supply them without a network.
 export type CardClient = { chat: {
   postMessage: (args: { channel: string; thread_ts?: string; text: string; blocks?: unknown[]; parse?: 'none' }) => Promise<{ ts?: string }>;
-  update: (args: { channel: string; ts: string; text: string; blocks: unknown[] }) => Promise<unknown>;
+  getPermalink?: (args: { channel: string; message_ts: string }) => Promise<{ permalink?: string }>;
+  update: (args: { channel: string; ts: string; text: string; blocks?: unknown[]; parse?: 'none' }) => Promise<unknown>;
 } };
 
 const titles: Record<Exclude<Action['kind'], 'unit_start' | 'lead_starts'>, string> = {
@@ -210,6 +211,22 @@ async function intake(config: Config, store: Proposals, client: CardClient,
 // A stored proposal still without a card after this long is logged as an error on each failed try.
 const CARD_LATE = 10 * 60_000;
 
+// The timestamp is already durable. A missing link must never cause another post or lookup.
+async function savePermalink(store: Proposals, client: CardClient, row: Row, ts: string) {
+  if (!row.lookup_permalink || !client.chat.getPermalink) return;
+  try {
+    const { permalink } = await client.chat.getPermalink({ channel: row.channel, message_ts: ts });
+    // URL accepts stray percent signs and silently escapes control characters.
+    if (typeof permalink !== 'string' || !/^https:\/\/(?!\/)[^\s\p{Cc}<>|"\\]+$/iu.test(permalink)
+      || /%(?![\da-f]{2})/i.test(permalink)) throw new TypeError();
+    const url = new URL(permalink);
+    if (url.username || url.password) throw new TypeError();
+    store.setCardPermalink(row.id, ts, permalink);
+  } catch (error) {
+    log.warn({ event: 'card_permalink_failed', ...fields(row), ...failure(error) });
+  }
+}
+
 // Posts every stored card still missing. Returns false when any post failed.
 async function reconcile(store: Proposals, client: CardClient, now: number): Promise<boolean> {
   let ok = true;
@@ -222,6 +239,7 @@ async function reconcile(store: Proposals, client: CardClient, now: number): Pro
       store.setCard(row.id, posted.ts);
       log.info({ event: 'proposal_offered', ...fields(row), outcome: row.decided_by === null ? 'awaiting_tap'
         : row.decided_by === UNATTENDED ? 'unattended' : 'approved' });
+      await savePermalink(store, client, row, posted.ts);
     } catch (error) {
       ok = false;
       log.warn({ event: 'card_post_failed', ...fields(row), ...failure(error) });
@@ -256,7 +274,8 @@ export function keepCards(store: Proposals, client: CardClient, every = 60_000, 
 
 // A stand-in row, to check that a proposal's card fits before the proposal is stored.
 const draft = (content: string, expires: number): Row => ({ id: '0'.repeat(32), kind: parse(content).kind, repo: '',
-  content, sha256: '0'.repeat(64), channel: '', thread: '', card_ts: null, created_at: 0, expires_at: expires, status: 'pending',
+  content, sha256: '0'.repeat(64), channel: '', thread: '', card_ts: null, card_permalink: null, lookup_permalink: null,
+  created_at: 0, expires_at: expires, status: 'pending',
   decided_by: null, decided_at: null, unit_state: null, url: null, error: null, shown: null });
 
 // One click on a card. Only an approver in this workspace and app, on the card the runtime posted,

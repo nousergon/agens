@@ -1,6 +1,7 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { APICallError, RetryError, tool } from 'ai';
 import { z } from 'zod';
@@ -10,6 +11,7 @@ import { classify, ModelError } from '../src/errors.js';
 import { Catalog, catalog } from '../src/catalog.js';
 import { job } from '../src/job.js';
 import { evaluate } from '../src/eval.js';
+import { start } from '../src/trace.js';
 import { pickFor, router } from '../src/router.js';
 import { log, Runtime } from '../src/runtime.js';
 import { State } from '../src/state.js';
@@ -598,6 +600,87 @@ function countingToolbox(max_steps: number) {
 }
 const toolCall = (model: string) => Response.json({ model, choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant',
   content: null, tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'bash', arguments: '{"command":"x"}' } }] } }] });
+
+function diskConfig() {
+  return { ...loadConfig(configFile('example-primary-id')), state_path: join(dir, 'state.db') };
+}
+
+function spans(file: string) {
+  return gunzipSync(readFileSync(join(dir, 'traces', file))).toString().trim().split('\n')
+    .map((line) => JSON.parse(line).scopeSpans[0].spans[0]);
+}
+
+it('a reply links both model requests and the tool to one private trace', async () => {
+  const config = diskConfig();
+  const headers: (string | null)[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    if (url.endsWith('/models')) return Response.json({ data: [] });
+    headers.push(new Headers(init.headers).get('traceparent'));
+    if (headers.length === 1) return toolCall(config.router.model);
+    return Response.json({ model: config.router.model, choices: [{ message: { content: 'Hi' } }] });
+  });
+  const answer = router(config, 'Role', undefined, undefined, countingToolbox(2).toolbox);
+  const folder = join(dir, 'traces');
+  mkdirSync(folder);
+  await answer(...hello(), 'one');
+  const files = readdirSync(folder);
+  expect(files).toHaveLength(1);
+  const [root, ...children] = spans(files[0]!);
+  expect(root.name).toBe('invoke_agent');
+  expect(root.traceId).toMatch(/^[a-f0-9]{32}$/);
+  expect(files[0]).toBe(`trace-${root.traceId}.jsonl.gz`);
+  expect(root.attributes).toEqual(expect.arrayContaining([
+    { key: 'agens.part', value: { stringValue: 'reply' } },
+    { key: 'agens.task', value: { stringValue: '1.000' } },
+    { key: 'agens.event_id', value: { stringValue: 'one' } },
+  ]));
+  expect(children.map((span) => span.name).sort()).toEqual(['chat', 'chat', 'execute_tool']);
+  for (const child of children) expect(child).toMatchObject({ traceId: root.traceId, parentSpanId: root.spanId });
+  expect(headers).toEqual(Array(2).fill(`00-${root.traceId}-${root.spanId}-01`));
+});
+
+it('a failed call keeps its fixed error when the same event is retried', async () => {
+  const folder = join(dir, 'traces');
+  mkdirSync(folder);
+  mockRouter({ content: '' });
+  const answer = router(diskConfig(), 'Role');
+  await expect(answer(...hello(), 'one')).rejects.toThrow('incomplete_router_response');
+  mockRouter();
+  await answer(...hello(), 'one');
+  const roots = readdirSync(folder).map((file) => spans(file)[0]);
+  expect(new Set(roots.map((root) => root.traceId)).size).toBe(2);
+  for (const root of roots) expect(root.attributes).toContainEqual({ key: 'agens.event_id', value: { stringValue: 'one' } });
+  expect(roots.find((root) => root.status.code === 2).attributes)
+    .toContainEqual({ key: 'error.type', value: { stringValue: 'incomplete_router_response' } });
+});
+
+it('a missing trace directory stays absent and a caller-supplied trace keeps ownership', async () => {
+  mockRouter();
+  const requests = vi.spyOn(globalThis, 'fetch');
+  const answer = router(diskConfig(), 'Role');
+  await answer(...hello(), 'one');
+  const folder = join(dir, 'traces');
+  expect(existsSync(folder)).toBe(false);
+  expect(requests.mock.calls.every(([, init]) => !new Headers(init?.headers).has('traceparent'))).toBe(true);
+  mkdirSync(folder);
+  const trace = start('12345678'.repeat(4), 'lead.jsonl.gz', {});
+  await answer(...hello(), 'one', undefined, undefined, trace);
+  expect(new Headers(requests.mock.calls.at(-1)![1]?.headers).get('traceparent')).toBe(trace.traceparent);
+  expect(readdirSync(folder)).toEqual([]);
+});
+
+it('losing the trace folder during a call warns once without changing the answer', async () => {
+  const folder = join(dir, 'traces');
+  mkdirSync(folder);
+  mockRouter();
+  const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
+  const answer = router(diskConfig(), 'Role', undefined, undefined, undefined, () => {
+    rmSync(folder, { recursive: true });
+    return '';
+  });
+  await expect(answer(...hello(), 'one')).resolves.toMatchObject({ reply: 'Hello back.' });
+  expect(warn).toHaveBeenCalledExactlyOnceWith({ event: 'trace_unwritten', event_id: 'one' });
+});
 
 it('router_restart_failed_lead_run: a lead retries only the failed request after a tool call', async () => {
   const lead = 'example-first';

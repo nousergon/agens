@@ -138,7 +138,7 @@ export async function planReply(options: {
       'exec krepis-agent "$1"',
     ].join('\n'), 'krepis-agent', model], {
       stdio: ['pipe', 'pipe', 'ignore', 'pipe'],
-      env: { ...process.env, CODEX_HOME: codexHome, KREPIS_CALL_SITE: options.callSite },
+      env: { ...process.env, CODEX_HOME: codexHome, KREPIS_CALL_SITE: options.callSite, TRACEPARENT: trace?.traceparent },
     });
     // A start that fails (no shell, no permission) surfaces as a closed transport below, never as an unhandled 'error'.
     child.on('error', () => {});
@@ -199,6 +199,7 @@ export async function planReply(options: {
     options.requested?.();
     const text = prompt(turns);
     const started = Date.now();
+    if (trace) trace.routerTrace = true;
     const result = await agent.request<PromptResponse>('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
     const reply = chunks.join('').trim();
     trace?.chat(started, [{ role: 'system', content: system }, { role: 'user', content: text }], reply);
@@ -212,6 +213,7 @@ export async function planReply(options: {
     if (authors.data[0].model !== model) {
       throw new ModelError('model_setup');
     }
+    trace?.planAnswered();
     return { reply, served: authors.data[0].model, steps: toolRuns + 1 };
   } catch (error) {
     signal.throwIfAborted();

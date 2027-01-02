@@ -19,6 +19,7 @@ vi.mock('node:child_process', async (actual) => {
   return { ...real, spawn: (...args: Parameters<typeof real.spawn>) => spawned.child?.() ?? real.spawn(...args) };
 });
 
+const traceId = '0123456789abcdef'.repeat(2);
 let folder: string;
 const base = { callSite: 'reply 1.000', model: 'sample', baseUrl: 'http://127.0.0.1:7123/v1', key: 'invented', system: 'Answer plainly.',
   turns: [{ role: 'user', content: 'Hi' }] as const };
@@ -129,7 +130,7 @@ it('plan_signin_from_file: the sign-in comes from the mounted file, in the envir
   const file = join(folder, 'signin');
   writeFileSync(file, 'file-signin\n');
   vi.stubEnv('CLAUDE_CODE_OAUTH_TOKEN_FILE', file);
-  const trace = start({ fire_id: 'signin', track: 'test' });
+  const trace = start(traceId, 'trace-signin.jsonl.gz', {});
   await expect(planReply({ ...base, key: 'sk-' + base.key, trace, signal: AbortSignal.timeout(5000),
     turns: [{ role: 'user', content: 'Echo invented and file-signin' }] }))
     .resolves.toEqual({ reply: 'Hi back', served: 'sample', steps: 1 });
@@ -141,6 +142,14 @@ it('plan_signin_from_file: the sign-in comes from the mounted file, in the envir
   const args = JSON.parse(readFileSync(join(folder, 'record.json.args'), 'utf8')) as string[];
   expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('file-signin');
   expect(args).not.toContain('file-signin');
+});
+
+it('a plan without a recorder never inherits the parent process trace', async () => {
+  agent('reply');
+  vi.stubEnv('TRACEPARENT', 'inherited');
+  await planReply({ ...base, signal: AbortSignal.timeout(5000) });
+  const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
+  expect(env.TRACEPARENT).toBeUndefined();
 });
 
 it('codex_without_a_claude_signin: a model starts when the deployment has no Claude sign-in; the connector judges it', async () => {
@@ -260,9 +269,29 @@ it('trailing_slash_doubled_path: every router URL has one slash before its path'
   expect(urls).toEqual(['https://router.example/v1/models', 'https://router.example/v1/chat/completions']);
 });
 
-it('refuses work a different model claims to have done', async () => {
-  agent('wrong-model');
-  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) })).rejects.toThrow('model_setup');
+it.each(['reply', 'wrong-model'] as const)('a plan keeps tool texts only after a validated reply (%s)', async (scenario) => {
+  agent(scenario);
+  const trace = start(traceId, 'trace-example.jsonl.gz', {});
+  const tools = trace.tools({ read: tool({ inputSchema: z.object({ value: z.string() }),
+    execute: async ({ value }) => 'result-' + value }) });
+  // The connector can reuse an MCP request id. The plan outcome applies to both calls.
+  for (const value of ['first', 'second']) {
+    await tools.read!.execute!({ value }, { toolCallId: '7', messages: [], context: undefined });
+  }
+  const pending = planReply({ ...base, trace, signal: AbortSignal.timeout(5000) });
+  if (scenario === 'wrong-model') await expect(pending).rejects.toThrow('model_setup');
+  else await expect(pending).resolves.toMatchObject({ reply: 'Hi back' });
+  trace.write(folder, scenario === 'reply' ? 'ended' : 'failed');
+  const text = gunzipSync(readFileSync(join(folder, 'trace-example.jsonl.gz'))).toString();
+  if (scenario === 'wrong-model') {
+    expect(text).not.toMatch(/gen_ai.tool.call.(arguments|result)|first|second/);
+    expect(text.match(/agens.unsent/g)).toHaveLength(2);
+  } else {
+    expect(text).toContain('result-first');
+    expect(text).toContain('result-second');
+    expect(text.match(/gen_ai.tool.call.arguments/g)).toHaveLength(2);
+    expect(text).not.toContain('agens.unsent');
+  }
 });
 
 // Progress text before a tool call was prepended to the reply (a lead's JSON then failed), and the step count was the
@@ -271,7 +300,7 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
   agent('tools');
   const make = (result: string) => tool({ inputSchema: z.object({ value: z.string() }),
     execute: async ({ value }) => result + ' ' + value });
-  const trace = start({ fire_id: 'example', track: 'sample' });
+  const trace = start(traceId, 'trace-example.jsonl.gz', {});
   const tools = trace.tools({ bash: make('ran'), report: make('saved') });
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000), tools, trace }))
     .resolves.toEqual({ reply: 'Hi back ran bash saved report', served: 'sample', steps: 3 });
@@ -279,7 +308,7 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
   const lines = gunzipSync(readFileSync(join(folder, 'trace-example.jsonl.gz'))).toString().trim().split('\n');
   const spans = lines.map((line) => JSON.parse(line).scopeSpans[0].spans[0]);
   expect(spans.map((span) => span.name)).toEqual(['invoke_agent', 'execute_tool', 'execute_tool', 'chat']);
-  expect(spans[0].attributes).toContainEqual({ key: 'agens.router_trace', value: { boolValue: false } });
+  expect(spans[0].attributes).toContainEqual({ key: 'agens.router_trace', value: { boolValue: true } });
   expect(lines[3]).toContain(base.system);
   expect(lines[3]).toContain('Hi back ran bash saved report');
   expect(lines[3]).not.toMatch(/gen_ai.usage|Let me check/);
@@ -288,11 +317,13 @@ it('tool_progress_reached_reply: offers only its own tools through the bearer-au
 it('sends session/cancel before the child sees EOF', async () => {
   const calls = agent('cancel');
   const abort = new AbortController();
-  const pending = planReply({ ...base, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]) });
+  const trace = start(traceId, 'trace-cancel.jsonl.gz', {});
+  const pending = planReply({ ...base, trace, signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]) });
   const failed = expect(pending).rejects.toThrow('test deadline');
   await expect.poll(calls).toContain('session/prompt');
   abort.abort(new Error('test deadline'));
   await failed;
+  expect(trace.routerTrace).toBe(true);
   expect(calls()).toEqual(['initialize', 'session/new', 'session/prompt', 'session/cancel']);
 });
 
@@ -337,7 +368,7 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
       : [{ id: base.model, mode: 'claude-plan' }, { id: 'example-api', mode: 'chat' }] });
   });
   const inventory = catalog(config, true);
-  const trace = start({ fire_id: 'plan', track: 'test' }, config);
+  const trace = start(traceId, 'trace-plan.jsonl.gz', {}, config);
   await expect(router(config, base.system, undefined, undefined, undefined, undefined, inventory)(
     base.turns, AbortSignal.timeout(5000), ['reply', 'a\n☃' + 'x'.repeat(90)], 'event', 'UREADER', undefined, trace))
     .resolves.toMatchObject({ reply: 'Hi back', served: base.model });
@@ -349,5 +380,6 @@ it('plan_mode_only_from_headerless: a plan model the named list omits still goes
   expect(attempts).toEqual([]);
   const env = JSON.parse(readFileSync(join(folder, 'record.json.env'), 'utf8')) as Record<string, string>;
   expect(env.KREPIS_CALL_SITE).toBe('reply a__' + 'x'.repeat(71));
+  expect(env.TRACEPARENT).toBe(trace.traceparent);
   expect(inventory.kind(base.model)).toBe('plan');
 });

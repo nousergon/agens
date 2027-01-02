@@ -226,14 +226,29 @@ async function showCard(client: CardClient, row: Row): Promise<boolean> {
 }
 
 // Posts one line in a card's thread. False, logged, when Slack refused it.
-async function post(client: CardClient, row: Row, text: string, extra: Record<string, unknown>, plain = false): Promise<boolean> {
+// With `line`, it rewrites the one line of the start's runs instead: Slack notifies the people in a thread of each new
+// reply and never of an edit, and a start that lasts for days has many runs.
+async function post(client: CardClient, row: Row, text: string, extra: Record<string, unknown>, plain = false,
+                    line?: Proposals): Promise<boolean> {
+  const ts = line?.line(row.id);
   try {
+    if (ts) {
+      await client.chat.update({ channel: row.channel, ts,
+        ...plain ? { text: plainPost(row.channel, text).text, parse: 'none' } : { text } });
+      return true;
+    }
     // plainPost escapes explicit links; Slack's parse: 'none' also disables bare URL autolinking.
-    await client.chat.postMessage(plain ? { ...plainPost(row.channel, text, row.card_ts!), parse: 'none' }
+    const sent = await client.chat.postMessage(plain ? { ...plainPost(row.channel, text, row.card_ts!), parse: 'none' }
       : { channel: row.channel, thread_ts: row.card_ts!, text });
+    if (sent.ts) line?.setLine(row.id, sent.ts);
     return true;
   } catch (error) {
-    log.warn({ event: row.kind === 'lead_start' ? 'lead_post_failed' : 'write_post_failed', ...fields(row), ...extra, ...failure(error) });
+    const cause = failure(error);
+    // A line that is gone or can't be edited any more is written anew on the next pass.
+    if (ts && 'platform' in cause && ['message_not_found', 'edit_window_closed', 'cant_update_message'].includes(cause.platform!)) {
+      line!.setLine(row.id, null);
+    }
+    log.warn({ event: row.kind === 'lead_start' ? 'lead_post_failed' : 'write_post_failed', ...fields(row), ...extra, ...cause });
     return false;
   }
 }
@@ -279,20 +294,24 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     if (await post(client, row, lead ? late : write, {})) store.markLate(row);
     else ok = false;
   }
+  // After a failed post the start's later runs wait for the next pass, so an older step never overwrites a newer one.
+  const held = new Set<string>();
   for (const listed of fires?.recentGranted(now) ?? []) {
     const row = store.get(listed.proposal!);
-    if (!row?.card_ts) continue;
+    if (!row?.card_ts || held.has(row.id)) continue;
     // Read again: the host may have taken the run while an earlier line was being posted.
     const run = fires!.get(listed.fire_id)!;
     const posted = JSON.parse(run.posted ?? '[]') as string[];
+    const lasting = approvedDeadline(parse(row.content)) !== undefined;
     const due = steps(run);
     // Queued, unclaimed by any run and not yet failed for it: the host has not taken its start file.
     if (run.status === 'running' && run.run_claimed_at == null && now - run.fired_at > LATE_MS) due.unshift('late');
     for (const step of due.filter((each) => !posted.includes(each))) {
       if (step === 'late') log.warn({ event: 'lead_run_late', ...fields(row), fire: run.fire_id, reason: 'run_not_taken' });
       const text = runLine(row, run, step, fires!, now, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run));
-      if (!await post(client, row, text, { fire: run.fire_id, step }, step === 'applied' || step === 'planned')) {
+      if (!await post(client, row, text, { fire: run.fire_id, step }, step === 'applied' || step === 'planned', lasting ? store : undefined)) {
         ok = false;
+        held.add(row.id);
         break;
       }
       fires!.addPosted(run.fire_id, step);

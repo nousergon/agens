@@ -5,6 +5,7 @@ import { RequestError } from '@agentclientprotocol/sdk';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Mock } from 'vitest';
 import { showAll } from '../src/act.js';
@@ -24,6 +25,10 @@ import { State } from '../src/state.js';
 import { cli } from './child.js';
 
 const prompt = 'Summarise the private weekly numbers.';
+const historyNote = (last?: string) => "[Program note, not the person's words. "
+  + (last ? `Last confirmed post for this job in this channel: ${last}.` : 'No confirmed prior post is recorded for this job in this channel.')
+  + ' Post time records delivery and does not establish which source records an earlier run checked.]\n\n';
+const firstPost = '1970-01-01T00:01:40.000Z';
 const quietNote = '[If there is nothing to post, your whole reply must be the one word NOTHING. An empty reply counts as a failed run.]\n\n';
 const reply = 'Weekly <report> & notes.';
 const signal = new AbortController().signal;
@@ -127,11 +132,71 @@ it.each([false, true])('stores the sandbox proposal and replies under the job po
   }
 });
 
+it('after restart only the exact job and channel see the latest Slack time, even when stored first', async () => {
+  const { slack, postMessage } = client();
+  postMessage.mockResolvedValueOnce({ ts: '200.000001' });
+  await job(config, state, model(), slack, spec('a'), signal);
+  await job(config, state, model(), slack, spec('z'), signal);
+  state.close();
+  state = new State(config);
+  const answer = vi.fn<Router>(async () => ({ reply, served: 'example-served' }));
+  await job(config, state, answer, slack, spec('next'), signal);
+  await job(config, state, answer, slack, { ...spec('other'), name: 'week' }, signal);
+  await job(config, state, answer, slack, { ...spec('moved'), channel: 'COTHER' }, signal);
+  expect(answer.mock.calls.map(([turns]) => turns[0]!.content)).toEqual([
+    historyNote('1970-01-01T00:03:20.000Z') + prompt, historyNote() + prompt, historyNote() + prompt,
+  ]);
+});
+
+it('quiet, uncertain and malformed posts cannot displace the last confirmed delivery', async () => {
+  const { slack, postMessage } = client();
+  await job(config, state, model(), slack, spec('sent'), signal);
+  const quiet = model().mockResolvedValueOnce({ reply: 'NOTHING', served: 'example-served' });
+  await job(config, state, quiet, slack, { ...spec('quiet'), quiet: true }, signal);
+  expect(postMessage).toHaveBeenCalledOnce();
+  postMessage.mockRejectedValueOnce(platformError('missing_scope'));
+  expect(await job(config, state, model(), slack, spec('uncertain'), signal)).toMatchObject({ status: 'delivery_unknown' });
+  for (const bad of ['900.000001x', '900.0000001', '8640000000000.000001']) {
+    const event_id = `job:weekly:${bad}`;
+    state.claim({ event_id, kind: 'job' });
+    state.save({ ...state.result(event_id)!, status: 'delivered' }, { channel: 'CREPORT', thread: bad });
+  }
+  const answer = model();
+  await job(config, state, answer, slack, spec('next'), signal);
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: historyNote(firstPost) + prompt }],
+    signal, ['job', 'weekly'], 'job:weekly:next', undefined);
+});
+
+it('excludes the current event and undelivered rows across UTC midnight', async () => {
+  for (const [id, ts] of [['before', '86399.999999'], ['after', '86400.1'], ['pending', '99999.0']] as const) {
+    const event_id = `job:weekly:${id}`;
+    state.claim({ event_id, kind: 'job' });
+    state.save({ ...state.result(event_id)!, status: id === 'pending' ? 'delivery_unknown' : 'delivered' },
+      { channel: 'CREPORT', thread: ts });
+  }
+  expect(state.lastJobPost('weekly', 'CREPORT', 'job:weekly:after')).toBe('1970-01-01T23:59:59.999Z');
+  expect(state.lastJobPost('weekly', 'CREPORT', 'job:weekly:next')).toBe('1970-01-02T00:00:00.100Z');
+});
+
+it('an unreadable post history fails preparation without exposing the database error', async () => {
+  const { slack, postMessage } = client();
+  const answer = model();
+  const info = vi.spyOn(log, 'info');
+  const db = new DatabaseSync(config.state_path);
+  db.exec('DROP TABLE job_posts');
+  db.close();
+  const result = await job(config, state, answer, slack, spec(), signal);
+  expect(state.result(result.event_id)).toMatchObject({ status: 'failed', error: 'job_channel_not_private' });
+  expect(answer).not.toHaveBeenCalled();
+  expect(postMessage).not.toHaveBeenCalled();
+  expect(JSON.stringify(info.mock.calls)).not.toContain('job_posts');
+});
+
 it.each([true, false])('only quiet jobs get the instruction for ending without a post (quiet=%s)', async (quiet) => {
   const answer = model();
   const task = 'Look at the queue.';
   await job(config, state, answer, client().slack, { ...spec(), quiet, prompt: task }, signal);
-  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: quiet ? quietNote + task : task }],
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: historyNote() + (quiet ? quietNote : '') + task }],
     signal, ['job', 'weekly'], expect.any(String), undefined);
 });
 
@@ -266,7 +331,7 @@ it('does not tell a job to propose when no kind is admitted or no collector is s
   await job(config, state, answer, slack, spec('no-collector'), signal);
   delete config.approvals!.github_token_file;
   await job(config, state, answer, slack, spec('no-kinds'), signal, async () => {});
-  expect(answer.mock.calls.map((args) => args[0])).toEqual(Array.from({ length: 2 }, () => [{ role: 'user', content: prompt }]));
+  expect(answer.mock.calls.map((args) => args[0])).toEqual([undefined, firstPost].map((last) => [{ role: 'user', content: historyNote(last) + prompt }]));
 });
 
 it('overlapping jobs share one notice until the selected model answers, even under a different serving ID', async () => {
@@ -345,7 +410,7 @@ it('an unconfirmed notice cannot hide another wait or announce a recovered model
   expect(state.pendingNotices()).toEqual([]);
 });
 
-it('a timer rerun with the same run id posts once, and the job command exits 1 without posting or leaking the prompt or credentials until a same-id retry posts once', async () => {
+it('the first run reports no history and a timer rerun with the same run id posts only once', async () => {
   const { slack, postMessage } = client();
   const answer = model();
   expect(await job(config, state, answer, slack, spec(), signal)).toMatchObject({ status: 'delivered' });
@@ -362,11 +427,14 @@ it('a timer rerun with the same run id posts once, and the job command exits 1 w
   } finally {
     reopened.close();
   }
-  expect(answer).toHaveBeenCalledTimes(1);
+  expect(answer).toHaveBeenCalledExactlyOnceWith([{ role: 'user', content: historyNote() + prompt }],
+    signal, ['job', 'weekly'], expect.any(String), undefined);
   expect(postMessage).toHaveBeenCalledTimes(1);
   expect(await job(config, state, answer, slack, spec('next-run'), signal)).toMatchObject({ status: 'delivered' });
   expect(postMessage).toHaveBeenCalledTimes(2);
+});
 
+it('the job command exits 1 without posting or leaking the prompt or credentials until a same-id retry posts once', async () => {
   // The command's exit status is what the timer's OnFailure acts on.
   approvals();
   let routerUp = false;
@@ -427,7 +495,7 @@ it('posts the reply top-level, escaped, to the job channel, so a report never la
   const { slack, postMessage } = client();
   const answer = model();
   await job(config, state, answer, slack, spec(), signal);
-  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, ['job', 'weekly'], 'job:weekly:2026-12-23T09:00:00Z', undefined);
+  expect(answer).toHaveBeenCalledWith([{ role: 'user', content: historyNote() + prompt }], signal, ['job', 'weekly'], 'job:weekly:2026-12-23T09:00:00Z', undefined);
   expect(postMessage).toHaveBeenCalledWith({ channel: 'CREPORT', text: 'Weekly &lt;report&gt; &amp; notes.',
     mrkdwn: false, unfurl_links: false, unfurl_media: false });
 });

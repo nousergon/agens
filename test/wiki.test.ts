@@ -135,6 +135,9 @@ it('merges each inbox with one model call into one pushed commit, keeps provenan
   const seen = lines();
   expect(await consolidate(config.wiki, state, answer, 'run-1')).toBe(false);
   expect(answer).toHaveBeenCalledTimes(2);
+  for (const author of ['gen', 'lead']) {
+    expect(answer).toHaveBeenCalledWith(expect.any(Array), expect.any(AbortSignal), ['wiki', author], `wiki:${author}:run-1`);
+  }
   expect(JSON.parse(answer.mock.calls[0]![0][0]!.content)).toEqual({ author: 'gen', today, page_limit_bytes: 4096,
     pages: [{ name: 'deploys', description: 'How deploys run.', bytes: Buffer.byteLength(seed.deploys), facts: [owner] }],
     notes: [

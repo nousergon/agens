@@ -417,7 +417,7 @@ it('ticks are marked as asked although their question is too long to arrive, or 
   for (const note of notes) expect(Buffer.byteLength(note)).toBeLessThan(18_000);
   for (const { url } of many) expect(notes.filter((note) => note.includes(`${url}\nRun: `) && note.includes('€'.repeat(2_000)))).toHaveLength(1);
   // An earlier release gave such a step a checkbox too.
-  state.saveTicks('CEXAMPLE/FCANVAS', [{ ...state.numberStep('CEXAMPLE/FCANVAS', '€'.repeat(6_000)), ticked: 1 }]);
+  state.saveTicks('CEXAMPLE/FCANVAS', [{ ...state.numberStep('CEXAMPLE/FCANVAS', '€'.repeat(6_000)), ticked: 1 }], start, new Map());
   await pass(25);
   const [cut] = asked(25);
   expect(cut).toContain('[Cut here');
@@ -626,7 +626,7 @@ it('a request or a job answers without the address of a step', async () => {
     event: { type: 'app_mention', user: 'UREADER', channel: 'CEXAMPLE', ts: '1.0', text: '<@UBOT> What now?' } }, AbortSignal.timeout(5000));
   await job(config, state, model, { members: async () => ['UBOT', 'UREADER'], post: async () => '1.0' },
     { name: 'look', runId: '1', channel: 'CEXAMPLE', prompt: 'Look.', timeout_s: 5 }, AbortSignal.timeout(5000));
-  expect(model.mock.calls.map(([turns]) => turns.at(-1)!.content)).toEqual([`${note}What now?`, `${note}Look.`]);
+  expect(model.mock.calls.map(([turns]) => turns.at(-1)!.content)).toEqual([`${note}What now?`, expect.stringContaining(`${note}Look.`)]);
 });
 
 it('two owners with the same repository name and number lose the page or the second notice', async () => {
@@ -826,12 +826,113 @@ it('a step with an agent shows its command, gets a link or calls the reader befo
   await pass(5);
   expect(slack.version).toBe(1);
   expect(state.todoSteps('FCANVAS')).toEqual([]);
-  expect(slack.messages).toEqual([]);
-  expect(asked(5)).toEqual([]);
+  expect(named()).toEqual([0]);
+  expect(asked(5)).toEqual([expect.stringContaining('take over')]);
   write([{ ...key, agent: false }], 10);
   await pass(10);
-  expect(named()).toEqual([1]);
-  expect(slack.markdown).toContain('Done (step 1)');
+  expect(named()).toEqual([0, 1]);
+  expect(slack.markdown).toContain('Done (step 2)');
+});
+
+it('a rewrite or restart asks twice about the same failure', async () => {
+  write([{ ...ask, agent: false }]);
+  await pass();
+  for (const at of [5, 10, 15]) {
+    write([{ ...ask, agent: true, say: `Failed at ${at}.`, url: `${ask.url}#${at}` }], at);
+    await pass(at);
+    if (at === 5) {
+      state.close();
+      state = new State(config);
+    }
+  }
+  const notes = asked(15);
+  expect(notes).toEqual([expect.stringContaining(`${ask.item}, ${ask.url}\nDo: Failed at 5.`)]);
+  expect(notes[0]).toContain('find out why it failed, have it repaired');
+});
+
+it.each([[{ ...ask, agent: false }], [ask], []])('a new failure after a break is missed (%#)', async (...rows) => {
+  const failed = { ...ask, agent: true };
+  write([failed]);
+  await pass();
+  write(rows, 5);
+  await pass(5);
+  write([failed], 10);
+  await pass(10);
+  expect(asked(10)).toHaveLength(2);
+});
+
+it('a hand-over by checkbox is asked about again when the file reports the failure', async () => {
+  write([ask]);
+  await pass();
+  slack.markdown = slack.markdown.replace('[ ] Hand', '[x] Hand');
+  write([{ ...ask, say: 'A new sentence.' }], 5);
+  await pass(5);
+  expect(asked(5)).toEqual([expect.stringContaining('take over')]);
+  await pass(7);
+  write([{ ...ask, agent: true, say: 'Failed.' }], 10);
+  await pass(10);
+  expect(asked(10)).toEqual([]);
+});
+
+it('upgrading a list forgets a hand-over already asked about on its last confirmed page', async () => {
+  write([ask]);
+  await pass();
+  slack.markdown = slack.markdown.replace('[ ] Hand', '[x] Hand');
+  await pass(5);
+  expect(asked(5)).toHaveLength(1);
+  state.close();
+  const db = new DatabaseSync(config.state_path);
+  db.exec('DROP TABLE todo_agents; DROP TABLE todo_tick_pages');
+  db.close();
+  state = new State(config);
+  write([{ ...ask, agent: true }], 10);
+  await pass(10);
+  expect(passStatus()).toBe('finished');
+  expect(asked(10)).toEqual([]);
+});
+
+it('a shared merge hand-over and a failure in the same pass ask twice for each change', async () => {
+  const changes = [merge, { ...merge, item: 'widgets#14', url: 'https://example.org/widgets/14' }]
+    .map((row) => ({ ...row, command: 'merge' }));
+  write(changes);
+  await pass();
+  slack.markdown = slack.markdown.replace('[ ] Hand', '[x] Hand');
+  write(changes.map((row) => ({ ...row, agent: true })), 5);
+  await pass(5);
+  const notes = asked(5);
+  expect(notes).toEqual([expect.stringContaining('Merge 2 changes')]);
+  expect(notes[0]!.match(/Step \d+:/g)).toHaveLength(1);
+});
+
+it('a change of channel loses a failure whose question still waits', async () => {
+  write([{ ...ask, agent: true }]);
+  slack.locked = 'post';
+  await pass();
+  expect(passStatus()).toBe('failed');
+  config.todo!.channel = 'COTHER';
+  slack.locked = '';
+  await pass(5);
+  await pass(10);
+  expect(state.dueReminders(start + 10 * minute)).toMatchObject([{ channel: 'COTHER', note: expect.stringContaining(ask.url) }]);
+});
+
+it('a failed thread post or skipped file loses or repeats a reported failure', async () => {
+  const failed = { ...ask, agent: true };
+  slack.locked = 'post';
+  write([failed], 5);
+  await pass(5);
+  expect(passStatus()).toBe('failed');
+  state.close();
+  state = new State(config);
+  slack.locked = '';
+  write([], 4);
+  await pass(10);
+  write([{ ...ask, agent: 'false' }], 10);
+  await pass(10);
+  write([failed], 15);
+  await pass(15);
+  expect(asked(15).join('').match(/Step \d+:/g)).toHaveLength(1);
+  expect(state.questions()).toEqual([]);
 });
 
 it('an agent hides a completed step or a future start hides the agent', async () => {
@@ -850,7 +951,7 @@ it('an agent hides a completed step or a future start hides the agent', async ()
 ## Recently completed
 
 - Mon, Mar 2, 9:00 AM · **Merge:** [${merge.say}](${merge.url})`);
-  expect(slack.messages).toEqual([]);
+  expect(named()).toEqual([0]);
 });
 
 it('a repair keeps the old number and tick', async () => {
