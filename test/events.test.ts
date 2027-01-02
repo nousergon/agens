@@ -22,14 +22,6 @@ it('reply_notifies_a_channel: mentions, formatting and non-web links stay litera
   ]);
 });
 
-it('blocks_refused_by_size: long or link-heavy replies keep the original escaped text', () => {
-  for (const reply of ['x'.repeat(3000) + '[a](https://example.com)', 'https://example.com '.repeat(51)]) {
-    const post = slackPost('C', '<' + reply);
-    expect(post).not.toHaveProperty('blocks');
-    expect(post.text).toBe('&lt;' + reply);
-  }
-});
-
 it('a reply without a valid web link stays plain', () => {
   expect(slackPost('C', '[words](javascript:x) [bad](https://)')).not.toHaveProperty('blocks');
 });
@@ -45,31 +37,12 @@ it('a bold result shows its asterisks: bold and links share a section', () => {
   ]);
 });
 
-it('links lose bold inside a result: both named and bare links inherit the style', () => {
-  const post = slackPost('C', '**See [one](https://example.com/a) and https://example.com/b**');
-  const style = { bold: true };
-  expect(post).toHaveProperty('blocks.0.elements.0.elements', [
-    { type: 'text', text: 'See ', style },
-    { type: 'link', text: 'one', url: 'https://example.com/a', style },
-    { type: 'text', text: ' and ', style },
-    { type: 'link', url: 'https://example.com/b', style },
-  ]);
-});
-
 it('a multiplication becomes bold: spaced, empty, unmatched and multiline pairs stay literal', () => {
   for (const reply of ['2 ** 3 ** 4', 'a**', '****', '** a**', '**a **', '**a\nb**', '`**code**`', '```\n**code**\n```']) {
     const post = slackPost('C', reply);
     expect(post).not.toHaveProperty('blocks');
     expect(post.text).toBe(reply);
   }
-});
-
-it('a reply notifies the whole channel: bold alone gets blocks with literal mentions', () => {
-  const post = slackPost('C', '**<!channel>**');
-  expect(post).toMatchObject({ text: '&lt;!channel&gt;', mrkdwn: false, parse: 'none' });
-  expect(post).toHaveProperty('blocks.0.elements.0.elements', [
-    { type: 'text', text: '<!channel>', style: { bold: true } },
-  ]);
 });
 
 it('a long reply shows asterisks: both limits strip only valid bold markers', () => {

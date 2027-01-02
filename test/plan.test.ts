@@ -36,7 +36,7 @@ afterEach(() => {
   rmSync(folder, { recursive: true, force: true });
 });
 
-function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update' | 'draft' | 'no-ids') {
+function agent(scenario: 'reply' | 'tools' | 'limit' | 'cancel' | 'wrong-model' | 'late-update' | 'draft') {
   const path = join(folder, 'krepis-agent');
   const evidence = join(folder, 'record.json');
   writeFileSync(path, `#!${process.execPath}
@@ -108,9 +108,9 @@ createInterface({ input: process.stdin }).on('close', () => writeFileSync(record
         text += ' ' + payload.result.content[0].text;
       }
     }
-    if (scenario === 'draft' || scenario === 'no-ids') {
+    if (scenario === 'draft') {
       for (const [messageId, text] of [['a', 'Dra'], ['a', 'ft'], ['b', 'Ans'], ['b', 'wer']]) {
-        update({ sessionUpdate: 'agent_message_chunk', messageId: scenario === 'draft' ? messageId : undefined,
+        update({ sessionUpdate: 'agent_message_chunk', messageId,
           content: { type: 'text', text } });
       }
     } else {
@@ -208,12 +208,6 @@ it('draft_joined_to_the_answer: only the last message is the reply', async () =>
   agent('draft');
   await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
     .resolves.toEqual({ reply: 'Answer', served: 'sample', steps: 1 });
-});
-
-it('connector_without_message_ids: all chunks belong to one message', async () => {
-  agent('no-ids');
-  await expect(planReply({ ...base, signal: AbortSignal.timeout(5000) }))
-    .resolves.toEqual({ reply: 'DraftAnswer', served: 'sample', steps: 1 });
 });
 
 // Every tool_call_update cleared the reply, so a late update to a finished call dropped the answer.

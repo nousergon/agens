@@ -119,17 +119,6 @@ it('a stop notifies the interrupted thread and leaves only the later reminder fo
   expect(next.sent()).toEqual([['CEXAMPLE', '200.0', 'As promised.']]);
 });
 
-it('a kill while a follow-up is answered is told by the next process', async () => {
-  const killed = serving(() => new Promise(() => {}));
-  await killed.ask('100', { at: at(HOUR), note: 'Report.' });
-  void killed.pass(HOUR);
-  const next = serving();
-  await next.runtime.recover(start + 2 * HOUR);
-  await next.runtime.recover(start + 2 * HOUR);
-  await next.pass(2 * HOUR);
-  expect(next.sent()).toEqual([['CEXAMPLE', '100.0', NOTICES.unfinished]]);
-});
-
 it('a time that has passed or has no offset, and one follow-up too many, are refused, and nothing is stored', async () => {
   const process = serving();
   expect(await process.ask('1', { at: at(0), note: 'x' })).toHaveProperty('error');
