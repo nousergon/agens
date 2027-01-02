@@ -316,7 +316,7 @@ describe('a job that waits for its reader', () => {
     expect(asked[1]).toContain('\n\nOne thing.\n\n');
     expect(asked[2]).toContain('\n\nOne thing and another.\n\n');
 
-    postMessage.mockRejectedValueOnce(platformError('ratelimited'));
+    postMessage.mockRejectedValueOnce(Object.assign(new Error('later'), { code: 'slack_webapi_rate_limited_error' }));
     await look(170, 'active');
     await look(171, 'active');
     await look(172, 'active');
@@ -326,7 +326,7 @@ describe('a job that waits for its reader', () => {
     // It writes anew while the program looks who is in the channel: only the new post is right, and it waits for the next return.
     await look(174, 'away');
     membersCall.mockImplementationOnce(async () => {
-      state.holdPost({ ...state.heldPosts()[0]!, text: 'Newer.', at: 205 * minute });
+      state.holdPost({ ...state.heldPosts()[0]!, text: 'Newer.', began: 205 * minute });
       return { members: ['UBOT', 'UREADER'], response_metadata: { next_cursor: '' } };
     });
     await look(204, 'active');
@@ -340,11 +340,43 @@ describe('a job that waits for its reader', () => {
     at(240);
     await Promise.all([look(240, 'active'), look(240, 'active')]);
     expect(posted().slice(2)).toEqual(['Newer.']);
-    await say('6', 'Last.');
-    delete config.jobs!.weekly!.waits_for;
+    // The run that began last has the last word, also once its post is out.
+    at(151);
+    await say('6', 'Older.');
     await look(241, 'active');
-    expect(posted().slice(3)).toEqual(['Last.']);
+    expect(posted()).toHaveLength(3);
+    // They come back while the next run has the waiting post: they get only what that run writes. Slack doesn't confirm it, so it may have it.
+    at(250);
+    await say('7', 'Waits.');
+    await look(260, 'away');
+    at(300);
+    await job(config, state, async () => {
+      await look(301, 'active');
+      return { reply: 'All of it.', served: 'example-served' };
+    }, slack, spec('8'), signal);
+    postMessage.mockRejectedValueOnce(new Error('timeout'));
+    await look(302, 'active');
+    await look(303, 'active');
+    expect(posted().slice(3)).toEqual(['All of it.']);
+    // A failed run puts back what it took. The setting is gone then, and nothing is kept back.
+    at(310);
+    await say('9', 'Last.');
+    at(311);
+    await job(config, state, async () => { throw new Error('down'); }, slack, spec('10'), signal);
+    // A killed run never ends its loan, so it ends by itself.
+    expect(state.lendHeld(state.heldPosts()[0]!, 320 * minute)).toBe(true);
+    delete config.jobs!.weekly!.waits_for;
+    await look(319, 'active');
+    expect(posted()).toHaveLength(4);
+    await look(320, 'active');
+    expect(posted().slice(4)).toEqual(['Last.']);
     expect(state.heldPosts()).toEqual([]);
+  });
+
+  it('a look that another one has overtaken loses a return or makes one up', () => {
+    const active = (asked: number) => state.seePresence('UREADER', asked, (before) => ({ ...before, read_at: asked, back_at: asked }));
+    expect(active(5)).toMatchObject({ back_at: 5 });
+    expect(active(3)).toMatchObject({ read_at: 5, back_at: 5 });
   });
 
   it('a database that fails once stops the serving process or the looks that follow', async () => {
@@ -358,18 +390,20 @@ describe('a job that waits for its reader', () => {
     vi.clearAllTimers();
   });
 
-  it('a waiting post reaches or is read by somebody who may join only since the job was changed', async () => {
+  it.each(['teammates', 'users'] as const)('a waiting post reaches or is read by somebody who may join only since %s changed', async (setting) => {
     const { slack, postMessage } = client();
     const weekly = config.jobs!.weekly!;
     weekly.waits_for = 'UREADER';
     at(100);
     await job(config, state, model(), slack, spec(), signal);
     at(101);
-    weekly.teammates = ['UNEW'];
+    const people: { teammates?: string[] | undefined; users?: string[] | undefined } = setting === 'users' ? config : weekly;
+    const before = people[setting];
+    people[setting] = [...before ?? [], 'UNEW'];
     const later = model();
     await job(config, state, later, slack, spec('2'), signal);
     expect(JSON.stringify(later.mock.calls)).not.toContain(reply);
-    delete weekly.teammates;
+    people[setting] = before ?? [];
     delete weekly.waits_for;
     await sendHeld(config, state, slack);
     expect(postMessage).not.toHaveBeenCalled();

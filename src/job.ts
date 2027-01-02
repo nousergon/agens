@@ -29,18 +29,21 @@ export function loadJob(config: Config, name: string, id: string): JobSpec {
     prompt: pinnedFile(job.prompt_path, job.prompt_sha256, 'prompt_pin_mismatch') };
 }
 
+type Audience = { channel: string; teammates?: readonly string[] | undefined };
+
 // A report carries private text, so its channel may hold only this bot, allowed users and the job's named
 // teammates. The bot must be listed too: a list without it is not this channel's whole membership.
-async function privateChannel(config: Config, slack: JobSlack, spec: Pick<JobSpec, 'channel' | 'teammates'>, signal: AbortSignal) {
+const allowed = (config: Config, { teammates }: Audience) => [config.bot_user, ...config.users, ...teammates ?? []];
+
+async function privateChannel(config: Config, slack: JobSlack, spec: Audience, signal: AbortSignal) {
   const members = await slack.members(spec.channel, signal);
-  const allowed = [config.bot_user, ...config.users, ...spec.teammates ?? []];
-  if (!members.includes(config.bot_user) || !members.every((member) => allowed.includes(member))) {
+  if (!members.includes(config.bot_user) || !members.every((member) => allowed(config, spec).includes(member))) {
     throw new FixedError('job_channel_not_private');
   }
 }
 
 // A waiting post goes only where its own run could have posted it, and only such a run reads it.
-const readers = ({ channel, teammates }: { channel: string; teammates?: readonly string[] | undefined }) => JSON.stringify([channel, [...teammates ?? []].sort()]);
+const readers = (config: Config, spec: Audience) => JSON.stringify([spec.channel, allowed(config, spec).sort()]);
 
 const waitingNote = ({ text }: HeldPost, quiet?: boolean) =>
   `[Program note, not the person's words. This update of yours waits, because the person has not been back since and has not seen it:\n\n${text}\n\n`
@@ -51,7 +54,9 @@ const waitingNote = ({ text }: HeldPost, quiet?: boolean) =>
 export async function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
                           signal: AbortSignal, offer?: Offer): Promise<Result> {
   const event_id = `job:${spec.name}:${spec.runId}`;
-  const at = Date.now();
+  const began = Date.now();
+  // The waiting post that this run reads and may replace.
+  let held: HeldPost | undefined;
   const result = await run(state, answer, {
     site: ['job', spec.name],
     model: config.router.model,
@@ -61,7 +66,8 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     finished: 'job_finished',
     prepare: async (signal) => {
       await privateChannel(config, slack, spec, signal);
-      const held = spec.waits_for && state.heldPosts().find((post) => post.job === spec.name && post.readers === readers(spec));
+      held = spec.waits_for ? state.heldPosts().find((post) => post.job === spec.name && post.readers === readers(config, spec)) : undefined;
+      if (held && !state.lendHeld(held, began + spec.timeout_s * 1000 + 60_000)) held = undefined;
       return [proposalTurn(config, offer, event_id, todoNote(config, state) + (held ? waitingNote(held, spec.quiet) : '') + spec.prompt)];
     },
     refusal: 'job_channel_not_private',
@@ -70,13 +76,14 @@ export async function job(config: Config, state: State, answer: Router, slack: J
       const { name, channel, waits_for } = spec;
       if (spec.quiet && reply.trim() === 'NOTHING') return { channel, thread: '' };
       if (waits_for) {
-        state.holdPost({ job: name, text: reply, at, readers: readers(spec) });
+        state.holdPost({ job: name, text: reply, began, readers: readers(config, spec) });
         log.info({ event: 'post_held', job: name, run_id: spec.runId });
         return { channel, thread: '' };
       }
       return { channel, thread: await slack.post(channel, reply) };
     },
   }, signal);
+  if (held) state.endLoan(held);
   const channel = config.channels[0];
   if (result.status === 'waiting' && channel) await modelNotices(state, (text) => slack.post(channel, text, true));
   if (offer && result.status === 'delivered') {
@@ -102,38 +109,38 @@ function seen(before: Presence, away: boolean | undefined, now: number): Presenc
   return { read_at: now, away_since: null, back_at: away_since !== null && now - away_since >= ABSENCE ? now : back_at };
 }
 
-// Posts what each job wrote before its reader was last back. A failed send is tried again at the next look, until the job writes anew.
+// Posts what the runs that began before their reader was last back have written.
 export async function sendHeld(config: Config, state: State, slack: JobSlack): Promise<void> {
   const jobs = new Map(Object.entries(config.jobs ?? {}));
   const back = new Map<string, number>();
   for (const user of new Set([...jobs.values()].flatMap(({ waits_for }) => waits_for ?? []))) {
+    const asked = Date.now();
     const away = await slack.away(user);
-    const now = Date.now();
-    const presence = seen(state.presence(user) ?? { read_at: now, away_since: null, back_at: 0 }, away, now);
-    state.savePresence(user, presence);
-    back.set(user, presence.back_at);
+    back.set(user, state.seePresence(user, asked, (before) => seen(before, away, asked)).back_at);
   }
   for (const post of state.heldPosts()) {
     const job = jobs.get(post.job);
-    if (!job || readers(job) !== post.readers) {
+    if (!job || readers(config, job) !== post.readers) {
       if (state.takeHeld(post)) log.warn({ event: 'held_dropped', job: post.job });
       continue;
     }
     // A job that no longer waits keeps nothing back.
-    if (job.waits_for && post.at > back.get(job.waits_for)!) continue;
+    if (job.waits_for && post.began > back.get(job.waits_for)!) continue;
+    let taken = false;
     try {
       // Who is in the channel may have changed since the job looked.
-      await privateChannel(config, slack, { channel: job.channel, teammates: job.teammates ?? [] }, AbortSignal.timeout(30_000));
-      if (!state.takeHeld(post)) continue;
-      try {
-        await slack.post(job.channel, post.text);
-      } catch (error) {
-        state.holdPost(post);
-        throw error;
-      }
+      await privateChannel(config, slack, job, AbortSignal.timeout(30_000));
+      taken = state.takeHeld(post);
+      if (!taken) continue;
+      await slack.post(job.channel, post.text);
       log.info({ event: 'held_sent', job: post.job });
     } catch (error) {
-      log.warn({ event: 'held_unsent', job: post.job, ...failure(error) });
+      const cause = failure(error);
+      // Slack surely doesn't have it after a rate limit. After any other failure nobody knows, so it is not sent again.
+      const refused = cause.code === 'slack_webapi_rate_limited_error';
+      if (refused) state.returnHeld(post);
+      if (taken && !refused) log.error({ event: 'held_lost', job: post.job, ...cause });
+      else log.warn({ event: 'held_unsent', job: post.job, ...cause });
     }
   }
 }

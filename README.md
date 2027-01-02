@@ -196,10 +196,12 @@ It needs the bot token only, with the scopes from `slack manifest` for posting a
 
 A job with `waits_for` runs as always, but its post waits in the state database until that user comes back, so the job must use the serving instance's
 `state_path`. `serve` asks Slack once a minute who is there, and posts when the user is active again after at least 30 minutes away. So an update meets them
-when they return and never while they work. Each job has one waiting post: its next run gets the text in a program note and writes one that
-replaces it. With `quiet` the reply `NOTHING` leaves it as it is. The run that began last has the last word. A post whose job is gone, or has another channel or other `teammates` by then, is dropped. Like every job post it is sent at most once: a kill while it is being sent loses it, and a refused send is tried again each minute. When Slack can't tell for an
-hour, the post goes out, and the log says `presence_unread` for each failed look. Slack calls a user away after some minutes without activity, or when they
-set it themselves. It needs the scope `users:read`.
+when they return and never while they work. Each job has one waiting post: its next run gets the text in a program note and writes one that replaces it, and
+until that run ends nothing is sent. With `quiet` the reply `NOTHING` keeps it, and so does a failed or killed run. The run that began last has the last word. A
+post whose job is gone, or has another channel or other allowed readers by then, is dropped (`held_dropped`). Like every job post it is sent at most once: if
+Slack doesn't confirm it, or the process is killed meanwhile, it isn't sent again (`held_lost`). Only after a rate limit it is tried again a minute later. When
+Slack can't tell for an hour, the post goes out, and the log says `presence_unread` for each failed look. Slack calls a user away after some minutes without
+activity, or when they set it themselves. It needs the scope `users:read`.
 
 An example systemd pair. The run ID is the UTC date, so a retry or a second start on the same day posts once.
 

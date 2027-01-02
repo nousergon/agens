@@ -21,9 +21,9 @@ export type Result = {
 
 export type Post = { channel: string; thread: string };
 
-// What a job has to say to a person once they are back: one for each job, from the run that began last. `readers` is where it may go and who may be
-// there, as it was for that run.
-export type HeldPost = { job: string; text: string; at: number; readers: string };
+// What a job has to say to a person once they are back: the text of the run that began last, and when that was. `readers` is where it may go and who may
+// be there, as it was for that run.
+export type HeldPost = { job: string; text: string; began: number; readers: string };
 
 // The last look that Slack answered, since when the person is away, and when they were last back after an absence.
 export type Presence = { read_at: number; away_since: number | null; back_at: number };
@@ -78,8 +78,8 @@ export class State {
         CREATE TABLE IF NOT EXISTS job_posts (
           event_id TEXT PRIMARY KEY REFERENCES events(event_id), channel TEXT NOT NULL, thread TEXT NOT NULL
         ) STRICT;
-        CREATE TABLE IF NOT EXISTS held_posts (job TEXT PRIMARY KEY, text TEXT NOT NULL, at INTEGER NOT NULL,
-          readers TEXT NOT NULL) STRICT;
+        CREATE TABLE IF NOT EXISTS held_posts (job TEXT PRIMARY KEY, text TEXT, began INTEGER NOT NULL,
+          readers TEXT NOT NULL, lent_until INTEGER NOT NULL DEFAULT 0) STRICT;
         CREATE TABLE IF NOT EXISTS presence (user TEXT PRIMARY KEY, read_at INTEGER NOT NULL, away_since INTEGER, back_at INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS pending (
           event_id TEXT PRIMARY KEY, channel TEXT NOT NULL, thread TEXT NOT NULL, held_at REAL NOT NULL
@@ -265,26 +265,53 @@ export class State {
   }
 
   heldPosts(): HeldPost[] {
-    return this.db.prepare('SELECT job, text, at, readers FROM held_posts ORDER BY at').all() as HeldPost[];
+    return this.db.prepare('SELECT job, text, began, readers FROM held_posts WHERE text IS NOT NULL AND lent_until <= ? ORDER BY began')
+      .all(Date.now()) as HeldPost[];
   }
 
-  // A run that began before the one whose post is here changes nothing. So does a post that comes back after a failed send.
-  holdPost({ job, text, at, readers }: HeldPost): void {
-    this.db.prepare(`INSERT INTO held_posts (job, text, at, readers) VALUES (?, ?, ?, ?)
-      ON CONFLICT(job) DO UPDATE SET text = excluded.text, at = excluded.at, readers = excluded.readers WHERE excluded.at > at`).run(job, text, at, readers);
+  // The run that began last has the last word, also after its text was taken out: an older one that ends later changes nothing.
+  holdPost({ job, text, began, readers }: HeldPost): void {
+    this.db.prepare(`INSERT INTO held_posts (job, text, began, readers) VALUES (?, ?, ?, ?)
+      ON CONFLICT(job) DO UPDATE SET text = excluded.text, began = excluded.began, readers = excluded.readers, lent_until = 0 WHERE excluded.began > began`)
+      .run(job, text, began, readers);
   }
 
-  // Takes the post out, so that only one process can send it. False when it is gone or the job has written anew.
-  takeHeld({ job, at }: HeldPost): boolean {
-    return this.db.prepare('DELETE FROM held_posts WHERE job = ? AND at = ?').run(job, at).changes === 1;
+  // Lends the text to a run, so that nobody sends it meanwhile. A killed run never gives it back, so the loan ends by itself.
+  lendHeld({ job, began }: HeldPost, until: number): boolean {
+    return this.db.prepare('UPDATE held_posts SET lent_until = ? WHERE job = ? AND began = ? AND text IS NOT NULL AND lent_until <= ?')
+      .run(until, job, began, Date.now()).changes === 1;
   }
 
-  presence(user: string): Presence | undefined {
-    return this.db.prepare('SELECT read_at, away_since, back_at FROM presence WHERE user = ?').get(user) as Presence | undefined;
+  endLoan({ job, began }: HeldPost): void {
+    this.db.prepare('UPDATE held_posts SET lent_until = 0 WHERE job = ? AND began = ?').run(job, began);
   }
 
-  savePresence(user: string, { read_at, away_since, back_at }: Presence): void {
-    this.db.prepare('INSERT OR REPLACE INTO presence (user, read_at, away_since, back_at) VALUES (?, ?, ?, ?)').run(user, read_at, away_since, back_at);
+  // Takes the text out to send it. False when somebody else has it or the job has written anew.
+  takeHeld({ job, began }: HeldPost): boolean {
+    return this.db.prepare('UPDATE held_posts SET text = NULL WHERE job = ? AND began = ? AND text IS NOT NULL AND lent_until <= ?')
+      .run(job, began, Date.now()).changes === 1;
+  }
+
+  // Puts back what was taken out and surely not sent, unless the job has written anew.
+  returnHeld({ job, text, began }: HeldPost): void {
+    this.db.prepare('UPDATE held_posts SET text = ? WHERE job = ? AND began = ? AND text IS NULL').run(text, job, began);
+  }
+
+  // Applies a look that was asked for at `asked` to what is known by now. One that a later look has overtaken changes nothing.
+  seePresence(user: string, asked: number, seen: (before: Presence) => Presence): Presence {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const before = this.db.prepare('SELECT read_at, away_since, back_at FROM presence WHERE user = ?').get(user) as Presence | undefined
+        ?? { read_at: asked, away_since: null, back_at: 0 };
+      const after = before.read_at > asked ? before : seen(before);
+      this.db.prepare('INSERT OR REPLACE INTO presence (user, read_at, away_since, back_at) VALUES (?, ?, ?, ?)')
+        .run(user, after.read_at, after.away_since, after.back_at);
+      this.db.exec('COMMIT');
+      return after;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   jobPost(eventId: string): Post | undefined {
