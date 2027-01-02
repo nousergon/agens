@@ -354,7 +354,8 @@ export function slack(config: Config, state: State, catalog: Catalog,
     }
   };
   const proposals = config.approvals ? new Proposals(config.state_path) : undefined;
-  const offer: Offer | undefined = proposals && ((event) => collect(config, proposals, app.client, event));
+  const offer = proposals && { store: proposals,
+    collect: (event: Parameters<Offer>[0]) => collect(config, proposals, app.client, event) };
   return {
     send,
     react,
@@ -395,7 +396,7 @@ export function slack(config: Config, state: State, catalog: Catalog,
       await boundary('slack_start_failed', async () => { await app.init(); await app.start(); });
       log.info({ event: 'socket_mode_started' });
       // Cards whose post failed are posted at start and on an interval, with or without new events.
-      if (proposals) keepCards(proposals, app.client);
+      if (proposals) keepCards(config, proposals, app.client, (id) => runtime.isRunning(id));
       keepNotices(config, app.client);
       if (config.todo) {
         // todoPass skips the tick if the previous pass is still running.
