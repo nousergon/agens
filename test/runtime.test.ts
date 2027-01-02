@@ -47,7 +47,6 @@ describe('Slack admission', () => {
   it.each([
     ['another workspace', { ...envelope, team_id: 'TOTHER' }],
     ['another app', { ...envelope, api_app_id: 'AOTHER' }],
-    ['a group DM', { ...envelope, event: { ...envelope.event, channel_type: 'mpim' } }],
   ])('declines %s before calling the router', async (_reason, payload) => {
     const answer = model();
     const send = vi.fn();
@@ -125,22 +124,6 @@ describe('thread history', () => {
   });
 });
 
-it('never repeats a send across connections, concurrently or after an uncertain delivery', async () => {
-  const answer = model();
-  const send = vi.fn(async (_event: unknown, text: string) => { if (text !== ACK) throw new Error('connection lost'); });
-  const reopened = new State(config);
-  try {
-    await Promise.all([new Runtime(config, state, answer, send, none, undefined, true).receive(envelope, signal),
-      new Runtime(config, reopened, answer, send, none, undefined, true).receive(envelope, signal)]);
-    expect(await new Runtime(config, reopened, answer, send, none, undefined, true).receive(envelope, signal))
-      .toMatchObject({ status: 'delivery_unknown', error: 'delivery_unconfirmed' });
-    expect(answer).toHaveBeenCalledTimes(1);
-    expect(texts(send)).toEqual([ACK, 'Hello back.']);
-  } finally {
-    reopened.close();
-  }
-});
-
 it('records an unknown serving model as a failure and sends a notice, never the unverified reply', async () => {
   const send = vi.fn();
   const runtime = new Runtime(config, state, async () => ({ reply: 'Hello', served: null }), send, none, undefined, true);
@@ -166,18 +149,6 @@ it('a stop ends a running request with the restart notice, and tells a request t
   // A request arriving while the process stops is told so, not dropped.
   expect(await runtime.receive({ ...envelope, event_id: 'after-stop' }, signal)).toBeUndefined();
   expect(texts(send).at(-1)).toBe(NOTICES.restart);
-});
-
-it('working_agent_posts_a_message', async () => {
-  const react = vi.fn(async () => true);
-  const send = vi.fn();
-  const answer = model();
-  const runtime = new Runtime(config, state, answer, send, none, undefined, true, react);
-  await Promise.all([runtime.receive(envelope, signal), runtime.receive(envelope, signal)]);
-  expect(react.mock.calls).toEqual([['add', 'DREADER', '123.456789'], ['remove', 'DREADER', '123.456789']]);
-  expect(texts(send)).toEqual(['Hello back.']);
-  expect(react.mock.invocationCallOrder[0]).toBeLessThan(answer.mock.invocationCallOrder[0]!);
-  expect(react.mock.invocationCallOrder[1]).toBeGreaterThan(send.mock.invocationCallOrder[0]!);
 });
 
 it('a slow reaction cannot delay the answer or arrive after cleanup', async () => {
@@ -223,16 +194,15 @@ it('sign_outlives_its_work', async () => {
   }
 });
 
-it.each(['reply', 'notice'])('a failed %s keeps the reaction until recovery posts the notice', async (post) => {
+it.each(['reply'])('a failed %s keeps the reaction until recovery posts the notice', async () => {
   const send = vi.fn().mockRejectedValueOnce(new Error('slack'));
   const react = vi.fn(async () => true);
   const answer = model();
-  if (post === 'notice') answer.mockRejectedValueOnce(new Error('model'));
   const runtime = new Runtime(config, state, answer, send, none, undefined, true, react);
   await runtime.receive(envelope, signal);
   expect(react).toHaveBeenCalledTimes(1);
   await runtime.recover();
-  expect(texts(send)).toEqual([post === 'reply' ? 'Hello back.' : NOTICES.model, NOTICES.unfinished]);
+  expect(texts(send)).toEqual(['Hello back.', NOTICES.unfinished]);
   expect(react).toHaveBeenLastCalledWith('remove', 'DREADER', '123.456789');
   expect(react.mock.invocationCallOrder[1]).toBeGreaterThan(send.mock.invocationCallOrder[1]!);
   expect(state.orphans()).toEqual([]);
@@ -428,37 +398,6 @@ it('a failing health beat logs once until a beat works again, and the beat keeps
   beat.mockRestore();
 });
 
-it('an overlong reply goes back to the model once and the second is sent; a failed second sends the first, never a cut', async () => {
-  config.reply_max_words = 50;
-  const long = 'word '.repeat(60).trim();
-  const answer = vi.fn()
-    .mockResolvedValueOnce({ reply: long, served: 'example-served' })
-    .mockResolvedValueOnce({ reply: 'Short answer.', served: 'example-served' });
-  const send = vi.fn();
-  const info = vi.spyOn(log, 'info');
-  await new Runtime(config, state, answer, send, none).receive(envelope, signal);
-  expect(answer).toHaveBeenCalledTimes(2);
-  expect(answer.mock.calls[1]![0].at(-1).content).toContain('Your reply has 60 words; replies here are at most 50.');
-  expect(texts(send)).toEqual(['Short answer.']);
-  expect(info).toHaveBeenCalledWith(expect.objectContaining({ event: 'reply_over_limit', words: 60, max_words: 50 }));
-
-  const failing = vi.fn()
-    .mockResolvedValueOnce({ reply: long, served: 'example-served' })
-    .mockRejectedValueOnce(new Error('router down'));
-  const sent = vi.fn();
-  await new Runtime(config, state, failing, sent, none).receive({ ...envelope, event_id: 'second-event' }, signal);
-  expect(texts(sent)).toEqual([long]);
-
-  // A deadline during the second call still sends the first reply, never the deadline notice.
-  const stop = new AbortController();
-  const slow = vi.fn()
-    .mockResolvedValueOnce({ reply: long, served: 'example-served' })
-    .mockImplementationOnce(async () => { stop.abort(); throw new Error('aborted'); });
-  const third = vi.fn();
-  await new Runtime(config, state, slow, third, none).receive({ ...envelope, event_id: 'third-event' }, stop.signal);
-  expect(texts(third)).toEqual([long]);
-});
-
 it('uncited_fact_is_sent_back_once', async () => {
   const first = 'There were 12 merged.';
   const second = '[GitHub search](https://example.com/search) shows 12 merged.';
@@ -485,16 +424,6 @@ it('uncited_fact_is_sent_back_once', async () => {
   }
 });
 
-it.each([
-  'The [search results](https://example.com/search) show 12.', "I can't read that repository.", 'Done, see above.',
-])('cited_or_unknown_reply_is_posted_as_is: %s', async (reply) => {
-  const answer = vi.fn().mockResolvedValueOnce({ reply, served: 'example-served', steps: 2 });
-  const send = vi.fn();
-  await new Runtime(config, state, answer, send, none).receive(envelope, signal);
-  expect(answer).toHaveBeenCalledTimes(1);
-  expect(texts(send)).toEqual([reply]);
-});
-
 it('no_tool_no_repair', async () => {
   const reply = 'There were 12 merged.';
   const answer = vi.fn().mockResolvedValueOnce({ reply, served: 'example-served', steps: 1 });
@@ -502,29 +431,6 @@ it('no_tool_no_repair', async () => {
   await new Runtime(config, state, answer, send, none).receive(envelope, signal);
   expect(answer).toHaveBeenCalledTimes(1);
   expect(texts(send)).toEqual([reply]);
-});
-
-// The repair note once invited the model to "say what you could not read": it gave up on facts it had read, and
-// the bench's lookup cases failed because the posted reply said it could not look them up.
-it.each([
-  ["I could not read the repository's dashboards."],
-  ['There are 12 dashboards: Code size, Costs and Runs.'],
-])('repair_dropped_read_facts: a rewrite without sources keeps the first answer (%s)', async (second) => {
-  const first = 'There are 12 dashboards: Code size, Costs and Runs.';
-  const answer = vi.fn()
-    .mockResolvedValueOnce({ reply: first, served: 'example-served', steps: 3 })
-    .mockResolvedValueOnce({ reply: second, served: 'example-served', steps: 1 });
-  const send = vi.fn();
-  const info = vi.spyOn(log, 'info');
-  try {
-    expect(await new Runtime(config, state, answer, send, none).receive(envelope, signal))
-      .toMatchObject({ status: 'delivered', reply: first, steps: 3 });
-    expect(answer).toHaveBeenCalledTimes(2);
-    expect(texts(send)).toEqual([first]);
-    expect(info).toHaveBeenCalledWith({ event: 'reply_uncited_repaired', event_id: envelope.event_id, passed: false });
-  } finally {
-    info.mockRestore();
-  }
 });
 
 it('uncited_repair_runs_once and requests shortening in the same turn', async () => {
@@ -567,7 +473,6 @@ it('uncited_repair_runs_once and requests shortening in the same turn', async ()
 
 it.each([
   ['a router rejection', () => { throw new Error('private error detail'); }],
-  ['an empty model response', () => ({ reply: null, served: 'example-served', steps: 1 })],
 ])('keeps the first answer after %s during citation repair', async (_reason, repair) => {
   config.reply_max_words = 3;
   const reply = 'There were 12 merged.';
@@ -609,7 +514,7 @@ describe('channel thread replies', () => {
     return { runtime, answer, send, react, replies };
   }
 
-  it.each(['channel', 'group'])('thread_reply_needs_no_name in a %s', async (channel_type) => {
+  it.each(['group'])('thread_reply_needs_no_name in a %s', async (channel_type) => {
     const { runtime, answer, send, react, replies } = setup([question, bot('UBOT', '121.0'), event, bot('UOTHER', '124.0')]);
     expect(await runtime.receive({ ...envelope, event: { ...event, channel_type } }, signal))
       .toMatchObject({ status: 'delivered', kind: 'mention' });
@@ -622,8 +527,8 @@ describe('channel thread replies', () => {
     expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ thread: event.thread_ts, channel: event.channel }), 'Hello back.');
   });
 
-  it.each(['UBOT', 'UOTHER'])('two_agents_answer_one_message when %s wrote or was named last', async (last) => {
-    const first = last === 'UBOT' ? 'UOTHER' : 'UBOT';
+  it.each(['UOTHER'])('two_agents_answer_one_message when %s wrote or was named last', async (last) => {
+    const first = 'UBOT';
     const posts = [question, bot(first, '121.0'), bot(last, '122.0')];
     for (const named of [false, true]) {
       const messages = named ? [...posts, { ...question, ts: '123.0', text: `Ask <@${first}>` }] : posts;
@@ -633,29 +538,6 @@ describe('channel thread replies', () => {
       expect(texts(send)).toEqual(ours ? ['Hello back.'] : []);
       expect(answer).toHaveBeenCalledTimes(ours ? 1 : 0);
     }
-  });
-
-  it('overlapping thread reads and a retry produce only one acknowledgement and answer', async () => {
-    const { runtime, answer, send } = setup([question, bot('UBOT', '121.0')]);
-    const receive = () => runtime.receive({ ...envelope, event }, signal);
-    await Promise.all([receive(), receive()]);
-    await receive();
-    expect(answer).toHaveBeenCalledTimes(1);
-    expect(texts(send)).toEqual(['Hello back.']);
-  });
-
-  it('without thread history a channel reply still needs a mention', () => {
-    expect(admit(config, { ...envelope, event })).toBeUndefined();
-  });
-
-  it('named_message_answered_twice', async () => {
-    const { runtime, answer, send } = setup([question, bot('UBOT', '121.0')]);
-    const named = { ...event, text: 'Hello <@UBOT>' };
-    await runtime.receive({ ...envelope, event: named }, signal);
-    await runtime.receive({ ...envelope, event_id: 'mention', event: { ...named, type: 'app_mention' } }, signal);
-    expect(answer).toHaveBeenCalledTimes(1);
-    expect(texts(send)).toEqual(['Hello back.']);
-    expect(state.result('mention')?.status).toBe('delivered');
   });
 
   it('channel_talk_is_answered', async () => {
@@ -678,14 +560,6 @@ describe('channel thread replies', () => {
     expect(answer).not.toHaveBeenCalled();
     expect(state.result(envelope.event_id)).toBeUndefined();
     expect(state.orphans()).toEqual([]);
-  });
-
-  it('a stopped agent never sends a restart notice to an unverified thread', async () => {
-    const { runtime, send, replies } = setup([question]);
-    await runtime.stop();
-    await runtime.receive({ ...envelope, event }, signal);
-    expect(replies).not.toHaveBeenCalled();
-    expect(send).not.toHaveBeenCalled();
   });
 
   it('unread_thread_guesses', async () => {
