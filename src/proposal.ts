@@ -215,7 +215,8 @@ export class Proposals {
     // Only new lead starts opt into lookup. Even an old proposal still awaiting its card stays out.
     const columns = this.db.prepare('PRAGMA table_info(proposals)').all() as { name: string }[];
     for (const [name, type] of [['shown', 'TEXT'], ['card_posting_at', 'INTEGER'], ['unit_state', 'TEXT'],
-      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER'], ['card_permalink', 'TEXT'], ['lookup_permalink', 'INTEGER']]) {
+      ['lead_checked_at', 'INTEGER'], ['wait_posted_at', 'INTEGER'], ['card_permalink', 'TEXT'], ['lookup_permalink', 'INTEGER'],
+      ['line_ts', 'TEXT']]) {
       if (columns.some((column) => column.name === name)) continue;
       try {
         this.db.exec(`ALTER TABLE proposals ADD COLUMN ${name} ${type}`);
@@ -291,6 +292,15 @@ export class Proposals {
 
   setCardPermalink(id: string, ts: string, permalink: string): void {
     this.db.prepare('UPDATE proposals SET card_permalink = ? WHERE id = ? AND card_ts = ?').run(permalink, id, ts);
+  }
+
+  // The one message in a start's thread that tells of its runs.
+  line(id: string): string | null {
+    return (this.db.prepare('SELECT line_ts FROM proposals WHERE id = ?').get(id) as { line_ts: string | null } | undefined)?.line_ts ?? null;
+  }
+
+  setLine(id: string, ts: string | null): void {
+    this.db.prepare('UPDATE proposals SET line_ts = ? WHERE id = ?').run(ts, id);
   }
 
   // One-shot: only a pending, unexpired proposal can be decided, so a second click changes nothing.

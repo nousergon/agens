@@ -11,7 +11,7 @@ import { log } from './runtime.js';
 export type CardClient = { chat: {
   postMessage: (args: { channel: string; thread_ts?: string; text: string; blocks?: unknown[]; parse?: 'none' }) => Promise<{ ts?: string }>;
   getPermalink?: (args: { channel: string; message_ts: string }) => Promise<{ permalink?: string }>;
-  update: (args: { channel: string; ts: string; text: string; blocks: unknown[] }) => Promise<unknown>;
+  update: (args: { channel: string; ts: string; text: string; blocks?: unknown[]; parse?: 'none' }) => Promise<unknown>;
 } };
 
 const titles: Record<Exclude<Action['kind'], 'unit_start' | 'lead_starts'>, string> = {
