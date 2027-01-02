@@ -130,15 +130,15 @@ and `every_minutes` to the minimum interval between mentions. A mention names on
 Missing or malformed files leave the canvas alone. Agens also skips future timestamps, files older than
 an hour and snapshots older than the latest accepted one. An address that isn't HTTPS, or
 can't be used, makes the file malformed.
-`say` is the sentence that the reader gets; an item whose `say` is null is left out. The optional `holds` is one sentence, and an item without it can wait.
+`say` is the sentence that the reader gets; when it is null the optional `title` stands there, or else `item`. The optional `holds` is one sentence, and an item without it can wait.
 
 The canvas is for its reader only. It has up to three sections:
 
-- **Now:** each item is a step with a heading, which is **Merge:**, **Run:** (an `ask` with a command) or **Do:** (any other `ask`) and the first
-  sentence of `say`. Below stand the other sentences and how to do it: the link to the pull request, the command, or `link`. The page
-  of an `ask` isn't linked, since nobody can see there what to do. All commands of the merges stand in one block, and the line above it says so when a
-  merge has none. With `todo.merge` the pull requests of its `owner` share its `command`, which each follows as
-  `repository/number`, and its `note` stands below.
+- **Now:** all merges that a command can do are one step, "Merge 3 changes", with the commands right below its checkbox and then a line for each
+  change: `say`, linked to the pull request. With `todo.merge` the pull requests of its `owner` share its `command`, which each follows as
+  `repository/number`, and its `note` stands below. Each other item is a step of its own. Its heading is **Merge:** (one without a command),
+  **Run:** (an `ask` with a command) or **Do:** (any other `ask`) and the first sentence of `say`. Below stand the other sentences and how to do it:
+  the link to the pull request, the command, or `link`. The page of an `ask` isn't linked, since nobody can see there what to do.
 - **Scheduled:** items whose optional `starts` is still to come, by that time and without their command. A start at midnight shows only the day.
   At that time the item moves to Now.
 - **Recently completed:** items with the optional `done`, newest first. The program that writes the file decides how long they stay.
@@ -147,7 +147,8 @@ An item leaves the canvas when it leaves the file, so the program that writes th
 
 **A checkbox** lets the reader mark a step under Now as done, and is never an approval. Its step number stands for everything that the page tells
 its reader to do for the step, and is never used again: another command or note makes it a new step with an empty checkbox. Each pass reads the
-checkboxes before it writes, so a tick stays when the page is rewritten, as long as its step is on the list. Another
+checkboxes before it writes, so a tick stays when the page is rewritten, as long as its step is on the list. When some
+changes of a ticked step have landed, those that are left are a new step with an empty checkbox, and the one question about the tick is still asked. Another
 `todo.canvas` or `todo.channel` starts all checkboxes anew. A tick that is set in the second in
 which the page is rewritten can be lost; its checkbox is empty then.
 
