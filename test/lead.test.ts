@@ -1104,13 +1104,17 @@ it('the person who started a lead for days is notified of every run', async () =
     expect(postMessage).toHaveBeenCalledTimes(1);
     expect(update.mock.calls.filter(([line]) => line.ts !== 'card').map(([line]) => line.text)).toEqual(
       ['Wrote &lt;one&gt; issue.', expect.stringContaining('is at work')]);
-    // Somebody deleted the line: the next pass writes a new one and loses no step.
+    // Somebody deleted the line: the next pass writes a new one and ends with the newest step.
     end(43);
+    await pass(63, [sub(1), sub(2)]);
+    await pass(83, [sub(1), sub(2), sub(3)]);
+    claim(83);
     update.mockRejectedValueOnce(Object.assign(new Error(), { data: { error: 'message_not_found' } }));
-    expect(await show(44 * MIN)).toBe(false);
-    expect(await show(45 * MIN)).toBe(true);
+    expect(await show(84 * MIN)).toBe(false);
+    expect(await show(85 * MIN)).toBe(true);
     expect(postMessage).toHaveBeenCalledTimes(2);
     expect(postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ text: 'Wrote &lt;one&gt; issue.' }));
+    expect(update.mock.calls.at(-1)![0].text).toContain('is at work: example/strategy#3 was added');
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 

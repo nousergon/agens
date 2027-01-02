@@ -294,9 +294,11 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
     if (await post(client, row, lead ? late : write, {})) store.markLate(row);
     else ok = false;
   }
+  // After a failed post the start's later runs wait for the next pass, so an older step never overwrites a newer one.
+  const held = new Set<string>();
   for (const listed of fires?.recentGranted(now) ?? []) {
     const row = store.get(listed.proposal!);
-    if (!row?.card_ts) continue;
+    if (!row?.card_ts || held.has(row.id)) continue;
     // Read again: the host may have taken the run while an earlier line was being posted.
     const run = fires!.get(listed.fire_id)!;
     const posted = JSON.parse(run.posted ?? '[]') as string[];
@@ -309,6 +311,7 @@ export async function showAll(config: Config, store: Proposals, client: CardClie
       const text = runLine(row, run, step, fires!, now, !!config.leads?.run && run.ended_at !== null && !inTime(config.leads, run));
       if (!await post(client, row, text, { fire: run.fire_id, step }, step === 'applied' || step === 'planned', lasting ? store : undefined)) {
         ok = false;
+        held.add(row.id);
         break;
       }
       fires!.addPosted(run.fire_id, step);
