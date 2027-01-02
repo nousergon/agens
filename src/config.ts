@@ -128,7 +128,8 @@ const configSchema = <T extends z.ZodString | z.ZodOptional<z.ZodString>>(
   // gets them, because only `forJob` merges them in.
   // `teammates`: other agents' bots that may also be in the job's channel, and so may read its post.
   // `quiet`: the job posts only what a person must read. The reply NOTHING posts nothing, and its unattended writes get no card.
-  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), prompt_path: deployPath,
+  // `on_return`: one of `users`. Only the run that `serve` starts when they are back after an absence posts; the scheduled ones never do.
+  jobs: z.record(jobName, z.strictObject({ channel: id, teammates: z.array(id).optional(), on_return: id.optional(), prompt_path: deployPath,
     prompt_sha256: pin, quiet: z.boolean().optional(),
     timeout_s: z.int().min(10).max(3600).default(120),
     bash: z.strictObject({ allow_hosts: z.array(host).default([]), env: z.record(envName, envName).default({}),
@@ -333,8 +334,11 @@ const configSchema = <T extends z.ZodString | z.ZodOptional<z.ZodString>>(
   const jobs = isRecord(config.jobs) ? config.jobs : undefined;
   if (!channels || !jobs) return;
   for (const [name, job] of Object.entries(jobs)) {
-    if (!isRecord(job) || typeof job.channel !== 'string') continue;
-    if (!channels.includes(job.channel)) fail(ctx, [['jobs', name, 'channel']]);
+    if (!isRecord(job)) continue;
+    if (typeof job.channel === 'string' && !channels.includes(job.channel)) fail(ctx, [['jobs', name, 'channel']]);
+    if (typeof job.on_return === 'string' && (job.quiet !== true || !(Array.isArray(config.users) && config.users.includes(job.on_return)))) {
+      fail(ctx, [['jobs', name, 'on_return']]);
+    }
   }
 }, whenInvalid)
 .superRefine((config, ctx) => {

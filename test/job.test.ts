@@ -6,18 +6,19 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Mock } from 'vitest';
 import { showAll } from '../src/act.js';
 import { collect } from '../src/approve.js';
 import type { CardClient } from '../src/approve.js';
 import { forJob, loadConfig } from '../src/config.js';
 import type { Config } from '../src/config.js';
 import { ModelError } from '../src/errors.js';
-import { job, loadJob } from '../src/job.js';
+import { job, loadJob, watchReturns } from '../src/job.js';
 import type { JobSpec } from '../src/job.js';
 import { proposalDir, Proposals } from '../src/proposal.js';
 import type { Router } from '../src/router.js';
 import { log } from '../src/runtime.js';
-import { jobSlack, keepNotices } from '../src/slack.js';
+import { isAway, jobSlack, keepNotices } from '../src/slack.js';
 import type { JobClient } from '../src/slack.js';
 import { State } from '../src/state.js';
 import { cli } from './child.js';
@@ -420,6 +421,67 @@ it('posts the reply top-level, escaped, to the job channel, so a report never la
   expect(answer).toHaveBeenCalledWith([{ role: 'user', content: prompt }], signal, ['job', 'weekly'], 'job:weekly:2026-12-23T09:00:00Z', undefined);
   expect(postMessage).toHaveBeenCalledWith({ channel: 'CREPORT', text: 'Weekly &lt;report&gt; &amp; notes.',
     mrkdwn: false, unfurl_links: false, unfurl_media: false });
+});
+
+describe('a job for the return of a person', () => {
+  const minute = 60_000;
+  let getPresence: Mock<() => Promise<{ presence?: string }>>;
+  let start: Mock<(name: string, runId: string) => Promise<void>>;
+  const look = (minutes: number, presence: string) => {
+    vi.setSystemTime(minutes * minute);
+    getPresence.mockResolvedValue({ presence });
+    return watchReturns(config, state, isAway({ users: { getPresence } }), start);
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    Object.assign(config.jobs!.weekly!, { quiet: true, on_return: 'UREADER' });
+    getPresence = vi.fn();
+    start = vi.fn(async () => {});
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('an update meets a person while they work, after a short break, twice, or not at all', async () => {
+    await look(0, 'active');
+    await look(1, 'away');
+    await look(30, 'active');
+    expect(start).not.toHaveBeenCalled();
+    await look(40, 'away');
+    await look(60, 'away');
+    // Two serving processes see the same return.
+    await Promise.all([look(70, 'active'), look(70, 'active')]);
+    await look(71, 'active');
+    expect(start.mock.calls).toEqual([['weekly', 'return-1970-01-01T01:10:00.000Z']]);
+  });
+
+  it('a failed look or a failed run ends an absence early, the looks that follow or the run of another job', async () => {
+    const error = vi.spyOn(log, 'error').mockReturnValue(undefined);
+    await look(0, 'away');
+    getPresence.mockRejectedValueOnce(platformError('missing_scope'));
+    await look(20, 'active');
+    await look(25, 'unheard-of');
+    config.jobs!.daily = config.jobs!.weekly!;
+    start.mockRejectedValueOnce(new Error('down'));
+    await look(30, 'active');
+    expect(start.mock.calls.map(([name]) => name)).toEqual(['weekly', 'daily']);
+    expect(error.mock.calls.map(([line]) => line)).toEqual([
+      expect.objectContaining({ event: 'return_failed', error: 'slack_presence_failed', platform: 'missing_scope' }),
+      expect.objectContaining({ event: 'return_failed', error: 'slack_presence_failed' }), expect.objectContaining({ event: 'return_failed' })]);
+    await look(31, 'away');
+    await look(61, 'active');
+    expect(start).toHaveBeenCalledTimes(4);
+  });
+
+  it('a scheduled run posts while nobody is there, or the run for the return posts nothing', async () => {
+    const { slack, postMessage } = client();
+    const answer = model();
+    expect(await job(config, state, answer, slack, spec(), signal)).toMatchObject({ status: 'delivered' });
+    expect(postMessage).not.toHaveBeenCalled();
+    await job(config, state, answer, slack, loadJob(config, 'weekly', 'return-1', true), signal);
+    expect(postMessage).toHaveBeenCalledOnce();
+    expect(JSON.stringify(answer.mock.calls[0])).toContain('Nobody gets your reply');
+    expect(JSON.stringify(answer.mock.calls[1])).toContain('just back');
+  });
 });
 
 describe('privacy gate', () => {

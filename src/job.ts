@@ -1,8 +1,8 @@
 import { pinnedFile } from './config.js';
 import type { Config } from './config.js';
-import { FixedError } from './errors.js';
+import { failure, FixedError } from './errors.js';
 import type { Router } from './router.js';
-import { modelNotices, offerProposals, proposalTurn, run, todoNote } from './runtime.js';
+import { log, modelNotices, offerProposals, proposalTurn, run, todoNote } from './runtime.js';
 import type { Offer } from './runtime.js';
 import type { Result, State } from './state.js';
 
@@ -12,18 +12,18 @@ export type JobSlack = {
   post: (channel: string, reply: string, dated?: boolean) => Promise<string>;
 };
 export type JobSpec = { name: string; runId: string; channel: string; teammates?: readonly string[]; prompt: string;
-  timeout_s: number; quiet?: boolean };
+  timeout_s: number; quiet?: boolean; on_return?: 'scheduled' | 'returned' };
 
 export const runId = /^[A-Za-z0-9:._-]{1,128}$/;
 
 // Refuses before any claim, so a bad invocation leaves no record that would block a corrected rerun.
-export function loadJob(config: Config, name: string, id: string): JobSpec {
+export function loadJob(config: Config, name: string, id: string, returned = false): JobSpec {
   const jobs = config.jobs ?? {};
   const job = Object.hasOwn(jobs, name) ? jobs[name] : undefined;
   if (!job) throw new FixedError('unknown_job');
   if (!runId.test(id)) throw new FixedError('invalid_run_id');
   return { name, runId: id, channel: job.channel, ...(job.teammates ? { teammates: job.teammates } : {}), timeout_s: job.timeout_s,
-    ...(job.quiet ? { quiet: true } : {}),
+    ...(job.quiet ? { quiet: true } : {}), ...(job.on_return ? { on_return: returned ? 'returned' : 'scheduled' } : {}),
     prompt: pinnedFile(job.prompt_path, job.prompt_sha256, 'prompt_pin_mismatch') };
 }
 
@@ -36,6 +36,13 @@ async function privateChannel(config: Config, slack: JobSlack, spec: JobSpec, si
     throw new FixedError('job_channel_not_private');
   }
 }
+
+const NOTES = {
+  scheduled: "[Program note, not the person's words. Nobody gets your reply to this run. Do its work and keep in your notes what the person should hear "
+    + 'when they are back. Then reply NOTHING.]\n\n',
+  returned: "[Program note, not the person's words. The person is just back after an absence, and this run is for your one update to them. Write it from "
+    + 'your notes and from what you find now. Leave out what is settled by now or what they have heard already.]\n\n',
+};
 
 // One scheduled post, at most once per run ID: a rerun returns the recorded result and posts nothing.
 export async function job(config: Config, state: State, answer: Router, slack: JobSlack, spec: JobSpec,
@@ -50,12 +57,12 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     finished: 'job_finished',
     prepare: async (signal) => {
       await privateChannel(config, slack, spec, signal);
-      return [proposalTurn(config, offer, event_id, todoNote(config, state) + spec.prompt)];
+      return [proposalTurn(config, offer, event_id, todoNote(config, state) + (spec.on_return ? NOTES[spec.on_return] : '') + spec.prompt)];
     },
     refusal: 'job_channel_not_private',
     // Without a post there is no thread: a card that waits for a tap then stands in the channel itself.
     deliver: async (reply) => ({ channel: spec.channel,
-      thread: spec.quiet && reply.trim() === 'NOTHING' ? '' : await slack.post(spec.channel, reply) }),
+      thread: spec.on_return === 'scheduled' || (spec.quiet && reply.trim() === 'NOTHING') ? '' : await slack.post(spec.channel, reply) }),
   }, signal);
   const channel = config.channels[0];
   if (result.status === 'waiting' && channel) await modelNotices(state, (text) => slack.post(channel, text, true));
@@ -67,4 +74,31 @@ export async function job(config: Config, state: State, answer: Router, slack: J
     });
   }
   return result;
+}
+
+// A shorter break is no absence: the person still knows what they read before it.
+const ABSENCE = 30 * 60_000;
+
+// Looks who is there, and starts the jobs of everybody who is back after an absence. `start` ends with the run.
+export async function watchReturns(config: Config, state: State, isAway: (user: string) => Promise<boolean>,
+                                   start: (job: string, runId: string) => Promise<void>): Promise<void> {
+  const jobs = Object.entries(config.jobs ?? {});
+  const logged = (error: unknown) => log.error({ event: 'return_failed', ...failure(error) });
+  for (const user of new Set(jobs.flatMap(([, { on_return }]) => on_return ?? []))) {
+    try {
+      const away = await isAway(user);
+      const now = Date.now();
+      if (away) {
+        state.away(user, now);
+        continue;
+      }
+      const since = state.back(user);
+      if (since === undefined || now - since < ABSENCE) continue;
+      for (const [name, { on_return }] of jobs) {
+        if (on_return === user) await start(name, `return-${new Date(now).toISOString()}`).catch(logged);
+      }
+    } catch (error) {
+      logged(error);
+    }
+  }
 }
