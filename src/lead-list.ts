@@ -11,6 +11,21 @@ type Row = { fire_id: string; track: string; status: string; fired_at: number; e
 
 const iso = (at: number | null) => at === null ? null : new Date(at).toISOString();
 
+// Reads rows of the state database, read-only and without a lease. Without the file or the table there are none.
+// `query` gets the table's columns, because an older release may have left some out.
+export function stored<Row>(path: string, table: string, query: (columns: Set<string>) => string): Row[] {
+  if (!existsSync(path)) return [];
+  const db = new DatabaseSync(path, { readOnly: true });
+  try {
+    db.exec('PRAGMA busy_timeout = 5000');
+    const columns = new Set((db.prepare('SELECT name FROM pragma_table_info(?)').all(table) as { name: string }[])
+      .map((column) => column.name));
+    return columns.size ? db.prepare(query(columns)).all() as unknown as Row[] : [];
+  } finally {
+    db.close();
+  }
+}
+
 // The host can supply any URL. Keep only the pull request link, without credentials, query or fragment.
 function listedOutcome(row: Row, githubOrigin: string): string | null {
   if (row.outcome === null || row.outcome === 'applied' || row.outcome === 'planned') return row.outcome;
@@ -29,23 +44,11 @@ export async function leadList(args: string[]): Promise<boolean> {
   if (typeof values.config !== 'string') throw new FixedError('missing_argument');
   const config = loadConfig(values.config);
   const githubOrigin = new URL(config.approvals?.github_api_url ?? 'https://github.com').origin;
-  let rows: Row[] = [];
-  if (existsSync(config.state_path)) {
-    const db = new DatabaseSync(config.state_path, { readOnly: true });
-    try {
-      db.exec('PRAGMA busy_timeout = 5000');
-      const columns = new Set((db.prepare('PRAGMA table_info(lead_fires)').all() as { name: string }[])
-        .map((column) => column.name));
-      if (columns.size) {
-        const optional = (name: string) => columns.has(name) ? name : `NULL AS ${name}`;
-        rows = db.prepare(`SELECT fire_id, track, status, fired_at, ended_at, error,
-          ${optional('outcome')}, ${optional('proposal')} FROM lead_fires
-          ORDER BY fired_at DESC, rowid DESC LIMIT 50`).all() as unknown as Row[];
-      }
-    } finally {
-      db.close();
-    }
-  }
+  const rows = stored<Row>(config.state_path, 'lead_fires', (columns) => {
+    const optional = (name: string) => columns.has(name) ? name : `NULL AS ${name}`;
+    return `SELECT fire_id, track, status, fired_at, ended_at, error, ${optional('outcome')}, ${optional('proposal')}
+      FROM lead_fires ORDER BY fired_at DESC, rowid DESC LIMIT 50`;
+  });
   for (const row of rows) {
     process.stdout.write(JSON.stringify({ fire_id: row.fire_id, track: row.track, status: row.status,
       fired_at: iso(row.fired_at), ended_at: iso(row.ended_at), error: row.error, outcome: listedOutcome(row, githubOrigin),

@@ -23,6 +23,7 @@ import { outbox, script } from './script.js';
 import { isAway, jobSlack, slack, slackManifest, slackScopeCheck, webClient } from './slack.js';
 import { State } from './state.js';
 import { lead } from './lead.js';
+import { jobList } from './job-list.js';
 import { leadList } from './lead-list.js';
 import { leadRunCommand } from './lead-run.js';
 import { sharedNotes, wiki } from './wiki.js';
@@ -63,6 +64,10 @@ async function main() {
   }
   if (process.argv[2] === 'wiki') {
     if (!await wiki(process.argv.slice(3))) process.exitCode = 1;
+    return;
+  }
+  if (process.argv[2] === 'job' && process.argv[3] === 'list') {
+    jobList(process.argv.slice(4));
     return;
   }
   if (process.argv[2] === 'lead' && process.argv[3] === 'list') {
