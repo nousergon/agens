@@ -763,6 +763,22 @@ it('a partial comments read cannot consume a human edit or reply while the gap b
   } finally { proposals.close(); vi.restoreAllMocks(); }
 });
 
+it('more continues once after a closed run with no actions', async () => {
+  const { pass, end, proposals } = await watch();
+  try {
+    const items = [closedItem(1, 2), sub(2)];
+    expect(await pass(21, items, changes(null))).toBe(true);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'closed', item: 'example/strategy#1' }]);
+    end(22, { more: true, action_count: 0 });
+    expect(await pass(42, items)).toBe(true);
+    expect(fires.live()).toHaveLength(1);
+    expect(runReasons(fires.live()[0]!)).toEqual([{ reason: 'more', item: null }]);
+    end(43, { more: true, action_count: 0 });
+    expect(await pass(63, items)).toBe(true);
+    expect(fires.live()).toHaveLength(0);
+  } finally { proposals.close(); vi.restoreAllMocks(); }
+});
+
 it('more waits for the gap, starts once across overlapping checks and cannot repeat with no actions', async () => {
   const { pass, end, proposals } = await watch(5, 'done', false);
   try {

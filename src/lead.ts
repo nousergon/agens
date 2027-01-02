@@ -941,7 +941,10 @@ async function observe(leads: Leads, target: Track, last: Fire, summary: ItemSum
     delete held[item];
   }
   const reasons = [...pending];
-  if (last.more && (last.action_count ?? 0) > 0 && last.outcome === 'applied') reasons.push({ reason: 'more', item: null });
+  if (last.more && last.outcome === 'applied' && last.action_count !== null
+      && (last.action_count > 0 || (last.action_count === 0 && !runReasons(last).some(({ reason }) => reason === 'more')))) {
+    reasons.push({ reason: 'more', item: null });
+  }
   if (last.refused_count && last.outcome === 'applied') {
     const previous = runReasons(last);
     if (previous.length !== 1 || previous[0]!.reason !== 'refused') reasons.push({ reason: 'refused', item: null });
