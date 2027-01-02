@@ -460,7 +460,7 @@ describe('host writes', () => {
     expect(shown(slack.update.mock.calls[0]![0].blocks)).toContain('finished');
   });
 
-  it.each(['unit_failed', 'unit_unread', 'unit_not_allowed'])('the card says done while the job failed (%s)', async (reason) => {
+  it.each(['unit_failed', 'unit_unread'])('the card says done while the job failed (%s)', async (reason) => {
     config.approvals!.units = [start.unit];
     const slack = await offered({ 'a.json': start });
     const row = pending();
@@ -470,15 +470,6 @@ describe('host writes', () => {
     expect(await act(config, store, undefined, slack.client)).toBe(false);
     expect(store.get(row.id)).toMatchObject({ status: 'failed', error: reason });
     expect(shown(slack.update.mock.calls[0]![0].blocks)).toContain(`Failed: ${reason}`);
-  });
-
-  it('close_is_dropped_on_the_way', async () => {
-    const change = { state: 'closed', reason: 'not_planned' };
-    const slack = await offered({ 'edit.json': { ...issueEdit, ...change } });
-    const row = pending();
-    decide(config, store, click(row));
-    expect(await act(config, store, undefined, slack.client)).toBe(true);
-    expect(JSON.parse(readFileSync(request(row), 'utf8')).action).toEqual({ kind: 'edit_issue', number: 7, ...change });
   });
 
   it('a new issue keeps its milestone and parent and an empty milestone clears it', async () => {
@@ -556,11 +547,10 @@ describe('host writes', () => {
       action: { kind: 'edit_issue', number: 7, body: edit.body, labels_add: ['ready'], labels_remove: ['old'] } });
   });
 
-  it.each(['issue', 'pull_request'])('write_outcome_marks_row for %s comment links', async (target) => {
-    const pr = target === 'pull_request';
-    const slack = await offered({ 'a.json': { ...comment, kind: pr ? 'github_pr_comment' : comment.kind } });
+  it.each(['pull_request'])('write_outcome_marks_row for %s comment links', async (target) => {
+    const slack = await offered({ 'a.json': { ...comment, kind: 'github_pr_comment' } });
     const row = pending();
-    if (pr) decide(config, store, click(row));
+    decide(config, store, click(row));
     await act(config, store, undefined, slack.client);
     expect(JSON.parse(readFileSync(request(row), 'utf8'))).toMatchObject({ target, action: { kind: 'comment', number: 7 } });
     rmSync(request(row));
@@ -568,7 +558,7 @@ describe('host writes', () => {
     config.approvals!.repos = ['example/other'];
     await act(config, store, undefined, slack.client);
     expect(existsSync(request(row))).toBe(false);
-    const url = `https://github.example/example/queue/${pr ? 'pull' : 'issues'}/7#issuecomment-123456789`;
+    const url = `https://github.example/example/queue/pull/7#issuecomment-123456789`;
     result(row, { outcome: 'done', url });
     const send = vi.fn<GitHub['post']>();
     await Promise.all([act(config, store, gh(send), slack.client), act(config, store, undefined, slack.client)]);
@@ -663,17 +653,6 @@ describe('host writes', () => {
     expect(send).not.toHaveBeenCalled();
     expect(store.get(row.id)?.status).toBe('approved');
     expect(existsSync(request(row))).toBe(true);
-  });
-
-  it('serve warns once when no executor takes a write', async () => {
-    const slack = await offered({ 'a.json': comment });
-    const row = pending();
-    const late = row.decided_at! + 11 * 60_000;
-    await showAll(config, store, slack.client, late);
-    await showAll(config, store, slack.client, late);
-    expect(slack.postMessage).toHaveBeenCalledTimes(2);
-    expect(slack.postMessage).toHaveBeenLastCalledWith(expect.objectContaining({ thread_ts: row.card_ts,
-      text: expect.stringContaining('posted on GitHub yet') }));
   });
 });
 

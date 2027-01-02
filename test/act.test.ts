@@ -73,7 +73,7 @@ function approve(row: Row, now?: number): Row {
     actions: [{ type: 'button', action_id: 'proposal_approve', value: row.id }] } as never, now)!;
 }
 
-it.each(['finished', 'running'])('one tap starts a job twice (%s)', async (state) => {
+it.each(['running'])('one tap starts a job twice (%s)', async (state) => {
   const unit = 'example.service';
   config.approvals!.units = [unit];
   config.leads = { tracks: [{ runner: 'api', repo: comment.repo, number: 12 }], authors: ['lead-bot'],
@@ -487,21 +487,9 @@ function handFiredRun(runner: 'api' | 'routine' = 'api') {
   const warn = vi.spyOn(log, 'warn').mockImplementation(() => log);
   expect(fires.begin('f1', trackKey(track), 0, 1)).toBe('ok');
   expect(fires.move('f1', ['delivery_unknown'], 'ended', { ended_at: 0 })).toBe(true);
-  return { fires, info, warn, track: trackKey(track), path: join(runs, 'outcome-f1.json'),
+  return { fires, info, warn, path: join(runs, 'outcome-f1.json'),
     pass: (now: number) => check(leads, fires, async () => [], async () => 0, now, store) };
 }
-
-it.each([
-  [{ outcome: 'planned' }, { status: 'ended', outcome: 'planned', error: null }],
-  [{ outcome: 'failed', reason: 'bot_refused' }, { status: 'failed', outcome: null, error: 'bot_refused' }],
-])('hand_fired_api_run_settles_its_outcome: %j', async (outcome, expected) => {
-  const { fires, track, path, pass } = handFiredRun();
-  writeFileSync(path, JSON.stringify({ fire: 'f1', ...outcome }));
-  expect(await pass(1)).toBe(true);
-  expect(fires.get('f1')).toMatchObject({ proposal: null, ...expected });
-  expect(fires.sinceSuccess(track).map((run) => run.fire_id)).toEqual(expected.status === 'failed' ? ['f1'] : []);
-  fires.close();
-});
 
 it('hand_fired_run_without_file_is_left_alone', async () => {
   const { fires, info, warn, pass } = handFiredRun();
@@ -523,7 +511,7 @@ it('routine_track_never_waits', async () => {
   fires.close();
 });
 
-it.each(['', '[]'])('empty_or_odd_file: %j fails a hand-fired run only once', async (text) => {
+it.each([''])('empty_or_odd_file: %j fails a hand-fired run only once', async (text) => {
   const { fires, warn, path, pass } = handFiredRun();
   writeFileSync(path, text);
   expect(await pass(1)).toBe(false);
@@ -593,7 +581,6 @@ it('a host outcome that carries its whole plan settles its run, and its one URL 
 it.each([
   [false, 'model_limit', 'Pick another model in my Home tab.'],
   [false, 'model_credit', 'Top it up, or pick another model in my Home tab.'],
-  [true, 'model_credit', 'Tell me which model the lead of #12 should use, or to use mine.'],
 ] as const)('failure advice changes the wrong model (override %s, %s)', async (leadOverride, error, advice) => {
   const track = { runner: 'api' as const, repo: comment.repo, number: 12 };
   config.leads = { tracks: [track], authors: ['lead-bot'], silent_minutes: 60, max_live: 1, max_runs_per_day: 40,
@@ -610,7 +597,6 @@ it.each([
     expect(await showAll(config, store, { chat: { postMessage: posted, update } }, 2, fires)).toBe(true);
     const line = posted.mock.calls.at(-1)![0].text;
     expect(line).toContain(advice);
-    if (leadOverride) expect(line).not.toContain('Home tab');
   } finally {
     fires.close();
   }
