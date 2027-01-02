@@ -150,10 +150,10 @@ it('standing leads default to a twenty minute gap and reject malformed watch set
     leads: { tracks: [track], authors: ['example'], ...settings } });
   writeFileSync(path, JSON.stringify(config({})));
   expect(loadConfig(path).leads).toMatchObject({ gap_minutes: 20, builders: [] });
-  const settings = { gap_minutes: 5, builders: ['example[bot]'], stuck_path: join(folder, 'stuck.json') };
+  const settings = { gap_minutes: 5, gather_minutes: 360, urgent_labels: ['P0'], builders: ['example[bot]'], stuck_path: join(folder, 'stuck.json') };
   writeFileSync(path, JSON.stringify(config(settings)));
   expect(loadConfig(path).leads).toMatchObject(settings);
-  for (const bad of [{ gap_minutes: -1 }, { builders: ['bad login'] }, { stuck_path: 'relative' }]) {
+  for (const bad of [{ gap_minutes: -1 }, { gather_minutes: 0 }, { gather_minutes: 1441 }, { urgent_labels: [''] }, { builders: ['bad login'] }, { stuck_path: 'relative' }]) {
     expect(failed(config(bad))).toMatchObject({ error: 'invalid_config' });
   }
 });
