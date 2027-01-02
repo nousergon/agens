@@ -42,11 +42,13 @@ type TodoState = z.infer<typeof todoState>;
 // One step under Now with its heading's ID in Slack, which ends when the page is rewritten.
 const todoStep = z.strictObject({ page: z.string(), item: z.string(), heading: z.string(), section: z.string().nullable() });
 export type TodoStep = z.infer<typeof todoStep>;
-// The checkbox of a step on one list. Its number stands there for exactly these words and is never used again. `ticked` is 0 without a tick, 1 with
+// The checkboxes of a step on one list. Its number stands there for exactly these words and is never used again. Each is 0 without a tick, 1 with
 // one whose question waits, and from then on the time of the question.
-export type Tick = { number: number; list: string; words: string; ticked: number };
+export type Tick = { number: number; list: string; words: string; ticked: number; handed: number };
+/** When both boxes are ticked the step is unfinished. Only the hand-over counts. */
+export const stepTick = ({ handed, ticked }: Tick) => handed || ticked;
 /** What the agent is still to be asked about a tick: the step as it stood on the page. */
-export type Question = { number: number; words: string };
+export type Question = { number: number; words: string; handed: number };
 
 export class State {
   private readonly db: DatabaseSync;
@@ -115,7 +117,14 @@ export class State {
         this.saveTodo({ canvas: '', told: {}, ...kept, text: '', generated: Math.max(last, kept?.generated ?? 0) });
         this.db.exec('DROP TABLE todo');
       }
-      if (config.todo) this.db.exec('COMMIT');
+      if (config.todo) {
+        for (const table of ['todo_ticks', 'todo_questions']) {
+          if (!this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = 'handed'").get(table)) {
+            this.db.exec(`ALTER TABLE ${table} ADD COLUMN handed INTEGER NOT NULL DEFAULT 0`);
+          }
+        }
+        this.db.exec('COMMIT');
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -163,10 +172,15 @@ export class State {
     this.together(() => {
       this.db.prepare('DELETE FROM todo_questions WHERE list <> ?').run(list);
       for (const tick of ticks) {
-        this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(tick.ticked, tick.number);
-        if (tick.ticked === 0) this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(tick.number);
-        if (tick.ticked === 1 && tick.list.split('\n')[0] === list) {
-          this.db.prepare('INSERT OR IGNORE INTO todo_questions VALUES (?, ?, ?)').run(tick.number, list, tick.words);
+        const active = stepTick(tick);
+        // A new Done tick under an already asked hand-over is covered by that same question.
+        const ticked = tick.ticked === 1 ? active : tick.ticked;
+        this.db.prepare('UPDATE todo_ticks SET ticked = ?, handed = ? WHERE number = ?').run(ticked, tick.handed, tick.number);
+        if (active === 1 && tick.list.split('\n')[0] === list) {
+          this.db.prepare('INSERT OR REPLACE INTO todo_questions (number, list, words, handed) VALUES (?, ?, ?, ?)')
+            .run(tick.number, list, tick.words, tick.handed);
+        } else {
+          this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(tick.number);
         }
       }
     });
@@ -182,7 +196,7 @@ export class State {
   }
 
   questions(): Question[] {
-    return this.db.prepare('SELECT number, words FROM todo_questions ORDER BY number').all() as Question[];
+    return this.db.prepare('SELECT number, words, handed FROM todo_questions ORDER BY number').all() as Question[];
   }
 
   /** Turns these questions into one follow-up. */
@@ -190,7 +204,9 @@ export class State {
     this.together(() => {
       for (const { number } of questions) {
         this.db.prepare('DELETE FROM todo_questions WHERE number = ?').run(number);
-        this.db.prepare('UPDATE todo_ticks SET ticked = ? WHERE number = ?').run(ask.now, number);
+        // A hand-over answers both ticks when the reader checked both boxes.
+        this.db.prepare(`UPDATE todo_ticks SET ticked = CASE WHEN ticked = 1 THEN ? ELSE ticked END,
+          handed = CASE WHEN handed = 1 THEN ? ELSE handed END WHERE number = ?`).run(ask.now, ask.now, number);
       }
       this.db.prepare('INSERT INTO reminders (channel, thread, user, note, set_at, due_at) VALUES (?, ?, ?, ?, ?, ?)')
         .run(ask.channel, ask.thread, ask.user, ask.note, ask.now, ask.now);

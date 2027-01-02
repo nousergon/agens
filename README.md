@@ -134,13 +134,13 @@ can't be used, makes the file malformed.
 
 The canvas is for its reader only. It has up to four sections:
 
-- **Now:** all merges that a command can do are one step, "Merge 3 changes", with the commands right below its checkbox and then a line for each
+- **Now:** all merges that a command can do are one step, "Merge 3 changes", with the commands right below its checkboxes and then a line for each
   change: `say`, linked to the pull request. With `todo.merge` the pull requests of its `owner` share its `command`, which each follows as
   `repository/number`, and its `note` stands below. Each other item is a step of its own. Its heading is **Merge:** (one without a command),
   **Run:** (an `ask` with a command) or **Do:** (any other `ask`) and the first sentence of `say`. Below stand the other sentences and how to do it:
   the link to the pull request, the command, or `link`. The page of an `ask` isn't linked, since nobody can see there what to do.
   The optional `back` sentence (one line of up to 300 characters) appears below the heading after "Repaired:" or beside its change in a shared
-  merge step. Adding or changing it gives the step a new number and an empty checkbox.
+  merge step. Adding or changing it gives the step a new number and empty checkboxes.
 - **An agent is on it** lists unfinished items with `agent` set to true, even before `starts`. Each shows only its kind and sentence.
   It gets no command, checkbox or mention for `holds` and stays out of the shared merge step.
 - **Scheduled:** items whose optional `starts` is still to come, by that time and without their command. A start at midnight shows only the day.
@@ -149,17 +149,20 @@ The canvas is for its reader only. It has up to four sections:
 
 An item leaves the canvas when it leaves the file, so the program that writes the file has to see that it is done.
 
-**A checkbox** lets the reader mark a step under Now as done, and is never an approval. Its step number stands for everything that the page tells
-its reader to do for the step, and is never used again: another command or note makes it a new step with an empty checkbox. Each pass reads the
+**Two checkboxes** let the reader mark a step under Now as **Done** or **Hand to the agent**. Neither tick approves anything.
+The step number stands for everything the page tells its reader to do and is never used again.
+Another command or note makes it a new step with empty checkboxes. Each pass reads the
 checkboxes before it writes, so a tick stays when the page is rewritten, as long as its step is on the list. When some
-changes of a ticked step have landed, those that are left are a new step with an empty checkbox, and the one question about the tick is still asked. Another
+changes of a ticked step have landed, those that are left are a new step with empty checkboxes, and the one question about the tick is still asked. Another
 `todo.canvas` or `todo.channel` starts all checkboxes anew. A tick that is set in the second in
-which the page is rewritten can be lost; its checkbox is empty then.
+which the page is rewritten can be lost; that box is empty then.
 
-Agens asks the model once to check a new tick, in a thread that it opens in the channel at most once a day: it closes the issue of a step that a
+Agens asks the model once per new tick in a thread it opens in the channel at most once a day.
+**Hand to the agent** asks the agent to find out why the step failed, have it repaired and say in one sentence who will repair it.
+If both boxes are ticked, only the hand-over counts. For **Done**, the agent closes the issue of a step that a
 record shows as done, or says what is missing. To close one, `approvals.unattended` needs `github_issue_edit`. What to do when no record can show
 it is up to the agent's instructions. Anyone who can edit the canvas can set a tick. A step that is still in a file written 30 minutes after the
-question gets a new number and an empty checkbox. The question quotes each step whole, so a step of more than about 16,000 bytes has no checkbox.
+question gets a new number and empty checkboxes. The question quotes each step whole, so a step of more than about 16,000 bytes has no checkboxes.
 
 Every request and job gets a link to each Now step's heading in a program note. Slack gives a heading a new ID when the page is
 rewritten, so an older link opens the page at its top. A step whose heading isn't found, or a page that Slack hasn't confirmed, has no links.
